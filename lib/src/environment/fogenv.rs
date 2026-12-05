@@ -10,7 +10,7 @@ use cgmath::Vector3;
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -293,13 +293,20 @@ impl SurfaceMat {
         let mut emission_param = [0.0; 4];
         let mut emission_st = [1.0, 1.0, 0.0, 0.0];
         let mut emission2 = [0.0; 4];
+        let mut emission3 = [0.0; 4];
         let mut emission = [0.0; 4];
         let mut emission_light_opt = None;
 
-        if let Some(e) = &mat.emission && (e.mode == ENVLIT_EMISSION_TEXTURE || e.mode == ENVLIT_EMISSION_VERTEX) {
+        if let Some(e) = &mat.emission && (e.mode == ENVLIT_EMISSION_TEXTURE || e.mode == ENVLIT_EMISSION_VERTEX || e.mode == ENVLIT_EMISSION_NOISE) {
             emission_param = [e.mode as f32, e.tex as f32, e.brightness, e.fog_suppression];
             emission_st = e.st;
-            emission2 = [e.speed[0], e.speed[1], e.threshold, e.strength];
+
+            if e.mode == ENVLIT_EMISSION_NOISE {
+                emission2 = [e.gradient_pos, e.gradient_intensity, e.noise_scale, if e.gradient_alpha { 1.0 } else { 0.0 }];
+                emission3 = [e.noise_offset[0], e.noise_offset[1], e.noise_offset[2], e.noise_intensity];
+            } else {
+                emission2 = [e.speed[0], e.speed[1], e.threshold, e.strength];
+            }
 
             // Unity: material colors are converted to linear.
             emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
@@ -328,6 +335,7 @@ impl SurfaceMat {
                 emission: emission_param,
                 emission_st,
                 emission2,
+                emission3,
             },
             color,
             color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),

@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvTexture, EnvTextureArray};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -56,6 +56,8 @@ pub struct Pack {
     pub baked: Option<PackBaked>,
     #[serde(default)]
     pub textures: Option<String>, // Texture array of the surfaces ("RTX3", see the importer).
+    #[serde(default)]
+    pub noise3d: Option<String>, // 3D noise texture of the emission ("RTX4", see the importer).
 }
 
 // Dirt texture of a surface (Beat Saber: OCCLUSION of Custom/SimpleLit, ENABLE_DIRT of
@@ -72,7 +74,7 @@ pub struct PackDirt {
 // _VERTEXMODE_EMISSION).
 #[derive(Deserialize, Clone)]
 pub struct PackEmission {
-    pub mode: u32, // 1: emission texture, 2: vertex color
+    pub mode: u32, // 1: emission texture, 2: vertex color, 3: 3D noise in a color gradient
     #[serde(default)]
     pub tex: u32,
     #[serde(default = "lightmap_st")]
@@ -88,6 +90,20 @@ pub struct PackEmission {
     pub color: [f32; 4], // Gamma, alpha
     #[serde(default)]
     pub fog_suppression: f32,
+    // 3D noise in a color gradient (mode 3): gradient(noise(world position * scale + offset) *
+    // noise intensity * brightness, gradient position) * gradient intensity.
+    #[serde(default = "half")]
+    pub gradient_pos: f32,
+    #[serde(default = "one")]
+    pub gradient_intensity: f32,
+    #[serde(default)]
+    pub gradient_alpha: bool,
+    #[serde(default = "one")]
+    pub noise_scale: f32,
+    #[serde(default)]
+    pub noise_offset: [f32; 3],
+    #[serde(default = "one")]
+    pub noise_intensity: f32,
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
     #[serde(default)]
@@ -603,6 +619,29 @@ pub struct PackData {
     pub lightmaps: [Option<EnvTexture>; 2],
     pub probes: [Option<EnvTexture>; 2], // Cube maps
     pub textures_opt: Option<EnvTextureArray>,
+    pub noise_opt: Option<EnvNoise3D>,
+}
+
+// 3D noise texture file ("RTX4", see the importer): R8 (linear), slice by slice.
+fn load_noise3d(path: &Path) -> Option<EnvNoise3D> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX4" {
+        return None;
+    }
+
+    let get = |offset: usize| u32::from_le_bytes([bin[offset], bin[offset + 1], bin[offset + 2], bin[offset + 3]]);
+    let (width, height, depth) = (get(4), get(8), get(12));
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) || !(1..=256).contains(&depth) {
+        return None;
+    }
+
+    let data = bin[16..].to_vec();
+    (data.len() == (width * height * depth) as usize).then_some(EnvNoise3D {
+        width,
+        height,
+        depth,
+        data,
+    })
 }
 
 // Texture array file of the surfaces ("RTX3", see the importer): RGBA8 (sRGB), square layers
@@ -717,6 +756,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         None => ([None, None], [None, None]),
     };
 
+    let noise_opt = pack.noise3d.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_noise3d(&dir.join(file)));
     let textures_opt = pack.textures.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_array(&dir.join(file)));
 
     // Texture layers of the surfaces must exist.
@@ -724,7 +764,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
     let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
     for mat in mats {
-        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.mode == 1 && emission.tex >= layer_count) {
+        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| (emission.mode == 1 || emission.mode == 3) && emission.tex >= layer_count) {
             return Err("Environment refers to unknown texture".to_string());
         }
     }
@@ -736,5 +776,6 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         lightmaps,
         probes,
         textures_opt,
+        noise_opt,
     })
 }

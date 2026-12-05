@@ -891,6 +891,52 @@ def _texture_rgba_image(env, tex):
     return img
 
 
+NOISE3D_FILE = "noise3d.tex"
+
+
+class Noise3DStore:
+    """3D noise texture of the emission (Beat Saber: _SDFNoiseTex), one per environment: "RTX4",
+    width, height, depth, then the red channel (R8) of mip level 0."""
+
+    def __init__(self, env):
+        self.env = env
+        self.key = None
+        self.data = None
+
+    def add(self, mat, prop):
+        """True, if the texture is the noise texture of the environment."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        tex = mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None
+        if tex is None or tex.get("__class_id") != 117:
+            return False
+        key = (tex["__file"].name, tex["__path_id"])
+        if self.key is not None:
+            return key == self.key
+        w, h, d, fmt = tex.get("m_Width", 0), tex.get("m_Height", 0), tex.get("m_Depth", 0), tex.get("m_Format")
+        bpp = {1: 1, 63: 1, 3: 3, 4: 4, 5: 4}.get(fmt)
+        data = _texture_data(self.env, tex)
+        if bpp is None or data is None or not (0 < w <= 256 and 0 < h <= 256 and 0 < d <= 256) or len(data) < w * h * d * bpp:
+            return False
+        first = 1 if fmt == 5 else 0  # ARGB32: red is the second byte
+        r = bytes(data[first:w * h * d * bpp:bpp])
+        if tex.get("m_ColorSpace", 1) == 1:
+            # sRGB texture: stored linear (rsaber samples it as R8).
+            def to_linear(v):
+                return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            r = r.translate(bytes(max(0, min(255, int(round(255.0 * to_linear(i / 255.0))))) for i in range(256)))
+        self.key = key
+        self.data = (w, h, d, r)
+        return True
+
+    def write(self, pack_dir):
+        if self.data is None:
+            return None
+        w, h, d, r = self.data
+        with open(os.path.join(pack_dir, NOISE3D_FILE), "wb") as f:
+            f.write(b"RTX4" + struct.pack("<III", w, h, d) + r)
+        return NOISE3D_FILE
+
+
 class TextureStore:
     """Textures of the environment surfaces, see TEX_ARRAY_SIZE."""
 
@@ -1030,8 +1076,11 @@ def srgb4(c, default):
 
 def emission_mode(mat, kws=None):
     """Emission of Custom/SimpleLit supported by rsaber: 1 emission texture
-    (_EMISSIONTEXTURE_SIMPLE), 2 vertex color (_VERTEXMODE_EMISSION), 0 none."""
+    (_EMISSIONTEXTURE_SIMPLE), 2 vertex color (_VERTEXMODE_EMISSION), 3 3D noise in a color
+    gradient (_EMISSION_TEXTURE_SOURCE_SDF, _EMISSIONCOLORTYPE_GRADIENT), 0 none."""
     kws = material_keywords(mat) if kws is None else kws
+    if "_EMISSIONTEXTURE_SIMPLE" in kws and "_EMISSION_TEXTURE_SOURCE_SDF" in kws and "_EMISSIONCOLORTYPE_GRADIENT" in kws:
+        return 3
     if "_EMISSIONTEXTURE_SIMPLE" in kws and "_EMISSION_TEXTURE_SOURCE_SDF" not in kws and "_EMISSIONCOLORTYPE_GRADIENT" not in kws:
         return 1
     if "_VERTEXMODE_EMISSION" in kws:
@@ -1060,6 +1109,27 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
             "speed": [round(speed["r"], 5), round(speed["g"], 5)],
             "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
+        }
+    elif mode == 3:
+        # Emission = gradient(3D noise at the world position * noise intensity * brightness),
+        # without the SDF points and the float FX events of the light groups.
+        prop = "_EmissionTexColor"
+        noise = getattr(scene, "noise3d", None)
+        layer = textures.add(mat, "_EmissionGradientTex") if textures is not None else None
+        if layer is None or noise is None or not noise.add(mat, "_SDFNoiseTex"):
+            return None
+        offset = col.get("_SDFNoiseOffset", {"r": 0.0, "g": 0.0, "b": 0.0})
+        out = {
+            "mode": 3,
+            "tex": layer,
+            "st": TextureStore.st(mat, "_EmissionGradientTex"),
+            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
+            "gradient_pos": round(fl.get("_EmissionGradientPosition", 0.5) % 1.0, 5),
+            "gradient_intensity": round(fl.get("_EmissionGradientIntensity", 1.0), 5),
+            "gradient_alpha": fl.get("_EmissionGradientAffectsAlpha", 0.0) > 0.5,
+            "noise_scale": round(fl.get("_SDFNoiseScale", 1.0), 6),
+            "noise_offset": [round(offset[k], 5) for k in ("r", "g", "b")],
+            "noise_intensity": round(fl.get("_SDFNoiseIntensity", 1.0), 5),
         }
     else:
         prop = "_EmissionColor"
@@ -1730,6 +1800,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     mat_lights = material_lights(scene)
     scene.textures = TextureStore(env)
+    scene.noise3d = Noise3DStore(env)
 
     for node in scene.nodes:
         if not node.active:
@@ -1790,7 +1861,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
             weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
         weights = {lid: min(1.5, w) for lid, w in weights.items()}
-        emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
+        emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor", 3: "_EmissionTexColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
         for lid, inten, prop in node_lights:
             # The light colors the emission (texture) or lights the mesh like a point light.
             if prop == emission_prop:
@@ -1877,6 +1948,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     tex_file = scene.textures.write(pack_dir)
     if tex_file is not None:
         pack["textures"] = tex_file
+    noise_file = scene.noise3d.write(pack_dir)
+    if noise_file is not None:
+        pack["noise3d"] = noise_file
     with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)

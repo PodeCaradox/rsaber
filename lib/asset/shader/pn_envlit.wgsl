@@ -7,9 +7,9 @@
 //   Without them, the reflections of the lights are approximated per object (see reflection).
 // - Metallic and smoothness can be scaled per vertex (vertex color: r, a).
 // - Dirt texture (OCCLUSION): the color is multiplied by 1 + intensity * (dirt - 1).
-// - Emission: emission texture (_EMISSIONTEXTURE_SIMPLE) or vertex color
-//   (_VERTEXMODE_EMISSION) in the emission color (set by a light or the material), the
-//   emission suppresses the fog.
+// - Emission: emission texture (_EMISSIONTEXTURE_SIMPLE), vertex color (_VERTEXMODE_EMISSION)
+//   or 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF, without the SDF points) in
+//   the emission color (set by a light or the material), the emission suppresses the fog.
 // - Bloom fog: the surface fades into the color of the blurred lights.
 // The static parameters of a surface are in the storage buffer surfaces (EnvLitParam).
 
@@ -48,7 +48,8 @@ struct Surface {
     dirt_st: vec4<f32>,
     emission: vec4<f32>, // mode, texture layer, brightness, fog suppression
     emission_st: vec4<f32>,
-    emission2: vec4<f32>, // texture speed (uv/s), threshold, strength
+    emission2: vec4<f32>, // texture: speed (uv/s), vertex: threshold, strength, noise: gradient position, gradient intensity, noise scale, gradient alpha
+    emission3: vec4<f32>, // noise: offset, intensity
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -62,6 +63,8 @@ struct Surface {
 @group(1) @binding(5) var repeat_smp: sampler;
 @group(1) @binding(6) var surface_tex: texture_2d_array<f32>;
 @group(1) @binding(7) var<storage, read> surfaces: array<Surface>;
+// 3D noise of the emission (linear).
+@group(1) @binding(8) var noise_tex: texture_3d<f32>;
 
 // Implementation
 
@@ -76,6 +79,7 @@ const VERTEX_MS: u32 = 128u;
 
 const EMISSION_TEXTURE: u32 = 1u;
 const EMISSION_VERTEX: u32 = 2u;
+const EMISSION_NOISE: u32 = 3u;
 
 // Beat Saber: the lightmaps hold the light / 2 in gamma space, 2^2.2.
 const LIGHTMAP_SCALE: f32 = 4.5947933;
@@ -151,19 +155,13 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let surf = surfaces[in.surface];
 
-    // Textures, sampled in uniform control flow (mip level from the derivatives).
+    // Derivatives of the texture coordinates (in uniform control flow), the textures are only
+    // sampled if needed.
 
-    let lightmap_uv = in.uv1 * surf.lightmap_st.xy + surf.lightmap_st.zw;
-    let lightmap1 = textureSample(lightmap1_tex, baked_smp, lightmap_uv).rgb;
-    let lightmap2 = textureSample(lightmap2_tex, baked_smp, lightmap_uv).rgb;
-
-    let dirt_uv = in.uv0 * surf.dirt_st.xy + surf.dirt_st.zw;
-    let dirt = textureSample(surface_tex, repeat_smp, dirt_uv, max(i32(surf.dirt.x), 0)).r;
-
-    // Beat Saber: _Time.x = t / 20.
-    let emission_pan = uni.time * 0.05 * surf.emission2.xy * surf.emission_st.xy;
-    let emission_uv = in.uv0 * surf.emission_st.xy + surf.emission_st.zw + emission_pan;
-    let emission_tex = textureSample(surface_tex, repeat_smp, emission_uv, max(i32(surf.emission.y + 0.5), 0)).r;
+    let uv0_dx = dpdx(in.uv0);
+    let uv0_dy = dpdy(in.uv0);
+    let uv1_dx = dpdx(in.uv1);
+    let uv1_dy = dpdy(in.uv1);
 
     let flags = u32(surf.param.w + 0.5);
     let ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
@@ -204,6 +202,9 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     var color = in.color * surf.ambient.rgb + in.reflection;
 
     if (flags & LIGHTMAP) != 0u {
+        let uv = in.uv1 * surf.lightmap_st.xy + surf.lightmap_st.zw;
+        let lightmap1 = textureSampleGrad(lightmap1_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
+        let lightmap2 = textureSampleGrad(lightmap2_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
         color += bake_sum(lightmap1, lightmap2, uni.bake_lightmap) * LIGHTMAP_SCALE * (1.0 - metallic) * in.color;
     }
 
@@ -227,9 +228,24 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     var fog_suppression = 0.0;
 
     if emission_mode == EMISSION_TEXTURE {
-        let e = emission_tex * surf.emission.z;
+        // Beat Saber: _Time.x = t / 20.
+        let pan = uni.time * 0.05 * surf.emission2.xy * surf.emission_st.xy;
+        let uv = in.uv0 * surf.emission_st.xy + surf.emission_st.zw + pan;
+        let tex = textureSampleGrad(surface_tex, repeat_smp, uv, i32(surf.emission.y + 0.5), uv0_dx * surf.emission_st.xy, uv0_dy * surf.emission_st.xy).r;
+
+        let e = tex * surf.emission.z;
         color += e * in.emission.rgb * in.emission.a;
         fog_suppression = e * surf.emission.w * in.emission.a;
+    } else if emission_mode == EMISSION_NOISE {
+        let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * surf.emission2.z + surf.emission3.xyz; // Unity axes
+        let noise = textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r;
+        let e = noise * surf.emission3.w * surf.emission.z;
+
+        let gradient = textureSampleLevel(surface_tex, baked_smp, vec2<f32>(e, surf.emission2.x) * surf.emission_st.xy, i32(surf.emission.y + 0.5), 0.0);
+        let value = select(e, gradient.a, surf.emission2.w > 0.5);
+
+        color += clamp(value * gradient.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * surf.emission2.y * in.emission.rgb * in.emission.a;
+        fog_suppression = value * surf.emission.w * in.emission.a;
     } else if emission_mode == EMISSION_VERTEX {
         let x = clamp((in.vertex_color.g - surf.emission2.z) / max(1.0 - surf.emission2.z, 0.0001), 0.0, 1.0);
         let e = x * x * (3.0 - 2.0 * x) * surf.emission2.w;
@@ -240,6 +256,8 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     // Dirt texture.
 
     if surf.dirt.x >= 0.0 {
+        let uv = in.uv0 * surf.dirt_st.xy + surf.dirt_st.zw;
+        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32(surf.dirt.x + 0.5), uv0_dx * surf.dirt_st.xy, uv0_dy * surf.dirt_st.xy).r;
         color *= 1.0 + surf.dirt.y * (dirt - 1.0);
     }
 

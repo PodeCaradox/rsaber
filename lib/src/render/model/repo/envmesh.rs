@@ -39,6 +39,14 @@ pub struct EnvTextureArray {
     pub data: Vec<u8>,
 }
 
+// 3D noise texture of the emission (R8, linear), slice by slice.
+pub struct EnvNoise3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub data: Vec<u8>,
+}
+
 // Mesh data of an environment, loaded at runtime (see environment module).
 pub struct EnvMeshData {
     vertex_data: Vec<u8>, // VertexPosNormalExt
@@ -50,12 +58,12 @@ pub struct EnvMeshData {
 
 // Textures of the baked lighting (lightmap 1, 2, reflection probe 1, 2) and of the surfaces.
 enum EnvGpu {
-    Data([Option<EnvTexture>; 4], Option<EnvTextureArray>),
+    Data([Option<EnvTexture>; 4], Option<EnvTextureArray>, Option<EnvNoise3D>),
     Uploaded(EnvLitResources),
 }
 
 impl EnvMeshData {
-    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2], textures_opt: Option<EnvTextureArray>) -> Self {
+    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2], textures_opt: Option<EnvTextureArray>, noise_opt: Option<EnvNoise3D>) -> Self {
         let [lightmap1, lightmap2] = lightmaps;
         let [probe1, probe2] = probes;
 
@@ -64,7 +72,7 @@ impl EnvMeshData {
             index_data,
             submeshes,
             surfaces: RefCell::new(Vec::new()),
-            gpu: RefCell::new(EnvGpu::Data([lightmap1, lightmap2, probe1, probe2], textures_opt)),
+            gpu: RefCell::new(EnvGpu::Data([lightmap1, lightmap2, probe1, probe2], textures_opt, noise_opt)),
         }
     }
 
@@ -82,7 +90,7 @@ impl EnvLitSource for EnvMeshData {
     fn get_resources(&self, output_device: &OutputDeviceRc) -> EnvLitResources {
         let mut gpu = self.gpu.borrow_mut();
 
-        if let EnvGpu::Data(textures, array_opt) = &*gpu {
+        if let EnvGpu::Data(textures, array_opt, noise_opt) = &*gpu {
             let format = TextureFormat::Rgba8UnormSrgb;
 
             let lightmap = |tex_opt: &Option<EnvTexture>| match tex_opt {
@@ -120,6 +128,11 @@ impl EnvLitSource for EnvMeshData {
                 None => output_device.create_texture_2d_array(1, 1, 1, format, 4, &[255, 255, 255, 255]),
             };
 
+            let noise = match noise_opt {
+                Some(noise) => output_device.create_texture_3d(noise.width, noise.height, noise.depth, TextureFormat::R8Unorm, 1, &noise.data),
+                None => output_device.create_texture_3d(1, 1, 1, TextureFormat::R8Unorm, 1, &[0]),
+            };
+
             // At least one surface, a binding must not be empty.
             let mut surfaces = self.surfaces.borrow().clone();
             if surfaces.is_empty() {
@@ -138,12 +151,13 @@ impl EnvLitSource for EnvMeshData {
                 repeat_sampler,
                 textures,
                 surfaces,
+                noise,
             });
         }
 
         match &*gpu {
             EnvGpu::Uploaded(res) => res.clone(),
-            EnvGpu::Data(_, _) => unreachable!(),
+            EnvGpu::Data(_, _, _) => unreachable!(),
         }
     }
 }

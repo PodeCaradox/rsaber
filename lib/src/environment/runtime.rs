@@ -616,6 +616,7 @@ impl EnvRuntime {
             if baked.lightmaps { pack_data.lightmaps } else { [None, None] },
             if baked.probes { pack_data.probes } else { [None, None] },
             pack_data.textures_opt,
+            pack_data.noise_opt,
         ));
 
         let glows = if !pack.meshes.is_empty() {

@@ -138,6 +138,7 @@ pub enum BindLayoutType {
     SingleTexture2D,
     SingleTextureCube,
     SingleTexture2DArray,
+    SingleTexture3D,
     StorageBuffer, // Read-only, fragment shader only
 }
 
@@ -588,10 +589,11 @@ pub const ENVLIT_VERTEX_MS: u32 = 128; // Metallic and smoothness scaled by the 
 
 pub const ENVLIT_EMISSION_TEXTURE: u32 = 1; // Emission texture (_EMISSIONTEXTURE_SIMPLE).
 pub const ENVLIT_EMISSION_VERTEX: u32 = 2; // Emission by the vertex color (_VERTEXMODE_EMISSION).
+pub const ENVLIT_EMISSION_NOISE: u32 = 3; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
 
 // GPU resources of the environment surfaces (see EnvMeshData): sampler of the baked lighting,
 // lightmap 1, 2 (2D), reflection probe 1, 2 (cube), repeating sampler, textures of the surfaces
-// (2D array), surfaces (storage buffer of EnvLitParam).
+// (2D array), surfaces (storage buffer of EnvLitParam), 3D noise texture.
 #[derive(Clone)]
 pub struct EnvLitResources {
     pub sampler: Sampler,
@@ -599,6 +601,7 @@ pub struct EnvLitResources {
     pub repeat_sampler: Sampler,
     pub textures: TextureView,
     pub surfaces: Buffer,
+    pub noise: TextureView,
 }
 
 pub trait EnvLitSource {
@@ -634,6 +637,7 @@ impl InstEnvLit {
             (BindLayoutType::SingleSampler, 1), // 5
             (BindLayoutType::SingleTexture2DArray, 1), // 6
             (BindLayoutType::StorageBuffer, 1), // 7
+            (BindLayoutType::SingleTexture3D, 1), // 8
         ])
     }
 
@@ -677,6 +681,10 @@ impl InstEnvLit {
                     binding: 7,
                     resource: res.surfaces.as_entire_binding(),
                 },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: BindingResource::TextureView(&res.noise),
+                },
             ]
         })
     }
@@ -696,7 +704,8 @@ pub struct EnvLitParam {
     pub dirt_st: [f32; 4], // scale, offset of the texture coordinates (uv0)
     pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
     pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates (uv0)
-    pub emission2: [f32; 4], // texture speed (uv/s), threshold, strength
+    pub emission2: [f32; 4], // texture: speed (uv/s), vertex: threshold, strength, noise: gradient position, gradient intensity, noise scale, gradient alpha
+    pub emission3: [f32; 4], // noise: offset, intensity
 }
 
 #[repr(C)]
@@ -1205,6 +1214,13 @@ impl InstShaderImplType {
                             view_dimension: TextureViewDimension::D2Array,
                             multisampled: false,
                         },
+                        BindLayoutType::SingleTexture3D => BindingType::Texture {
+                            sample_type: TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: TextureViewDimension::D3,
+                            multisampled: false,
+                        },
                         BindLayoutType::StorageBuffer => BindingType::Buffer {
                             ty: BufferBindingType::Storage {
                                 read_only: true,
@@ -1215,7 +1231,7 @@ impl InstShaderImplType {
                     },
                     count: match t {
                         BindLayoutType::Sampler | BindLayoutType::Texture => NonZeroU32::new(*count),
-                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube | BindLayoutType::SingleTexture2DArray | BindLayoutType::StorageBuffer => None,
+                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube | BindLayoutType::SingleTexture2DArray | BindLayoutType::SingleTexture3D | BindLayoutType::StorageBuffer => None,
                     },
                 }
             }));
