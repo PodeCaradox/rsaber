@@ -124,7 +124,7 @@ impl WindowOutput {
 
         let inv_cam_m = Matrix3::from_cols(cam_m.x.truncate(),cam_m.y.truncate(),cam_m.z.truncate()).transpose();
         
-        let frame = WindowFrame::new(&self.queue, surface_texture, view_m.into(), *cam_pos, inv_cam_m, aspect);
+        let frame = WindowFrame::new(&self.queue, surface_texture, view_m.into(), *cam_pos, cam_m, inv_cam_m, aspect);
         WindowBegin::Frame(frame)
     }
 }
@@ -142,12 +142,13 @@ pub struct WindowFrame {
     color_view: TextureView,
     view_m: OutputViewMat,
     cam_pos: Vector3<f32>,
+    head_m: Matrix4<f32>,
     inv_cam_m: Matrix3<f32>,
     aspect: f32,
 }
 
 impl WindowFrame {
-    fn new(queue: &Queue, surface_texture: SurfaceTexture, view_m: OutputViewMat, cam_pos: Vector3<f32>, inv_cam_m: Matrix3<f32>, aspect: f32) -> Self {
+    fn new(queue: &Queue, surface_texture: SurfaceTexture, view_m: OutputViewMat, cam_pos: Vector3<f32>, head_m: Matrix4<f32>, inv_cam_m: Matrix3<f32>, aspect: f32) -> Self {
         let color_view = surface_texture.texture.create_view(&Default::default());
 
         Self {
@@ -156,6 +157,7 @@ impl WindowFrame {
             color_view,
             view_m,
             cam_pos,
+            head_m,
             inv_cam_m,
             aspect,
         }
@@ -184,6 +186,10 @@ impl Frame for WindowFrame {
 
     fn get_view_m(&self) -> &[u8] {
         bytemuck::cast_slice(&self.view_m)
+    }
+
+    fn get_head_m(&self) -> &Matrix4<f32> {
+        &self.head_m
     }
 
     fn end(self) {

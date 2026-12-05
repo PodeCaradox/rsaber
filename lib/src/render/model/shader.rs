@@ -536,6 +536,74 @@ impl InstMirrorBuf {
     }
 }
 
+// Environment surface like Beat Saber's Custom/SimpleLit: ambient, 5 directional lights
+// (diffuse, specular), reflections of the lights and bloom fog (see pn_envlit.wgsl).
+const INST_ENVLIT_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See vertex shader->@location().
+    8 => Float32x3, // color
+    9 => Float32x3, // ambient
+    10 => Float32x3, // reflection
+    11 => Float32x4, // param: smoothness, metallic, specular intensity, flags
+    12 => Float32x4, // fog: start offset, scale, height scale, height offset
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub const ENVLIT_DIFFUSE: u32 = 1;
+pub const ENVLIT_SPECULAR: u32 = 2;
+pub const ENVLIT_FOG: u32 = 4;
+pub const ENVLIT_HEIGHT_FOG: u32 = 8;
+
+pub struct InstEnvLit;
+
+impl InstEnvLit {
+    fn new() -> Self {
+        Self {
+        }
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        empty_bind_layouts()
+    }
+
+    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
+        panic!("No bind entries");
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct EnvLitParam {
+    pub color: [f32; 3], // Linear
+    pub ambient: [f32; 3], // Linear
+    pub param: [f32; 4], // smoothness, metallic, specular intensity, flags
+    pub fog: [f32; 4], // start offset, scale, height scale, height offset
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstEnvLitBuf {
+    color: [f32; 3],
+    ambient: [f32; 3],
+    reflection: [f32; 3],
+    param: [f32; 4],
+    fog: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstEnvLitBuf {
+    pub fn fill(lit: &EnvLitParam, color: &[f32; 3], reflection: &[f32; 3], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: *color,
+            ambient: lit.ambient,
+            reflection: *reflection,
+            param: lit.param,
+            fog: lit.fog,
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -550,6 +618,7 @@ pub mod InstShaderSize {
     pub static Trail: usize = mem::size_of::<super::InstTrailBuf>();
     pub static Mirror: usize = mem::size_of::<super::InstMirrorBuf>();
     pub static Additive: usize = mem::size_of::<super::InstPhongColorBuf>();
+    pub static EnvLit: usize = mem::size_of::<super::InstEnvLitBuf>();
 }
 
 #[derive(Clone)]
@@ -563,6 +632,7 @@ pub enum InstShaderType {
     Trail,
     Mirror,
     Additive, // Like PhongColor, but added to the frame (emissive glow meshes).
+    EnvLit,
 }
 
 impl InstShaderType {
@@ -577,6 +647,7 @@ impl InstShaderType {
             InstShaderType::Trail => "trail",
             InstShaderType::Mirror => "mirror",
             InstShaderType::Additive => "phongc",
+            InstShaderType::EnvLit => "envlit",
         }
     }
 
@@ -591,6 +662,7 @@ impl InstShaderType {
             InstShaderType::Trail => (InstShaderSize::Trail, INST_TRAIL_ATTRS.as_slice()),
             InstShaderType::Mirror => (InstShaderSize::Mirror, INST_MIRROR_ATTRS.as_slice()),
             InstShaderType::Additive => (InstShaderSize::Additive, INST_PHONGCOLOR_ATTRS.as_slice()),
+            InstShaderType::EnvLit => (InstShaderSize::EnvLit, INST_ENVLIT_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -611,6 +683,7 @@ impl InstShaderType {
             InstShaderType::Trail => true,
             InstShaderType::Mirror => true, // Drawn after the reflections, see EnvMesh.
             InstShaderType::Additive => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::EnvLit => false,
         }
     }
 
@@ -646,6 +719,7 @@ impl InstShaderType {
                 depth_write_enabled: true,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
+            InstShaderType::EnvLit => ShaderPipelineConfig::default(),
         }
     }
 
@@ -660,6 +734,7 @@ impl InstShaderType {
             InstShaderType::Trail => InstShaderImplType::Trail(InstTrail::new()),
             InstShaderType::Mirror => InstShaderImplType::Mirror(InstMirror::new()),
             InstShaderType::Additive => InstShaderImplType::PhongColor(InstPhongColor::new()),
+            InstShaderType::EnvLit => InstShaderImplType::EnvLit(InstEnvLit::new()),
         }
     }
 }
@@ -697,6 +772,7 @@ pub enum InstShaderImplType {
     Glow(InstGlow),
     Trail(InstTrail),
     Mirror(InstMirror),
+    EnvLit(InstEnvLit),
 }
 
 impl InstShaderImplType {
@@ -745,6 +821,7 @@ impl InstShaderImplType {
             InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -758,6 +835,7 @@ impl InstShaderImplType {
             InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

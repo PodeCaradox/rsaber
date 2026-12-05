@@ -65,6 +65,17 @@ impl EnvPalette {
         }
     }
 
+    // Environment color of the color scheme: 0 = env0, 1 = env1, 2 = env0 boost, 3 = env1 boost.
+    pub fn get_env_color(&self, index: i32, boost: bool) -> [f32; 3] {
+        let boost = boost && self.supports_boost;
+        match index {
+            1 => if boost { self.env1_boost } else { self.env1 },
+            2 => self.env0_boost,
+            3 => self.env1_boost,
+            _ => if boost { self.env0_boost } else { self.env0 },
+        }
+    }
+
     fn get(&self, name: &str) -> Option<[f32; 3]> {
         match name {
             "env0" => Some(self.env0),

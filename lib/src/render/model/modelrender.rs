@@ -7,15 +7,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use cgmath::{InnerSpace, Vector3};
+use cgmath::{InnerSpace, Matrix4, SquareMatrix, Vector3};
 use hashbrown::HashMap;
-use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, ShaderStages, StoreOp, TextureView};
+use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
 
 use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
-use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
+use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
+use crate::render::fog::{DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstGlowBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -26,7 +27,13 @@ struct Uni {
     _unused1: f32,
     cam_pos: [f32; 3],
     _unused2: f32,
-    // Rest is filled by Frame->get_view_m(). // TODO: Or have an additional, output-specific buffer?
+    fog_param: [f32; 4], // Bloom fog: attenuation, offset, height fog start, height fog height
+    fog_flags: [f32; 4], // x: 1 = bloom fog enabled
+    fog_view_m: [[f32; 4]; 4], // World -> fog texture clip space
+    dir_light_dir: [[f32; 4]; DIR_LIGHTS], // xyz: towards the light, w: radius
+    dir_light_pos: [[f32; 4]; DIR_LIGHTS],
+    dir_light_color: [[f32; 4]; DIR_LIGHTS],
+    // Rest is filled by Frame->get_view_m() and the inverse view matrices. // TODO: Or have an additional, output-specific buffer?
 }
 
 // TODO: make it model-specific, like vertex/inst shader?
@@ -36,10 +43,46 @@ struct Uni {
     _unused1: f32,
     cam_pos: vec3<f32>,
     _unused2: f32,
+    fog_param: vec4<f32>,
+    fog_flags: vec4<f32>,
+    fog_view_m: mat4x4<f32>,
+    dir_light_dir: array<vec4<f32>, 5>,
+    dir_light_pos: array<vec4<f32>, 5>,
+    dir_light_color: array<vec4<f32>, 5>,
     view_m: array<mat4x4<f32>, #VIEW_LEN#>,
+    inv_view_m: array<mat4x4<f32>, #VIEW_LEN#>,
 }
 
 @group(0) @binding(0) var<uniform> uni: Uni;
+@group(0) @binding(1) var fog_tex: texture_2d<f32>;
+@group(0) @binding(2) var fog_smp: sampler;
+
+// Bloom fog (like Beat Saber): the color of the fog is the blurred light of the environment.
+
+fn fog_uv(fog_clip: vec4<f32>) -> vec2<f32> {
+    let ndc = fog_clip.xy / max(fog_clip.w, 0.0001);
+    return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+fn fog_color(fog_clip: vec4<f32>) -> vec3<f32> {
+    return textureSample(fog_tex, fog_smp, fog_uv(fog_clip)).rgb;
+}
+
+// Amount of fog (0 = none, 1 = only fog). fog: start offset, scale, height scale, height offset.
+fn fog_amount(world_pos: vec3<f32>, fog: vec4<f32>, height_fog: bool) -> f32 {
+    let d = world_pos - uni.cam_pos;
+    let dist2 = dot(d, d);
+    let t = 1.0 / (1.0 + uni.fog_param.x * max(max(dist2 - fog.x, 0.0) * fog.y - uni.fog_param.y, 0.0));
+
+    var h = 1.0;
+    if height_fog {
+        let y = world_pos.z * fog.z + fog.w;
+        let x = clamp((y - (uni.fog_param.z + uni.fog_param.w)) / max(uni.fog_param.w, 0.0001), 0.0, 1.0);
+        h = x * x * (3.0 - 2.0 * x);
+    }
+
+    return (1.0 - h * t) * uni.fog_flags.x;
+}
 ";
 
 pub trait ModelFactory {
@@ -95,6 +138,10 @@ pub trait Model {
     fn fill_mirror(&self, _inst_index: u16) -> InstMirrorBuf {
         panic!("Method is not implemented");
     }
+
+    fn fill_env_lit(&self, _inst_index: u16) -> InstEnvLitBuf {
+        panic!("Method is not implemented");
+    }
 }
 
 type ModelInfos = HashMap<TypeId, ModelInfo>;
@@ -105,6 +152,7 @@ pub struct ModelRegistry {
     output_device: OutputDeviceRc,
     ui_manager: UIManagerRc,
     model_infos: ModelInfos,
+    fog_opt: Option<FogSharedRc>,
 }
 
 struct ModelInfo {
@@ -122,7 +170,13 @@ impl ModelRegistry {
             output_device,
             ui_manager,
             model_infos: HashMap::new(),
+            fog_opt: None,
         }
+    }
+
+    // Bloom fog: the models are fogged and the fog is the background.
+    pub fn set_fog(&mut self, fog: FogSharedRc) {
+        self.fog_opt = Some(fog);
     }
 
     pub fn create<F: ModelFactory>(&mut self, factory: F) -> Rc<F::Model> {
@@ -190,6 +244,8 @@ pub struct ModelRenderer {
     stats: StatsRc,
     uni_size: u64,
     uni_bg: BindGroup,
+    fog_opt: Option<FogSharedRc>,
+    background_opt: Option<RenderPipeline>, // Fog as background
     render_infos: Box<[RenderInfo]>,
     buf: Buffer,
     inner: RefCell<Inner>,
@@ -220,13 +276,13 @@ struct RenderBuf {
 }
 
 impl ModelRenderer {
-    fn new(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, model_infos: ModelInfos, in_out: ModelRendererInOut) -> Self {
+    fn new(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, model_infos: ModelInfos, fog_opt: Option<FogSharedRc>, in_out: ModelRendererInOut) -> Self {
         let output_info = output_device.get_output_info();
         let mut buf_size = 0;
 
-        // Setup uniform buffer.
+        // Setup uniform buffer: Uni, view matrices, inverse view matrices.
 
-        let uni_size = (mem::size_of::<Uni>() + mem::size_of::<ViewMat>() * output_info.get_view_len() as usize).try_into().unwrap();
+        let uni_size = (mem::size_of::<Uni>() + 2 * mem::size_of::<ViewMat>() * output_info.get_view_len() as usize).try_into().unwrap();
         buf_size += uni_size;
 
         let uni_bg_layout = output_device.create_bind_group_layout(&OutputBindGroupLayoutDesc {
@@ -240,7 +296,25 @@ impl ModelRenderer {
                         min_binding_size: None,
                     },
                     count: None,
-                }
+                },
+                BindGroupLayoutEntry {
+                    binding: 1, // Fog texture
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float {
+                            filterable: true,
+                        },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2, // Fog sampler
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
             ]
         });
 
@@ -376,7 +450,17 @@ impl ModelRenderer {
             mapped_at_creation: false,
         });
 
-        // Setup uniform bind group.
+        // Setup uniform bind group. Without fog, a black texture is bound.
+
+        let fog_view = fog_opt.as_ref().and_then(|fog| fog.get_view()).unwrap_or_else(|| {
+            output_device.create_texture(1, 1, 1, 1, TextureFormat::Rgba16Float).create_view(&Default::default())
+        });
+
+        let fog_sampler = output_device.create_sampler(&OutputSamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
 
         let uni_bg = output_device.create_bind_group(&BindGroupDescriptor {
             label: None,
@@ -389,8 +473,59 @@ impl ModelRenderer {
                         offset: 0,
                         size: BufferSize::new(uni_size),
                     }),
-                }
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&fog_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&fog_sampler),
+                },
             ]
+        });
+
+        // Fog as background (Beat Saber: BloomSkyboxQuad), drawn before the models.
+
+        let background_opt = fog_opt.as_ref().map(|_| {
+            let pipeline_layout = output_device.create_pipeline_layout(&OutputPipelineLayoutDesc {
+                bind_group_layouts: &[Some(&uni_bg_layout)],
+                immediate_size: 0,
+            });
+
+            let shader_module = output_device.create_shader_module(Arc::clone(&asset_mgr), &OutputShaderModuleDesc {
+                name: "/shader/bg_fog.wgsl",
+                placeholders: &shader_placeholders,
+            });
+
+            output_device.create_render_pipeline(&OutputRenderPipelineDesc {
+                layout: Some(&pipeline_layout),
+                vertex: OutputVertexState {
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: output_info.get_depth_format(),
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: MultisampleState {
+                    count: output_info.get_sample_count(),
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(OutputFragmentState {
+                    targets: &[Some(ColorTargetState {
+                        format: output_info.get_color_format(),
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: output_info.get_view_mask(),
+                shader_module,
+            })
         });
 
         // Allocate offset and sort buffer.
@@ -412,6 +547,8 @@ impl ModelRenderer {
             stats,
             uni_size,
             uni_bg,
+            fog_opt,
+            background_opt,
             render_infos,
             buf,
             inner: RefCell::new(inner),
@@ -457,7 +594,8 @@ impl ModelRenderer {
             (Glow, fill_glow),
             (Trail, fill_trail),
             (Mirror, fill_mirror),
-            (Additive, fill_phong_color)
+            (Additive, fill_phong_color),
+            (EnvLit, fill_env_lit)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
@@ -485,7 +623,7 @@ impl RenderNodeBuildWithParam for ModelRenderer {
     type Param = ModelRegistry;
 
     fn build(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, param: Self::Param, in_out: Self::InOut) -> Self {
-        ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, in_out)
+        ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, param.fog_opt, in_out)
     }
 }
 
@@ -594,13 +732,49 @@ impl RenderNodeExec for ModelRenderer {
         uni.light_pos = cgmath::Point3::new(0.0, -3.0, 3.0).into(); // TODO: where should we position the light?
         uni.cam_pos = (*cam_pos).into();
 
+        for i in 0..DIR_LIGHTS {
+            uni.dir_light_dir[i][3] = 100.0; // Radius
+        }
+
+        if let Some(fog) = &self.fog_opt {
+            let fog_frame = fog.frame();
+
+            if fog_frame.enabled {
+                uni.fog_param = fog_frame.param;
+                uni.fog_flags[0] = 1.0;
+            }
+
+            uni.fog_view_m = fog.get_fog_view_m().into();
+
+            for (i, light) in fog_frame.dir_lights.iter().enumerate() {
+                uni.dir_light_dir[i] = [light.dir[0], light.dir[1], light.dir[2], light.radius];
+                uni.dir_light_pos[i] = [light.pos[0], light.pos[1], light.pos[2], 1.0];
+                uni.dir_light_color[i] = [light.color[0], light.color[1], light.color[2], 0.0];
+            }
+        }
+
+        let view_m_bytes = frame.get_view_m();
+        let view_m_size = view_m_bytes.len();
+
         let mut uni_buf_sl = buf_view.slice(..mem::size_of::<Uni>());
         uni_buf_sl.copy_from_slice(bytemuck::cast_slice(&[uni]));
         
-        let mut uni_buf_sl = buf_view.slice(mem::size_of::<Uni>()..self.uni_size as usize);
-        uni_buf_sl.copy_from_slice(frame.get_view_m());
+        let mut uni_buf_sl = buf_view.slice(mem::size_of::<Uni>()..mem::size_of::<Uni>() + view_m_size);
+        uni_buf_sl.copy_from_slice(view_m_bytes);
+
+        let view_ms: &[ViewMat] = bytemuck::cast_slice(view_m_bytes);
+        let inv_view_ms: Box<[ViewMat]> = view_ms.iter().map(|view_m| Matrix4::from(*view_m).invert().unwrap_or(Matrix4::identity()).into()).collect();
+        let mut uni_buf_sl = buf_view.slice(mem::size_of::<Uni>() + view_m_size..self.uni_size as usize);
+        uni_buf_sl.copy_from_slice(bytemuck::cast_slice(&inv_view_ms[..]));
 
         render_pass.set_bind_group(0, &self.uni_bg, &[]); // See OutputPipelineLayoutDescriptor->bind_group_layouts.
+
+        // Background: fog.
+
+        if let Some(background) = &self.background_opt && self.fog_opt.as_ref().is_some_and(|fog| fog.frame().enabled) {
+            render_pass.set_pipeline(background);
+            render_pass.draw(0..3, 0..1);
+        }
 
         // Do render.
         // TODO: implement frustum culling: don't submit objects to GPU which are outside the view frustum.

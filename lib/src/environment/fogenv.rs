@@ -1,0 +1,415 @@
+// Beat Saber look of an environment: bloom fog (lights as lines of the pre-pass, sky
+// gradient), directional lights and the shading of the surfaces (Custom/SimpleLit).
+// The colors of Beat Saber's lights are sRGB (gamma) colors, the mixing of colors is done
+// in gamma space like in Beat Saber and converted to linear for rendering.
+
+use cgmath::Vector3;
+
+use crate::environment::lightshow::{EnvPalette, Rgba};
+use crate::environment::pack::{Pack, PackLightMix, PackMat, PackTube};
+use crate::render::fog::{DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
+use crate::render::model::{ENVLIT_DIFFUSE, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_SPECULAR, EnvLitParam};
+
+const MIN_PREPASS_ALPHA: f32 = 0.001;
+
+// Unity: Mathf.GammaToLinearSpace
+pub fn gamma_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else if c < 1.0 {
+        ((c + 0.055) / 1.055).powf(2.4)
+    } else {
+        c.powf(2.2)
+    }
+}
+
+// Unity: Mathf.LinearToGammaSpace
+pub fn linear_to_gamma(c: f32) -> f32 {
+    if c <= 0.0 {
+        0.0
+    } else if c <= 0.0031308 {
+        c * 12.92
+    } else if c < 1.0 {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    } else {
+        c.powf(1.0 / 2.2)
+    }
+}
+
+fn gamma_to_linear3(c: &[f32; 3]) -> [f32; 3] {
+    [gamma_to_linear(c[0]), gamma_to_linear(c[1]), gamma_to_linear(c[2])]
+}
+
+// Light state (linear color, alpha) -> Beat Saber color (gamma color, alpha).
+fn state_to_gamma(state: &Rgba) -> [f32; 4] {
+    [linear_to_gamma(state[0]), linear_to_gamma(state[1]), linear_to_gamma(state[2]), state[3]]
+}
+
+// Color mixed from several lights (Beat Saber: RuntimeLightWithIds), in gamma space.
+pub struct LightMix {
+    ids: Box<[(usize, f32)]>, // (slot, intensity)
+    mix: i32,
+    mul_alpha: bool,
+    intensity: f32,
+    max_intensity: f32,
+    grayscale_opt: Option<f32>,
+}
+
+impl LightMix {
+    pub fn new(pack: &PackLightMix, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+        Self {
+            ids: Box::from_iter(pack.ids.iter().filter_map(|(light_id, intensity)| get_slot(*light_id).map(|slot| (slot, *intensity)))),
+            mix: pack.mix,
+            mul_alpha: pack.mul_alpha,
+            intensity: pack.intensity,
+            max_intensity: pack.max_intensity,
+            grayscale_opt: pack.grayscale,
+        }
+    }
+
+    pub fn eval(&self, states: &[Rgba]) -> [f32; 4] {
+        let mut c = [0.0f32; 4];
+
+        for (slot, intensity) in self.ids.iter() {
+            let mut p = state_to_gamma(&states[*slot]);
+
+            if self.mix == 0 {
+                p[3] = (p[3] * intensity).max(0.0).sqrt();
+            } else {
+                p[3] *= intensity;
+            }
+
+            if self.mul_alpha {
+                p[0] *= p[3];
+                p[1] *= p[3];
+                p[2] *= p[3];
+            }
+
+            if self.mix == 0 {
+                for (c, p) in c.iter_mut().zip(p.iter()) {
+                    *c = c.max(*p);
+                }
+            } else {
+                c[0] += p[0];
+                c[1] += p[1];
+                c[2] += p[2];
+            }
+        }
+
+        if self.mul_alpha {
+            for c in c.iter_mut() {
+                *c *= self.intensity;
+            }
+
+            let grayscale = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            if grayscale > self.max_intensity && grayscale > 0.0 {
+                let f = self.max_intensity / grayscale;
+                for c in c.iter_mut() {
+                    *c *= f;
+                }
+            }
+        } else {
+            c[3] = (c[3] * self.intensity).min(self.max_intensity);
+        }
+
+        if let Some(factor) = self.grayscale_opt {
+            // Beat Saber: Color.Lerp(color, white * maxColorComponent, factor)
+            let max = c[0].max(c[1]).max(c[2]);
+            let f = factor.clamp(0.0, 1.0);
+            c = [c[0] + (max - c[0]) * f, c[1] + (max - c[1]) * f, c[2] + (max - c[2]) * f, c[3] + (max - c[3]) * f];
+        }
+
+        c
+    }
+}
+
+// Line of a light tube in the bloom pre-pass (Beat Saber: TubeBloomPrePassLight).
+#[derive(Clone, Copy)]
+pub struct Prepass {
+    bloom: f32,
+    white: f32,
+    w0: f32,
+    w1: f32,
+    start_alpha: f32,
+    end_alpha: f32,
+    alpha_range_opt: Option<[f32; 2]>,
+    pub max: bool,
+}
+
+impl Prepass {
+    pub fn new(tube: &PackTube) -> Self {
+        let prepass = tube.prepass.unwrap_or(crate::environment::pack::PackPrepass {
+            width_mul: 1.0,
+            start_width: 1.0,
+            end_width: 1.0,
+            start_alpha: 1.0,
+            end_alpha: 1.0,
+            max: false,
+            alpha_range: None,
+        });
+
+        Self {
+            bloom: tube.bloom,
+            white: tube.white,
+            w0: prepass.width_mul * prepass.start_width,
+            w1: prepass.width_mul * prepass.end_width,
+            start_alpha: prepass.start_alpha,
+            end_alpha: prepass.end_alpha,
+            alpha_range_opt: prepass.alpha_range,
+            max: prepass.max,
+        }
+    }
+
+    pub fn line(&self, state: &Rgba, p0: &Vector3<f32>, p1: &Vector3<f32>) -> Option<FogLine> {
+        let mut alpha = state[3] * self.bloom;
+        if let Some([min, max]) = self.alpha_range_opt {
+            alpha = alpha.clamp(min, max);
+        }
+
+        if alpha < MIN_PREPASS_ALPHA {
+            return None;
+        }
+
+        let g = state_to_gamma(state);
+        let c = [g[0] + self.white, g[1] + self.white, g[2] + self.white, linear_to_gamma(alpha)];
+        let mul = |f: f32| [c[0] * f, c[1] * f, c[2] * f, c[3] * f];
+
+        Some(FogLine {
+            p0: (*p0).into(),
+            w0: self.w0,
+            p1: (*p1).into(),
+            w1: self.w1,
+            c0: mul(self.start_alpha),
+            c1: mul(self.end_alpha),
+        })
+    }
+}
+
+// Shading of a surface (Beat Saber: Custom/SimpleLit).
+pub struct SurfaceMat {
+    pub lit: EnvLitParam,
+    color: [f32; 3], // Linear
+    color_light_opt: Option<(usize, f32)>, // (slot, intensity)
+    reflection: [f32; 3], // Factor of the reflected light colors
+}
+
+impl SurfaceMat {
+    pub fn new(mat: &PackMat, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+        let color = gamma_to_linear3(&mat.color);
+        let nominal = gamma_to_linear3(&mat.nominal);
+        let ambient = nominal.map(|c| (c * mat.ambient_mul).max(mat.ambient_min));
+
+        let mut flags = 0;
+        if mat.diffuse {
+            flags |= ENVLIT_DIFFUSE;
+        }
+        if mat.specular {
+            flags |= ENVLIT_SPECULAR;
+        }
+        if mat.fog {
+            flags |= ENVLIT_FOG;
+        }
+        if mat.height_fog {
+            flags |= ENVLIT_HEIGHT_FOG;
+        }
+
+        // Beat Saber: reflection probe intensity * lerp(1, color, metallic) * 2 (0.2 + 0.8 metallic) * smoothness
+        let metallic = mat.metallic.clamp(0.0, 1.0);
+        let reflection = color.map(|c| mat.reflection * (1.0 + (c - 1.0) * metallic) * 2.0 * (0.2 + 0.8 * metallic) * mat.smoothness);
+
+        Self {
+            lit: EnvLitParam {
+                color,
+                ambient,
+                param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
+                fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
+            },
+            color,
+            color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),
+            reflection,
+        }
+    }
+
+    pub fn color(&self, states: &[Rgba]) -> [f32; 3] {
+        match self.color_light_opt {
+            Some((slot, intensity)) => {
+                let state = &states[slot];
+                let f = state[3] * intensity;
+                [state[0] * f, state[1] * f, state[2] * f]
+            },
+            None => self.color,
+        }
+    }
+
+    // Reflected light: the lights near the surface, weighted.
+    pub fn reflection(&self, lights: &[(usize, f32)], states: &[Rgba]) -> [f32; 3] {
+        if self.reflection == [0.0; 3] || lights.is_empty() {
+            return [0.0; 3];
+        }
+
+        let mut sum = [0.0f32; 3];
+        for (slot, weight) in lights.iter() {
+            let state = &states[*slot];
+            let f = weight * state[3];
+            sum[0] += state[0] * f;
+            sum[1] += state[1] * f;
+            sum[2] += state[2] * f;
+        }
+
+        [
+            (2.0 * sum[0]).clamp(0.0, 1.0) * self.reflection[0],
+            (2.0 * sum[1]).clamp(0.0, 1.0) * self.reflection[1],
+            (2.0 * sum[2]).clamp(0.0, 1.0) * self.reflection[2],
+        ]
+    }
+}
+
+struct DirLightInst {
+    pos: [f32; 3],
+    dir: [f32; 3],
+    radius: f32,
+    intensity: f32,
+    color: [f32; 4], // Gamma, if not mixed from lights
+    mix_opt: Option<LightMix>,
+}
+
+struct SkyInst {
+    elements: Box<[([f32; 4], f32, f32)]>, // (gamma color, start t, exponent)
+    scheme: Box<[(usize, i32, f32)]>,
+    tint: [f32; 4], // Gamma
+    tint_mix_opt: Option<LightMix>,
+}
+
+pub struct FogEnv {
+    fog: FogSharedRc,
+    enabled: bool,
+    param: [f32; 4],
+    dir_lights: Box<[DirLightInst]>,
+    sky_opt: Option<SkyInst>,
+    sky_boost_opt: Option<bool>, // Boost state of the current gradient
+}
+
+impl FogEnv {
+    pub fn new(pack: &Pack, fog: FogSharedRc, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+        let param = pack.fog.map(|fog| [fog.attenuation, fog.offset, fog.height_start, fog.height_height]).unwrap_or([0.002, 0.0, -300.0, 10.0]);
+
+        let dir_lights = Box::from_iter(pack.dir_lights.iter().take(DIR_LIGHTS).map(|light| DirLightInst {
+            pos: light.pos,
+            dir: light.dir,
+            radius: light.radius,
+            intensity: light.intensity,
+            color: light.color,
+            mix_opt: light.lights.as_ref().map(|mix| LightMix::new(mix, get_slot)),
+        }));
+
+        let sky_opt = pack.sky.as_ref().map(|sky| SkyInst {
+            elements: Box::from_iter(sky.elements.iter().map(|element| (element.color, element.t, element.exp))),
+            scheme: Box::from(sky.scheme.as_slice()),
+            tint: sky.tint,
+            tint_mix_opt: sky.tint_light.as_ref().map(|mix| LightMix::new(mix, get_slot)),
+        });
+
+        Self {
+            fog,
+            enabled: pack.fog.is_some(),
+            param,
+            dir_lights,
+            sky_opt,
+            sky_boost_opt: None,
+        }
+    }
+
+    pub fn update(&mut self, states: &[Rgba], palette: &EnvPalette, boost: bool) {
+        let mut frame = self.fog.frame_mut();
+
+        frame.enabled = self.enabled;
+        frame.param = self.param;
+
+        // Directional lights (Beat Saber: LightManager, (color * intensity).linear).
+
+        for (i, light) in frame.dir_lights.iter_mut().enumerate() {
+            *light = match self.dir_lights.get(i) {
+                Some(inst) => {
+                    let c = inst.mix_opt.as_ref().map_or(inst.color, |mix| mix.eval(states));
+
+                    DirLight {
+                        pos: inst.pos,
+                        dir: inst.dir,
+                        radius: inst.radius,
+                        color: [gamma_to_linear(c[0] * inst.intensity), gamma_to_linear(c[1] * inst.intensity), gamma_to_linear(c[2] * inst.intensity)],
+                    }
+                },
+                None => DirLight {
+                    radius: 100.0,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Sky gradient.
+
+        if let Some(sky) = &self.sky_opt {
+            if self.sky_boost_opt != Some(boost) {
+                self.sky_boost_opt = Some(boost);
+
+                let mut elements = sky.elements.to_vec();
+                for (index, env_color, intensity) in sky.scheme.iter() {
+                    if let Some(element) = elements.get_mut(*index) {
+                        let color = palette.get_env_color(*env_color, boost);
+                        element.0 = [linear_to_gamma(color[0]) * intensity, linear_to_gamma(color[1]) * intensity, linear_to_gamma(color[2]) * intensity, *intensity];
+                    }
+                }
+
+                for (i, texel) in frame.sky.iter_mut().enumerate() {
+                    let c = eval_gradient(&elements, i as f32 / (SKY_TEXELS - 1) as f32);
+
+                    // Gradient texture: Color32, sRGB.
+                    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+                    *texel = [gamma_to_linear(q(c[0])), gamma_to_linear(q(c[1])), gamma_to_linear(q(c[2])), q(c[3])];
+                }
+            }
+
+            let tint = sky.tint_mix_opt.as_ref().map_or(sky.tint, |mix| mix.eval(states));
+            frame.sky_tint = [gamma_to_linear(tint[0]), gamma_to_linear(tint[1]), gamma_to_linear(tint[2]), tint[3]];
+        } else {
+            frame.sky_tint = [0.0; 4];
+        }
+    }
+
+    pub fn clear_lines(&self) {
+        let mut frame = self.fog.frame_mut();
+        frame.add_lines.clear();
+        frame.max_lines.clear();
+    }
+
+    pub fn add_line(&self, prepass: &Prepass, state: &Rgba, p0: &Vector3<f32>, p1: &Vector3<f32>) {
+        if let Some(line) = prepass.line(state, p0, p1) {
+            let mut frame = self.fog.frame_mut();
+            if prepass.max {
+                frame.max_lines.push(line);
+            } else {
+                frame.add_lines.push(line);
+            }
+        }
+    }
+}
+
+// Beat Saber: BloomPrePassBackgroundColorsGradient.EvaluateColor
+fn eval_gradient(elements: &[([f32; 4], f32, f32)], t: f32) -> [f32; 4] {
+    if elements.is_empty() {
+        return [0.0; 4];
+    }
+
+    for i in (0..elements.len().saturating_sub(1)).rev() {
+        let (c0, t0, exp) = elements[i];
+        if t >= t0 {
+            let (c1, t1, _) = elements[i + 1];
+            let range = t1 - t0;
+            let f = if range.abs() > 1e-6 { ((t - t0) / range).max(0.0).powf(exp) } else { 1.0 };
+            let f = if f.is_finite() { f } else { 1.0 };
+            return [c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f, c0[3] + (c1[3] - c0[3]) * f];
+        }
+    }
+
+    elements[elements.len() - 1].0
+}

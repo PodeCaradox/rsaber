@@ -8,11 +8,13 @@ use std::rc::Rc;
 
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
+use crate::environment::fogenv::{FogEnv, Prepass, SurfaceMat};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackRingSet, PackTube};
+use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
 use crate::lightbox::EventBoxGroup;
-use crate::render::model::{Color, EnvGlowMesh, EnvGlowMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
+use crate::render::fog::FogSharedRc;
+use crate::render::model::{Color, EnvGlowMesh, EnvGlowMeshParam, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -32,8 +34,34 @@ const FIXED_DT: f32 = 1.0 / 30.0; // [s]
 const MAX_FRAME_DT: f32 = 0.3; // [s] Unity: maximum allowed timestep
 const ROTATION_SPEED_SCALE: f32 = 20.0; // [deg/s] per event value
 
+// Surface of the environment: Beat Saber shading (if the pack has the material) or the
+// approximation of older packs.
+enum Surface {
+    Phong(Rc<EnvMesh>),
+    Lit(Rc<EnvLitMesh>, Rc<SurfaceMat>),
+}
+
+impl Surface {
+    fn set_transform(&self, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
+        match self {
+            Surface::Phong(model) => model.set_transform(scale, rot, pos),
+            Surface::Lit(model, _) => model.set_transform(scale, rot, pos),
+        }
+    }
+
+    fn update_color(&self, base: &[f32; 3], lights: &[(usize, f32)], states: &[Rgba]) {
+        match self {
+            Surface::Phong(model) => model.set_color(&Color(lit_color(base, lights, states))),
+            Surface::Lit(model, mat) => {
+                model.set_color(&mat.color(states));
+                model.set_reflection(&mat.reflection(lights, states));
+            },
+        }
+    }
+}
+
 struct RendererInst {
-    model: Rc<EnvMesh>,
+    model: Surface,
     base: [f32; 3],
     lights: Box<[(usize, f32)]>, // (slot index, weight)
     scale: Vector3<f32>,
@@ -45,6 +73,7 @@ struct RendererInst {
 
 struct TubeInst {
     model: Rc<TubeLight>,
+    prepass: Prepass,
     slot_opt: Option<usize>,
     gain: f32,
     scale: Vector3<f32>,
@@ -279,6 +308,7 @@ struct EnvEvent {
 
 struct RingMeshElem {
     base: [f32; 3],
+    mat_opt: Option<Rc<SurfaceMat>>,
     lights: Box<[(usize, f32)]>,
     scale: Vector3<f32>,
     rot: Quaternion<f32>,
@@ -286,6 +316,7 @@ struct RingMeshElem {
 }
 
 struct RingTubeElem {
+    prepass: Prepass,
     slot_opt: Option<usize>,
     gain: f32,
     scale: Vector3<f32>,
@@ -346,7 +377,7 @@ struct RingSet {
     zoom_opt: Option<RingZoomParam>,
     mesh_elems: Box<[RingMeshElem]>,
     tube_elems: Box<[RingTubeElem]>,
-    mesh_models: Box<[Rc<EnvMesh>]>, // [ring * mesh_elems.len() + elem]
+    mesh_models: Box<[Surface]>, // [ring * mesh_elems.len() + elem]
     tube_models: Box<[Rc<TubeLight>]>, // [ring * tube_elems.len() + elem]
     rings: Vec<RingState>,
     effects: Vec<RingRotationEffect>,
@@ -444,8 +475,7 @@ impl RingSet {
     }
 
     // TrackLaneRing.LateUpdateRing
-    fn update_models(&self, factor: f32, states: &[Rgba]) {
-        let mesh_colors: Vec<Color> = self.mesh_elems.iter().map(|elem| Color(lit_color(&elem.base, &elem.lights, states))).collect();
+    fn update_models(&self, factor: f32, states: &[Rgba], fog_env_opt: Option<&FogEnv>) {
         let tube_colors: Vec<Option<Color>> = self
             .tube_elems
             .iter()
@@ -465,19 +495,26 @@ impl RingSet {
             let ring_pos = self.base_pos + self.base_rot * Vector3::new(0.0, pos_z, 0.0);
 
             let mesh_models = &self.mesh_models[ring_index * self.mesh_elems.len()..(ring_index + 1) * self.mesh_elems.len()];
-            for ((model, elem), color) in mesh_models.iter().zip(self.mesh_elems.iter()).zip(mesh_colors.iter()) {
+            for (model, elem) in mesh_models.iter().zip(self.mesh_elems.iter()) {
                 model.set_transform(&elem.scale, &(ring_rot * elem.rot), &(ring_pos + ring_rot * elem.pos));
-                model.set_color(color);
+                model.update_color(&elem.base, &elem.lights, states);
             }
 
             let tube_models = &self.tube_models[ring_index * self.tube_elems.len()..(ring_index + 1) * self.tube_elems.len()];
             for ((model, elem), color_opt) in tube_models.iter().zip(self.tube_elems.iter()).zip(tube_colors.iter()) {
+                let rot = ring_rot * elem.rot;
+                let pos = ring_pos + ring_rot * elem.pos;
+
                 if let Some(color) = color_opt {
-                    model.set_transform(&elem.scale, &(ring_rot * elem.rot), &(ring_pos + ring_rot * elem.pos));
+                    model.set_transform(&elem.scale, &rot, &pos);
                     model.set_color(color);
                     model.set_visible(true);
                 } else {
                     model.set_visible(false);
+                }
+
+                if let Some(fog_env) = fog_env_opt && let Some(slot) = elem.slot_opt {
+                    fog_env.add_line(&elem.prepass, &states[slot], &pos, &(pos + rot * Vector3::new(0.0, 0.0, elem.scale.z)));
                 }
             }
         }
@@ -499,6 +536,7 @@ pub struct EnvRuntime {
     group_colors: Box<[(usize, Box<[ColorEvent]>)]>, // (slot, color events of a light group element)
     anim_opt: Option<AnimState>,
     palette: EnvPalette,
+    fog_env_opt: Option<FogEnv>,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -522,6 +560,7 @@ impl EnvRuntime {
         event_box_groups: &[EventBoxGroup],
         beat_to_time: &dyn Fn(f32) -> Option<f32>,
         effects: EnvEffects,
+        fog_opt: Option<FogSharedRc>,
     ) -> Self {
         let pack = pack_data.pack;
 
@@ -583,7 +622,7 @@ impl EnvRuntime {
 
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
-                let model = create_env_mesh(model_reg, &mesh_data, renderer.mesh);
+                let model = create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot);
 
                 let scale = to_vec(&renderer.scale);
                 let rot = to_quat(&renderer.rot);
@@ -591,7 +630,6 @@ impl EnvRuntime {
                 model.set_transform(&scale, &rot, &pos);
 
                 let base = Color::from_srgb_float(renderer.color[0], renderer.color[1], renderer.color[2]).0;
-                model.set_color(&Color(base));
 
                 RendererInst {
                     model,
@@ -618,6 +656,7 @@ impl EnvRuntime {
 
             TubeInst {
                 model,
+                prepass: Prepass::new(tube),
                 slot_opt: get_slot(tube.light_id),
                 gain: TUBE_GAIN * tube.intensity,
                 scale,
@@ -705,6 +744,10 @@ impl EnvRuntime {
 
         let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights)));
 
+        // Bloom fog, sky and directional lights.
+
+        let fog_env_opt = fog_opt.map(|fog| FogEnv::new(&pack, fog, &get_slot));
+
         // Events of the moving effects (Beat Saber removes all of them without effects).
 
         let mut event_types: Vec<i32> = Vec::new();
@@ -765,6 +808,7 @@ impl EnvRuntime {
             group_colors,
             anim_opt,
             palette: palette.clone(),
+            fog_env_opt,
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -909,24 +953,37 @@ impl EnvRuntime {
 
         // Light tubes.
 
+        if let Some(fog_env) = &self.fog_env_opt {
+            fog_env.clear_lines();
+        }
+
         for tube in self.tubes.iter() {
             let state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
             let intensity = state[3] * tube.gain;
 
+            let (rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {
+                let (_, rot, pos) = anim.apply(node, &Vector3::new(1.0, 1.0, 1.0), &tube.rot, &tube.pos);
+                (rot, pos)
+            } else if let Some(group) = tube.group_opt {
+                self.poses[group].apply(&tube.rot, &tube.pos)
+            } else {
+                (tube.rot, tube.pos)
+            };
+
             if intensity > MIN_VISIBLE {
                 tube.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
-                if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {
-                    let (_, rot, pos) = anim.apply(node, &Vector3::new(1.0, 1.0, 1.0), &tube.rot, &tube.pos);
-                    tube.model.set_transform(&tube.scale, &rot, &pos);
-                } else if let Some(group) = tube.group_opt {
-                    let (rot, pos) = self.poses[group].apply(&tube.rot, &tube.pos);
+                if tube.anim_opt.is_some() || tube.group_opt.is_some() {
                     tube.model.set_transform(&tube.scale, &rot, &pos);
                 }
 
                 tube.model.set_visible(true);
             } else {
                 tube.model.set_visible(false);
+            }
+
+            if let Some(fog_env) = &self.fog_env_opt {
+                fog_env.add_line(&tube.prepass, &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, tube.scale.z)));
             }
         }
 
@@ -958,7 +1015,7 @@ impl EnvRuntime {
         // Surfaces: base color + light of the nearby tubes.
 
         for renderer in self.renderers.iter() {
-            renderer.model.set_color(&Color(lit_color(&renderer.base, &renderer.lights, &self.states)));
+            renderer.model.update_color(&renderer.base, &renderer.lights, &self.states);
 
             if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
                 let (scale, rot, pos) = anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos);
@@ -973,7 +1030,13 @@ impl EnvRuntime {
 
         let factor = (self.fixed_time / FIXED_DT).clamp(0.0, 1.0);
         for ring_set in self.ring_sets.iter() {
-            ring_set.update_models(factor, &self.states);
+            ring_set.update_models(factor, &self.states, self.fog_env_opt.as_ref());
+        }
+
+        // Bloom fog, sky and directional lights.
+
+        if let Some(fog_env) = &mut self.fog_env_opt {
+            fog_env.update(&self.states, &self.palette, self.show.is_boost());
         }
     }
 
@@ -1106,10 +1169,24 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>
     (model, Vector3::new(glow_radius, glow_radius, length))
 }
 
-fn create_env_mesh(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32) -> Rc<EnvMesh> {
-    let model = model_reg.create(EnvMeshParam::new(Rc::clone(mesh_data), mesh as u16, &ENV_PHONG_PARAM));
+fn create_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32, mat_opt: Option<&PackMat>, get_slot: &dyn Fn(i32) -> Option<usize>) -> Surface {
+    match mat_opt {
+        Some(mat) => {
+            let mat = Rc::new(SurfaceMat::new(mat, get_slot));
+            create_lit_surface(model_reg, mesh_data, mesh, &mat)
+        },
+        None => {
+            let model = model_reg.create(EnvMeshParam::new(Rc::clone(mesh_data), mesh as u16, &ENV_PHONG_PARAM));
+            model.set_visible(true);
+            Surface::Phong(model)
+        },
+    }
+}
+
+fn create_lit_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32, mat: &Rc<SurfaceMat>) -> Surface {
+    let model = model_reg.create(EnvLitMeshParam::new(Rc::clone(mesh_data), mesh as u16, &mat.lit));
     model.set_visible(true);
-    model
+    Surface::Lit(model, Rc::clone(mat))
 }
 
 fn create_ring_set(
@@ -1123,6 +1200,7 @@ fn create_ring_set(
 
     let mesh_elems = Box::from_iter(ring_set.meshes.iter().map(|mesh| RingMeshElem {
         base: Color::from_srgb_float(mesh.color[0], mesh.color[1], mesh.color[2]).0,
+        mat_opt: mesh.mat.as_ref().map(|mat| Rc::new(SurfaceMat::new(mat, get_slot))),
         lights: get_lights(&mesh.lights[..]),
         scale: to_vec(&mesh.scale),
         rot: to_quat(&mesh.rot),
@@ -1134,8 +1212,11 @@ fn create_ring_set(
     let mut tube_scales = Vec::with_capacity(ring_set.tubes.len());
 
     for _ in 0..count {
-        for mesh in ring_set.meshes.iter() {
-            mesh_models.push(create_env_mesh(model_reg, mesh_data, mesh.mesh));
+        for (mesh, elem) in ring_set.meshes.iter().zip(mesh_elems.iter()) {
+            mesh_models.push(match &elem.mat_opt {
+                Some(mat) => create_lit_surface(model_reg, mesh_data, mesh.mesh, mat),
+                None => create_surface(model_reg, mesh_data, mesh.mesh, None, get_slot),
+            });
         }
 
         tube_scales.clear();
@@ -1147,6 +1228,7 @@ fn create_ring_set(
     }
 
     let tube_elems = Box::from_iter(ring_set.tubes.iter().zip(tube_scales.iter()).map(|(tube, scale)| RingTubeElem {
+        prepass: Prepass::new(tube),
         slot_opt: get_slot(tube.light_id),
         gain: TUBE_GAIN * tube.intensity,
         scale: *scale,

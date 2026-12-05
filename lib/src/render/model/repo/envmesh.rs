@@ -7,7 +7,7 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{Color, EnvLitParam, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Mesh data of an environment, loaded at runtime (see environment module).
@@ -191,5 +191,98 @@ impl Model for EnvMesh {
 
         let inner = self.inner.borrow();
         InstPhongColorBuf::fill(&inner.color, &self.phong_param, &inner.scale, &inner.rot, &inner.pos)
+    }
+}
+
+// Environment mesh shaded like Beat Saber's environment surfaces (see pn_envlit.wgsl).
+pub struct EnvLitMeshParam {
+    data: Rc<EnvMeshData>,
+    submesh: u16,
+    lit: EnvLitParam,
+}
+
+impl EnvLitMeshParam {
+    pub fn new(data: Rc<EnvMeshData>, submesh: u16, lit: &EnvLitParam) -> Self {
+        assert!((submesh as usize) < data.submeshes.len());
+
+        Self {
+            data,
+            submesh,
+            lit: *lit,
+        }
+    }
+}
+
+impl ModelFactory for EnvLitMeshParam {
+    type Model = EnvLitMesh;
+
+    fn get_mesh(_asset_mgr: AssetManagerRc, _output_device: OutputDeviceRc) -> Mesh {
+        panic!("EnvLitMesh needs mesh data, see get_mesh_dyn()");
+    }
+
+    fn get_mesh_dyn(&self, _asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        build_mesh(&self.data, output_device, InstShaderType::EnvLit)
+    }
+
+    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        EnvLitMesh {
+            submesh: self.submesh,
+            lit: self.lit,
+            handle,
+            inner: RefCell::new(LitInner {
+                color: self.lit.color,
+                reflection: [0.0; 3],
+                scale: Vector3::new(1.0, 1.0, 1.0),
+                rot: Quaternion::one(),
+                pos: Vector3::zero(),
+            }),
+        }
+    }
+}
+
+pub struct EnvLitMesh {
+    submesh: u16,
+    lit: EnvLitParam,
+    handle: ModelHandle,
+    inner: RefCell<LitInner>,
+}
+
+struct LitInner {
+    color: [f32; 3],
+    reflection: [f32; 3],
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>,
+}
+
+impl EnvLitMesh {
+    pub fn set_visible(&self, visible: bool) {
+        self.handle.set_visible(self.submesh, visible);
+    }
+
+    // Linear color of the surface (Beat Saber: _Color), e.g. if it is set by a light.
+    pub fn set_color(&self, color: &[f32; 3]) {
+        self.inner.borrow_mut().color = *color;
+    }
+
+    // Linear color of the reflections of the lights.
+    pub fn set_reflection(&self, reflection: &[f32; 3]) {
+        self.inner.borrow_mut().reflection = *reflection;
+    }
+
+    pub fn set_transform(&self, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.scale = *scale;
+        inner.rot = *rot;
+        inner.pos = *pos;
+    }
+}
+
+impl Model for EnvLitMesh {
+    fn fill_env_lit(&self, inst_index: u16) -> InstEnvLitBuf {
+        assert!(inst_index == self.submesh);
+
+        let inner = self.inner.borrow();
+        InstEnvLitBuf::fill(&self.lit, &inner.color, &inner.reflection, &inner.scale, &inner.rot, &inner.pos)
     }
 }

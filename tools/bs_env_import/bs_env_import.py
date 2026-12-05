@@ -664,6 +664,9 @@ def material_lights(scene):
     return res
 
 
+MAX_BLOOM_PREPASS_LIGHT_TYPE = "MaxBloomPrePassLightType"
+
+
 def tube_entry(node, comp, pos, rot, scale):
     """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
     tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
@@ -672,7 +675,8 @@ def tube_entry(node, comp, pos, rot, scale):
     length = tube["_length"] * scale[1]
     center = tube["_center"]
     start = vadd(pos, qrot(rot, (0, -center * length, 0)))
-    return {
+    light_type = tube["__file"].deref(tube.get("_lightType"))
+    entry = {
         "light_id": comp["_ID"],
         "pos": to_rs_v(start),
         "rot": to_rs_q(rot),
@@ -685,6 +689,181 @@ def tube_entry(node, comp, pos, rot, scale):
         "group": -1,
         "_seg": (start, vadd(pos, qrot(rot, (0, (1 - center) * length, 0)))),
     }
+    # Line of the light in the bloom pre-pass (the source of the colored fog).
+    prepass = {
+        "width_mul": round(tube.get("_lightWidthMultiplier", 1.0), 4),
+        "start_width": round(tube.get("_startWidth", 1.0), 4),
+        "end_width": round(tube.get("_endWidth", 1.0), 4),
+        "start_alpha": round(tube.get("_startAlpha", 1.0), 4),
+        "end_alpha": round(tube.get("_endAlpha", 1.0), 4),
+        "max": bool(light_type is not None and light_type.get("m_Name") == MAX_BLOOM_PREPASS_LIGHT_TYPE),
+    }
+    if tube.get("_limitAlpha", 0):
+        prepass["alpha_range"] = [round(tube.get("_minAlpha", 0.0), 4), round(tube.get("_maxAlpha", 1.0), 4)]
+    entry["prepass"] = prepass
+    return entry
+
+
+def material_keywords(mat):
+    kws = mat.get("m_ValidKeywords") or []
+    if isinstance(kws, str):
+        kws = kws.split()
+    sk = mat.get("m_ShaderKeywords")
+    if isinstance(sk, str) and sk:
+        kws = list(kws) + sk.split()
+    return set(kws)
+
+
+def srgb3(c, default):
+    return [round(c[k], 4) for k in ("r", "g", "b")] if c is not None else default
+
+
+def material_entry(scene, mat):
+    """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
+    ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog."""
+    shader = scene.shader_name(mat)
+    kws = material_keywords(mat)
+    fl = mat_props(mat, "m_Floats")
+    col = mat_props(mat, "m_Colors")
+
+    if shader == "Custom/SimpleLit":
+        return {
+            "color": srgb3(col.get("_Color"), [1.0, 1.0, 1.0]),
+            "nominal": srgb3(col.get("_NominalDiffuseLevel"), [0.0, 0.0, 0.0]),
+            "ambient_mul": round(fl.get("_AmbientMultiplier", 1.0), 4),
+            "ambient_min": round(fl.get("_AmbientMinimalValue", 0.0), 4),
+            "diffuse": "DIFFUSE" in kws,
+            "specular": "SPECULAR" in kws,
+            "smoothness": round(fl.get("_Smoothness", 0.5), 4),
+            "metallic": round(fl.get("_Metallic", 0.0), 4),
+            "specular_intensity": round(fl.get("_SpecularIntensity", 1.0), 4),
+            "reflection": round(fl.get("_ReflectionProbeIntensity", 1.0), 4) if "REFLECTION_PROBE" in kws else 0.0,
+            "fog": "FOG" in kws,
+            "height_fog": "HEIGHT_FOG" in kws,
+            "fog_start": round(fl.get("_FogStartOffset", 0.0), 4),
+            "fog_scale": round(fl.get("_FogScale", 1.0), 4),
+            "fog_height_scale": round(fl.get("_FogHeightScale", 1.0), 4),
+            "fog_height_offset": round(fl.get("_FogHeightOffset", 0.0), 4),
+        }
+
+    # Other shaders (mirrors, water, ...): their color with reflections, fogged.
+    base = col.get("_TintColor") if shader == "Custom/Mirror" else None
+    if base is None:
+        base = col.get("_Color")
+    return {
+        "color": srgb3(base, [0.5, 0.5, 0.5]),
+        "nominal": [0.0, 0.0, 0.0],
+        "ambient_mul": 1.0,
+        "ambient_min": 0.0,
+        "diffuse": True,
+        "specular": True,
+        "smoothness": round(min(fl.get("_Smoothness", fl.get("_Glossiness", 0.5)), 0.95), 4),
+        "metallic": round(fl.get("_Metallic", 0.0), 4),
+        "specular_intensity": round(fl.get("_SpecularIntensity", 1.0), 4),
+        "reflection": 0.5,
+        "fog": True,
+        "height_fog": bool(fl.get("_EnableHeightFog", 0)),
+        "fog_start": round(fl.get("_FogStartOffset", 0.0), 4),
+        "fog_scale": round(fl.get("_FogScale", 1.0), 4),
+        "fog_height_scale": round(fl.get("_FogHeightScale", 1.0), 4),
+        "fog_height_offset": round(fl.get("_FogHeightOffset", 0.0), 4),
+    }
+
+
+def light_mix(comp):
+    """Light ids of a RuntimeLightWithIds (DirectionalLightWithIds, ...TintColorWithLightId)."""
+    ids = [[d.get("_lightId", -1), round(d.get("_intensity", 1.0), 5)] for d in comp.get("_lightIntensityData", [])]
+    return {
+        "ids": [i for i in ids if i[0] >= 0],
+        "mix": comp.get("_mixType", 0),
+        "mul_alpha": bool(comp.get("_multiplyColorByAlpha", 1)),
+        "intensity": round(comp.get("_intensity", 1.0), 4),
+        "max_intensity": round(comp.get("_maxIntensity", 1.0), 4),
+    }
+
+
+def export_fog(scene):
+    """Parameters of the bloom fog (BloomFogEnvironment)."""
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "BloomFogEnvironment":
+                params = comp["__file"].deref(comp.get("_fogParams"))
+                if params is not None:
+                    return {
+                        "attenuation": round(params.get("attenuation", 0.002), 6),
+                        "offset": round(params.get("offset", 0.0), 4),
+                        "height_start": round(params.get("heightFogStartY", -300.0), 4),
+                        "height_height": round(params.get("heightFogHeight", 10.0), 4),
+                    }
+    return None
+
+
+def export_sky(scene):
+    """Sky gradient added to the bloom fog (BloomPrePassBackgroundColorsGradient)."""
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        comps = dict((name, comp) for name, comp in node.comps if isinstance(name, str))
+        grad = comps.get("BloomPrePassBackgroundColorsGradient")
+        if grad is None:
+            continue
+        elements = []
+        for e in grad.get("_elements", []):
+            c = e.get("color", {})
+            elements.append({
+                "color": [round(c.get(k, 0.0), 4) for k in ("r", "g", "b", "a")],
+                "t": round(e.get("startT", 0.0), 4),
+                "exp": round(e.get("exp", 1.0), 4),
+            })
+        tint = grad.get("_tintColor", {"r": 1, "g": 1, "b": 1, "a": 1})
+        sky = {
+            "elements": elements,
+            "tint": [round(tint.get(k, 1.0), 4) for k in ("r", "g", "b", "a")],
+        }
+        scheme = comps.get("BloomPrePassBackgroundColorsGradientFromColorSchemeColors")
+        if scheme is not None:
+            # Element colors from the color scheme: [index, env color (0: env0, 1: env1, 2: env0 boost, 3: env1 boost), intensity]
+            sky["scheme"] = [[i, e.get("environmentColor", 0), round(e.get("intensity", 1.0), 4)] for i, e in enumerate(scheme.get("_elements", [])) if e.get("loadFromColorScheme", 0)]
+        tint_light = comps.get("BloomPrePassBackgroundColorsGradientTintColorWithLightId")
+        if tint_light is not None:
+            sky["tint_light"] = light_mix(tint_light)
+            if tint_light.get("_useGrayscale", 0):
+                sky["tint_light"]["grayscale"] = round(tint_light.get("grayscaleFactor", 0.0), 4)
+        tint_ids = comps.get("BloomPrePassBackgroundColorsGradientTintColorWithLightIds")
+        if tint_ids is not None and tint_ids.get("_ID", -1) >= 0:
+            sky["tint_light"] = {"ids": [[tint_ids["_ID"], 1.0]], "mix": 1, "mul_alpha": True, "intensity": 1.0, "max_intensity": 1.0}
+        return sky
+    return None
+
+
+def export_dir_lights(scene):
+    """Beat Saber's directional lights (max. 5, see LightManager), colored by light ids."""
+    res = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        comps = dict((name, comp) for name, comp in node.comps if isinstance(name, str))
+        light = comps.get("DirectionalLight")
+        if light is None:
+            continue
+        c = light.get("color", {})
+        entry = {
+            "name": node.name,
+            "pos": to_rs_v(node.pos),
+            "dir": to_rs_v(vscale(qrot(node.rot, (0, 0, 1)), -1)),
+            "radius": round(light.get("radius", 100.0), 4),
+            "intensity": round(light.get("intensity", 1.0), 4),
+            "color": [round(c.get(k, 0.0), 4) for k in ("r", "g", "b", "a")],
+        }
+        ids = comps.get("DirectionalLightWithIds")
+        if ids is not None:
+            entry["lights"] = light_mix(ids)
+        res.append(entry)
+        if len(res) == 5:
+            break
+    return res
 
 
 def walk_prefab(scene, root_tr):
@@ -786,6 +965,7 @@ def export_rings(scene, store):
                 "scale": to_rs_s(pn.scale),
                 "color": [round(c, 4) for c in color],
                 "lights": [[lid, round(min(1.5, w), 4)] for lid, w in sorted(weights.items()) if w > 0.02],
+                "mat": material_entry(scene, mats[0]),
             })
 
         for t in ring_tubes:
@@ -1036,8 +1216,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         if scene.shader_name(mats[0]) in EMISSIVE_SHADERS:
             emissive = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop in ("_Color", "_TintColor")), None)
             label = "{} {}".format(node.name, mesh.get("m_Name", "")).lower()
-            if emissive is None or any(g in label for g in GLOW_NAMES):
-                continue
+            vertex_count = (mesh.get("m_VertexData") or {}).get("m_VertexCount", 0)
+            if emissive is None or (vertex_count <= 8 and any(g in label for g in GLOW_NAMES)):
+                continue  # Soft glow quads are left out.
         elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
             continue
         try:
@@ -1088,6 +1269,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         if emissive is not None:
             entry["emissive"] = emissive
             entry["lights"] = []
+        else:
+            mat = material_entry(scene, mats[0])
+            color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
+            if color_light is not None:
+                mat["color_light"] = color_light
+            entry["mat"] = mat
         anim, rel = anim_of(node)
         if anim >= 0:
             entry.update(rs_trs(rel))
@@ -1126,6 +1313,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "anim_nodes": anim_nodes,
         "rotation_targets": rotation_targets,
         "translation_targets": translation_targets,
+        "fog": export_fog(scene),
+        "sky": export_sky(scene),
+        "dir_lights": export_dir_lights(scene),
     }
 
     pack_dir = os.path.join(out_dir, scene_name)
@@ -1415,13 +1605,15 @@ def main():
         return
 
     shared = sorted(glob.glob(os.path.join(bundle_dir, "sharedassets_assets_all_*.bundle")))
+    # Player platform (PlayersPlace) meshes and materials.
+    shared_env = shared + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle")))
 
     envs = args.envs or DEFAULT_ENVS
     ok = 0
     print("Importing {} from {} ...".format(", ".join(envs), bundle_dir))
     for name in envs:
         try:
-            if import_env(args.bs_dir, bundle_dir, name, args.out_dir, shared):
+            if import_env(args.bs_dir, bundle_dir, name, args.out_dir, shared_env):
                 ok += 1
         except Exception as e:
             print("  {} failed: {}".format(name, e))

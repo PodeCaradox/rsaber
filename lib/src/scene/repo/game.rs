@@ -11,6 +11,7 @@ use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioTimestamp, Hi
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
+use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
 use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
@@ -674,9 +675,18 @@ impl Game {
         } else {
             (6, 6)
         };
-        
-        create_floor(&mut model_reg, div_x, div_y);
-        create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
+
+        // Beat Saber look (environments imported with bloom fog): the environment has its
+        // own player platform, no grid floor and stats window.
+
+        let fog_opt = pack_data_opt.as_ref().filter(|pack_data| pack_data.pack.fog.is_some()).map(|_| FogShared::new());
+
+        if let Some(fog) = &fog_opt {
+            model_reg.set_fog(Rc::clone(fog));
+        } else {
+            create_floor(&mut model_reg, div_x, div_y);
+            create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
+        }
 
         // Setup environment and light show.
 
@@ -693,7 +703,7 @@ impl Game {
 
             let beat_to_time = |beat: f32| bpm_info.get_ts(beat);
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects)
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects, fog_opt.clone())
         });
 
         // Setup sabers.
@@ -762,6 +772,12 @@ impl Game {
         // Setup render graph.
 
         let rgb = RenderGraphBuilder::new(asset_mgr, output_device, stats);
+
+        if let Some(fog) = &fog_opt {
+            let _fog_renderer: Rc<FogRenderer> = rgb
+                .create_node()
+                .build_with_param(Rc::clone(fog));
+        }
 
         let model_renderer: Rc<ModelRenderer> = rgb
             .create_node()

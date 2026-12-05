@@ -40,6 +40,109 @@ pub struct Pack {
     pub rotation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
     pub translation_targets: Vec<PackAnimTarget>,
+    #[serde(default)]
+    pub fog: Option<PackFog>,
+    #[serde(default)]
+    pub sky: Option<PackSky>,
+    #[serde(default)]
+    pub dir_lights: Vec<PackDirLight>,
+}
+
+// Bloom fog of the environment (Beat Saber: BloomFogEnvironmentParams). Height is world z.
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackFog {
+    pub attenuation: f32,
+    #[serde(default)]
+    pub offset: f32,
+    pub height_start: f32,
+    pub height_height: f32,
+}
+
+// Sky gradient added to the bloom fog (Beat Saber: BloomPrePassBackgroundColorsGradient),
+// t = 0 below, 0.5 at the horizon, 1 above.
+#[derive(Deserialize)]
+pub struct PackSky {
+    pub elements: Vec<PackSkyElement>,
+    #[serde(default = "one4")]
+    pub tint: [f32; 4], // sRGB
+    #[serde(default)]
+    pub scheme: Vec<(usize, i32, f32)>, // (element, environment color: 0 env0, 1 env1, 2 env0 boost, 3 env1 boost, intensity)
+    #[serde(default)]
+    pub tint_light: Option<PackLightMix>,
+}
+
+#[derive(Deserialize)]
+pub struct PackSkyElement {
+    pub color: [f32; 4], // sRGB
+    pub t: f32,
+    #[serde(default = "one")]
+    pub exp: f32,
+}
+
+// Color mixed from several lights (Beat Saber: RuntimeLightWithIds).
+#[derive(Deserialize)]
+pub struct PackLightMix {
+    #[serde(default)]
+    pub ids: Vec<(i32, f32)>, // (light id, intensity)
+    #[serde(default)]
+    pub mix: i32, // 0: max, 1: add
+    #[serde(default = "yes")]
+    pub mul_alpha: bool,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default = "one")]
+    pub max_intensity: f32,
+    pub grayscale: Option<f32>,
+}
+
+// Beat Saber's directional light (see LightManager): lights the environment surfaces.
+#[derive(Deserialize)]
+pub struct PackDirLight {
+    pub pos: [f32; 3],
+    pub dir: [f32; 3], // Towards the light
+    pub radius: f32,
+    pub intensity: f32,
+    #[serde(default)]
+    pub color: [f32; 4], // sRGB, if not colored by lights
+    pub lights: Option<PackLightMix>,
+}
+
+// Surface shading (Beat Saber: Custom/SimpleLit).
+#[derive(Deserialize, Clone)]
+pub struct PackMat {
+    pub color: [f32; 3], // sRGB
+    #[serde(default)]
+    pub nominal: [f32; 3], // sRGB, ambient light
+    #[serde(default = "one")]
+    pub ambient_mul: f32,
+    #[serde(default)]
+    pub ambient_min: f32,
+    #[serde(default)]
+    pub diffuse: bool,
+    #[serde(default)]
+    pub specular: bool,
+    #[serde(default = "half")]
+    pub smoothness: f32,
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "one")]
+    pub specular_intensity: f32,
+    #[serde(default)]
+    pub reflection: f32, // Intensity of the (baked) reflections of the lights
+    #[serde(default)]
+    pub fog: bool,
+    #[serde(default)]
+    pub height_fog: bool,
+    #[serde(default)]
+    pub fog_start: f32,
+    #[serde(default = "one")]
+    pub fog_scale: f32,
+    #[serde(default = "one")]
+    pub fog_height_scale: f32,
+    #[serde(default)]
+    pub fog_height_offset: f32,
+    #[serde(default)]
+    pub color_light: Option<(i32, f32)>, // The color is set by a light: (light id, intensity)
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
@@ -116,6 +219,8 @@ pub struct PackRingMesh {
     pub color: [f32; 3], // sRGB
     #[serde(default)]
     pub lights: Vec<(i32, f32)>,
+    #[serde(default)]
+    pub mat: Option<PackMat>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +287,8 @@ pub struct PackRenderer {
     #[serde(default = "no_group")]
     pub anim: i32, // Animated node, the transform is relative to it.
     pub emissive: Option<(i32, f32)>, // (light id, intensity): glows in the color of the light.
+    #[serde(default)]
+    pub mat: Option<PackMat>,
 }
 
 // Light tube along local +z, starting at pos.
@@ -204,6 +311,26 @@ pub struct PackTube {
     pub group: i32,
     #[serde(default = "no_group")]
     pub anim: i32, // Animated node, the transform is relative to it.
+    #[serde(default)]
+    pub prepass: Option<PackPrepass>,
+}
+
+// Line of a light tube in the bloom pre-pass (Beat Saber: TubeBloomPrePassLight).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackPrepass {
+    #[serde(default = "one")]
+    pub width_mul: f32,
+    #[serde(default = "one")]
+    pub start_width: f32,
+    #[serde(default = "one")]
+    pub end_width: f32,
+    #[serde(default = "one")]
+    pub start_alpha: f32,
+    #[serde(default = "one")]
+    pub end_alpha: f32,
+    #[serde(default)]
+    pub max: bool, // Max blending instead of additive
+    pub alpha_range: Option<[f32; 2]>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -284,6 +411,14 @@ fn no_group() -> i32 {
 
 fn one() -> f32 {
     1.0
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn one4() -> [f32; 4] {

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ash::vk::Handle;
-use cgmath::{Angle, Deg, Matrix4, Quaternion, Rad, Rotation3, Vector2, Vector3, Zero};
+use cgmath::{Angle, Deg, Matrix4, Quaternion, Rad, Rotation3, SquareMatrix, Vector2, Vector3, Zero};
 use wgpu::{DeviceDescriptor, Extent3d, Features, Instance, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView};
 
 #[cfg(target_os = "android")]
@@ -864,6 +864,7 @@ impl XROutput {
 
         let mut view_calc_m = [Matrix4::zero(), Matrix4::zero()];
         let mut cam_pos = Vector3::zero();
+        let mut xr_cam_pos = Vector3::zero(); // OpenXR space
         let mut yaw = Vector2::zero();
 
         for (view, view_calc_m_single) in views.iter().zip(view_calc_m.iter_mut()) {
@@ -886,10 +887,16 @@ impl XROutput {
             cam_pos.x += pos.x / 2.0;
             cam_pos.y -= pos.z / 2.0;
             cam_pos.z += pos.y / 2.0;
+            xr_cam_pos += Vector3::new(pos.x, pos.y, pos.z) / 2.0;
 
             let dir = Quaternion::new(rot.w, rot.x, -rot.z, rot.y) * Vector3::new(0.0, 1.0, 0.0);
             yaw += dir.truncate() / 2.0;
         }
+
+        // Head (center between the eyes), with the orientation of the first view.
+
+        let head_rot = views[0].pose.orientation;
+        let head_cam_m = Matrix4::from(Quaternion::new(head_rot.w, head_rot.x, head_rot.y, head_rot.z).conjugate()) * Matrix4::from_translation(-xr_cam_pos);
 
         // If recenter requested, then we need to calculate origin transformation, which
         // is transforming from game space to xr space:
@@ -914,6 +921,15 @@ impl XROutput {
 
         for (view_calc_m_single, view_m_single) in view_calc_m.iter().zip(view_m.iter_mut()) {
             *view_m_single = (view_calc_m_single * origin_calc_m).into();
+        }
+
+        let head_m = head_cam_m * origin_calc_m;
+
+        // Camera position in game space.
+
+        if let Some(inv_origin_calc_m) = origin_calc_m.invert() {
+            let pos = inv_origin_calc_m * xr_cam_pos.extend(1.0);
+            cam_pos = pos.truncate();
         }
 
         // Handle input.
@@ -965,7 +981,7 @@ impl XROutput {
         let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), scroll_l, &self.xr_left_haptic);
         let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), scroll_r, &self.xr_right_haptic);
         
-        let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos);
+        let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos, head_m);
         Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt))
     }
 
@@ -1087,11 +1103,12 @@ struct XRFrame<'a> {
     color_view: TextureView,
     view_m: OutputViewMat,
     cam_pos: Vector3<f32>,
+    head_m: Matrix4<f32>,
 }
 
 impl<'a> XRFrame<'a> {
     #[expect(clippy::too_many_arguments)]
-    fn new(xr_swapchain: &'a mut openxr::Swapchain<openxr::Vulkan>, xr_stream: &'a mut openxr::FrameStream<openxr::Vulkan>, xr_space: &'a openxr::Space, width: u32, height: u32, display_t: openxr::Time, views: Vec<openxr::View>, color_view: TextureView, view_m: OutputViewMat, cam_pos: Vector3<f32>) -> Self {
+    fn new(xr_swapchain: &'a mut openxr::Swapchain<openxr::Vulkan>, xr_stream: &'a mut openxr::FrameStream<openxr::Vulkan>, xr_space: &'a openxr::Space, width: u32, height: u32, display_t: openxr::Time, views: Vec<openxr::View>, color_view: TextureView, view_m: OutputViewMat, cam_pos: Vector3<f32>, head_m: Matrix4<f32>) -> Self {
         Self {
             xr_swapchain,
             xr_stream,
@@ -1103,6 +1120,7 @@ impl<'a> XRFrame<'a> {
             color_view,
             view_m,
             cam_pos,
+            head_m,
         }
     }
 }
@@ -1118,6 +1136,10 @@ impl<'a> Frame for XRFrame<'a> {
 
     fn get_view_m(&self) -> &[u8] {
         bytemuck::cast_slice(&self.view_m)
+    }
+
+    fn get_head_m(&self) -> &Matrix4<f32> {
+        &self.head_m
     }
 
     fn end(self) {

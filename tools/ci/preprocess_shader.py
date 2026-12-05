@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
-"""Replace the placeholders of rsaber shaders (see ModelRenderer) for validation with naga."""
+"""Replace the placeholders of rsaber shaders (see ModelRenderer) for validation with naga.
+
+Usage: preprocess_shader.py <shader> [#PLACEHOLDER#=value ...]
+"""
 
 import os
+import re
 import sys
-
-UNI = """
-struct Uni {
-    light_pos: vec3<f32>,
-    _unused1: f32,
-    cam_pos: vec3<f32>,
-    _unused2: f32,
-    view_m: array<mat4x4<f32>, 2>,
-}
-
-@group(0) @binding(0) var<uniform> uni: Uni;
-"""
 
 path = sys.argv[1]
 shader_dir = os.path.dirname(os.path.abspath(path))
+root_dir = os.path.abspath(os.path.join(shader_dir, "..", "..", ".."))
 
 with open(os.path.join(shader_dir, "common.wgsl")) as f:
     common = f.read()
 
+# The uniform template is taken from ModelRenderer, so it is always in sync.
+with open(os.path.join(root_dir, "lib", "src", "render", "model", "modelrender.rs")) as f:
+    m = re.search(r'const UNI_TMPL: &str = "(.*?)";', f.read(), re.S)
+    uni = m.group(1).replace("#VIEW_LEN#", "2")
+
 with open(path) as f:
     source = f.read()
 
-for key, value in (("#COMMON#", common), ("#UNI#", UNI), ("#VIEW_INDEX_DEF#", ""), ("#VIEW_INDEX_VAL#", "0")):
+placeholders = [("#COMMON#", common), ("#UNI#", uni), ("#VIEW_INDEX_DEF#", ""), ("#VIEW_INDEX_VAL#", "0")]
+for arg in sys.argv[2:]:
+    key, _, value = arg.partition("=")
+    placeholders.append((key, value))
+
+for key, value in placeholders:
     source = source.replace(key, value)
 
 sys.stdout.write(source)

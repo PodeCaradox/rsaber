@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::env;
 use std::num::NonZeroU32;
 
-use cgmath::Vector3;
+use cgmath::{Matrix4, Vector3};
 use wgpu::{Adapter, Features, Limits, TextureFormat, TextureView};
 
 mod output_device;
@@ -98,6 +98,10 @@ pub trait Frame {
 
     // Get view matrix.
     fn get_view_m(&self) -> &[u8];
+
+    // Get head matrix: world -> view space of the head (center between the eyes),
+    // right-handed with -z forward.
+    fn get_head_m(&self) -> &Matrix4<f32>;
 
     // Frame rendering has been finished.
     fn end(self);
