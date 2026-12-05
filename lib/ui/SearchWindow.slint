@@ -74,8 +74,8 @@ component Song {
         background: root.item.active ? Const.item-active : (touch.has-hover ? Const.item-hover : Const.item-background);
 
         if (root.item.active) : Rectangle {
-            x: 0;
-            y: 0;
+            x: 0px;
+            y: 0px;
             width: 5px;
             height: parent.height;
             border-radius: 2px;
@@ -360,6 +360,9 @@ export component SearchWindow inherits WindowBase {
                 background: #00000033;
 
                 ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+
                     VerticalLayout {
                         padding: 8px;
                         spacing: 6px;
