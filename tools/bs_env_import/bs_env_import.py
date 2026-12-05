@@ -1630,6 +1630,92 @@ def _texture_data(env, tex):
     return bytes(data) if data else None
 
 
+def _texture_alpha(env, tex):
+    """Alpha channel of a texture (mip 0, rows as stored by Unity), (width, height, bytes) or None."""
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if data is None:
+        return None
+    if fmt == 1:  # Alpha8
+        return w, h, bytes(data[:w * h])
+    if fmt == 4:  # RGBA32
+        return w, h, bytes(data[3:w * h * 4:4])
+    if fmt == 5:  # ARGB32
+        return w, h, bytes(data[0:w * h * 4:4])
+    if fmt in (12, 25):  # DXT5, BC7
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        size = ((w + 3) // 4) * ((h + 3) // 4) * 16
+        img = Image.frombytes("RGBA", (w, h), bytes(data[:size]), "bcn", 3 if fmt == 12 else 7)
+        return w, h, img.tobytes()[3::4]
+    return None
+
+
+def _mips_r8(w, h, px):
+    """Mip levels of an 8-bit image (2x2 box filter)."""
+    mips = [bytes(px)]
+    while w > 1 or h > 1:
+        nw, nh = max(1, w // 2), max(1, h // 2)
+        src, dst = mips[-1], bytearray(nw * nh)
+        for y in range(nh):
+            y0, y1 = min(2 * y, h - 1) * w, min(2 * y + 1, h - 1) * w
+            for x in range(nw):
+                x0, x1 = min(2 * x, w - 1), min(2 * x + 1, w - 1)
+                dst[y * nw + x] = (src[y0 + x0] + src[y0 + x1] + src[y1 + x0] + src[y1 + x1] + 2) // 4
+        mips.append(bytes(dst))
+        w, h = nw, nh
+    return mips
+
+
+def export_note_glows(env, note_cube, store, model_dir):
+    """Glows on the front of the notes (Beat Saber: NoteArrowGlow, NoteCircleGlow with the
+    shader Custom/CustomParticles): quads (UV in the normal) and the alpha of their textures
+    (note_arrow_glow.tex, note_circle_glow.tex: "RTX1", width, height, mip count, R8 data)."""
+    done = []
+    for go_name, mesh_name in (("NoteArrowGlow", "note_arrow_glow"), ("NoteCircleGlow", "note_circle_glow")):
+        go = _child(note_cube, go_name)
+        tr = _transform_of(go) if go is not None else None
+        if tr is None:
+            continue
+
+        tex = None
+        for c in go["m_Component"]:
+            mr = go["__file"].deref(c["component"])
+            if mr is None or mr["__class_id"] != CLASS_MESHRENDERER:
+                continue
+            for m in mr.get("m_Materials", []):
+                mat = mr["__file"].deref(m)
+                if mat is None:
+                    continue
+                for entry in mat["m_SavedProperties"]["m_TexEnvs"]:
+                    if entry["first"] == "_MainTex":
+                        tex = mat["__file"].deref(entry["second"]["m_Texture"])
+        alpha = _texture_alpha(env, tex) if tex is not None else None
+        if alpha is None:
+            continue
+
+        w, h, px = alpha
+        mips = _mips_r8(w, h, px)
+        with open(os.path.join(model_dir, mesh_name + ".tex"), "wb") as f:
+            f.write(b"RTX1" + struct.pack("<III", w, h, len(mips)))
+            for mip in mips:
+                f.write(mip)
+
+        # Unity's quad (-0.5..0.5, facing -z) in the space of the note (unit size, see to_note).
+        lp, lr, ls = tr["m_LocalPosition"], tr["m_LocalRotation"], tr["m_LocalScale"]
+        pos, uvs = [], []
+        for qx, qy in ((-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)):
+            v = qrot((lr["x"], lr["y"], lr["z"], lr["w"]), (qx * ls["x"], qy * ls["y"], 0.0))
+            v = (v[0] + lp["x"], v[1] + lp["y"], v[2] + lp["z"])
+            pos.append((v[0] * 2.0, v[2] * 2.0, v[1] * 2.0))
+            uvs.append((qx + 0.5, qy + 0.5, 0.0))
+        store.add(mesh_name, pos, uvs, [(0, 1, 2), (2, 1, 3)], normalize=False)
+        done.append(go_name)
+    return done
+
+
 def export_note_reflection(env, note_cube, model_dir):
     """Reflection cube map of the note material (Custom/NoteHD): notes_reflection.bin =
     "RCUB", size, mip count, then RGBA8 (sRGB) face by face (+x, -x, +y, -y, +z, -z in Unity
@@ -1696,7 +1782,7 @@ class ModelStore:
         self.index_count = 0
         self.meshes = {}
 
-    def add(self, name, pos, nrm, tris):
+    def add(self, name, pos, nrm, tris, normalize=True):
         if not tris or len(pos) > 65535:
             return
         used = sorted({i for t in tris for i in t})
@@ -1704,7 +1790,7 @@ class ModelStore:
         for old in used:
             p = pos[old]
             n = nrm[old]
-            ln = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2) or 1.0
+            ln = (math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2) or 1.0) if normalize else 1.0
             self.vertices += struct.pack("<6f", p[0], p[1], p[2], n[0] / ln, n[1] / ln, n[2] / ln)
         idx = [remap[i] for t in tris for i in t]
         self.indices += struct.pack("<{}H".format(len(idx)), *idx)
@@ -1807,6 +1893,9 @@ def export_models(shared_bundles, bundle_dir, out_dir):
 
     model_dir = os.path.join(out_dir, "models")
     os.makedirs(model_dir, exist_ok=True)
+
+    glows = export_note_glows(env, note_cube, store, model_dir) if note_cube is not None else []
+
     with open(os.path.join(model_dir, "models.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)
@@ -1817,6 +1906,8 @@ def export_models(shared_bundles, bundle_dir, out_dir):
     names = sorted(store.meshes)
     if note_cube is not None and export_note_reflection(env, note_cube, model_dir):
         names.append("note reflection")
+    if glows:
+        names.append("glow textures (%s)" % ", ".join(glows))
 
     print("  Models: {}".format(", ".join(names)))
 

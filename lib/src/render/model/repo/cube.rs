@@ -6,7 +6,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstNoteBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_ARROW, NOTEGLOW_MODE_ARROW_GLOW, NOTEGLOW_MODE_DOT, NoteGlow, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub enum CubeSymbol {
@@ -40,6 +40,11 @@ impl CubeParam {
         self.models_opt = models_opt;
         self
     }
+
+    // Front of the note like in Beat Saber: arrow, arrow glow and dot glow (submeshes 2, 3, 4).
+    fn has_glows(&self) -> bool {
+        self.models_opt.as_ref().is_some_and(|models| models.has_note_glows())
+    }
 }
 
 impl ModelFactory for CubeParam {
@@ -63,6 +68,16 @@ impl ModelFactory for CubeParam {
 
             let body_sh_type = if models.has_reflection() { InstShaderType::Note } else { InstShaderType::PhongColor };
 
+            if self.has_glows() && let Some(mesh) = models.create_mesh(output_device.clone(), &[
+                ("note_body_l", body_sh_type.clone()), // 0
+                ("note_body_r", body_sh_type.clone()), // 1
+                ("note_arrow", InstShaderType::NoteArrow), // 2
+                ("note_circle_glow", InstShaderType::NoteGlowDot), // 3
+                ("note_arrow_glow", InstShaderType::NoteGlowAdd), // 4
+            ]) {
+                return mesh;
+            }
+
             if let Some(mesh) = models.create_mesh(output_device.clone(), &[
                 ("note_body_l", body_sh_type.clone()), // 0
                 ("note_body_r", body_sh_type), // 1
@@ -80,9 +95,16 @@ impl ModelFactory for CubeParam {
         // The note shader needs the reflection cube map.
 
         if let Some(models) = &self.models_opt {
-            for inst_sh_impl in inst_sh_impls.iter_mut() {
+            for (index, inst_sh_impl) in inst_sh_impls.iter_mut().enumerate() {
                 if let InstShaderImplType::Note(note) = inst_sh_impl && !note.has_reflection() && let Some((sampler, texture)) = models.get_reflection(&output_device) {
                     note.set_reflection(&sampler, &texture);
+                }
+
+                // The glow textures (the arrow uses the same shader).
+
+                let glow = if index == 3 { NoteGlow::Circle } else { NoteGlow::Arrow };
+                if let InstShaderImplType::NoteGlow(note_glow) = inst_sh_impl && !note_glow.has_texture() && let Some((sampler, texture)) = models.get_note_glow(glow, &output_device) {
+                    note_glow.set_texture(&sampler, &texture);
                 }
             }
         }
@@ -94,6 +116,7 @@ impl ModelFactory for CubeParam {
 pub struct Cube {
     param: CubeParam,
     handle: ModelHandle,
+    glows: bool,
     inner: RefCell<Inner>,
 }
 
@@ -118,9 +141,12 @@ enum CubeMode {
 
 impl Cube {
     fn new(param: CubeParam, handle: ModelHandle) -> Self {
+        let glows = param.has_glows();
+
         Self {
             param,
             handle,
+            glows,
             inner: RefCell::new(Inner {
                 mode: CubeMode::Single,
                 scale: 1.0,
@@ -144,16 +170,26 @@ impl Cube {
 
         self.handle.set_visible(2, false);
         self.handle.set_visible(3, false);
+
+        if self.glows {
+            self.handle.set_visible(4, false);
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
         let inner = self.inner.borrow();
         assert!(matches!(inner.mode, CubeMode::Single));
         
+        let arrow = visible && matches!(self.param.symbol, CubeSymbol::Arrow);
+
         self.handle.set_visible(0, visible);
         self.handle.set_visible(1, visible);
-        self.handle.set_visible(2, visible && matches!(self.param.symbol, CubeSymbol::Arrow));
+        self.handle.set_visible(2, arrow);
         self.handle.set_visible(3, visible && matches!(self.param.symbol, CubeSymbol::Dot));
+
+        if self.glows {
+            self.handle.set_visible(4, arrow);
+        }
     }
 
     pub fn set_visible_l(&self, visible: bool) {
@@ -235,6 +271,18 @@ impl Cube {
 }
 
 impl Model for Cube {
+    fn fill_note_glow(&self, inst_index: u16) -> InstNoteGlowBuf {
+        let (color, mode) = match inst_index {
+            2 => (&self.param.symbol_color, NOTEGLOW_MODE_ARROW),
+            3 => (&self.param.body_color, NOTEGLOW_MODE_DOT),
+            4 => (&self.param.body_color, NOTEGLOW_MODE_ARROW_GLOW),
+            _ => panic!("Unknown inst_index"),
+        };
+
+        let (scale, pos, rot) = self.get_transform(inst_index);
+        InstNoteGlowBuf::fill(color, mode, &scale, &rot, &pos)
+    }
+
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
         assert!(inst_index < 2);
 

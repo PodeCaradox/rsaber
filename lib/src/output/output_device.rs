@@ -470,6 +470,56 @@ impl OutputDevice {
         })
     }
 
+    // 2D texture with mip levels, data: all mip levels one after another.
+    pub fn create_texture_2d_mips(&self, width: u32, height: u32, mip_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let mut offset = 0;
+
+        for mip in 0..mip_count {
+            let mip_width = (width >> mip).max(1);
+            let mip_height = (height >> mip).max(1);
+            let len = (mip_width * mip_height * bytes_per_texel) as usize;
+
+            self.queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &data[offset..offset + len],
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mip_width * bytes_per_texel),
+                    rows_per_image: Some(mip_height),
+                },
+                Extent3d {
+                    width: mip_width,
+                    height: mip_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            offset += len;
+        }
+
+        texture.create_view(&TextureViewDescriptor::default())
+    }
+
     // Cube texture (6 layers) with mip levels, data: face by face, each face with all mip levels.
     pub fn create_texture_cube(&self, size: u32, mip_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
         let texture = self.device.create_texture(&TextureDescriptor {

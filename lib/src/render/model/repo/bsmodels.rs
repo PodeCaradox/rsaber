@@ -15,6 +15,23 @@ pub struct BsModels {
     meshes: HashMap<String, (u32, u32, i32)>, // name -> (index start, index count, base vertex)
     reflection_opt: Option<CubeData>,
     reflection_gpu: RefCell<Option<(Sampler, TextureView)>>,
+    glows: [Option<TexData>; 2], // [NoteGlow]
+    glows_gpu: RefCell<[Option<(Sampler, TextureView)>; 2]>,
+}
+
+// 8-bit texture (alpha) with all mip levels, rows as stored by Unity (starting at the bottom).
+pub struct TexData {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    pub data: Vec<u8>,
+}
+
+// Glows on the front of the notes (Beat Saber: NoteArrowGlow, NoteCircleGlow).
+#[derive(Clone, Copy)]
+pub enum NoteGlow {
+    Arrow = 0,
+    Circle = 1,
 }
 
 // Reflection cube map of the notes (sRGB RGBA8, face by face, each face with all mip levels).
@@ -32,7 +49,39 @@ impl BsModels {
             meshes,
             reflection_opt,
             reflection_gpu: RefCell::new(None),
+            glows: [None, None],
+            glows_gpu: RefCell::new([None, None]),
         }
+    }
+
+    pub fn set_note_glows(&mut self, arrow_opt: Option<TexData>, circle_opt: Option<TexData>) {
+        self.glows = [arrow_opt, circle_opt];
+    }
+
+    // Notes with the glows of Beat Saber (arrow glow, dot), see Cube.
+    pub fn has_note_glows(&self) -> bool {
+        self.glows.iter().all(Option::is_some) && ["note_body_l", "note_body_r", "note_arrow", "note_arrow_glow", "note_circle_glow"].iter().all(|name| self.has(name))
+    }
+
+    // Sampler and texture of a note glow, uploaded once.
+    pub fn get_note_glow(&self, glow: NoteGlow, output_device: &OutputDeviceRc) -> Option<(Sampler, TextureView)> {
+        let tex = self.glows[glow as usize].as_ref()?;
+        let mut gpu = self.glows_gpu.borrow_mut();
+        let gpu = &mut gpu[glow as usize];
+
+        if gpu.is_none() {
+            let view = output_device.create_texture_2d_mips(tex.width, tex.height, tex.mip_count, TextureFormat::R8Unorm, 1, &tex.data);
+            let sampler = output_device.create_sampler(&OutputSamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::Linear,
+                ..Default::default()
+            });
+
+            gpu.replace((sampler, view));
+        }
+
+        gpu.clone()
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -69,7 +118,12 @@ impl BsModels {
 
         for (name, inst_sh_type) in submesh_infos {
             let (index_start, index_count, base_vertex) = self.meshes.get(*name)?;
-            submeshes.push(Submesh::new(*index_start, *index_start + *index_count, *base_vertex, get_default_primitive_state(), inst_sh_type.clone()));
+            let mut primitive_state = get_default_primitive_state();
+            if matches!(inst_sh_type, InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot) {
+                primitive_state.cull_mode = None; // Quads.
+            }
+
+            submeshes.push(Submesh::new(*index_start, *index_start + *index_count, *base_vertex, primitive_state, inst_sh_type.clone()));
         }
 
         let vertex_buf = output_device.create_buffer_init(&BufferInitDescriptor {

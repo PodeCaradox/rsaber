@@ -76,7 +76,7 @@ jobs:
 
     - name: Validate shaders
       run: |
-        for shader in lib/asset/shader/p_simplec.wgsl lib/asset/shader/pn_phongc.wgsl lib/asset/shader/p_glow.wgsl lib/asset/shader/p_trail.wgsl lib/asset/shader/pn_mirror.wgsl lib/asset/shader/pn_obstacle.wgsl lib/asset/shader/pn_envlit.wgsl lib/asset/shader/pn_note.wgsl lib/asset/shader/p_particle.wgsl lib/asset/shader/bg_fog.wgsl lib/asset/shader/fog_line.wgsl lib/asset/shader/fog_down.wgsl lib/asset/shader/fog_sky.wgsl; do
+        for shader in lib/asset/shader/p_simplec.wgsl lib/asset/shader/pn_phongc.wgsl lib/asset/shader/p_glow.wgsl lib/asset/shader/p_trail.wgsl lib/asset/shader/pn_mirror.wgsl lib/asset/shader/pn_obstacle.wgsl lib/asset/shader/pn_envlit.wgsl lib/asset/shader/pn_note.wgsl lib/asset/shader/pn_noteglow.wgsl lib/asset/shader/p_particle.wgsl lib/asset/shader/bg_fog.wgsl lib/asset/shader/fog_line.wgsl lib/asset/shader/fog_down.wgsl lib/asset/shader/fog_sky.wgsl; do
           echo "Validating $shader"
           python3 tools/ci/preprocess_shader.py "$shader" > "/tmp/$(basename "$shader")"
           naga "/tmp/$(basename "$shader")"

@@ -191,5 +191,33 @@ pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
         })
     });
 
-    Some(std::rc::Rc::new(crate::render::model::BsModels::new(vertex_data, index_data, meshes, reflection_opt)))
+    // Glows on the front of the notes (optional): "RTX1", width, height, mip count, R8 data.
+
+    let load_tex = |filename: &str| -> Option<crate::render::model::TexData> {
+        let bin = fs::read(dir.join(filename)).ok()?;
+        if bin.len() < 16 || &bin[0..4] != b"RTX1" {
+            return None;
+        }
+
+        let width = u32::from_le_bytes(bin[4..8].try_into().ok()?);
+        let height = u32::from_le_bytes(bin[8..12].try_into().ok()?);
+        let mip_count = u32::from_le_bytes(bin[12..16].try_into().ok()?);
+        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() {
+            return None;
+        }
+
+        let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize).sum();
+        let data = bin[16..].to_vec();
+        (data.len() == len).then_some(crate::render::model::TexData {
+            width,
+            height,
+            mip_count,
+            data,
+        })
+    };
+
+    let mut models = crate::render::model::BsModels::new(vertex_data, index_data, meshes, reflection_opt);
+    models.set_note_glows(load_tex("note_arrow_glow.tex"), load_tex("note_circle_glow.tex"));
+
+    Some(std::rc::Rc::new(models))
 }
