@@ -1866,7 +1866,7 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         seg = 32
         dpos = [(0.0, -0.505, 0.0)] + [(0.15 * math.cos(2 * math.pi * k / seg), -0.505, 0.15 * math.sin(2 * math.pi * k / seg)) for k in range(seg)]
         dnrm = [(0.0, -1.0, 0.0)] * len(dpos)
-        dtris = [(0, 1 + (k + 1) % seg, 1 + k) for k in range(seg)]
+        dtris = [(0, 1 + k, 1 + (k + 1) % seg) for k in range(seg)]  # Facing the player (-y).
         store.add("note_dot", dpos, dnrm, dtris)
 
     # Bomb of the game (BombNoteController, the mesh is in the child "Mesh"): unit size like the
