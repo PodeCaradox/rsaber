@@ -219,7 +219,7 @@ fn segment_segment_dist(p1: &Vector3<f32>, q1: &Vector3<f32>, p2: &Vector3<f32>,
 pub fn is_cut_dir_ok(velocity: &Vector3<f32>, note_rot: &Quaternion<f32>, any: bool) -> bool {
     // Note space: x lateral, y depth, z along the arrow (the arrow points to -z).
 
-    let v = note_rot.conjugate() * velocity;
+    let v = note_rot.conjugate() * *velocity;
 
     let stab = v.y.abs() > v.x.abs() * 10.0 && v.y.abs() > v.z.abs() * 10.0;
     if stab {
