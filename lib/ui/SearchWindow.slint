@@ -223,7 +223,7 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             Text {
-                                text: "Score: " + root.detail-item.score + "%";
+                                text: "Score: " + root.detail-item.score; // Includes "%", if known.
                                 wrap: word-wrap;
                             }
                         }

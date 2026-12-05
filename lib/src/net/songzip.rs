@@ -8,7 +8,8 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::asset::{AssetError, AssetFileBox, AssetFileTrait, AssetManagerRc, AssetManagerTrait, AssetResult};
-use crate::net::Request;
+use crate::net::{LocalSongError, Request};
+use crate::net::localsong;
 
 pub struct SongZipRequest {
     url: Url,
@@ -27,6 +28,12 @@ impl Request for SongZipRequest {
     type Error = SongZipError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
+        // Local songs (zip file or unzipped folder) are referenced by file URLs, see LocalSong.
+
+        if self.url.scheme() == "file" {
+            return Ok(localsong::load_map(&localsong::get_path(&self.url)?)?);
+        }
+
         let buf = client.get(self.url)
             .send()
             .await?
@@ -61,15 +68,16 @@ impl Request for SongZipRequest {
     }
 }
 
-type Content = HashMap<String, BufRc>;
+// Keys are lowercase filenames with a leading "/" (e.g. "/info.dat"), see AssetManager->open.
+pub(super) type Content = HashMap<String, BufRc>;
 type BufRc = Arc<[u8]>;
 
-struct AssetManager {
+pub(super) struct AssetManager {
     content: Content,
 }
 
 impl AssetManager {
-    fn new(content: Content) -> Self {
+    pub(super) fn new(content: Content) -> Self {
         Self {
             content,
         }
@@ -110,6 +118,13 @@ impl AssetFileTrait for AssetFile {
 pub enum SongZipError {
     Fetch(reqwest_Error),
     Decode(ZipError),
+    Local(LocalSongError),
+}
+
+impl From<LocalSongError> for SongZipError {
+    fn from(value: LocalSongError) -> Self {
+        SongZipError::Local(value)
+    }
 }
 
 impl From<reqwest_Error> for SongZipError {

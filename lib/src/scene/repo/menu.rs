@@ -9,7 +9,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc};
 use crate::audio::{AudioEngineRc, AudioFader, AudioFaderHandle, AudioFile, AudioFileHandle};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, NetManager, SongZipRequest};
+use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, NetManager, SongZipRequest};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -269,6 +269,42 @@ impl Menu {
                         let mut handles = handles_mutex.lock().unwrap();
                         handles.clear();
 
+                        // Add local songs (see LocalSong): they are listed on top, and they are
+                        // available even if the online search fails (e.g. when offline).
+
+                        let local_songs = LocalSong::scan(query.as_str());
+                        let local_len = local_songs.len();
+
+                        if local_len > 0 {
+                            let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1)); // slint does not allow (0, 0) for image dimension.
+                            let items: Vec<_> = local_songs.iter().map(|local_song| Self::create_local_item(local_song, &empty_img)).collect();
+
+                            window.set_mode(SearchWindowMode::Item);
+
+                            let model = window.get_items();
+                            let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
+                            model.set_vec(items);
+
+                            // Submit cover image loads.
+
+                            for (item_index, local_song) in local_songs.iter().enumerate() {
+                                if let Some(cover_filename) = local_song.get_cover_filename_opt() {
+                                    let handle = net_manager_exec.submit(LocalCoverRequest::new(local_song.get_url().clone(), cover_filename.to_string()), {
+                                        let window_weak = window_weak.clone();
+
+                                        move |r| {
+                                            if let Ok(img_raw) = r {
+                                                let window = window_weak.unwrap();
+                                                Self::set_cover_img(&window, item_index, &img_raw);
+                                            }
+                                        }
+                                    });
+
+                                    handles.push(handle);
+                                }
+                            }
+                        }
+
                         // Submit search.
 
                         let handle = net_manager_exec.submit(BeatSaverSearchRequest::new(query, order, ascending), {
@@ -278,7 +314,11 @@ impl Menu {
 
                             move |r| {
                                 let window = window_weak.unwrap();
-                                let mut items = Vec::new();
+                                let model = window.get_items();
+
+                                // Keep the local songs on top (see above).
+
+                                let mut items: Vec<_> = (0..local_len).filter_map(|item_index| model.row_data(item_index)).collect();
 
                                 match r {
                                     Ok(r) => {
@@ -292,6 +332,8 @@ impl Menu {
                                             let mut handles = handles_mutex.lock().unwrap();
 
                                             for (item_index, (song, version)) in songs.iter().filter_map(|song| song.get_published_version().map(|version| (song, version))).enumerate() {
+                                                let item_index = local_len + item_index; // Local songs are on top.
+
                                                 // Map difficulties.
 
                                                 let mut difficulties: Box<_> = version.get_variants().iter().filter_map(|variant| {
@@ -303,89 +345,55 @@ impl Menu {
                                                 }).collect();
                                                 difficulties.sort_unstable();
 
-                                                let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
-                                                let difficulty_ints_model = slintimpl::VecModel::default();
-                                                difficulty_ints_model.set_vec(difficulty_ints);
-
-                                                let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| {
-                                                    match difficulty {
-                                                        SongDifficulty::Easy => "Easy",
-                                                        SongDifficulty::Normal => "Normal",
-                                                        SongDifficulty::Hard => "Hard",
-                                                        SongDifficulty::Expert => "Expert",
-                                                        SongDifficulty::ExpertPlus => "Expert Plus",
-                                                    }.into()
-                                                }).collect();
-                                                let difficulty_strs_model = slintimpl::VecModel::default();
-                                                difficulty_strs_model.set_vec(difficulty_strs);
-
                                                 // Create item.
 
                                                 let metadata = song.get_metadata();
                                                 let duration = metadata.get_duration();
 
-                                                let item = SearchWindowItem {
-                                                    name: song.get_name().into(),
-                                                    uploader_name: song.get_uploader().get_name().into(),
-                                                    cover_img: empty_img.clone(),
-                                                    duration: format!("{}:{:02}", duration / 60, duration % 60).into(),
-                                                    bpm: format!("{:.0}", metadata.get_bpm()).into(),
-                                                    score: format!("{:.2}", song.get_stats().get_score() * 100.0).into(),
-                                                    preview_url: version.get_preview_url().as_ref().into(),
-                                                    download_url: version.get_download_url().as_ref().into(),
-                                                    difficulty_ints: slintimpl::ModelRc::new(difficulty_ints_model),
-                                                    difficulty_strs: slintimpl::ModelRc::new(difficulty_strs_model),
-                                                    active: false,
-                                                    preview_active: false,
-                                                };
+                                                let item = Self::create_item(
+                                                    song.get_name(),
+                                                    song.get_uploader().get_name(),
+                                                    &empty_img,
+                                                    &format!("{}:{:02}", duration / 60, duration % 60),
+                                                    &format!("{:.0}", metadata.get_bpm()),
+                                                    &format!("{:.2}%", song.get_stats().get_score() * 100.0),
+                                                    version.get_preview_url().as_str(),
+                                                    version.get_download_url().as_str(),
+                                                    &difficulties,
+                                                );
 
                                                 items.push(item);
 
                                                 // Submit cover image fetch.
-                                                
+
                                                 let handle = net_manager_exec.submit(ImageRequest::new(version.get_cover_url().clone()), { // TODO: cache?
                                                     let window_weak = window_weak.clone();
 
                                                     move |r| {
                                                         if let Ok(img_raw) = r {
-                                                            let width = img_raw.get_width();
-                                                            let height = img_raw.get_height();
-
-                                                            if width > 0 && height > 0 {
-                                                                let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
-                                                                let buf_raw = buf.make_mut_bytes();
-                                                                buf_raw.copy_from_slice(img_raw.get_data());
-                                                                let img = slintimpl::Image::from_rgba8(buf);
-
-                                                                // Update model.
-
-                                                                let window = window_weak.unwrap();
-                                                                let model = window.get_items();
-
-                                                                let mut item = model.row_data(item_index).expect("Item expected");
-                                                                item.cover_img = img;
-                                                                model.set_row_data(item_index, item);
-                                                            }
+                                                            let window = window_weak.unwrap();
+                                                            Self::set_cover_img(&window, item_index, &img_raw);
                                                         }
                                                     }
                                                 });
 
                                                 handles.push(handle);
                                             }
-                                        } else {
+                                        } else if local_len == 0 {
                                             window.set_mode(SearchWindowMode::Message);
                                             window.set_message("No results".into());
                                         }
                                     },
                                     Err(e) => {
-                                        window.set_mode(SearchWindowMode::Message);
-                                        window.set_message(format!("Network error: {}", e).into());
+                                        if local_len == 0 { // Otherwise the local songs are still shown.
+                                            window.set_mode(SearchWindowMode::Message);
+                                            window.set_message(format!("Network error: {}", e).into());
+                                        }
                                     },
                                 }
 
                                 // Update model.
 
-                                let model = window.get_items();
                                 let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
                                 model.set_vec(items);
                             }
@@ -549,17 +557,17 @@ impl Menu {
 
                         window.set_difficulty_index(difficulty_index.try_into().unwrap());
 
-                        // Submit audio preview fetch.
+                        // Submit audio preview fetch. For local songs, the whole song is played.
 
                         let url = Url::parse(&preview_url).expect("Invalid url");
-                        
-                        let handle = net_manager_exec.submit(AssetFileRequest::new(url), { // TODO: cache?
+
+                        let preview_done = {
                             let search_window_tx = search_window_tx.clone();
                             let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                             let window_weak = window_weak.clone();
 
-                            move |r| {
-                                if let Ok(asset_file) = r {
+                            move |asset_file_opt: Option<AssetFileBox>| {
+                                if let Some(asset_file) = asset_file_opt {
                                     search_window_tx.send(SearchMessage::PreviewStart(asset_file, preview_serial)).unwrap();
                                 } else {
                                     let mut search_window_state = search_window_state_mutex.lock().unwrap();
@@ -570,8 +578,14 @@ impl Menu {
                                     Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
                                 }
                             }
-                        });
-                        
+                        };
+
+                        let handle = if url.scheme() == "file" {
+                            net_manager_exec.submit(LocalSongAudioRequest::new(url), move |r| preview_done(r.ok()))
+                        } else {
+                            net_manager_exec.submit(AssetFileRequest::new(url), move |r| preview_done(r.ok())) // TODO: cache?
+                        };
+
                         *handle_opt_ref = Some(handle);
                     }
                 });
@@ -745,6 +759,75 @@ impl Menu {
             rg,
             inner: RefCell::new(inner),
         })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn create_item(name: &str, uploader_name: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, difficulties: &[SongDifficulty]) -> SearchWindowItem {
+        let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
+        let difficulty_ints_model = slintimpl::VecModel::default();
+        difficulty_ints_model.set_vec(difficulty_ints);
+
+        let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| {
+            match difficulty {
+                SongDifficulty::Easy => "Easy",
+                SongDifficulty::Normal => "Normal",
+                SongDifficulty::Hard => "Hard",
+                SongDifficulty::Expert => "Expert",
+                SongDifficulty::ExpertPlus => "Expert Plus",
+            }.into()
+        }).collect();
+        let difficulty_strs_model = slintimpl::VecModel::default();
+        difficulty_strs_model.set_vec(difficulty_strs);
+
+        SearchWindowItem {
+            name: name.into(),
+            uploader_name: uploader_name.into(),
+            cover_img: empty_img.clone(),
+            duration: duration.into(),
+            bpm: bpm.into(),
+            score: score.into(),
+            preview_url: preview_url.into(),
+            download_url: download_url.into(),
+            difficulty_ints: slintimpl::ModelRc::new(difficulty_ints_model),
+            difficulty_strs: slintimpl::ModelRc::new(difficulty_strs_model),
+            active: false,
+            preview_active: false,
+        }
+    }
+
+    fn create_local_item(local_song: &LocalSong, empty_img: &slintimpl::Image) -> SearchWindowItem {
+        // Local songs are referenced by file URLs: SongZipRequest and LocalSongAudioRequest load them from disk.
+
+        let duration = local_song.get_duration_opt().map_or_else(|| "-".to_string(), |duration| {
+            let duration = duration.round() as u32;
+            format!("{}:{:02}", duration / 60, duration % 60)
+        });
+
+        let bpm = local_song.get_bpm_opt().map_or_else(|| "-".to_string(), |bpm| format!("{:.0}", bpm));
+        let url = local_song.get_url().as_str();
+
+        Self::create_item(&format!("[Local] {}", local_song.get_name()), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, local_song.get_difficulties())
+    }
+
+    fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {
+        let width = img_raw.get_width();
+        let height = img_raw.get_height();
+
+        if width > 0 && height > 0 {
+            let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+            let buf_raw = buf.make_mut_bytes();
+            buf_raw.copy_from_slice(img_raw.get_data());
+            let img = slintimpl::Image::from_rgba8(buf);
+
+            // Update model.
+
+            let model = window.get_items();
+
+            if let Some(mut item) = model.row_data(item_index) {
+                item.cover_img = img;
+                model.set_row_data(item_index, item);
+            }
+        }
     }
 
     fn update_item(window: &SearchWindow, state: &mut SearchState, op: UpdateItemOp) {

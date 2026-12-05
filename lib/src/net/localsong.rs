@@ -1,0 +1,478 @@
+// Local songs: maps which are loaded from disk instead of beatsaver.com. Supported are zip
+// files (as downloaded from beatsaver.com) and unzipped map folders (e.g. from Beat Saber's
+// CustomLevels). They are searched in these directories:
+// - RSABER_MAPS: list of directories (separated like PATH), replaces the defaults below.
+// - <directory of the executable>/maps
+// - Linux: $XDG_DATA_HOME/rsaber/maps (default: ~/.local/share/rsaber/maps)
+// - Windows: %APPDATA%\rsaber\maps
+// Local songs are referenced by file URLs, so the song selection can treat them the same way
+// as the songs from beatsaver.com (see SongZipRequest).
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{self, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
+
+use hashbrown::{HashMap, HashSet};
+use image::ImageError as image_Error;
+use reqwest::Client;
+use serde_json::{Error as json_Error, Value};
+use url::Url;
+use zip::ZipArchive;
+use zip::result::ZipError;
+
+use crate::APP_NAME;
+use crate::asset::{AssetError, AssetFileBox, AssetManagerRc};
+use crate::net::{ImageResponse, Request};
+use crate::net::image::decode_image;
+use crate::net::songzip::{AssetManager, Content};
+use crate::songdef::{CHAR_STANDARD, SongDifficulty};
+use crate::songinfo::{Error as SongInfoError, SongInfo};
+
+const ENV_MAPS: &str = "RSABER_MAPS";
+const MAPS_DIR: &str = "maps";
+const INFO_FILENAME: &str = "info.dat"; // Lowercase, see MapSource.
+const ZIP_EXTENSION: &str = "zip";
+
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+pub struct LocalSong {
+    url: Url,
+    name: String,
+    level_author: String,
+    bpm_opt: Option<f32>,
+    duration_opt: Option<f32>, // [s]
+    cover_filename_opt: Option<String>,
+    difficulties: Box<[SongDifficulty]>, // Standard characteristic, sorted.
+}
+
+impl LocalSong {
+    pub fn scan(query: &str) -> Vec<Self> {
+        // Implementation notes:
+        // - Only Info.dat is read from the maps and the results are cached (until the
+        //   modification time changes), so it is fast enough to be called on every search.
+        // - Maps which can't be loaded are ignored.
+        // - All terms of the query have to match (case-insensitive).
+
+        let terms: Box<[String]> = query.split_whitespace().map(str::to_lowercase).collect();
+
+        let mut songs = Vec::new();
+        let mut seen_dirs = HashSet::new();
+        let mut cache = CACHE.lock().unwrap();
+
+        for dir in get_dirs() {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue; // Directory doesn't exist.
+            };
+
+            for entry in entries.flatten() {
+                let path = entry.path();
+
+                let Ok(modified) = fs::metadata(&path).and_then(|metadata| metadata.modified()) else {
+                    continue;
+                };
+
+                let cached_opt = cache.get(&path).filter(|cache_entry| cache_entry.modified == modified).map(|cache_entry| cache_entry.song_opt.clone());
+
+                let song_opt = match cached_opt {
+                    Some(song_opt) => song_opt,
+                    None => {
+                        let song_opt = Self::load(&path).ok();
+                        cache.insert(path, CacheEntry {
+                            modified,
+                            song_opt: song_opt.clone(),
+                        });
+
+                        song_opt
+                    },
+                };
+
+                if let Some(song) = song_opt && song.matches(&terms) {
+                    songs.push(song);
+                }
+            }
+        }
+
+        songs.sort_by_cached_key(|song| song.name.to_lowercase());
+        songs
+    }
+
+    pub fn get_url(&self) -> &Url {
+        // File URL of the zip file or the folder.
+
+        &self.url
+    }
+
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn get_level_author(&self) -> &str {
+        &self.level_author
+    }
+
+    pub fn get_bpm_opt(&self) -> Option<f32> {
+        self.bpm_opt
+    }
+
+    pub fn get_duration_opt(&self) -> Option<f32> {
+        // Only v4 maps contain the duration.
+
+        self.duration_opt
+    }
+
+    pub fn get_cover_filename_opt(&self) -> Option<&str> {
+        self.cover_filename_opt.as_deref()
+    }
+
+    pub fn get_difficulties(&self) -> &[SongDifficulty] {
+        &self.difficulties
+    }
+
+    fn load(path: &Path) -> Result<Self, LocalSongError> {
+        let url = Url::from_file_path(path).map_err(|_| LocalSongError::InvalidPath)?;
+        let info = MapSource::open(path)?.read(INFO_FILENAME)?;
+
+        // Let SongInfo parse Info.dat, so only songs which can be played are listed.
+
+        let song_info = SongInfo::load(create_info_asset_mgr(&info))?;
+
+        let mut difficulties: Vec<_> = song_info.get_beatmap_infos().iter()
+            .filter(|beatmap_info| beatmap_info.get_characteristic() == CHAR_STANDARD)
+            .map(|beatmap_info| beatmap_info.get_difficulty())
+            .collect();
+        difficulties.sort_unstable();
+        difficulties.dedup();
+
+        let title = song_info.get_title();
+        let author = song_info.get_author();
+        let name = if author.is_empty() { title.to_string() } else { format!("{} - {}", title, author) };
+
+        // Information which is only needed for the song list is taken from Info.dat directly
+        // (v2: "_" prefixed keys, v4: camelCase keys).
+
+        let value: Value = serde_json::from_slice(&info)?;
+
+        let level_author = match get_str(&value, "/_levelAuthorName") {
+            Some(level_author) => level_author.to_string(),
+            None => get_v4_mappers(&value),
+        };
+
+        let bpm_opt = get_f32(&value, "/_beatsPerMinute").or_else(|| get_f32(&value, "/audio/bpm")).filter(|bpm| *bpm > 0.0);
+        let duration_opt = get_f32(&value, "/audio/songDuration").filter(|duration| *duration > 0.0); // Some maps have 0.
+
+        let cover_filename_opt = get_str(&value, "/_coverImageFilename")
+            .or_else(|| get_str(&value, "/coverImageFilename"))
+            .filter(|cover_filename| !cover_filename.is_empty())
+            .map(str::to_string);
+
+        Ok(Self {
+            url,
+            name,
+            level_author,
+            bpm_opt,
+            duration_opt,
+            cover_filename_opt,
+            difficulties: difficulties.into_boxed_slice(),
+        })
+    }
+
+    fn matches(&self, terms: &[String]) -> bool {
+        let text = format!("{} {}", self.name, self.level_author).to_lowercase();
+        terms.iter().all(|term| text.contains(term.as_str()))
+    }
+}
+
+struct CacheEntry {
+    modified: SystemTime,
+    song_opt: Option<LocalSong>, // None: not a (supported) map.
+}
+
+pub struct LocalSongAudioRequest {
+    url: Url,
+}
+
+impl LocalSongAudioRequest {
+    pub fn new(url: Url) -> Self {
+        Self {
+            url,
+        }
+    }
+}
+
+impl Request for LocalSongAudioRequest {
+    type Response = AssetFileBox;
+    type Error = LocalSongError;
+
+    async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
+        // Load the audio file of a local song (e.g. for preview).
+
+        let asset_mgr = load_map(&get_path(&self.url)?)?;
+        let song_info = SongInfo::load(Arc::clone(&asset_mgr))?;
+
+        Ok(asset_mgr.open(song_info.get_song_filename())?)
+    }
+}
+
+pub struct LocalCoverRequest {
+    url: Url,
+    cover_filename: String,
+}
+
+impl LocalCoverRequest {
+    pub fn new(url: Url, cover_filename: String) -> Self {
+        Self {
+            url,
+            cover_filename,
+        }
+    }
+}
+
+impl Request for LocalCoverRequest {
+    type Response = ImageResponse;
+    type Error = LocalSongError;
+
+    async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
+        let buf = MapSource::open(&get_path(&self.url)?)?.read(&self.cover_filename)?;
+
+        Ok(decode_image(buf)?)
+    }
+}
+
+#[expect(unused)]
+#[derive(Debug)]
+pub enum LocalSongError {
+    InvalidPath,
+    NotFound,
+    Io(io::Error),
+    Zip(ZipError),
+    Json(json_Error),
+    Song(SongInfoError),
+    Asset(AssetError),
+    Image(image_Error),
+}
+
+impl From<io::Error> for LocalSongError {
+    fn from(value: io::Error) -> Self {
+        LocalSongError::Io(value)
+    }
+}
+
+impl From<ZipError> for LocalSongError {
+    fn from(value: ZipError) -> Self {
+        LocalSongError::Zip(value)
+    }
+}
+
+impl From<json_Error> for LocalSongError {
+    fn from(value: json_Error) -> Self {
+        LocalSongError::Json(value)
+    }
+}
+
+impl From<SongInfoError> for LocalSongError {
+    fn from(value: SongInfoError) -> Self {
+        LocalSongError::Song(value)
+    }
+}
+
+impl From<AssetError> for LocalSongError {
+    fn from(value: AssetError) -> Self {
+        LocalSongError::Asset(value)
+    }
+}
+
+impl From<image_Error> for LocalSongError {
+    fn from(value: image_Error) -> Self {
+        LocalSongError::Image(value)
+    }
+}
+
+pub(super) fn get_path(url: &Url) -> Result<PathBuf, LocalSongError> {
+    url.to_file_path().map_err(|_| LocalSongError::InvalidPath)
+}
+
+pub(super) fn load_map(path: &Path) -> Result<AssetManagerRc, LocalSongError> {
+    // Load all files of the map into memory, like SongZipRequest does.
+
+    let content = MapSource::open(path)?.read_all()?;
+    Ok(Arc::new(AssetManager::new(content)))
+}
+
+enum MapSource {
+    Zip(ZipArchive<File>, HashMap<String, String>), // Lowercase filename -> name of the zip entry.
+    Dir(HashMap<String, PathBuf>), // Lowercase filename -> path.
+}
+
+impl MapSource {
+    fn open(path: &Path) -> Result<Self, LocalSongError> {
+        if path.is_dir() {
+            // Unzipped map: the files are expected to be directly in the folder.
+
+            let mut paths = HashMap::new();
+
+            for entry in fs::read_dir(path)?.flatten() {
+                let entry_path = entry.path();
+
+                if entry_path.is_file() && let Some(filename) = entry_path.file_name().and_then(|filename| filename.to_str()) {
+                    let key = filename.to_lowercase();
+                    paths.insert(key, entry_path);
+                }
+            }
+
+            Ok(Self::Dir(paths))
+        } else if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(ZIP_EXTENSION)) {
+            let zip = ZipArchive::new(File::open(path)?)?;
+
+            let mut entry_names = Vec::new();
+            for entry_name in zip.file_names() {
+                entry_names.push(entry_name?.to_string());
+            }
+
+            // Maps are usually zipped without a folder, but tolerate a single top-level folder:
+            // use the folder of Info.dat as root.
+
+            let prefix = entry_names.iter()
+                .filter_map(|entry_name| get_info_prefix(entry_name))
+                .min_by_key(|prefix| prefix.len())
+                .unwrap_or("")
+                .to_string();
+
+            let mut names = HashMap::new();
+
+            for entry_name in entry_names {
+                if let Some(filename) = entry_name.strip_prefix(prefix.as_str()) && !filename.is_empty() && !filename.ends_with('/') {
+                    let key = filename.to_lowercase();
+                    names.insert(key, entry_name);
+                }
+            }
+
+            Ok(Self::Zip(zip, names))
+        } else {
+            Err(LocalSongError::NotFound) // Not a map.
+        }
+    }
+
+    fn read(&mut self, filename: &str) -> Result<Vec<u8>, LocalSongError> {
+        let key = filename.trim_start_matches('/').to_lowercase();
+
+        match self {
+            Self::Zip(zip, names) => {
+                let entry_name = names.get(&key).ok_or(LocalSongError::NotFound)?;
+                let mut file = zip.by_name(entry_name)?;
+
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+
+                Ok(buf)
+            },
+            Self::Dir(paths) => {
+                let path = paths.get(&key).ok_or(LocalSongError::NotFound)?;
+
+                Ok(fs::read(path)?)
+            },
+        }
+    }
+
+    fn read_all(mut self) -> Result<Content, LocalSongError> {
+        let filenames: Vec<String> = match &self {
+            Self::Zip(_, names) => names.keys().cloned().collect(),
+            Self::Dir(paths) => paths.keys().cloned().collect(),
+        };
+
+        let mut content = Content::new();
+
+        for filename in filenames {
+            let buf = self.read(&filename)?;
+            content.insert(format!("/{}", filename), Arc::from(buf));
+        }
+
+        Ok(content)
+    }
+}
+
+fn get_dirs() -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = match env::var_os(ENV_MAPS) {
+        Some(value) if !value.is_empty() => env::split_paths(&value).collect(),
+        _ => {
+            let mut dirs = Vec::new();
+
+            // Next to the executable, e.g. for a portable installation (like on Steam Frame).
+
+            if let Ok(exe) = env::current_exe() && let Some(exe_dir) = exe.parent() {
+                dirs.push(exe_dir.join(MAPS_DIR));
+            }
+
+            if let Some(data_dir) = get_data_dir() {
+                dirs.push(data_dir.join(APP_NAME).join(MAPS_DIR));
+            }
+
+            dirs
+        },
+    };
+
+    // File URLs need absolute paths.
+
+    dirs.into_iter().filter_map(|dir| path::absolute(dir).ok()).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn get_data_dir() -> Option<PathBuf> {
+    env::var_os("APPDATA").filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_data_dir() -> Option<PathBuf> {
+    // See https://specifications.freedesktop.org/basedir-spec/latest/ .
+
+    match env::var_os("XDG_DATA_HOME") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => env::var_os("HOME").filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(".local").join("share")),
+    }
+}
+
+fn get_info_prefix(entry_name: &str) -> Option<&str> {
+    // If the zip entry is Info.dat, then return its folder prefix (e.g. "" or "folder/").
+
+    let split = entry_name.len().checked_sub(INFO_FILENAME.len())?;
+    let prefix = entry_name.get(..split)?;
+    let filename = entry_name.get(split..)?;
+
+    (filename.eq_ignore_ascii_case(INFO_FILENAME) && (prefix.is_empty() || prefix.ends_with('/'))).then_some(prefix)
+}
+
+fn create_info_asset_mgr(info: &[u8]) -> AssetManagerRc {
+    let mut content = Content::new();
+    content.insert(format!("/{}", INFO_FILENAME), Arc::from(info));
+
+    Arc::new(AssetManager::new(content))
+}
+
+fn get_str<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value.pointer(pointer).and_then(Value::as_str)
+}
+
+fn get_f32(value: &Value, pointer: &str) -> Option<f32> {
+    value.pointer(pointer).and_then(Value::as_f64).map(|value| value as f32)
+}
+
+fn get_v4_mappers(value: &Value) -> String {
+    let mut mappers: Vec<&str> = Vec::new();
+
+    for beatmap in value.pointer("/difficultyBeatmaps").and_then(Value::as_array).into_iter().flatten() {
+        for mapper in beatmap.pointer("/beatmapAuthors/mappers").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(mapper) = mapper.as_str() && !mappers.contains(&mapper) {
+                mappers.push(mapper);
+            }
+        }
+    }
+
+    mappers.join(", ")
+}

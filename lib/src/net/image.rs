@@ -31,16 +31,20 @@ impl Request for ImageRequest {
             .bytes()
             .await?;
 
-        // Decode image, so we are independent of the actual UI toolkit.
-
-        let reader = Cursor::new(buf);
-        let image = ImageReader::new(reader)
-            .with_guessed_format().map_err(|_| image_Error::Decoding(DecodingError::from_format_hint(ImageFormatHint::Unknown)))? // TODO: Use Content-Type from response to avoid format guess?
-            .decode()?
-            .into_rgba8();
-
-        Ok(ImageResponse::new(image.width(), image.height(), image.into_raw().into_boxed_slice()))
+        Ok(decode_image(buf)?) // TODO: Use Content-Type from response to avoid format guess?
     }
+}
+
+pub(super) fn decode_image<B: AsRef<[u8]>>(buf: B) -> Result<ImageResponse, image_Error> {
+    // Decode image, so we are independent of the actual UI toolkit.
+
+    let reader = Cursor::new(buf);
+    let image = ImageReader::new(reader)
+        .with_guessed_format().map_err(|_| image_Error::Decoding(DecodingError::from_format_hint(ImageFormatHint::Unknown)))?
+        .decode()?
+        .into_rgba8();
+
+    Ok(ImageResponse::new(image.width(), image.height(), image.into_raw().into_boxed_slice()))
 }
 
 pub struct ImageResponse {

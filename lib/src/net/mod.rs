@@ -7,6 +7,9 @@ pub use beatsaver::*;
 mod image;
 pub use image::*;
 
+mod localsong;
+pub use localsong::*;
+
 mod netmanager;
 pub use netmanager::*;
 

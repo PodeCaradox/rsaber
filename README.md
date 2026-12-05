@@ -133,6 +133,19 @@ Tuning via environment variables (e.g. as launch options: `RSABER_MSAA=2 %comman
 | RSABER_RESOLUTION   | 1920x1920 | Render size per eye                                        |
 | RSABER_MSAA         | 2         | Maximum MSAA sample count (1 = off)                        |
 | RSABER_REFRESH_RATE | 120       | Requested refresh rate (if the runtime allows switching)   |
+| RSABER_MAPS         | ~/Maps    | Directories with local maps (see below), separated like PATH |
+
+## Local Maps
+
+Besides searching beatsaver.com, maps can be played from disk (e.g. offline). Copy the zip file as downloaded from
+beatsaver.com, or an unzipped map folder (as in Beat Saber's CustomLevels), into one of these directories:
+
+- `maps` next to the executable (e.g. a portable installation on Steam Frame),
+- Linux: `~/.local/share/rsaber/maps` (or `$XDG_DATA_HOME/rsaber/maps`),
+- Windows: `%APPDATA%\rsaber\maps`,
+
+or point `RSABER_MAPS` to your own directories. Local maps are shown on top of the search results with a `[Local]` prefix,
+filtered by the query (title, artist and mapper). Only maps which rsaber can read are listed.
 
 ## Suggested Reading
 
