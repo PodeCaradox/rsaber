@@ -1,16 +1,23 @@
-import { ComboBox, ScrollView, Switch } from "std-widgets.slint";
+import { ComboBox, Switch } from "std-widgets.slint";
 
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
-// Song selection in the style of Beat Saber: song list on the left, details of
-// the selected song with difficulty and play button on the right.
+// Level selection like in Beat Saber ("SOLO"): tabs for the music packs, the own maps, the
+// favorites and the search, the pack covers in a grid (3 rows, 1 row when a level is
+// selected), the levels of the selected pack and the details of the selected level with
+// stats, difficulties, "ÜBEN" and "SPIELEN".
 
 global LocalConst {
-    out property<length> spacing: 16px;
-    out property<length> list-width: 560px;
-    out property<length> cover-wh: 76px;
-    out property<length> detail-cover-wh: 190px;
+    out property<length> spacing: 14px;
+    out property<length> tabs-width: 300px;
+    out property<length> list-width: 780px;
+    out property<length> tile: 118px;
+    out property<length> tile-step: 126px;
+    out property<length> row-height: 80px;
+    out property<length> cover-wh: 66px;
+    out property<length> detail-cover-wh: 132px;
+    out property<length> pack-cover-wh: 430px;
 }
 
 export enum SearchWindowMode { // TODO: Add progress indicator.
@@ -18,9 +25,19 @@ export enum SearchWindowMode { // TODO: Add progress indicator.
     Message,
 }
 
+// Stats of a difficulty (like the level details of Beat Saber).
+export struct SearchWindowStats {
+    nps: string,
+    notes: string,
+    walls: string,
+    bombs: string,
+}
+
 export struct SearchWindowItem {
     name: string,
-    uploader-name: string,
+    title: string,
+    artist: string,
+    uploader-name: string, // Mapper
     cover-img: image,
     duration: string,
     bpm: string,
@@ -29,70 +46,49 @@ export struct SearchWindowItem {
     download-url: string,
     difficulty-ints: [int],
     difficulty-strs: [string],
+    stats: [SearchWindowStats], // Per difficulty, empty strings if unknown.
+    can-favorite: bool,
+    favorite: bool,
     active: bool,
     preview-active: bool,
 }
 
-// Music pack (like the pack selection of Beat Saber): own maps, DLC packs, BeatSaver.
-
+// Music pack (like the pack selection of Beat Saber).
 export struct SearchWindowPack {
     id: string,
     name: string,
     cover-img: image,
     has-cover: bool,
+    tab: int, // 0: music packs, 1: own maps
+    pos: int, // Position in the grid of the tab.
 }
 
-component PackTile {
-    in property<SearchWindowPack> pack;
+component BsText inherits Text {
+    font-family: Const.bs-font-slanted;
+    color: Const.text-color;
+    overflow: elide;
+}
+
+component IconButton {
+    in property<image> icon;
     in property<bool> active;
+    in property<length> icon-size: 34px;
 
     callback clicked();
 
-    width: 124px;
+    width: 70px;
+    height: 62px;
 
-    VerticalLayout {
-        spacing: 6px;
+    Rectangle {
+        border-radius: 8px;
+        background: root.active ? #ffffff1c : (touch.has-hover ? #ffffff12 : #00000000);
 
-        Rectangle {
-            width: 112px;
-            height: 112px;
-            border-radius: 12px;
-            clip: true;
-            background: touch.has-hover ? #2a3556 : #1b2440;
-
-            if (root.pack.has-cover) : Image {
-                width: 100%;
-                height: 100%;
-                source: root.pack.cover-img;
-                image-fit: cover;
-            }
-
-            if (!root.pack.has-cover) : Text {
-                width: 100%;
-                height: 100%;
-                text: root.pack.name;
-                color: Const.text-color;
-                font-size: 18px;
-                wrap: word-wrap;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            Rectangle {
-                width: 100%;
-                height: 100%;
-                border-radius: 12px;
-                border-width: root.active ? 4px : (touch.has-hover ? 2px : 0px);
-                border-color: root.active ? Const.accent : #ffffff60;
-            }
-        }
-
-        Text {
-            text: root.pack.name;
-            color: root.active ? Const.text-color : Const.text-dim;
-            font-size: 14px;
-            horizontal-alignment: center;
-            overflow: elide;
+        Image {
+            width: root.icon-size;
+            height: root.icon-size;
+            source: root.icon;
+            colorize: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #c8d0e0);
+            image-fit: contain;
         }
     }
 
@@ -103,26 +99,48 @@ component PackTile {
     }
 }
 
-component PillButton {
-    in property<string> text;
+component PackTile {
+    in property<SearchWindowPack> pack;
+    in property<bool> active;
 
     callback clicked();
 
-    min-height: 44px;
+    width: LocalConst.tile;
+    height: LocalConst.tile;
 
     Rectangle {
-        border-radius: self.height / 2;
-        background: touch.has-hover ? Const.item-hover : Const.item-background;
-        border-width: 2px;
-        border-color: #ffffff30;
+        border-radius: 6px;
+        clip: true;
+        background: touch.has-hover ? #2a3556 : #1b2440;
 
-        Text {
-            text: root.text;
+        if (root.pack.has-cover) : Image {
+            width: 100%;
+            height: 100%;
+            source: root.pack.cover-img;
+            image-fit: cover;
+        }
+
+        if (!root.pack.has-cover) : Text {
+            width: 100%;
+            height: 100%;
+            text: root.pack.name;
             color: Const.text-color;
-            font-size: 18px;
+            font-family: Const.bs-font-slanted;
+            font-size: 26px;
+            wrap: word-wrap;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+
+        if (!root.active && touch.has-hover) : Rectangle {
+            background: #ffffff18;
+        }
+    }
+
+    Rectangle {
+        border-radius: 6px;
+        border-width: root.active ? 4px : 0px;
+        border-color: Const.bs-cyan-light;
     }
 
     touch := TouchArea {
@@ -137,31 +155,25 @@ component Song {
 
     callback select();
 
-    min-height: LocalConst.cover-wh + 16px;
+    height: LocalConst.row-height;
 
     Rectangle {
-        border-radius: Const.radius;
-        background: root.item.active ? Const.item-active : (touch.has-hover ? Const.item-hover : Const.item-background);
-
-        if (root.item.active) : Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 5px;
-            height: parent.height;
-            border-radius: 2px;
-            background: Const.accent;
-        }
+        border-radius: 6px;
+        background: root.item.active ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? Const.bs-row-hover : #00000000);
 
         HorizontalLayout {
-            padding: 8px;
-            padding-left: 14px;
-            spacing: 14px;
+            padding-left: 6px;
+            padding-right: 12px;
+            spacing: 12px;
+            alignment: stretch;
 
             Rectangle {
                 width: LocalConst.cover-wh;
                 height: LocalConst.cover-wh;
-                border-radius: 8px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
                 clip: true;
+                background: #1b2440;
 
                 Image {
                     source: root.item.cover-img;
@@ -170,35 +182,88 @@ component Song {
                     height: LocalConst.cover-wh;
                 }
 
-                if (root.item.active || touch.has-hover) : Rectangle {
+                if (root.item.active && touch.has-hover) : Rectangle {
                     background: #00000070;
 
                     Image {
                         source: !root.item.preview-active ? @image-url("image/play.svg") : @image-url("image/stop.svg");
                         colorize: #ffffff;
                         image-fit: contain;
-                        width: 36px;
-                        height: 36px;
+                        width: 34px;
+                        height: 34px;
                     }
                 }
             }
 
             VerticalLayout {
+                horizontal-stretch: 1;
                 alignment: center;
-                spacing: 2px;
 
-                Text {
-                    text: root.item.name;
-                    color: Const.text-color;
-                    font-size: 20px;
-                    wrap: word-wrap;
+                BsText {
+                    height: 42px;
+                    text: root.item.title;
+                    font-size: 36px;
+                    vertical-alignment: center;
                 }
 
-                Text {
-                    text: root.item.uploader-name + "  ·  " + root.item.duration;
-                    color: Const.text-dim;
-                    font-size: 15px;
-                    overflow: elide;
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    BsText {
+                        text: root.item.artist;
+                        color: root.item.active ? #ffffffd8 : Const.bs-text-dim;
+                        font-size: 25px;
+                        horizontal-stretch: 0;
+                    }
+
+                    if (root.item.uploader-name != "") : BsText {
+                        text: "[" + root.item.uploader-name + "]";
+                        color: root.item.active ? #ffd0ea : Const.bs-mapper;
+                        font-size: 25px;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            if (root.item.favorite) : Image {
+                width: 20px;
+                source: @image-url("image/bs-heart.svg");
+                colorize: #ffffff;
+                image-fit: contain;
+            }
+
+            VerticalLayout {
+                width: 78px;
+                alignment: center;
+
+                BsText {
+                    height: 40px;
+                    text: root.item.duration;
+                    font-size: 34px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    alignment: end;
+                    spacing: 4px;
+
+                    BsText {
+                        text: root.item.bpm;
+                        color: root.item.active ? #ffffffd8 : Const.bs-text-dim;
+                        font-size: 24px;
+                        horizontal-alignment: right;
+                    }
+
+                    Image {
+                        width: 16px;
+                        source: @image-url("image/bs-metronome.svg");
+                        colorize: root.item.active ? #ffffffd8 : Const.bs-text-dim;
+                        image-fit: contain;
+                    }
                 }
             }
         }
@@ -211,33 +276,28 @@ component Song {
     }
 }
 
-component InfoChip {
-    in property<string> label;
+component Stat {
+    in property<image> icon;
     in property<string> value;
 
     horizontal-stretch: 1;
 
-    Rectangle {
-        border-radius: Const.radius;
-        background: Const.item-background;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
 
-        VerticalLayout {
-            padding: 8px;
-            spacing: 2px;
+        Image {
+            width: 30px;
+            source: root.icon;
+            colorize: Const.bs-text-dim;
+            image-fit: contain;
+        }
 
-            Text {
-                text: root.label;
-                color: Const.text-dim;
-                font-size: 13px;
-                horizontal-alignment: center;
-            }
-
-            Text {
-                text: root.value;
-                color: Const.text-color;
-                font-size: 20px;
-                horizontal-alignment: center;
-            }
+        BsText {
+            text: root.value == "" ? "-" : root.value;
+            color: Const.bs-text-dim;
+            font-size: 38px;
+            vertical-alignment: center;
         }
     }
 }
@@ -248,21 +308,47 @@ component DifficultyButton {
 
     callback clicked();
 
-    property<color> difficulty-color: root.text == "Easy" ? #3cb371 : root.text == "Normal" ? #59b0f4 : root.text == "Hard" ? #ff6347 : root.text == "Expert" ? #bf2a42 : root.text == "Expert Plus" ? #8f48db : Const.accent;
-
     horizontal-stretch: 1;
-    min-height: 50px;
+
+    BsText {
+        text: root.text;
+        font-size: 30px;
+        color: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffc0);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component ActionButton {
+    in property<string> text;
+    in property<bool> primary;
+
+    callback clicked();
+
+    width: 210px;
+    height: 70px;
 
     Rectangle {
-        border-radius: self.height / 2;
-        background: root.active ? root.difficulty-color : (touch.has-hover ? Const.item-hover : Const.item-background);
-        border-width: 2px;
-        border-color: root.difficulty-color;
+        border-radius: 6px;
+        background: root.primary ? (touch.has-hover ? @linear-gradient(90deg, #2f86ff 0%, #34b8ff 100%) : @linear-gradient(90deg, Const.bs-blue 0%, #1f8fef 100%)) : (touch.has-hover ? #ffffff1a : #ffffff0d);
+        border-width: root.primary ? 2px : 0px;
+        border-color: #9fdcff;
 
-        Text {
-            text: root.text == "Expert Plus" ? "Expert+" : root.text;
-            color: Const.text-color;
-            font-size: 18px;
+        if (!root.primary) : Rectangle {
+            y: parent.height - 4px;
+            height: 3px;
+            background: #ffffff60;
+        }
+
+        BsText {
+            text: root.text;
+            font-size: 34px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -275,24 +361,35 @@ component DifficultyButton {
     }
 }
 
-component PlayButton {
+component SearchField {
+    in property<string> query;
+
     callback clicked();
 
-    min-height: 72px;
+    height: 56px;
 
     Rectangle {
-        border-radius: self.height / 2;
-        background: touch.has-hover ? @linear-gradient(90deg, #4fb3ff 0%, #9a6cff 100%) : @linear-gradient(90deg, #1f8fff 0%, #6a3cff 100%);
-        border-width: 3px;
-        border-color: #ffffffc0;
+        border-radius: 6px;
+        background: touch.has-hover ? #ffffff1a : #ffffff0f;
 
-        Text {
-            text: "SPIELEN";
-            color: #ffffff;
-            font-size: 30px;
-            letter-spacing: 4px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+
+            Image {
+                width: 26px;
+                source: @image-url("image/bs-search.svg");
+                colorize: Const.bs-text-dim;
+                image-fit: contain;
+            }
+
+            BsText {
+                text: root.query == "" ? "Suche" : root.query;
+                color: root.query == "" ? Const.bs-text-dim : Const.text-color;
+                font-size: 32px;
+                vertical-alignment: center;
+            }
         }
     }
 
@@ -304,9 +401,9 @@ component PlayButton {
 }
 
 export component SearchWindow inherits WindowBase {
-    default-font-family: Const.default-font-family;
-    default-font-size: Const.default-font-size;
-    background: Const.content-background;
+    default-font-family: Const.bs-font-slanted;
+    default-font-size: 28px;
+    background: #00000000;
 
     in-out property<string> query;
     out property<string> order <=> order.current-value;
@@ -314,129 +411,175 @@ export component SearchWindow inherits WindowBase {
     out property<bool> ascending <=> ascending.checked;
     in property<bool> test-visible: false;
     in property<SearchWindowMode> mode;
-    in property<bool> show-detail: false;
+    in-out property<bool> show-detail: false;
     in property<[SearchWindowItem]> items;
     in property<SearchWindowItem> detail-item;
     in-out property<int> difficulty-index;
     in property<string> detail-message;
     in property<string> message;
-    in property<[SearchWindowPack]> packs;
-    in-out property<int> pack-index;
+    in property<[SearchWindowPack]> packs; // Packs of all tabs.
+    in-out property<int> pack-index; // Index into packs.
+    in property<int> pack-count; // Number of packs in the current tab.
+    in property<string> list-title;
+    in-out property<int> tab; // 0: music packs, 1: own maps, 2: favorites, 3: search
+    in-out property<int> tab0-pack: -1; // Last selected pack of the tabs.
+    in-out property<int> tab1-pack: -1;
+
+    property<bool> has-grid: root.tab <= 1;
+    property<int> grid-rows: root.show-detail ? 1 : 3;
+    property<int> grid-cols: Math.ceil(root.pack-count / root.grid-rows);
+    property<SearchWindowPack> selected-pack: root.packs[root.pack-index];
+    property<SearchWindowStats> detail-stats: root.detail-item.stats[root.difficulty-index];
 
     callback select-pack(int);
+    callback select-tab(int);
     callback change-query();
     callback change-other();
     callback refresh();
     callback test();
     callback select(int);
     callback play();
+    callback practice();
+    callback toggle-favorite();
+    callback back();
 
     init => {
         root.orig-order-index = order.current-index;
     }
 
     VerticalLayout {
-        padding: 20px;
+        padding: 18px;
         spacing: LocalConst.spacing;
 
-        // Header with search.
+        // Header: back button and "SOLO".
 
         HorizontalLayout {
-            vertical-stretch: 0;
+            height: 64px;
             spacing: 12px;
-            height: 52px;
 
-            Text {
-                text: "SONGS";
-                color: Const.text-color;
-                font-size: 30px;
-                letter-spacing: 3px;
-                vertical-alignment: center;
-                width: 130px;
+            Rectangle {
+                width: 96px;
+                border-radius: 4px;
+                background: back-touch.has-hover ? Const.bs-cyan-light : Const.bs-cyan;
+
+                Image {
+                    width: 34px;
+                    height: 34px;
+                    source: @image-url("image/bs-back.svg");
+                    colorize: #ffffff;
+                    image-fit: contain;
+                }
+
+                back-touch := TouchArea {
+                    clicked => {
+                        root.back();
+                    }
+                }
             }
 
             Rectangle {
                 horizontal-stretch: 1;
-                border-radius: self.height / 2;
-                background: search-touch.has-hover ? Const.item-hover : Const.item-background;
-                border-width: 2px;
-                border-color: #ffffff30;
+                border-radius: 4px;
+                background: @linear-gradient(90deg, Const.bs-cyan 0%, #1597e0 55%, #1597e000 100%);
 
-                HorizontalLayout {
-                    padding-left: 22px;
-                    padding-right: 22px;
-
-                    Text {
-                        text: root.query == "" ? "Suchen ..." : root.query;
-                        color: root.query == "" ? Const.text-dim : Const.text-color;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-
-                search-touch := TouchArea {
-                    clicked => {
-                        root.change-query();
-                    }
+                BsText {
+                    text: "SOLO";
+                    font-size: 52px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
 
-            order := ComboBox {
-                model: ["Latest", "Relevance", "Rating", "Curated", "Duration"];
-                current-index: 1;
-                width: 160px;
-
-                selected => {
-                    if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
-                        root.orig-order-index = self.current-index;
-                        root.change-other();
-                    }
-                }
-            }
-
-            ascending := Switch {
-                text: self.checked ? "Aufsteigend" : "Absteigend";
-                checked: false;
-                width: 180px;
-
-                toggled => {
-                    root.change-other();
-                }
-            }
-
-            PillButton {
-                text: "Aktualisieren";
-                width: 160px;
-
-                clicked => {
-                    root.refresh();
-                }
-            }
-
-            if (root.test-visible) : PillButton {
-                text: "Test";
+            if (root.test-visible) : Rectangle {
                 width: 90px;
+                border-radius: 4px;
+                background: test-touch.has-hover ? #ffffff30 : #ffffff18;
 
-                clicked => {
-                    root.test();
+                BsText {
+                    text: "Test";
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                test-touch := TouchArea {
+                    clicked => {
+                        root.test();
+                    }
                 }
             }
         }
 
-        // Music packs.
+        // Tabs and pack grid (or the search).
 
-        if (root.packs.length > 0) : Rectangle {
-            vertical-stretch: 0;
-            height: 146px;
+        Rectangle {
+            height: root.has-grid ? root.grid-rows * LocalConst.tile-step - 8px : 70px;
 
-            ScrollView {
-                width: parent.width;
-                height: parent.height;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: LocalConst.tabs-width;
+                height: 70px;
+                border-radius: 8px;
+                background: Const.bs-panel-light;
 
                 HorizontalLayout {
-                    spacing: 8px;
+                    padding: 4px;
+                    spacing: 4px;
+
+                    IconButton {
+                        icon: @image-url("image/bs-packs.svg");
+                        active: root.tab == 0;
+
+                        clicked => {
+                            root.select-tab(0);
+                        }
+                    }
+
+                    IconButton {
+                        icon: @image-url("image/bs-custom.svg");
+                        active: root.tab == 1;
+
+                        clicked => {
+                            root.select-tab(1);
+                        }
+                    }
+
+                    IconButton {
+                        icon: @image-url("image/bs-heart.svg");
+                        active: root.tab == 2;
+
+                        clicked => {
+                            root.select-tab(2);
+                        }
+                    }
+
+                    IconButton {
+                        icon: @image-url("image/bs-search.svg");
+                        active: root.tab == 3;
+
+                        clicked => {
+                            root.select-tab(3);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: LocalConst.tabs-width + LocalConst.spacing;
+                y: 0px;
+                width: parent.width - self.x;
+                height: parent.height;
+
+                if (root.has-grid) : Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    viewport-width: Math.max(self.width, root.grid-cols * LocalConst.tile-step);
+                    viewport-height: self.height;
 
                     for pack[index] in root.packs : PackTile {
+                        visible: pack.tab == root.tab;
+                        x: Math.floor(pack.pos / root.grid-rows) * LocalConst.tile-step;
+                        y: Math.mod(pack.pos, root.grid-rows) * LocalConst.tile-step;
                         pack: pack;
                         active: root.pack-index == index;
 
@@ -445,27 +588,105 @@ export component SearchWindow inherits WindowBase {
                         }
                     }
                 }
+
+                Rectangle {
+                    visible: root.tab == 3;
+                    y: 7px;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        SearchField {
+                            horizontal-stretch: 1;
+                            query: root.query;
+
+                            clicked => {
+                                root.change-query();
+                            }
+                        }
+
+                        order := ComboBox {
+                            model: ["Latest", "Relevance", "Rating", "Curated", "Duration"];
+                            current-index: 1;
+                            width: 170px;
+
+                            selected => {
+                                if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
+                                    root.orig-order-index = self.current-index;
+                                    root.change-other();
+                                }
+                            }
+                        }
+
+                        ascending := Switch {
+                            text: self.checked ? "Aufsteigend" : "Absteigend";
+                            checked: false;
+                            width: 170px;
+
+                            toggled => {
+                                root.change-other();
+                            }
+                        }
+
+                        Rectangle {
+                            width: 70px;
+                            border-radius: 6px;
+                            background: refresh-touch.has-hover ? #ffffff26 : #ffffff12;
+
+                            Image {
+                                width: 30px;
+                                source: @image-url("image/arrow-circle-o-left.svg");
+                                colorize: #ffffff;
+                                image-fit: contain;
+                            }
+
+                            refresh-touch := TouchArea {
+                                clicked => {
+                                    root.refresh();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        if (root.mode == SearchWindowMode.Item) : HorizontalLayout {
+        // Levels and details.
+
+        HorizontalLayout {
             vertical-stretch: 1;
-            spacing: LocalConst.spacing;
+            spacing: 22px;
 
-            Rectangle {
+            VerticalLayout {
                 width: LocalConst.list-width;
-                border-radius: 12px;
-                background: #00000033;
+                spacing: 8px;
 
-                ScrollView {
-                    width: parent.width;
-                    height: parent.height;
+                Rectangle {
+                    height: 56px;
+                    border-radius: 6px;
+                    background: @linear-gradient(90deg, #070c1ae8 0%, #0b1430d0 70%, #0b143000 100%);
 
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
+                    BsText {
+                        x: 22px;
+                        width: parent.width - 44px;
+                        text: root.list-title;
+                        font-size: 40px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if (root.mode == SearchWindowMode.Item) : HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 6px;
+
+                    list := Flickable {
+                        horizontal-stretch: 1;
+                        viewport-height: root.items.length * LocalConst.row-height;
 
                         for item[index] in root.items : Song {
+                            y: index * LocalConst.row-height;
+                            width: list.width;
                             item: item;
 
                             select => {
@@ -473,13 +694,93 @@ export component SearchWindow inherits WindowBase {
                             }
                         }
                     }
+
+                    // Scrolling like in Beat Saber: arrows and indicator.
+
+                    VerticalLayout {
+                        width: 44px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            height: 44px;
+                            border-radius: 6px;
+                            background: up-touch.has-hover ? #ffffff1e : #00000000;
+
+                            Image {
+                                width: 26px;
+                                source: @image-url("image/bs-chevron-up.svg");
+                                colorize: list.viewport-y < 0 ? #ffffff : #ffffff40;
+                                image-fit: contain;
+                            }
+
+                            up-touch := TouchArea {
+                                clicked => {
+                                    list.viewport-y = Math.min(0px, list.viewport-y + list.height - LocalConst.row-height);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+
+                            Rectangle {
+                                x: (parent.width - 4px) / 2;
+                                width: 4px;
+                                background: #ffffff18;
+                            }
+
+                            if (list.viewport-height > list.height) : Rectangle {
+                                x: (parent.width - 4px) / 2;
+                                width: 4px;
+                                height: Math.max(24px, parent.height * list.height / list.viewport-height);
+                                y: (parent.height - self.height) * ((-list.viewport-y) / (list.viewport-height - list.height));
+                                border-radius: 2px;
+                                background: #ffffffb0;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 44px;
+                            border-radius: 6px;
+                            background: down-touch.has-hover ? #ffffff1e : #00000000;
+
+                            Image {
+                                width: 26px;
+                                source: @image-url("image/bs-chevron-down.svg");
+                                colorize: list.viewport-y > list.height - list.viewport-height ? #ffffff : #ffffff40;
+                                image-fit: contain;
+                            }
+
+                            down-touch := TouchArea {
+                                clicked => {
+                                    list.viewport-y = Math.max(Math.min(0px, list.height - list.viewport-height), list.viewport-y - (list.height - LocalConst.row-height));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (root.mode == SearchWindowMode.Message) : Rectangle {
+                    vertical-stretch: 1;
+
+                    BsText {
+                        width: parent.width - 40px;
+                        text: root.message;
+                        font-size: 34px;
+                        color: Const.bs-text-dim;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
+
+            // Details of the selected level.
 
             if (root.show-detail) : VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: start;
-                spacing: 14px;
+                spacing: 16px;
 
                 HorizontalLayout {
                     spacing: 18px;
@@ -487,8 +788,9 @@ export component SearchWindow inherits WindowBase {
                     Rectangle {
                         width: LocalConst.detail-cover-wh;
                         height: LocalConst.detail-cover-wh;
-                        border-radius: 12px;
+                        border-radius: 6px;
                         clip: true;
+                        background: #1b2440;
 
                         Image {
                             source: root.detail-item.cover-img;
@@ -499,92 +801,178 @@ export component SearchWindow inherits WindowBase {
                     }
 
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         alignment: center;
-                        spacing: 6px;
 
-                        Text {
-                            text: root.detail-item.name;
-                            color: Const.text-color;
-                            font-size: 28px;
-                            wrap: word-wrap;
+                        BsText {
+                            text: root.detail-item.title;
+                            font-size: 54px;
                         }
 
-                        Text {
-                            text: root.detail-item.uploader-name;
-                            color: Const.text-dim;
-                            font-size: 18px;
-                            wrap: word-wrap;
+                        BsText {
+                            text: root.detail-item.artist;
+                            color: Const.bs-text-dim;
+                            font-size: 34px;
+                        }
+
+                        if (root.detail-item.uploader-name != "") : BsText {
+                            text: "[" + root.detail-item.uploader-name + "]";
+                            color: Const.bs-mapper;
+                            font-size: 26px;
+                        }
+                    }
+
+                    if (root.detail-item.can-favorite) : Rectangle {
+                        width: 56px;
+                        height: 56px;
+                        border-radius: 6px;
+                        background: fav-touch.has-hover ? #ffffff1a : #00000000;
+
+                        Image {
+                            width: 36px;
+                            source: root.detail-item.favorite ? @image-url("image/bs-heart.svg") : @image-url("image/bs-heart-outline.svg");
+                            colorize: #ffffff;
+                            image-fit: contain;
+                        }
+
+                        fav-touch := TouchArea {
+                            clicked => {
+                                root.toggle-favorite();
+                            }
                         }
                     }
                 }
 
                 HorizontalLayout {
-                    spacing: 10px;
-
-                    InfoChip {
-                        label: "DAUER";
-                        value: root.detail-item.duration;
-                    }
-
-                    InfoChip {
-                        label: "BPM";
-                        value: root.detail-item.bpm;
-                    }
-
-                    InfoChip {
-                        label: "BEWERTUNG";
-                        value: root.detail-item.score;
-                    }
-                }
-
-                if (root.detail-item.difficulty-strs.length > 0) : Text {
-                    text: "SCHWIERIGKEIT";
-                    color: Const.text-dim;
-                    font-size: 15px;
-                }
-
-                HorizontalLayout {
+                    padding-top: 6px;
                     spacing: 8px;
 
-                    for difficulty-str[index] in root.detail-item.difficulty-strs : DifficultyButton {
-                        text: difficulty-str;
-                        active: root.difficulty-index == index;
+                    Stat {
+                        icon: @image-url("image/bs-nps.svg");
+                        value: root.detail-stats.nps;
+                    }
 
-                        clicked => {
-                            root.difficulty-index = index;
+                    Stat {
+                        icon: @image-url("image/bs-notes.svg");
+                        value: root.detail-stats.notes;
+                    }
+
+                    Stat {
+                        icon: @image-url("image/bs-walls.svg");
+                        value: root.detail-stats.walls;
+                    }
+
+                    Stat {
+                        icon: @image-url("image/bs-bombs.svg");
+                        value: root.detail-stats.bombs;
+                    }
+                }
+
+                if (root.detail-item.difficulty-strs.length > 0) : VerticalLayout {
+                    spacing: 6px;
+
+                    // Characteristic (only "Standard" is supported).
+
+                    Rectangle {
+                        height: 58px;
+                        border-radius: 6px;
+                        background: Const.bs-panel-light;
+
+                        Image {
+                            width: 40px;
+                            height: 40px;
+                            source: @image-url("image/bs-standard.svg");
+                            colorize: Const.bs-cyan-light;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 64px;
+                        border-radius: 6px;
+                        background: Const.bs-panel-light;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+
+                            for difficulty-str[index] in root.detail-item.difficulty-strs : DifficultyButton {
+                                text: difficulty-str;
+                                active: root.difficulty-index == index;
+
+                                clicked => {
+                                    root.difficulty-index = index;
+                                }
+                            }
                         }
                     }
                 }
 
-                if (root.detail-item.difficulty-strs.length > 0) : PlayButton {
-                    clicked => {
-                        root.play();
+                if (root.detail-item.difficulty-strs.length > 0) : HorizontalLayout {
+                    padding-top: 12px;
+                    spacing: 22px;
+                    alignment: center;
+
+                    ActionButton {
+                        text: "ÜBEN";
+
+                        clicked => {
+                            root.practice();
+                        }
+                    }
+
+                    ActionButton {
+                        text: "SPIELEN";
+                        primary: true;
+
+                        clicked => {
+                            root.play();
+                        }
                     }
                 }
 
-                if (root.detail-item.difficulty-strs.length == 0) : Text {
-                    text: "Diese Map hat keine Standard-Charakteristik.";
-                    color: Const.text-dim;
+                if (root.detail-item.difficulty-strs.length == 0) : BsText {
+                    text: "Dieses Level hat keine Standard-Charakteristik.";
+                    color: Const.bs-text-dim;
+                    font-size: 30px;
                     wrap: word-wrap;
                 }
 
-                Text {
+                if (root.detail-message != "") : BsText {
                     text: root.detail-message;
-                    color: Const.text-dim;
+                    color: #ff8a8a;
+                    font-size: 26px;
                     wrap: word-wrap;
                 }
             }
-        }
 
-        if (root.mode == SearchWindowMode.Message) : Rectangle {
-            vertical-stretch: 1;
+            // Cover of the selected pack (no level selected).
 
-            Text {
-                text: root.message;
-                color: Const.text-color;
-                wrap: word-wrap;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if (!root.show-detail && root.has-grid && root.selected-pack.has-cover) : VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: LocalConst.pack-cover-wh;
+                        height: LocalConst.pack-cover-wh;
+                        border-radius: 14px;
+                        clip: true;
+
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.selected-pack.cover-img;
+                            image-fit: cover;
+                        }
+                    }
+                }
+            }
+
+            if (!root.show-detail && !(root.has-grid && root.selected-pack.has-cover)) : Rectangle {
+                horizontal-stretch: 1;
             }
         }
     }

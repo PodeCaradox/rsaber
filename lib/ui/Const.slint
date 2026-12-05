@@ -16,4 +16,23 @@ export global Const {
     out property<color> item-hover: #ffffff1e;
     out property<color> item-active: #1f8fff4d;
     out property<length> radius: 10px;
+
+    // Fonts like Beat Saber: Teko (SIL Open Font License, see font/OFL-Teko.txt) and a
+    // slanted variant of it (tools/fonts/make_teko_slanted.py).
+    out property<string> bs-font: "Teko";
+    out property<string> bs-font-slanted: "Teko Slanted";
+
+    out property<color> bs-cyan: #19a3ec;
+    out property<color> bs-cyan-light: #4cc6ff;
+    out property<color> bs-blue: #1767e8;
+    out property<color> bs-panel: #0a1124d0;
+    out property<color> bs-panel-light: #16213dd8;
+    out property<color> bs-row-hover: #ffffff16;
+    out property<color> bs-text-dim: #aab4cc;
+    out property<color> bs-mapper: #ff52a8;
+    out property<color> bs-hud-dim: #ffffffa8;
+
+    // The fonts are embedded with the characters of the texts in the .slint files: these
+    // are needed for texts which are only known at runtime (e.g. song names).
+    out property<string> charset: "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿŒœŠšŽžŸĆćČčĐđŁłŃńŚśŹźŻżĘęĄąĞğİıŞş€£¥©®°±²³µ¶·¹º»«¿¡×÷–—‘’‚“”„•…′″";
 }

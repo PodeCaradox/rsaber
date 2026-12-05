@@ -67,6 +67,7 @@ pub struct GameParam {
     asset_mgr: AssetManagerRc,
     song_info: SongInfo,
     beatmap_info_index: usize, // TODO: usize or smaller?
+    practice: bool, // Started with "ÜBEN" in the level selection: never fails.
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -77,9 +78,15 @@ impl GameParam {
             asset_mgr,
             song_info,
             beatmap_info_index,
+            practice: false,
             #[cfg(feature = "test")]
             test,
         }
+    }
+
+    pub fn with_practice(mut self, practice: bool) -> Self {
+        self.practice = practice;
+        self
     }
 }
 
@@ -97,6 +104,7 @@ pub struct Game {
     song_asset_mgr: AssetManagerRc,
     beatmap_info_index: usize,
     no_fail: bool,
+    practice: bool,
     pause_window: Rc<Window>,
     pause_window_weak: slintimpl::Weak<PauseWindow>,
     pause_action: Arc<AtomicU8>,
@@ -641,16 +649,18 @@ impl Game {
 
         let hud_rot = Quaternion::from_angle_x(Deg(-20.0)); // Tilted towards the player.
 
-        let combo_hud = model_reg.create(WindowParam::new(400, 300, || ComboHud::new().unwrap()));
+        // Left: combo, score, percentage and rank. Right: multiplier and song progress.
+
+        let combo_hud = model_reg.create(WindowParam::new(400, 610, || ComboHud::new().unwrap()));
         combo_hud.set_visible(true);
-        combo_hud.set_scale(1.2, 0.9);
-        combo_hud.set_pos(&Vector3::new(-2.0, 7.0, 0.75));
+        combo_hud.set_scale(1.2, 1.83);
+        combo_hud.set_pos(&Vector3::new(-2.0, 7.0, 0.92));
         combo_hud.set_rot(&(Quaternion::from_angle_z(Deg(8.0)) * hud_rot));
 
-        let score_hud = model_reg.create(WindowParam::new(400, 460, || ScoreHud::new().unwrap()));
+        let score_hud = model_reg.create(WindowParam::new(400, 350, || ScoreHud::new().unwrap()));
         score_hud.set_visible(true);
-        score_hud.set_scale(1.2, 1.38);
-        score_hud.set_pos(&Vector3::new(2.0, 7.0, 0.85));
+        score_hud.set_scale(1.2, 1.05);
+        score_hud.set_pos(&Vector3::new(2.0, 7.0, 1.1));
         score_hud.set_rot(&(Quaternion::from_angle_z(Deg(-8.0)) * hud_rot));
 
         let energy_hud = model_reg.create(WindowParam::new(800, 60, || EnergyHud::new().unwrap()));
@@ -833,7 +843,8 @@ impl Game {
             ui_loop: ui_loop.clone(),
             song_asset_mgr: Arc::clone(&param.asset_mgr),
             beatmap_info_index: param.beatmap_info_index,
-            no_fail: settings.no_fail,
+            no_fail: settings.no_fail || param.practice,
+            practice: param.practice,
             pause_window,
             pause_window_weak,
             pause_action,
@@ -1005,6 +1016,8 @@ impl Game {
             let multiplier = scoring.multiplier;
             let multiplier_progress = scoring.get_multiplier_fraction();
             let energy = scoring.energy;
+            let full_combo = scoring.misses == 0 && scoring.bad_cuts == 0;
+            let percent = format!("{:.1} %", relative * 100.0).replace('.', ","); // German format like Beat Saber.
 
             self.ui_loop.add_callback({
                 let combo_hud_weak = self.combo_hud_weak.clone();
@@ -1014,12 +1027,13 @@ impl Game {
                 move || {
                     if let Some(window) = combo_hud_weak.upgrade() {
                         window.set_combo(combo.try_into().unwrap_or(i32::MAX));
+                        window.set_full_combo(full_combo);
+                        window.set_score(score.try_into().unwrap_or(i32::MAX));
+                        window.set_rank(rank.into());
+                        window.set_percent(percent.into());
                     }
 
                     if let Some(window) = score_hud_weak.upgrade() {
-                        window.set_score(score.try_into().unwrap_or(i32::MAX));
-                        window.set_rank(rank.into());
-                        window.set_percent(format!("{:.1}%", relative * 100.0).into());
                         window.set_multiplier(multiplier as i32);
                         window.set_multiplier_progress(multiplier_progress);
                     }
@@ -1035,7 +1049,8 @@ impl Game {
 
         let second = audio_ts.max(0.0) as u32;
         if second != prev_audio_ts.max(0.0) as u32 {
-            let time = format!("{}:{:02} / {}:{:02}", second / 60, second % 60, self.song_duration as u32 / 60, self.song_duration as u32 % 60);
+            let time = format!("{}:{:02} | {}:{:02}", second / 60, second % 60, self.song_duration as u32 / 60, self.song_duration as u32 % 60);
+            let progress = (audio_ts / self.song_duration).clamp(0.0, 1.0);
 
             self.ui_loop.add_callback({
                 let score_hud_weak = self.score_hud_weak.clone();
@@ -1043,6 +1058,7 @@ impl Game {
                 move || {
                     if let Some(window) = score_hud_weak.upgrade() {
                         window.set_time(time.into());
+                        window.set_progress(progress);
                     }
                 }
             });
@@ -1161,7 +1177,7 @@ impl Scene for Game {
 
                 match SongInfo::load(Arc::clone(&self.song_asset_mgr)) {
                     Ok(song_info) => {
-                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false)).expect("Unable to load scene");
+                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice)).expect("Unable to load scene");
                         return;
                     },
                     Err(_) => done = true,

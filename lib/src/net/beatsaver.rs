@@ -105,9 +105,33 @@ impl BeatSaverSongUploader {
 pub struct BeatSaverSongMetadata {
     bpm: f32, // TODO: validate > 0
     duration: i32, // TODO: validate > 0
+    #[serde(rename = "songName", default)]
+    song_name: String,
+    #[serde(rename = "songSubName", default)]
+    song_sub_name: String,
+    #[serde(rename = "songAuthorName", default)]
+    song_author_name: String,
+    #[serde(rename = "levelAuthorName", default)]
+    level_author_name: String,
 }
 
 impl BeatSaverSongMetadata {
+    pub fn get_song_name(&self) -> &str {
+        &self.song_name
+    }
+
+    pub fn get_song_sub_name(&self) -> &str {
+        &self.song_sub_name
+    }
+
+    pub fn get_song_author_name(&self) -> &str {
+        &self.song_author_name
+    }
+
+    pub fn get_level_author_name(&self) -> &str {
+        &self.level_author_name
+    }
+
     pub fn get_bpm(&self) -> f32 {
         self.bpm
     }
@@ -167,9 +191,22 @@ impl BeatSaverSongVersion {
 pub struct BeatSaverSongVariant {
     characteristic: String,
     difficulty: SongDifficulty,
+    #[serde(default)]
+    notes: u32,
+    #[serde(default)]
+    bombs: u32,
+    #[serde(default)]
+    obstacles: u32,
+    #[serde(default)]
+    nps: f32,
 }
 
 impl BeatSaverSongVariant {
+    // Stats like in the level details of Beat Saber: (notes, obstacles, bombs, notes per second).
+    pub fn get_stats(&self) -> (u32, u32, u32, f32) {
+        (self.notes, self.obstacles, self.bombs, self.nps)
+    }
+
     pub fn get_characteristic(&self) -> &str {
         &self.characteristic
     }
