@@ -6,7 +6,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_ARROW, NOTEGLOW_MODE_ARROW_GLOW, NOTEGLOW_MODE_DOT, NoteGlow, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_ARROW, NOTEGLOW_MODE_ARROW_GLOW, NOTEGLOW_MODE_DOT, NOTE_MATERIAL, NoteGlow, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub enum CubeSymbol {
@@ -287,7 +287,7 @@ impl Model for Cube {
         assert!(inst_index < 2);
 
         let (scale, pos, rot) = self.get_transform(inst_index);
-        InstNoteBuf::fill(&self.param.body_color, &scale, &rot, &pos)
+        InstNoteBuf::fill(&self.param.body_color, &NOTE_MATERIAL, &scale, &rot, &pos)
     }
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {

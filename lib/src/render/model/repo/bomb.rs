@@ -5,7 +5,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BOMB_MATERIAL, BsModels, Color, InstNoteBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub struct BombParam {
@@ -42,8 +42,10 @@ impl ModelFactory for BombParam {
     }
 
     fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        // With the reflection of Beat Saber, the bomb is shaded like Beat Saber's bombs.
+
         if let Some(models) = &self.models_opt && let Some(mesh) = models.create_mesh(output_device.clone(), &[
-            ("bomb", InstShaderType::PhongColor), // 0
+            ("bomb", if models.has_reflection() { InstShaderType::Note } else { InstShaderType::PhongColor }), // 0
         ]) {
             return mesh;
         }
@@ -51,7 +53,15 @@ impl ModelFactory for BombParam {
         Self::get_mesh(asset_mgr, output_device)
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        if let Some(models) = &self.models_opt {
+            for inst_sh_impl in inst_sh_impls.iter_mut() {
+                if let InstShaderImplType::Note(note) = inst_sh_impl && !note.has_reflection() && let Some((sampler, texture)) = models.get_reflection(&output_device) {
+                    note.set_reflection(&sampler, &texture);
+                }
+            }
+        }
+
         Bomb::new(self, handle)
     }
 }
@@ -92,7 +102,17 @@ impl Bomb {
     }
 }
 
+// Beat Saber: BombNoteHD->_SimpleColor (0.251 in gamma space).
+const BOMB_COLOR: Color = Color([0.0513, 0.0513, 0.0513]);
+
 impl Model for Bomb {
+    fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
+        assert!(inst_index == 0);
+
+        let inner = self.inner.borrow();
+        InstNoteBuf::fill(&BOMB_COLOR, &BOMB_MATERIAL, &Vector3::new(inner.scale, inner.scale, inner.scale), &Quaternion::one(), &inner.pos)
+    }
+
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
         assert!(inst_index == 0);
 

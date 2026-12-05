@@ -1534,6 +1534,27 @@ def _node_of(env, go_name):
     return None
 
 
+def _node_with_script(env, go_name, class_name):
+    """Game object with the name and a MonoBehaviour of the class (e.g. the prefab of the game)."""
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_GAMEOBJECT:
+                continue
+            try:
+                go = sf.read(path_id)
+            except Exception:
+                continue
+            if go.get("m_Name") != go_name:
+                continue
+            for c in go["m_Component"]:
+                comp = sf.deref(c["component"])
+                if comp is not None and comp["__class_id"] == CLASS_MONOBEHAVIOUR:
+                    script = comp["__file"].deref(comp.get("m_Script"))
+                    if script is not None and script.get("m_ClassName") == class_name:
+                        return go
+    return None
+
+
 def _transform_of(go):
     for c in go["m_Component"]:
         comp = go["__file"].deref(c["component"])
@@ -1848,16 +1869,14 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         dtris = [(0, 1 + (k + 1) % seg, 1 + k) for k in range(seg)]
         store.add("note_dot", dpos, dnrm, dtris)
 
-    bomb = _node_of(env, "BombNote")
-    if bomb is not None:
-        b = _mesh_tris(bomb, [])
+    # Bomb of the game (BombNoteController, the mesh is in the child "Mesh"): unit size like the
+    # notes (the size of Beat Saber times 2).
+    bomb = _node_with_script(env, "BombNote", "BombNoteController") or _node_of(env, "BombNote")
+    bomb_mesh = ((_child(bomb, "Mesh") if _mesh_of(bomb) is None else None) or bomb) if bomb is not None else None
+    if bomb_mesh is not None:
+        b = _mesh_tris(bomb_mesh, [])
         if b is not None:
-            mesh = decode_mesh(_mesh_of(bomb), _mesh_of(bomb)["__file"])
-            ext = max(max(abs(c) for c in p[:3]) for p in mesh["positions"]) or 1.0
-            scale = 0.48 / ext  # Unit size like the rsaber bomb.
-            bpos = [to_note(p, scale) for p in mesh["positions"]]
-            bnrm = [to_note(n, 1.0) for n in (mesh["normals"] or [(0, 1, 0)] * len(bpos))]
-            store.add("bomb", bpos, bnrm, b[2])
+            store.add("bomb", [to_note(p, 2.0) for p in b[0]], [to_note(n, 1.0) for n in b[1]], b[2])
 
     # Saber: along +z (0..1 m), mirrored from the left-handed Unity space.
 

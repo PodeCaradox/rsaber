@@ -609,12 +609,48 @@ impl InstEnvLitBuf {
 
 // Note like Beat Saber's Custom/NoteHD: reflection of a cube map in the color of the note,
 // darker at the rim, bloom fog (see pn_note.wgsl).
-const INST_NOTE_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See vertex shader->@location().
+const INST_NOTE_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
     12 => Float32x4, // color
+    10 => Float32x4, // param: smoothness, rim offset, rim scale, rim darkening
+    11 => Float32x4, // param2: rim camera distance offset, rim camera distance scale, rim blurs (0 or 1)
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
 ];
+
+// Material values of Beat Saber's notes and bombs (Custom/NoteHD), see InstNoteBuf::fill().
+#[derive(Clone, Copy)]
+pub struct NoteMaterial {
+    pub smoothness: f32,
+    pub rim_offset: f32,
+    pub rim_scale: f32,
+    pub rim_darkening: f32,
+    pub rim_camera_distance_offset: f32,
+    pub rim_camera_distance_scale: f32,
+    pub rim_blurs: bool, // ENABLE_RIM_DIM: the rim is also more blurred.
+}
+
+// Beat Saber: material NoteHD.
+pub const NOTE_MATERIAL: NoteMaterial = NoteMaterial {
+    smoothness: 0.95,
+    rim_offset: -0.1,
+    rim_scale: 2.0,
+    rim_darkening: 0.2,
+    rim_camera_distance_offset: 5.0,
+    rim_camera_distance_scale: 0.03,
+    rim_blurs: true,
+};
+
+// Beat Saber: material BombNoteHD (a sharp reflection).
+pub const BOMB_MATERIAL: NoteMaterial = NoteMaterial {
+    smoothness: 1.0,
+    rim_offset: -0.3,
+    rim_scale: 2.0,
+    rim_darkening: 0.0,
+    rim_camera_distance_offset: 4.0,
+    rim_camera_distance_scale: 0.01,
+    rim_blurs: false,
+};
 
 pub struct InstNote {
     reflection_opt: Option<(Sampler, TextureView)>,
@@ -667,13 +703,17 @@ impl InstNote {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstNoteBuf {
     color: [f32; 4],
+    param: [f32; 4],
+    param2: [f32; 4],
     model_buf: ModelBuf,
 }
 
 impl InstNoteBuf {
-    pub fn fill(color: &Color, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    pub fn fill(color: &Color, material: &NoteMaterial, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
         Self {
             color: [color.0[0], color.0[1], color.0[2], 1.0],
+            param: [material.smoothness, material.rim_offset, material.rim_scale, material.rim_darkening],
+            param2: [material.rim_camera_distance_offset, material.rim_camera_distance_scale, if material.rim_blurs { 1.0 } else { 0.0 }, 0.0],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }
