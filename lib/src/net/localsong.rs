@@ -56,6 +56,7 @@ pub struct LocalPack {
     pub id: String,
     pub name: String,
     pub order: i64,
+    pub index: i64, // Position of the song in the pack (song order of Beat Saber).
     pub cover_filename_opt: Option<String>,
 }
 
@@ -195,6 +196,7 @@ impl LocalSong {
             Some(LocalPack {
                 name: pack.get("name").and_then(Value::as_str).unwrap_or(&id).to_string(),
                 order: pack.get("order").and_then(Value::as_i64).unwrap_or(0),
+                index: pack.get("index").and_then(Value::as_i64).unwrap_or(i64::MAX),
                 cover_filename_opt: pack.get("coverImageFilename").and_then(Value::as_str).filter(|cover_filename| !cover_filename.is_empty()).map(str::to_string),
                 id,
             })

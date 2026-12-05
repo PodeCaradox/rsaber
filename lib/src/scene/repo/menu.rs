@@ -352,7 +352,7 @@ impl Menu {
 
                         // Local songs of the selected pack (see LocalSong).
 
-                        let local_songs: Vec<_> = if online {
+                        let mut local_songs: Vec<_> = if online {
                             Vec::new()
                         } else {
                             LocalSong::scan(query.as_str()).into_iter().filter(|local_song| match local_song.get_pack_opt() {
@@ -360,6 +360,9 @@ impl Menu {
                                 None => selected_pack_id == PACK_ID_CUSTOM,
                             }).collect()
                         };
+
+                        // Songs of a music pack in the order of Beat Saber (the scan sorts by name).
+                        local_songs.sort_by_key(|local_song| local_song.get_pack_opt().map_or(i64::MAX, |pack| pack.index));
 
                         let local_len = local_songs.len();
 

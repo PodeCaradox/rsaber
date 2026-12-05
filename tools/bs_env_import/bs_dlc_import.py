@@ -241,6 +241,7 @@ def load_level_metadata(bundle_dir):
                     "sets": sets,
                     "cover": cover,
                     "pack": None,
+                    "pack_index": 0,
                 }
 
                 levels[mb.get("_levelID", "")] = level
@@ -265,10 +266,11 @@ def load_level_metadata(bundle_dir):
                 "cover": cover,
             }
 
-            for level_pptr in collection.get("_beatmapLevels", []):
+            for index, level_pptr in enumerate(collection.get("_beatmapLevels", [])):
                 level = level_by_path.get(level_pptr.get("m_PathID"))
                 if level is not None and level["pack"] is None:
                     level["pack"] = pack
+                    level["pack_index"] = index  # Position in the pack (song order of Beat Saber).
 
         unload_bundle(env, bundle)
 
@@ -306,6 +308,48 @@ class NotASong(Exception):
 def out_path_of(meta, out_dir):
     title = meta["song_name"] + (" " + meta["song_sub_name"] if meta["song_sub_name"] else "")
     return os.path.join(out_dir, safe_filename("%s - %s" % (meta["song_author"], title)) + ".zip")
+
+
+def pack_custom_data(meta):
+    """Info.dat customData with the music pack of the song (see rsaber's LocalSong)."""
+    pack = meta["pack"]
+    return {
+        "rsaber": {
+            "pack": {
+                "id": pack["id"],
+                "name": pack["name"],
+                "order": pack["order"],
+                "index": meta.get("pack_index", 0),
+                "coverImageFilename": PACK_COVER_FILENAME if pack["cover"] else "",
+            },
+        },
+    }
+
+
+def update_pack_info(out_path, meta):
+    """Updates the music pack in Info.dat of an imported song (e.g. the song order of a newer
+    import), without importing the song again. Returns True, if the file was changed."""
+    if meta.get("pack") is None:
+        return False
+
+    with zipfile.ZipFile(out_path) as zf:
+        info_dat = json.loads(zf.read("Info.dat"))
+        if info_dat.get("customData") == pack_custom_data(meta):
+            return False
+        entries = [(item, zf.read(item.filename)) for item in zf.infolist()]
+        comment = zf.comment
+
+    info_dat["customData"] = pack_custom_data(meta)
+
+    tmp_path = out_path + ".tmp"
+    with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.comment = comment
+        for item, data in entries:
+            if item.filename == "Info.dat":
+                data = json.dumps(info_dat, indent=2).encode("utf-8")
+            zf.writestr(zipfile.ZipInfo(item.filename, date_time=item.date_time), data, compress_type=item.compress_type)
+    os.replace(tmp_path, out_path)
+    return True
 
 
 def is_imported(out_path, bundle_path):
@@ -466,16 +510,7 @@ def import_level(bundle_path, meta_by_id, setup_headers, out_dir, builtin=False)
     if pack is not None:
         # Music pack (rsaber shows the packs like the pack selection of Beat Saber).
 
-        info_dat["customData"] = {
-            "rsaber": {
-                "pack": {
-                    "id": pack["id"],
-                    "name": pack["name"],
-                    "order": pack["order"],
-                    "coverImageFilename": PACK_COVER_FILENAME if pack["cover"] else "",
-                },
-            },
-        }
+        info_dat["customData"] = pack_custom_data(meta)
 
         if pack["cover"]:
             files[PACK_COVER_FILENAME] = pack["cover"]
@@ -545,10 +580,15 @@ def main():
     # without reading them.
     meta_by_lower_id = {k.lower(): v for k, v in meta_by_id.items()}
 
-    imported = skipped = failed = 0
+    imported = skipped = failed = updated = 0
     for i, (name, bundle_path, builtin) in enumerate(sources):
         meta = meta_by_lower_id.get(name.lower())
         if meta is not None and is_imported(out_path_of(meta, args.out_dir), bundle_path):
+            try:
+                if update_pack_info(out_path_of(meta, args.out_dir), meta):
+                    updated += 1
+            except Exception as e:
+                print("[%d/%d] %s: FEHLER %s" % (i + 1, len(sources), name, e), flush=True)
             skipped += 1
             continue
 
@@ -567,7 +607,7 @@ def main():
         else:
             skipped += 1
 
-    print("Fertig: %d importiert, %d schon vorhanden, %d Fehler (%.0fs)" % (imported, skipped, failed, time.time() - t0))
+    print("Fertig: %d importiert, %d schon vorhanden (%d davon aktualisiert), %d Fehler (%.0fs)" % (imported, skipped, updated, failed, time.time() - t0))
 
 
 if __name__ == "__main__":
