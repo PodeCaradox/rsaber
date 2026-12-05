@@ -7,6 +7,9 @@ pub use bomb::*;
 mod bsmodels;
 pub use bsmodels::*;
 
+mod burnmark;
+pub use burnmark::*;
+
 mod cube;
 pub use cube::*;
 

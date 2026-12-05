@@ -5,13 +5,18 @@
 // - Sparkles: fly in the cut plane, in an arc of 130 degrees in the direction of the swing.
 // - Explosion: short streaks in all directions.
 // - Core: one bright streak along the swing, moving with the speed of the saber.
+//
+// Also the burn marks of the sabers on the floor (SaberBurnMarkArea, SaberBurnMarkSparkles), see
+// BurnFx, with their sparkles.
 
 use std::rc::Rc;
 
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
+use crate::render::burnmark::BurnMarkSharedRc;
 use crate::render::model::{BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
 
+use super::burnfx::BurnFx;
 use super::debrisfx::DebrisFx;
 
 type V3 = Vector3<f32>;
@@ -62,6 +67,19 @@ const WALL_RATE: f32 = 60.0; // [particles/s]
 const WALL_SPEED: (f32, f32) = (1.0, 3.0); // [m/s]
 const WALL_LIFETIME: (f32, f32) = (0.15, 0.45); // [s]
 
+// Sparkles of the burn marks (Beat Saber: SaberBurnMarkSparkles, its particle system with the
+// material SaberBurnMarkSparkle): emitted every 5 cm along the path on the floor, in random
+// directions, stretched along the velocity, with gravity.
+const BURN_SPARKLE_STEP: f32 = 0.05; // [m]
+const BURN_SPARKLE_MAX: usize = 100;
+const BURN_SPARKLE_RADIUS: f32 = 0.01; // [m] (edge of a circle on the floor)
+const BURN_SPARKLE_SPEED: (f32, f32) = (4.0, 8.0); // [m/s]
+const BURN_SPARKLE_LIFETIME: (f32, f32) = (0.2, 0.4); // [s]
+const BURN_SPARKLE_SIZE: (f32, f32) = (0.01, 0.02); // [m]
+const BURN_SPARKLE_VELOCITY_SCALE: f32 = 0.06;
+const BURN_SPARKLE_GRAVITY: f32 = 0.5 * 9.81; // [m/s^2]
+const BURN_SPARKLE_ALPHA: f32 = 0.984; // Alpha over the lifetime: 0.984 -> 0 (squared)
+
 // Beat Saber: the particle colors have an alpha of 0.5.
 const GAIN: f32 = 0.5;
 
@@ -71,8 +89,15 @@ enum Shape {
     Core, // Centered at the position, growing.
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Cut, // Moves straight, fades out linearly.
+    BurnSparkle, // Falls, stretched along the velocity, fades out squared.
+}
+
 #[derive(Clone, Copy)]
 struct Particle {
+    kind: Kind,
     shape: Shape,
     pos: V3,
     vel: V3,
@@ -93,10 +118,13 @@ pub struct CutFx {
     clash_acc: f32,
     wall_acc: [f32; 2],
     debris_opt: Option<DebrisFx>, // With the imported note models.
+    burn: BurnFx,
+    burn_colors: [[f32; 3]; 2], // Beat Saber: ColorForSaberType
+    burn_sparkles: usize, // Alive
 }
 
 impl CutFx {
-    pub fn new(model_reg: &mut ModelRegistry, models_opt: Option<&Rc<BsModels>>) -> Self {
+    pub fn new(model_reg: &mut ModelRegistry, models_opt: Option<&Rc<BsModels>>, burn_marks: &BurnMarkSharedRc, saber_colors: [&Color; 2]) -> Self {
         let lights = Box::from_iter((0..MAX_PARTICLES).map(|_| {
             let light = model_reg.create(TubeLightParam::new());
             light.set_visible(false);
@@ -116,6 +144,9 @@ impl CutFx {
             clash_acc: 0.0,
             wall_acc: [0.0; 2],
             debris_opt: models_opt.and_then(|models| DebrisFx::new(model_reg, models)),
+            burn: BurnFx::new(model_reg, burn_marks, saber_colors),
+            burn_colors: saber_colors.map(|color| color.0.map(|c| c.clamp(0.0, 1.0))),
+            burn_sparkles: 0,
         }
     }
 
@@ -158,6 +189,14 @@ impl CutFx {
         let len = self.particles.len();
         let index = (0..len).map(|i| (self.next + i) % len).find(|&i| self.particles[i].is_none()).unwrap_or(self.next);
 
+        if let Some(old) = &self.particles[index] && old.kind == Kind::BurnSparkle {
+            self.burn_sparkles -= 1;
+        }
+
+        if particle.kind == Kind::BurnSparkle {
+            self.burn_sparkles += 1;
+        }
+
         self.particles[index] = Some(particle);
         self.next = (index + 1) % len;
     }
@@ -167,6 +206,7 @@ impl CutFx {
         let dir = if speed > 1.0e-6 { vel / speed } else { V3::unit_z() };
 
         self.spawn(Particle {
+            kind: Kind::Cut,
             shape: Shape::Streak,
             pos,
             vel,
@@ -216,6 +256,7 @@ impl CutFx {
         // Core.
 
         self.spawn(Particle {
+            kind: Kind::Cut,
             shape: Shape::Core,
             pos: point - up * CORE_OFFSET,
             vel: up * saber_speed,
@@ -280,6 +321,61 @@ impl CutFx {
         }
     }
 
+    // Burn marks of the sabers on the floor. blades: (bottom, top) of the sabers (None: not
+    // shown).
+    pub fn update_burn(&mut self, blades: &[Option<(V3, V3)>; 2], dt: f32) {
+        let sparkle_segs = self.burn.update(blades, dt);
+
+        for (saber, seg_opt) in sparkle_segs.into_iter().enumerate() {
+            let Some((prev, cur)) = seg_opt else {
+                continue;
+            };
+
+            // Beat Saber: one sparkle every 5 cm along the path, at least one per frame.
+
+            let d = cur - prev;
+            let count = (d.magnitude() / BURN_SPARKLE_STEP) as usize;
+            let div = count.max(1) as f32;
+
+            for i in 0..=count {
+                if self.burn_sparkles >= BURN_SPARKLE_MAX {
+                    break;
+                }
+
+                let pos = prev + d * (i as f32 / div);
+                self.spawn_burn_sparkle(pos, saber);
+            }
+        }
+    }
+
+    // Pause: the sabers leave the floor.
+    pub fn stop_burn(&mut self) {
+        self.burn.stop();
+    }
+
+    fn spawn_burn_sparkle(&mut self, pos: V3, saber: usize) {
+        let a = self.rand() * std::f32::consts::TAU;
+        let pos = pos + V3::new(a.cos(), a.sin(), 0.0) * BURN_SPARKLE_RADIUS;
+        let dir = self.rand_dir();
+        let speed = self.rand_range(BURN_SPARKLE_SPEED);
+        let lifetime = self.rand_range(BURN_SPARKLE_LIFETIME);
+        let size = self.rand_range(BURN_SPARKLE_SIZE);
+        let color = self.burn_colors[saber];
+
+        self.spawn(Particle {
+            kind: Kind::BurnSparkle,
+            shape: Shape::Streak,
+            pos,
+            vel: dir * speed,
+            dir,
+            age: 0.0,
+            lifetime,
+            width: size,
+            length: speed * BURN_SPARKLE_VELOCITY_SCALE,
+            color,
+        });
+    }
+
     pub fn update(&mut self, dt: f32) {
         if let Some(debris) = &mut self.debris_opt {
             debris.update(dt);
@@ -293,15 +389,36 @@ impl CutFx {
             particle.age += dt;
 
             if particle.age >= particle.lifetime {
+                if particle.kind == Kind::BurnSparkle {
+                    self.burn_sparkles -= 1;
+                }
+
                 *slot = None;
                 light.set_visible(false);
                 continue;
             }
 
+            if particle.kind == Kind::BurnSparkle {
+                particle.vel.z -= BURN_SPARKLE_GRAVITY * dt;
+
+                let speed = particle.vel.magnitude();
+                if speed > 1.0e-6 {
+                    particle.dir = particle.vel / speed;
+                }
+
+                particle.length = speed * BURN_SPARKLE_VELOCITY_SCALE;
+            }
+
             particle.pos += particle.vel * dt;
 
             let t = particle.age / particle.lifetime;
-            let fade = (1.0 - t) * GAIN;
+            let fade = match particle.kind {
+                Kind::Cut => (1.0 - t) * GAIN,
+                Kind::BurnSparkle => {
+                    let a = BURN_SPARKLE_ALPHA * (1.0 - t);
+                    a * a
+                },
+            };
             let c = particle.color;
             light.set_color(&Color([c[0] * fade, c[1] * fade, c[2] * fade]));
 

@@ -970,6 +970,82 @@ impl InstNoteDebrisBuf {
     }
 }
 
+// Burn marks of the sabers on the floor like in Beat Saber (see p_burnmark.wgsl): a quad on the
+// floor, either the area with the burn mark texture or the glow where a saber touches the floor.
+const INST_BURNMARK_ATTRS: [VertexAttribute; 3] = vertex_attr_array![ // See vertex shader->@location().
+    8 => Float32x4, // center, mode (BURNMARK_MODE_*)
+    9 => Float32x4, // size (x, y)
+    10 => Float32x4, // color, alpha
+];
+
+pub const BURNMARK_MODE_AREA: f32 = 0.0;
+pub const BURNMARK_MODE_GLOW: f32 = 1.0;
+
+pub struct InstBurnMark {
+    texture_opt: Option<(Sampler, TextureView)>,
+}
+
+impl InstBurnMark {
+    fn new() -> Self {
+        Self {
+            texture_opt: None,
+        }
+    }
+
+    pub fn has_texture(&self) -> bool {
+        self.texture_opt.is_some()
+    }
+
+    // Texture of the burn marks, see render::burnmark.
+    pub fn set_texture(&mut self, sampler: &Sampler, texture: &TextureView) {
+        self.texture_opt = Some((sampler.clone(), texture.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTexture2D, 1), // 1
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (sampler, texture) = self.texture_opt.as_ref().expect("Burn mark texture is not set");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(texture),
+                },
+            ]
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstBurnMarkBuf {
+    pos_mode: [f32; 4],
+    size: [f32; 4],
+    color: [f32; 4],
+}
+
+impl InstBurnMarkBuf {
+    pub fn fill(pos: &Vector3<f32>, mode: f32, size: &[f32; 2], color: &[f32; 4]) -> Self {
+        Self {
+            pos_mode: [pos.x, pos.y, pos.z, mode],
+            size: [size[0], size[1], 0.0, 0.0],
+            color: *color,
+        }
+    }
+}
+
 // Small additive billboard facing the eye, like Beat Saber's CustomParticles with Unity's
 // default particle texture (see p_particle.wgsl).
 const INST_PARTICLE_ATTRS: [VertexAttribute; 2] = vertex_attr_array![ // See vertex shader->@location().
@@ -1031,6 +1107,7 @@ pub mod InstShaderSize {
     pub static NoteGlowAdd: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteDebris: usize = mem::size_of::<super::InstNoteDebrisBuf>();
+    pub static BurnMark: usize = mem::size_of::<super::InstBurnMarkBuf>();
 }
 
 #[derive(Clone)]
@@ -1051,6 +1128,7 @@ pub enum InstShaderType {
     NoteGlowAdd, // Added to the frame.
     NoteGlowDot, // Premultiplied alpha.
     NoteDebris,
+    BurnMark, // Premultiplied alpha.
 }
 
 impl InstShaderType {
@@ -1070,6 +1148,7 @@ impl InstShaderType {
             InstShaderType::Particle => "particle",
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
             InstShaderType::NoteDebris => "notedebris",
+            InstShaderType::BurnMark => "burnmark",
         }
     }
 
@@ -1091,6 +1170,7 @@ impl InstShaderType {
             InstShaderType::NoteGlowAdd => (InstShaderSize::NoteGlowAdd, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteDebris => (InstShaderSize::NoteDebris, INST_NOTEDEBRIS_ATTRS.as_slice()),
+            InstShaderType::BurnMark => (InstShaderSize::BurnMark, INST_BURNMARK_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1117,12 +1197,13 @@ impl InstShaderType {
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
             InstShaderType::NoteDebris => false,
+            InstShaderType::BurnMark => false, // See is_late().
         }
     }
 
     // Drawn after the opaque objects without sorting (additive, no depth write).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot)
+        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1165,6 +1246,10 @@ impl InstShaderType {
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
             InstShaderType::NoteDebris => ShaderPipelineConfig::default(),
+            InstShaderType::BurnMark => ShaderPipelineConfig {
+                depth_write_enabled: false,
+                blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            },
         }
     }
 
@@ -1184,6 +1269,7 @@ impl InstShaderType {
             InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
             InstShaderType::NoteDebris => InstShaderImplType::NoteDebris(InstNoteDebris::new()),
+            InstShaderType::BurnMark => InstShaderImplType::BurnMark(InstBurnMark::new()),
         }
     }
 }
@@ -1226,6 +1312,7 @@ pub enum InstShaderImplType {
     Particle(InstParticle),
     NoteGlow(InstNoteGlow),
     NoteDebris(InstNoteDebris),
+    BurnMark(InstBurnMark),
 }
 
 impl InstShaderImplType {
@@ -1303,6 +1390,7 @@ impl InstShaderImplType {
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::NoteDebris(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::BurnMark(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -1321,6 +1409,7 @@ impl InstShaderImplType {
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::NoteDebris(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::BurnMark(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

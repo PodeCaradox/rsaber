@@ -16,7 +16,7 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstParticleBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstBurnMarkBuf, InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstParticleBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -168,6 +168,10 @@ pub trait Model {
     }
 
     fn fill_note_debris(&self, _inst_index: u16) -> InstNoteDebrisBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_burn_mark(&self, _inst_index: u16) -> InstBurnMarkBuf {
         panic!("Method is not implemented");
     }
 }
@@ -629,7 +633,8 @@ impl ModelRenderer {
             (NoteArrow, fill_note_glow),
             (NoteGlowAdd, fill_note_glow),
             (NoteGlowDot, fill_note_glow),
-            (NoteDebris, fill_note_debris)
+            (NoteDebris, fill_note_debris),
+            (BurnMark, fill_burn_mark)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {

@@ -11,6 +11,7 @@ use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioTimestamp, Hi
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
+use crate::render::burnmark::{BurnMarkRenderer, BurnMarkShared};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
@@ -713,7 +714,8 @@ impl Game {
 
         // Cut effects and flying texts (like in Beat Saber).
 
-        let cut_fx = CutFx::new(&mut model_reg, models_opt.as_ref());
+        let burn_marks = BurnMarkShared::new(&output_device);
+        let cut_fx = CutFx::new(&mut model_reg, models_opt.as_ref(), &burn_marks, [color_l, color_r]);
         let flying_texts = FlyingTexts::new(&mut model_reg, &ui_loop);
 
         // Pause menu with pointer (like in Beat Saber).
@@ -778,6 +780,10 @@ impl Game {
                 .create_node()
                 .build_with_param(Rc::clone(fog));
         }
+
+        let _burn_mark_renderer: Rc<BurnMarkRenderer> = rgb
+            .create_node()
+            .build_with_param(burn_marks);
 
         let model_renderer: Rc<ModelRenderer> = rgb
             .create_node()
@@ -1775,6 +1781,7 @@ impl GameStats {
 
     fn pause(&mut self) {
         self.cut_fx.update_clash(None, 0.0);
+        self.cut_fx.stop_burn();
 
         if let Some((_, handle)) = &self.hit_sounds_opt {
             handle.stop_all();
@@ -1891,6 +1898,8 @@ impl GameStats {
         }
 
         self.cut_fx.update_clash(self.clash_opt, self.dt);
+        let blades = [self.get_blade(0), self.get_blade(1)];
+        self.cut_fx.update_burn(&blades, self.dt);
         self.cut_fx.update(self.dt);
         self.flying_texts.update(self.dt);
     }
