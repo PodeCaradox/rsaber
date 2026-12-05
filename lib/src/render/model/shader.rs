@@ -383,9 +383,10 @@ impl InstWindowBuf {
     }
 }
 
+// Core of the walls like Beat Saber's Custom/ObstacleCoreLW (see pn_obstacle.wgsl).
 const INST_OBSTACLE_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
-    11 => Float32x3, // color
-    12 => Float32,   // outline_width
+    11 => Float32x4, // tint: rgb (linear), alpha
+    12 => Float32x4, // add: rgb (linear)
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -411,16 +412,16 @@ impl InstObstacle {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstObstacleBuf {
-    color: Color,
-    outline_width: f32,
+    tint: [f32; 4],
+    add: [f32; 4],
     model_buf: ModelBuf,
 }
 
 impl InstObstacleBuf {
-    pub fn fill(color: &Color, outline_width: f32, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    pub fn fill(tint: &[f32; 4], add: &[f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
         Self {
-            color: *color,
-            outline_width,
+            tint: *tint,
+            add: *add,
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }
@@ -956,7 +957,8 @@ impl InstSaberBuf {
 }
 
 // Fake glows of Beat Saber without bloom post-processing, added to the frame: sabers
-// (Custom/Parametric3SliceSprite, see p_saberglow.wgsl).
+// (Custom/Parametric3SliceSprite, see p_saberglow.wgsl) and walls (Custom/ParametricBoxFakeGlow,
+// see pn_obstacleglow.wgsl).
 const INST_FAKEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See vertex shader->@location().
     11 => Float32x4, // color: rgb (linear), alpha
     12 => Float32x4, // size: depends on the shader
@@ -1054,6 +1056,7 @@ pub mod InstShaderSize {
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static Saber: usize = mem::size_of::<super::InstSaberBuf>();
     pub static SaberGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
+    pub static ObstacleGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
 }
 
 #[derive(Clone)]
@@ -1075,6 +1078,7 @@ pub enum InstShaderType {
     NoteGlowDot, // Premultiplied alpha.
     Saber, // Opaque.
     SaberGlow, // Added to the frame.
+    ObstacleGlow, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -1095,6 +1099,7 @@ impl InstShaderType {
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
             InstShaderType::Saber => "saber",
             InstShaderType::SaberGlow => "saberglow",
+            InstShaderType::ObstacleGlow => "obstacleglow",
         }
     }
 
@@ -1117,6 +1122,7 @@ impl InstShaderType {
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::Saber => (InstShaderSize::Saber, INST_SABER_ATTRS.as_slice()),
             InstShaderType::SaberGlow => (InstShaderSize::SaberGlow, INST_FAKEGLOW_ATTRS.as_slice()),
+            InstShaderType::ObstacleGlow => (InstShaderSize::ObstacleGlow, INST_FAKEGLOW_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1143,7 +1149,7 @@ impl InstShaderType {
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
             InstShaderType::Saber => false,
-            InstShaderType::SaberGlow => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
         }
     }
 
@@ -1165,7 +1171,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1211,7 +1217,7 @@ impl InstShaderType {
             InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
             InstShaderType::Saber => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bind group.
-            InstShaderType::SaberGlow => InstShaderImplType::Texture(InstTexture::new()),
+            InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => InstShaderImplType::Texture(InstTexture::new()),
         }
     }
 }

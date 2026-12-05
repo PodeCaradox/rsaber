@@ -634,7 +634,8 @@ impl ModelRenderer {
             (NoteGlowAdd, fill_note_glow),
             (NoteGlowDot, fill_note_glow),
             (Saber, fill_saber),
-            (SaberGlow, fill_fake_glow)
+            (SaberGlow, fill_fake_glow),
+            (ObstacleGlow, fill_fake_glow)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {

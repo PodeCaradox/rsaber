@@ -32,7 +32,7 @@ const OBSTACLE_FLOOR: f32 = 0.1; // [m]
 
 const OFFSET_Y: f32 = 1.0; // When ts == obj.ts, then distance between the player and the front side of the object [m]
 
-const OUTLINE_WIDTH: f32 = 0.05;
+const OUTLINE_WIDTH: f32 = 0.05; // Beat Saber: StretchableObstacle._edgeSize
 
 // TODO: These are depending on songinfo + environmental geometry:
 const ZONE_IN1_DIST: f32 = 100.0; // [m]
@@ -550,7 +550,7 @@ impl Game {
                 None => color_scheme.get_obstacle(),
             };
 
-            let obstacle_param = ObstacleParam::new(color, OUTLINE_WIDTH);
+            let obstacle_param = ObstacleParam::new(color, OUTLINE_WIDTH).with_models(models_opt.clone());
             let obstacle = model_reg.create(obstacle_param);
 
             obstacle.set_scale(scale_x, scale_y, scale_z);

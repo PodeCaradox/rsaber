@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
@@ -7,10 +8,69 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstObstacleBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPosNormal, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{BsModels, Color, InstFakeGlowBuf, InstObstacleBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, OBSTACLE_GLOW_TEXTURE, Submesh, TexData, VertexPosNormal, VertexShaderType, get_default_primitive_state, linear_to_srgb, srgb_to_linear};
 use crate::ui::UIManagerRc;
 
+// Walls like in Beat Saber without bloom post-processing (StretchableObstacle with
+// ObstacleMaterialSetter: the core with Custom/ObstacleCoreLW, the fake glow with
+// Custom/ParametricBoxFakeGlow, see pn_obstacle.wgsl and pn_obstacleglow.wgsl).
+
 const POS: f32 = 0.5;
+
+const CORE_OFFSET: f32 = 0.01; // [m] StretchableObstacle._coreOffset: the core is smaller.
+const CORE_LERP_TO_WHITE: f32 = 0.75; // _obstacleCoreLerpToWhiteFactor: _TintColor
+const CORE_ADD_COLOR: f32 = 0.2; // _addColorMultiplier: _AddColor
+const CORE_ALPHA: f32 = 0.7; // Material ObstacleCoreLW: _TintColorAlpha
+
+const GLOW_OFFSET: f32 = 0.01; // [m] _fakeGlowOffset: the fake glow is larger.
+const GLOW_EDGE_SIZE: f32 = 1.5 * 5.0 * 0.5; // * _edgeSize: edgeSize * 1.5, edgeSizeMultiplier 5, half
+
+// Fake glow (Beat Saber: the mesh of ParametricBoxFakeGlowController): each side is a 3 x 3 grid,
+// the strips are along the edges. In-plane positions: -1.5, -0.5 (inside), 0.5, 1.5, the side
+// at +-1. The shader moves the vertices: sign * half size + 2 * (pos - sign) * edge size. The
+// texture coordinates are in the normal. The middle of the sides is transparent, so it is left
+// out.
+static GLOW_VERTEXES: LazyLock<Box<[VertexPosNormal]>> = LazyLock::new(|| {
+    const GRID: [f32; 4] = [-1.5, -0.5, 0.5, 1.5];
+
+    let mut vertexes = Vec::new();
+
+    for axis in 0..3 {
+        for side in [-1.0, 1.0] {
+            for i in 0..4 {
+                for j in 0..4 {
+                    let mut pos = [0.0; 3];
+                    pos[axis] = side;
+                    pos[(axis + 1) % 3] = GRID[i];
+                    pos[(axis + 2) % 3] = GRID[j];
+
+                    vertexes.push(VertexPosNormal { pos, normal: [i as f32 / 3.0, j as f32 / 3.0, 0.0] });
+                }
+            }
+        }
+    }
+
+    vertexes.into_boxed_slice()
+});
+
+fn glow_indexes() -> Vec<u16> {
+    let mut indexes = Vec::new();
+
+    for face in 0..6 {
+        for i in 0..3 {
+            for j in 0..3 {
+                if i == 1 && j == 1 {
+                    continue;
+                }
+
+                let v = |di: u16, dj: u16| face * 16 + (i + di) * 4 + j + dj;
+                indexes.extend_from_slice(&[v(0, 0), v(1, 0), v(1, 1), v(0, 0), v(1, 1), v(0, 1)]);
+            }
+        }
+    }
+
+    indexes
+}
 
 static VERTEXES: LazyLock<Box<[VertexPosNormal]>> = LazyLock::new(|| {
     // Implementation notes:
@@ -50,49 +110,59 @@ static VERTEXES: LazyLock<Box<[VertexPosNormal]>> = LazyLock::new(|| {
 });
 
 pub struct ObstacleParam {
-    color: Color,
-    outline_width: f32,
+    color: Color, // Linear
+    edge_size: f32, // [m] Beat Saber: StretchableObstacle._edgeSize
+    models_opt: Option<Rc<BsModels>>,
 }
 
 impl ObstacleParam {
-    pub fn new(color: &Color, outline_width: f32) -> Self {
+    pub fn new(color: &Color, edge_size: f32) -> Self {
         Self {
             color: *color,
-            outline_width,
+            edge_size,
+            models_opt: None,
         }
-    }    
+    }
+
+    // Use the imported texture of Beat Saber, if available.
+    pub fn with_models(mut self, models_opt: Option<Rc<BsModels>>) -> Self {
+        self.models_opt = models_opt;
+        self
+    }
 }
 
 impl ModelFactory for ObstacleParam {
     type Model = Obstacle;
 
     fn get_mesh(_asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
-        // Mesh is unit (1m) sized and the object center is at the origin.
+        // Mesh is unit (1m) sized and the object center is at the origin. The fake glow is
+        // drawn before the core (Beat Saber: render queue Transparent, Transparent + 1).
 
-        let mut indexes: Vec<u16> = Vec::new();
-        let mut vertex_index = 0;
+        let mut indexes = glow_indexes();
+        let glow_index_count = indexes.len() as u32;
 
-        for _i in 0..6 {
-            indexes.push(vertex_index);
-            indexes.push(vertex_index + 1);
-            indexes.push(vertex_index + 2);
-            indexes.push(vertex_index);
-            indexes.push(vertex_index + 2);
-            indexes.push(vertex_index + 3);
+        let mut glow_primitive_state = get_default_primitive_state();
+        glow_primitive_state.cull_mode = None;
 
-            vertex_index += 4;
+        let glow_submesh = Submesh::new(0, glow_index_count, VERTEXES.len() as i32, glow_primitive_state, InstShaderType::ObstacleGlow); // 0
+
+        // Core: the sides are counter-clockwise from outside, only the outside is visible
+        // (Beat Saber: _CullMode back).
+
+        for side in 0..6 {
+            let vertex_index = side * 4;
+            indexes.extend_from_slice(&[vertex_index, vertex_index + 1, vertex_index + 2, vertex_index, vertex_index + 2, vertex_index + 3]);
         }
 
-        let mut primitive_state = get_default_primitive_state();
-        primitive_state.cull_mode = None;
-
-        let submesh = Submesh::new(0, indexes.len() as u32, 0, primitive_state, InstShaderType::Obstacle); // 0
+        let core_submesh = Submesh::new(glow_index_count, indexes.len() as u32, 0, get_default_primitive_state(), InstShaderType::Obstacle); // 1
 
         // Create buffers.
 
+        let vertexes: Vec<VertexPosNormal> = VERTEXES.iter().chain(GLOW_VERTEXES.iter()).copied().collect();
+
         let vertex_buf = output_device.create_buffer_init(&BufferInitDescriptor {
             label: None,
-            contents: bytemuck::cast_slice(&VERTEXES),
+            contents: bytemuck::cast_slice(&vertexes),
             usage: BufferUsages::VERTEX,
         });
 
@@ -102,19 +172,46 @@ impl ModelFactory for ObstacleParam {
             usage: BufferUsages::INDEX,
         });
 
-        let submeshes = Box::from([submesh]);
+        let submeshes = Box::from([glow_submesh, core_submesh]);
 
         Mesh::new(vertex_buf, index_buf, VertexShaderType::PosNormal, submeshes)
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        // The texture of Beat Saber (ObstacleFakeGlow) or a similar one.
+
+        if let InstShaderImplType::Texture(texture) = &mut inst_sh_impls[0] && !texture.has_texture() {
+            let (sampler, view) = self.models_opt.as_ref().and_then(|models| models.get_texture(OBSTACLE_GLOW_TEXTURE, &output_device)).unwrap_or_else(|| {
+                generate_glow_texture().upload(&output_device)
+            });
+
+            texture.set_texture(&sampler, &view);
+        }
+
         Obstacle::new(self, handle)
     }
+}
+
+// Like ObstacleFakeGlow (600 x 600): glow on both sides of a square at 1/6 and 5/6 (the edges
+// of the box), transparent in the middle.
+fn generate_glow_texture() -> TexData {
+    TexData::generate(128, 128, |u, v| {
+        let qx = (u - 0.5).abs() - 1.0 / 3.0;
+        let qy = (v - 0.5).abs() - 1.0 / 3.0;
+        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        let inside = qx.max(qy).min(0.0);
+        let d = (outside + inside).abs() * 6.0; // Relative to the half strip.
+
+        (-(d / 0.22).powf(1.3)).exp() * ((1.0 - d) / 0.2).clamp(0.0, 1.0)
+    })
 }
 
 pub struct Obstacle {
     param: ObstacleParam,
     handle: ModelHandle,
+    tint: [f32; 4],
+    add: [f32; 4],
+    glow_color: [f32; 4],
     inner: RefCell<Inner>,
 }
 
@@ -126,9 +223,20 @@ struct Inner {
 
 impl Obstacle {
     fn new(param: ObstacleParam, handle: ModelHandle) -> Self {
+        // Colors like Beat Saber's StretchableObstacle (calculated with the sRGB color, set as
+        // linear colors).
+
+        let color = param.color.0;
+        let srgb = color.map(linear_to_srgb);
+        let tint = srgb.map(|c| srgb_to_linear(c + (1.0 - c) * CORE_LERP_TO_WHITE));
+        let add = srgb.map(|c| srgb_to_linear(c * CORE_ADD_COLOR));
+
         Self {
             param,
             handle,
+            tint: [tint[0], tint[1], tint[2], CORE_ALPHA],
+            add: [add[0], add[1], add[2], 0.0],
+            glow_color: [color[0], color[1], color[2], 1.0],
             inner: RefCell::new(Inner {
                 scale: (1.0, 1.0, 1.0),
                 pos: Vector3::zero(),
@@ -139,6 +247,7 @@ impl Obstacle {
 
     pub fn set_visible(&self, visible: bool) {
         self.handle.set_visible(0, visible);
+        self.handle.set_visible(1, visible);
     }
 
     pub fn set_scale(&self, scale_x: f32, scale_y: f32, scale_z: f32) {
@@ -224,16 +333,28 @@ impl Obstacle {
 
 impl Model for Obstacle {
     fn get_pos(&self, inst_index: u16) -> Vector3<f32> {
-        assert!(inst_index == 0);
+        assert!(inst_index < 2);
 
         let inner = self.inner.borrow();
         inner.pos // TODO: More accurate way of calculating distance from camera.
     }
 
     fn fill_obstacle(&self, inst_index: u16) -> InstObstacleBuf {
-        assert!(inst_index == 0);
+        assert!(inst_index == 1);
 
         let inner = self.inner.borrow();
-        InstObstacleBuf::fill(&self.param.color, self.param.outline_width, &Vector3::new(inner.scale.0, inner.scale.1, inner.scale.2), &inner.rot, &inner.pos)
+        let scale = |size: f32| (size - CORE_OFFSET).max(0.001);
+        InstObstacleBuf::fill(&self.tint, &self.add, &Vector3::new(scale(inner.scale.0), scale(inner.scale.1), scale(inner.scale.2)), &inner.rot, &inner.pos)
+    }
+
+    fn fill_fake_glow(&self, inst_index: u16) -> InstFakeGlowBuf {
+        assert!(inst_index == 0);
+
+        // Half size of the glow box and the half edge size of the glow.
+
+        let inner = self.inner.borrow();
+        let half = |size: f32| (size + GLOW_OFFSET) * 0.5;
+        let size = [half(inner.scale.0), half(inner.scale.1), half(inner.scale.2), self.param.edge_size * GLOW_EDGE_SIZE];
+        InstFakeGlowBuf::fill(&self.glow_color, &size, &inner.rot, &inner.pos)
     }
 }
