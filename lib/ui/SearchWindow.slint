@@ -1,13 +1,16 @@
-import { Button, ComboBox, ScrollView, Switch } from "std-widgets.slint";
+import { ComboBox, ScrollView, Switch } from "std-widgets.slint";
 
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+// Song selection in the style of Beat Saber: song list on the left, details of
+// the selected song with difficulty and play button on the right.
+
 global LocalConst {
-    out property<length> song-spacing: 5px;
-    out property<length> cover-img-wh: 100px;
-    out property<length> main-spacing: 10px;
-    out property<color> active-background: #e0e0e0;
+    out property<length> spacing: 16px;
+    out property<length> list-width: 560px;
+    out property<length> cover-wh: 76px;
+    out property<length> detail-cover-wh: 190px;
 }
 
 export enum SearchWindowMode { // TODO: Add progress indicator.
@@ -30,48 +33,202 @@ export struct SearchWindowItem {
     preview-active: bool,
 }
 
+component PillButton {
+    in property<string> text;
+
+    callback clicked();
+
+    min-height: 44px;
+
+    Rectangle {
+        border-radius: self.height / 2;
+        background: touch.has-hover ? Const.item-hover : Const.item-background;
+        border-width: 2px;
+        border-color: #ffffff30;
+
+        Text {
+            text: root.text;
+            color: Const.text-color;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component Song {
     in property<SearchWindowItem> item;
 
     callback select();
 
-    touch := TouchArea {
-        Rectangle {
-            background: root.item.active || touch.has-hover ? LocalConst.active-background : Const.content-background;
+    min-height: LocalConst.cover-wh + 16px;
 
-            HorizontalLayout {
-                spacing: LocalConst.song-spacing;
+    Rectangle {
+        border-radius: Const.radius;
+        background: root.item.active ? Const.item-active : (touch.has-hover ? Const.item-hover : Const.item-background);
 
-                Rectangle {
-                    width: LocalConst.cover-img-wh;
-                    height: LocalConst.cover-img-wh;
+        if (root.item.active) : Rectangle {
+            x: 0;
+            y: 0;
+            width: 5px;
+            height: parent.height;
+            border-radius: 2px;
+            background: Const.accent;
+        }
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 14px;
+            spacing: 14px;
+
+            Rectangle {
+                width: LocalConst.cover-wh;
+                height: LocalConst.cover-wh;
+                border-radius: 8px;
+                clip: true;
+
+                Image {
+                    source: root.item.cover-img;
+                    image-fit: cover;
+                    width: LocalConst.cover-wh;
+                    height: LocalConst.cover-wh;
+                }
+
+                if (root.item.active || touch.has-hover) : Rectangle {
+                    background: #00000070;
 
                     Image {
-                        source: root.item.cover-img;
-                        image-fit: contain;
-                        width: LocalConst.cover-img-wh;
-                        height: LocalConst.cover-img-wh;
-                    }
-
-                    if (root.item.active || touch.has-hover) : Image {
                         source: !root.item.preview-active ? @image-url("image/play.svg") : @image-url("image/stop.svg");
+                        colorize: #ffffff;
                         image-fit: contain;
-                        x: 0;
-                        y: 0;
-                        width: LocalConst.cover-img-wh;
-                        height: LocalConst.cover-img-wh;
+                        width: 36px;
+                        height: 36px;
                     }
                 }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
 
                 Text {
                     text: root.item.name;
+                    color: Const.text-color;
+                    font-size: 20px;
                     wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.item.uploader-name + "  ·  " + root.item.duration;
+                    color: Const.text-dim;
+                    font-size: 15px;
+                    overflow: elide;
                 }
             }
         }
+    }
 
+    touch := TouchArea {
         clicked => {
             root.select();
+        }
+    }
+}
+
+component InfoChip {
+    in property<string> label;
+    in property<string> value;
+
+    horizontal-stretch: 1;
+
+    Rectangle {
+        border-radius: Const.radius;
+        background: Const.item-background;
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Const.text-dim;
+                font-size: 13px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: root.value;
+                color: Const.text-color;
+                font-size: 20px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+component DifficultyButton {
+    in property<string> text;
+    in property<bool> active;
+
+    callback clicked();
+
+    property<color> difficulty-color: root.text == "Easy" ? #3cb371 : root.text == "Normal" ? #59b0f4 : root.text == "Hard" ? #ff6347 : root.text == "Expert" ? #bf2a42 : root.text == "Expert Plus" ? #8f48db : Const.accent;
+
+    horizontal-stretch: 1;
+    min-height: 50px;
+
+    Rectangle {
+        border-radius: self.height / 2;
+        background: root.active ? root.difficulty-color : (touch.has-hover ? Const.item-hover : Const.item-background);
+        border-width: 2px;
+        border-color: root.difficulty-color;
+
+        Text {
+            text: root.text == "Expert Plus" ? "Expert+" : root.text;
+            color: Const.text-color;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component PlayButton {
+    callback clicked();
+
+    min-height: 72px;
+
+    Rectangle {
+        border-radius: self.height / 2;
+        background: touch.has-hover ? @linear-gradient(90deg, #4fb3ff 0%, #9a6cff 100%) : @linear-gradient(90deg, #1f8fff 0%, #6a3cff 100%);
+        border-width: 3px;
+        border-color: #ffffffc0;
+
+        Text {
+            text: "SPIELEN";
+            color: #ffffff;
+            font-size: 30px;
+            letter-spacing: 4px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
         }
     }
 }
@@ -79,7 +236,7 @@ component Song {
 export component SearchWindow inherits WindowBase {
     default-font-family: Const.default-font-family;
     default-font-size: Const.default-font-size;
-    background: Const.border-color;
+    background: Const.content-background;
 
     in-out property<string> query;
     out property<string> order <=> order.current-value;
@@ -105,170 +262,228 @@ export component SearchWindow inherits WindowBase {
         root.orig-order-index = order.current-index;
     }
 
-    VerticalLayout { 
-        Text {
-            text: "Search";
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            color: Const.title-color;
-            height: Const.title-height;
-        }
+    VerticalLayout {
+        padding: 20px;
+        spacing: LocalConst.spacing;
 
-        rect := Rectangle {
-            background: Const.content-background;
-            border-color: Const.border-color;
-            border-width: Const.border-width;
-            border-radius: 2 * Const.border-width;
+        // Header with search.
 
-            VerticalLayout {
-                width: rect.width - 2 * rect.border-width;
-                height: rect.height - 2 * rect.border-width;
-                padding: LocalConst.main-spacing;
-                spacing: LocalConst.main-spacing;
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 12px;
+            height: 52px;
+
+            Text {
+                text: "SONGS";
+                color: Const.text-color;
+                font-size: 30px;
+                letter-spacing: 3px;
+                vertical-alignment: center;
+                width: 130px;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: self.height / 2;
+                background: search-touch.has-hover ? Const.item-hover : Const.item-background;
+                border-width: 2px;
+                border-color: #ffffff30;
 
                 HorizontalLayout {
-                    vertical-stretch: 0;
-                    spacing: LocalConst.main-spacing;
+                    padding-left: 22px;
+                    padding-right: 22px;
 
-                    Button {
-                        text: root.query == "" ? "Query" : root.query;
-                        width: 20%; // TODO: how to constraint width (e.g. query is too long)?
-                                
-                        clicked => {
-                            root.change-query();
-                        }
-                    }
-
-                    order := ComboBox {
-                        model: ["Latest", "Relevance", "Rating", "Curated", "Duration"];
-                        current-index: 1;
-                        width: 20%;
-
-                        selected => {
-                            if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
-                                root.orig-order-index = self.current-index;
-                                root.change-other();
-                            }
-                        }
-                    }
-
-                    ascending := Switch {
-                        text: self.checked ? "Ascending" : "Descending";
-                        checked: false;
-                        width: 20%;
-
-                        toggled => {
-                            root.change-other();
-                        }
-                    }
-
-                    Button {
-                        text: "Refresh";
-                        width: 15%;
-
-                        clicked => {
-                            root.refresh();
-                        }
-                    }
-
-                    if (root.test-visible) : Button {
-                        text: "Test Mode";
-                        width: 15%;
-
-                        clicked => {
-                            root.test();
-                        }
+                    Text {
+                        text: root.query == "" ? "Suchen ..." : root.query;
+                        color: root.query == "" ? Const.text-dim : Const.text-color;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
 
-                if (root.mode == SearchWindowMode.Item) : HorizontalLayout {
-                    vertical-stretch: 1;
-                    spacing: LocalConst.main-spacing;
+                search-touch := TouchArea {
+                    clicked => {
+                        root.change-query();
+                    }
+                }
+            }
 
-                    ScrollView {
-                        width: (1200px - 2 * rect.border-width - 2 * LocalConst.main-spacing - LocalConst.main-spacing) / 2; // TODO: avoid hardcode of window width.
-                        
-                        VerticalLayout {
-                            spacing: LocalConst.song-spacing;
+            order := ComboBox {
+                model: ["Latest", "Relevance", "Rating", "Curated", "Duration"];
+                current-index: 1;
+                width: 160px;
 
-                            for item[index] in root.items : Song {
-                                item: item;
+                selected => {
+                    if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
+                        root.orig-order-index = self.current-index;
+                        root.change-other();
+                    }
+                }
+            }
 
-                                select => {
-                                    root.select(index);
-                                }
+            ascending := Switch {
+                text: self.checked ? "Aufsteigend" : "Absteigend";
+                checked: false;
+                width: 180px;
+
+                toggled => {
+                    root.change-other();
+                }
+            }
+
+            PillButton {
+                text: "Aktualisieren";
+                width: 160px;
+
+                clicked => {
+                    root.refresh();
+                }
+            }
+
+            if (root.test-visible) : PillButton {
+                text: "Test";
+                width: 90px;
+
+                clicked => {
+                    root.test();
+                }
+            }
+        }
+
+        if (root.mode == SearchWindowMode.Item) : HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: LocalConst.spacing;
+
+            Rectangle {
+                width: LocalConst.list-width;
+                border-radius: 12px;
+                background: #00000033;
+
+                ScrollView {
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+
+                        for item[index] in root.items : Song {
+                            item: item;
+
+                            select => {
+                                root.select(index);
                             }
                         }
                     }
+                }
+            }
 
-                    if (root.show-detail) : VerticalLayout {
-                        width: (1200px - 2 * rect.border-width - 2 * LocalConst.main-spacing - LocalConst.main-spacing) / 2; // TODO: avoid hardcode of window width.
-                        alignment: start;
-                        spacing: LocalConst.main-spacing;
+            if (root.show-detail) : VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+                spacing: 14px;
 
-                        VerticalLayout {
-                            Text {
-                                text: "Uploader: " + root.detail-item.uploader-name;
-                                wrap: word-wrap;
-                            }
+                HorizontalLayout {
+                    spacing: 18px;
 
-                            Text {
-                                text: "Duration: " + root.detail-item.duration;
-                                wrap: word-wrap;
-                            }
+                    Rectangle {
+                        width: LocalConst.detail-cover-wh;
+                        height: LocalConst.detail-cover-wh;
+                        border-radius: 12px;
+                        clip: true;
 
-                            Text {
-                                text: "BPM: " + root.detail-item.bpm;
-                                wrap: word-wrap;
-                            }
-
-                            Text {
-                                text: "Score: " + root.detail-item.score; // Includes "%", if known.
-                                wrap: word-wrap;
-                            }
+                        Image {
+                            source: root.detail-item.cover-img;
+                            image-fit: cover;
+                            width: LocalConst.detail-cover-wh;
+                            height: LocalConst.detail-cover-wh;
                         }
+                    }
 
-                        HorizontalLayout {
-                            spacing: LocalConst.main-spacing;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
 
-                            for difficulty-str[index] in root.detail-item.difficulty-strs : Button {
-                                text: difficulty-str;
-                                primary: root.difficulty-index == index;
-
-                                clicked => {
-                                    root.difficulty-index = index;
-                                }
-                            }
-                        }
-
-                        if (root.detail-item.difficulty-strs.length > 0) : Button {
-                            text: "Play";
-
-                            clicked => {
-                                root.play();
-                            }
-                        }
-
-                        if (root.detail-item.difficulty-strs.length == 0) : Text {
-                            text: "The song doesn't support Standard characteristic";
+                        Text {
+                            text: root.detail-item.name;
+                            color: Const.text-color;
+                            font-size: 28px;
                             wrap: word-wrap;
                         }
 
                         Text {
-                            text: root.detail-message;
+                            text: root.detail-item.uploader-name;
+                            color: Const.text-dim;
+                            font-size: 18px;
                             wrap: word-wrap;
                         }
                     }
                 }
 
-                if (root.mode == SearchWindowMode.Message) : Rectangle {
-                    vertical-stretch: 1;
+                HorizontalLayout {
+                    spacing: 10px;
 
-                    Text {
-                        text: root.message;
-                        wrap: word-wrap;
+                    InfoChip {
+                        label: "DAUER";
+                        value: root.detail-item.duration;
+                    }
+
+                    InfoChip {
+                        label: "BPM";
+                        value: root.detail-item.bpm;
+                    }
+
+                    InfoChip {
+                        label: "BEWERTUNG";
+                        value: root.detail-item.score;
                     }
                 }
+
+                if (root.detail-item.difficulty-strs.length > 0) : Text {
+                    text: "SCHWIERIGKEIT";
+                    color: Const.text-dim;
+                    font-size: 15px;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    for difficulty-str[index] in root.detail-item.difficulty-strs : DifficultyButton {
+                        text: difficulty-str;
+                        active: root.difficulty-index == index;
+
+                        clicked => {
+                            root.difficulty-index = index;
+                        }
+                    }
+                }
+
+                if (root.detail-item.difficulty-strs.length > 0) : PlayButton {
+                    clicked => {
+                        root.play();
+                    }
+                }
+
+                if (root.detail-item.difficulty-strs.length == 0) : Text {
+                    text: "Diese Map hat keine Standard-Charakteristik.";
+                    color: Const.text-dim;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.detail-message;
+                    color: Const.text-dim;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if (root.mode == SearchWindowMode.Message) : Rectangle {
+            vertical-stretch: 1;
+
+            Text {
+                text: root.message;
+                color: Const.text-color;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
             }
         }
     }

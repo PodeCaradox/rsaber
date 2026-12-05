@@ -21,7 +21,7 @@ use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, Se
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
-const POINTER_COLOR: Color = Color([0.4, 0.4, 0.4]);
+const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 const FADE_RATE: u8 = 80; // [dB/s]
 
 pub struct MenuParam;
@@ -58,6 +58,8 @@ pub struct Menu {
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     pointer: Rc<Pointer>,
+    laser: Rc<TubeLight>,
+    cursor: Rc<TubeLight>,
     rg: RenderGraph,
     inner: RefCell<Inner>,
 }
@@ -185,9 +187,9 @@ impl Menu {
         });
 
         let vkbd_window = model_reg.create(window_param);
-        vkbd_window.set_scale(2.5, 0.8);
-        vkbd_window.set_pos(&Vector3::new(0.0, 3.0, 0.75));
-        vkbd_window.set_rot(&Quaternion::from_angle_x(Deg(-45.0 / 2.0)));
+        vkbd_window.set_scale(2.4, 1.0);
+        vkbd_window.set_pos(&Vector3::new(0.0, 1.75, 0.8));
+        vkbd_window.set_rot(&Quaternion::from_angle_x(Deg(-27.0)));
 
         // Setup about by window. On some platforms, the diagnostic information is
         // a multiline string, so put it into one single line.
@@ -209,9 +211,9 @@ impl Menu {
 
         let about_window = model_reg.create(window_param);
         about_window.set_visible(true);
-        about_window.set_scale(1.6, 1.6);
-        about_window.set_pos(&Vector3::new(5.0, 3.5, 4.1));
-        about_window.set_rot(&Quaternion::from_angle_z(Deg(-45.0)));
+        about_window.set_scale(1.0, 1.0);
+        about_window.set_pos(&Vector3::new(2.3, 1.9, 2.05));
+        about_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
 
         // Setup settings window (player options, like in Beat Saber).
 
@@ -247,9 +249,9 @@ impl Menu {
 
         let settings_window = model_reg.create(window_param);
         settings_window.set_visible(true);
-        settings_window.set_scale(2.0, 2.4);
-        settings_window.set_pos(&Vector3::new(-5.0, 3.5, 2.2));
-        settings_window.set_rot(&Quaternion::from_angle_z(Deg(45.0)));
+        settings_window.set_scale(1.5, 1.8);
+        settings_window.set_pos(&Vector3::new(-2.3, 1.9, 1.5));
+        settings_window.set_rot(&Quaternion::from_angle_z(Deg(50.0)));
 
         // Setup search window.
 
@@ -734,8 +736,8 @@ impl Menu {
 
         let search_window = model_reg.create(window_param);
         search_window.set_visible(true);
-        search_window.set_scale(4.8, 3.0);
-        search_window.set_pos(&Vector3::new(0.0, 5.0, 2.0));
+        search_window.set_scale(3.2, 2.0);
+        search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
 
         // Setup powered by window.
 
@@ -745,9 +747,9 @@ impl Menu {
 
         let poweredby_window = model_reg.create(window_param);
         poweredby_window.set_visible(true);
-        poweredby_window.set_scale(2.0, 2.0);
-        poweredby_window.set_pos(&Vector3::new(5.0, 3.5, 2.0));
-        poweredby_window.set_rot(&Quaternion::from_angle_z(Deg(-45.0)));
+        poweredby_window.set_scale(1.0, 1.0);
+        poweredby_window.set_pos(&Vector3::new(2.3, 1.9, 0.95));
+        poweredby_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
 
         // Setup floor.
 
@@ -766,6 +768,9 @@ impl Menu {
 
         let pointer_param = PointerParam::new(&POINTER_COLOR);
         let pointer = model_reg.create(pointer_param);
+
+        let laser = model_reg.create(TubeLightParam::new());
+        let cursor = model_reg.create(TubeLightParam::new());
 
         // Setup render graph.
 
@@ -797,6 +802,8 @@ impl Menu {
             saber_l,
             saber_r,
             pointer,
+            laser,
+            cursor,
             rg,
             inner: RefCell::new(inner),
         })
@@ -962,7 +969,7 @@ impl Scene for Menu {
         // Handle UI events.
 
         let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.poweredby_window, &self.settings_window];
-        scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, windows, scene_input);
+        scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
 
         // Handle virtual keyboard.
 

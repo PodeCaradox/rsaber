@@ -1,11 +1,21 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::render::model::{Pointer, Saber, SaberVisibility, Window};
+use cgmath::{InnerSpace, Quaternion, Vector3};
+
+use crate::render::model::{Color, Pointer, SABER_DIR, Saber, SaberVisibility, TubeLight, Window};
 use crate::scene::{SceneInput, ScenePose};
 use crate::ui::UIEvent;
 
 const ACTIVE: f32 = 0.15; // [m]
+
+// Pointer laser and cursor (like in the Beat Saber menu).
+const LASER_RADIUS: f32 = 0.012; // [m]
+const LASER_IDLE_LENGTH: f32 = 2.0; // [m]
+const LASER_COLOR_ACTIVE: Color = Color([0.45, 0.75, 1.0]);
+const LASER_COLOR_IDLE: Color = Color([0.15, 0.27, 0.42]);
+const CURSOR_RADIUS: f32 = 0.035; // [m]
+const CURSOR_COLOR: Color = Color([0.8, 0.95, 1.0]);
 
 pub struct UISubr {
     inner: RefCell<Inner>,
@@ -50,7 +60,8 @@ impl UISubr {
         inner.active_info_opt = None;
     }
 
-    pub fn update(&self, saber_l: &Saber, saber_r: &Saber, pointer: &Pointer, windows: &[&Rc<Window>], scene_input: &SceneInput) {
+    #[expect(clippy::too_many_arguments)]
+    pub fn update(&self, saber_l: &Saber, saber_r: &Saber, pointer: &Pointer, laser: &TubeLight, cursor: &TubeLight, windows: &[&Rc<Window>], scene_input: &SceneInput) {
         let mut inner = self.inner.borrow_mut();
 
         let pose_l_opt = &scene_input.pose_l_opt;
@@ -160,8 +171,38 @@ impl UISubr {
             pointer.set_scale(pointer_scale);
             pointer.set_pos(pose.get_pos());
             pointer.set_rot(pose.get_rot());
-        } else if let Some(active_info) = inner.active_info_opt.take() {
-            active_info.window.handle_event(UIEvent::PointerExit);
+
+            // Laser with glow, and a cursor where it hits the window.
+
+            if have_window {
+                laser.set_transform(&Vector3::new(LASER_RADIUS, LASER_RADIUS, pointer_scale), pose.get_rot(), pose.get_pos());
+                laser.set_color(&LASER_COLOR_ACTIVE);
+                laser.set_glow_param([0.3, 0.7, 0.4, 0.01]);
+
+                let hit = pose.get_pos() + pose.get_rot() * SABER_DIR.normalize() * (pointer_scale - 0.01);
+                cursor.set_transform(&Vector3::new(CURSOR_RADIUS, CURSOR_RADIUS, 2.0 * CURSOR_RADIUS), &Quaternion::new(1.0, 0.0, 0.0, 0.0), &(hit - Vector3::new(0.0, 0.0, CURSOR_RADIUS)));
+                cursor.set_color(&CURSOR_COLOR);
+                cursor.set_glow_param([0.25, 1.0, 0.6, 0.5]);
+                cursor.set_visible(pointer_visible);
+
+                if click {
+                    pose.apply_haptic();
+                }
+            } else {
+                laser.set_transform(&Vector3::new(LASER_RADIUS, LASER_RADIUS, LASER_IDLE_LENGTH), pose.get_rot(), pose.get_pos());
+                laser.set_color(&LASER_COLOR_IDLE);
+                laser.set_glow_param([0.3, 0.7, 0.2, -0.9]);
+                cursor.set_visible(false);
+            }
+
+            laser.set_visible(pointer_visible);
+        } else {
+            if let Some(active_info) = inner.active_info_opt.take() {
+                active_info.window.handle_event(UIEvent::PointerExit);
+            }
+
+            laser.set_visible(false);
+            cursor.set_visible(false);
         }
 
         pointer.set_visible(pointer_visible);

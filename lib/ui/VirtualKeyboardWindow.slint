@@ -6,13 +6,13 @@ import { WindowBase } from "WindowBase.slint";
 // Ideas taken from https://github.com/slint-ui/slint/blob/master/examples/virtual_keyboard/ .
 
 global LocalConst {
-    out property<color> key-background-inactive: #c0c0c0;
-    out property<color> key-background-active: #000000;
+    out property<color> key-background-inactive: #222b44;
+    out property<color> key-background-active: #1f8fff;
     out property<float> key-background-opacity: 0.5;
     out property<length> key-radius: 15px;
     out property<length> key-spacing: 10px;
     out property<length> key-space-padding: 100px;
-    out property<color> key-color: #000000;
+    out property<color> key-color: #ffffff;
     out property<image> arrow-circle-o-left: @image-url("image/arrow-circle-o-left.svg");
     out property<image> arrow-up: @image-url("image/arrow-up.svg");
     out property<image> chevron-left: @image-url("image/chevron-left.svg");
@@ -40,6 +40,7 @@ component Button {
 
         if (root.key == "") : Image {
             source: root.image;
+            colorize: LocalConst.key-color;
         }
     }
 

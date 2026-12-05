@@ -50,8 +50,10 @@ struct VertexOut {
     let core_factor = 1.0 - smoothstep(core_width * 0.5, core_width, dist);
     let glow_factor = pow(1.0 - dist, 3.0) * in.glow_param.y;
 
-    let end_width = max(in.glow_param.w, 0.0001);
-    let end_factor = smoothstep(0.0, end_width, along) * smoothstep(0.0, end_width, 1.0 - along);
+    // End fade: positive = both ends, negative = only towards the end (e.g. pointer laser).
+    let end_width = max(abs(in.glow_param.w), 0.0001);
+    let start_fade = select(smoothstep(0.0, end_width, along), 1.0, in.glow_param.w < 0.0);
+    let end_factor = start_fade * smoothstep(0.0, end_width, 1.0 - along);
 
     let peak = max(max(in.color.r, in.color.g), in.color.b);
     let white = vec3<f32>(core_factor * in.glow_param.z * peak);
