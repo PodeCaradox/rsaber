@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Imports the purchased Beat Saber DLC songs (music packs) as rsaber maps.
+"""Imports the songs of Beat Saber (Original Soundtrack, Extras, Camellia) and the purchased
+DLC songs (music packs) as rsaber maps, with the covers of the songs and packs.
 
 Only for the own use: the songs are read from the own Beat Saber installation, nothing of it
 is part of rsaber. Each song is written as a zip file (like the maps from beatsaver.com):
@@ -298,7 +299,27 @@ def safe_filename(name):
     return re.sub(r"[^A-Za-z0-9 ._-]+", "", name).strip() or "song"
 
 
-def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
+class NotASong(Exception):
+    """Level of the game which isn't a song (e.g. test levels)."""
+
+
+def out_path_of(meta, out_dir):
+    title = meta["song_name"] + (" " + meta["song_sub_name"] if meta["song_sub_name"] else "")
+    return os.path.join(out_dir, safe_filename("%s - %s" % (meta["song_author"], title)) + ".zip")
+
+
+def is_imported(out_path, bundle_path):
+    """True, if the song was already imported (by this version of the import)."""
+    if not os.path.exists(out_path) or os.path.getmtime(out_path) < os.path.getmtime(bundle_path):
+        return False
+    try:
+        with zipfile.ZipFile(out_path) as zf:
+            return zf.comment == IMPORT_VERSION
+    except Exception:
+        return False
+
+
+def import_level(bundle_path, meta_by_id, setup_headers, out_dir, builtin=False):
     env = Environment()
     bundle = env.load_bundle(bundle_path)
 
@@ -322,17 +343,16 @@ def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
         lower = {k.lower(): v for k, v in meta_by_id.items()}
         meta = lower.get(level_id.lower())
     if meta is None:
+        if builtin:
+            raise NotASong(level_id)
         raise ValueError("no metadata for %s" % level_id)
 
-    title = meta["song_name"] + (" " + meta["song_sub_name"] if meta["song_sub_name"] else "")
-    out_path = os.path.join(out_dir, safe_filename("%s - %s" % (meta["song_author"], title)) + ".zip")
-    if os.path.exists(out_path) and os.path.getmtime(out_path) >= os.path.getmtime(bundle_path):
-        try:
-            with zipfile.ZipFile(out_path) as zf:
-                if zf.comment == IMPORT_VERSION:
-                    return out_path, False
-        except Exception:
-            pass
+    if builtin and (meta["pack"] is None or meta["pack"]["id"] == "Debug"):
+        raise NotASong(level_id)
+
+    out_path = out_path_of(meta, out_dir)
+    if is_imported(out_path, bundle_path):
+        return out_path, False
 
     files = {}
 
@@ -474,29 +494,43 @@ def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Imports the purchased Beat Saber DLC songs as rsaber maps (only for the own use).")
+    parser = argparse.ArgumentParser(description="Imports the songs of Beat Saber (OST, Extras, DLC) as rsaber maps (only for the own use).")
     parser.add_argument("beat_saber_dir", help="Beat Saber installation folder")
     parser.add_argument("out_dir", help="Output folder for the map zip files")
-    parser.add_argument("songs", nargs="*", help="Only these songs (folder names in DLC/Levels)")
+    parser.add_argument("songs", nargs="*", help="Only these songs (folder names in DLC/Levels or file names in BeatmapLevelsData)")
     args = parser.parse_args()
 
     bs_dir = args.beat_saber_dir
     levels_dir = os.path.join(bs_dir, "DLC", "Levels")
+    builtin_dir = os.path.join(bs_dir, "Beat Saber_Data", "StreamingAssets", "BeatmapLevelsData")
     bundle_dir = os.path.join(bs_dir, "Beat Saber_Data", "StreamingAssets", "aa", "StandaloneWindows64")
     player_dll = os.path.join(bs_dir, "UnityPlayer.dll")
 
-    for path in (levels_dir, bundle_dir, player_dll):
+    for path in (bundle_dir, player_dll):
         if not os.path.exists(path):
             sys.exit("Not found: %s" % path)
 
     os.makedirs(args.out_dir, exist_ok=True)
 
-    level_dirs = sorted(d for d in os.listdir(levels_dir) if os.path.isdir(os.path.join(levels_dir, d)))
+    # Songs: (name, bundle, built-in). The songs of the game (OST, Extras, Camellia) are in
+    # StreamingAssets/BeatmapLevelsData, the purchased DLC songs in DLC/Levels.
+
+    sources = []
+    if os.path.isdir(builtin_dir):
+        for f in sorted(os.listdir(builtin_dir)):
+            if os.path.isfile(os.path.join(builtin_dir, f)):
+                sources.append((f, os.path.join(builtin_dir, f), True))
+    if os.path.isdir(levels_dir):
+        for d in sorted(os.listdir(levels_dir)):
+            bundles = sorted(f for f in glob.glob(os.path.join(levels_dir, d, "*")) if os.path.isfile(f))
+            if bundles:
+                sources.append((d, bundles[0], False))
+
     if args.songs:
         wanted = {s.lower() for s in args.songs}
-        level_dirs = [d for d in level_dirs if d.lower() in wanted]
+        sources = [source for source in sources if source[0].lower() in wanted]
 
-    print("Beat Saber DLC: %d songs" % len(level_dirs))
+    print("Beat Saber: %d songs of the game, %d DLC songs" % (sum(1 for s in sources if s[2]), sum(1 for s in sources if not s[2])))
     print("Reading the song infos ...")
     t0 = time.time()
     meta_by_id = load_level_metadata(bundle_dir)
@@ -507,22 +541,29 @@ def main():
 
     setup_headers = fsb5ogg.SetupHeaders(player_dll)
 
+    # The level id is the name of the song file or folder: already imported songs are skipped
+    # without reading them.
+    meta_by_lower_id = {k.lower(): v for k, v in meta_by_id.items()}
+
     imported = skipped = failed = 0
-    for i, level_dir in enumerate(level_dirs):
-        bundles = [f for f in glob.glob(os.path.join(levels_dir, level_dir, "*")) if os.path.isfile(f)]
-        if not bundles:
+    for i, (name, bundle_path, builtin) in enumerate(sources):
+        meta = meta_by_lower_id.get(name.lower())
+        if meta is not None and is_imported(out_path_of(meta, args.out_dir), bundle_path):
+            skipped += 1
             continue
 
         try:
-            out_path, done = import_level(bundles[0], meta_by_id, setup_headers, args.out_dir)
+            out_path, done = import_level(bundle_path, meta_by_id, setup_headers, args.out_dir, builtin)
+        except NotASong:
+            continue
         except Exception as e:
             failed += 1
-            print("[%d/%d] %s: FEHLER %s" % (i + 1, len(level_dirs), level_dir, e), flush=True)
+            print("[%d/%d] %s: FEHLER %s" % (i + 1, len(sources), name, e), flush=True)
             continue
 
         if done:
             imported += 1
-            print("[%d/%d] %s" % (i + 1, len(level_dirs), os.path.basename(out_path)), flush=True)
+            print("[%d/%d] %s" % (i + 1, len(sources), os.path.basename(out_path)), flush=True)
         else:
             skipped += 1
 
