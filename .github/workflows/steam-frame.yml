@@ -1,0 +1,48 @@
+# Builds the native Steam Frame binary (Linux arm64) on every push, so it can be
+# downloaded from the workflow run (artifact rsaber_pcvr_linux_arm64) and copied
+# to the headset.
+
+name: steam-frame
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Update rust
+      run: rustup update
+
+    - name: Install dependencies
+      run: sudo apt install -y libasound2-dev libfontconfig-dev libpipewire-0.3-dev libx11-dev
+
+    - name: Cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: steam-frame-${{ hashFiles('Cargo.lock') }}
+        restore-keys: steam-frame-
+
+    - name: Build pcvr
+      run: |
+        cd pcvr
+        cargo build --release
+        mkdir -p ../output
+        cp ../target/release/rsaber_pcvr ../output/rsaber_pcvr_linux_arm64
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: rsaber_pcvr_linux_arm64
+        path: output/rsaber_pcvr_linux_arm64

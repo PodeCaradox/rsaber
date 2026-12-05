@@ -68,7 +68,7 @@ pub struct Stats {
 pub struct StatsInner {
     pub comment: &'static str,
     pub fps: u32,
-    pub frame_time: u32,
+    pub frame_time: u32, // [us]
     pub draw_calls: u32,
     pub inst_num: u32,
     pub buf_upload: u32,

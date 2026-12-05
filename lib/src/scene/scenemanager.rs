@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cgmath::{Quaternion, Vector3};
 use tokio::runtime::Runtime;
@@ -32,6 +33,10 @@ pub struct SceneInput<'a> {
     
     pub pose_l_opt: Option<&'a dyn ScenePose>,
     pub pose_r_opt: Option<&'a dyn ScenePose>,
+
+    // Predicted point in time when the frame being rendered becomes visible (if known).
+    // The poses are predicted for the same point in time.
+    pub display_instant_opt: Option<Instant>,
 }
 
 pub trait ScenePose {

@@ -29,3 +29,5 @@ unreachable = "warn"
 [profile.release]
 
 strip = true
+lto = "fat"
+codegen-units = 1

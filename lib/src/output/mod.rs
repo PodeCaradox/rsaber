@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::env;
 use std::num::NonZeroU32;
 
 use cgmath::Vector3;
@@ -27,6 +28,7 @@ const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 const NEAR_Z: f32 = 0.1;
 const FAR_Z: f32 = 100.0;
 const MAX_SAMPLE_COUNT: u32 = 4;
+const ENV_MSAA: &str = "RSABER_MSAA"; // Upper limit for MSAA sample count, e.g. "2" (1 = MSAA off).
 
 pub type ViewMat = [[f32; 4]; 4];
 
@@ -120,8 +122,13 @@ fn get_default_limits() -> Limits {
 }
 
 fn get_sample_count(adapter: &Adapter, color_format: TextureFormat) -> u32 {
+    // MSAA is cheap on tile based GPUs (e.g. Adreno), since the multisampled attachments are
+    // resolved on-chip. Still, it can be lowered with RSABER_MSAA to trade quality for GPU time.
+
+    let max_sample_count = env::var(ENV_MSAA).ok().and_then(|value| value.trim().parse::<u32>().ok()).filter(|count| *count > 0).unwrap_or(MAX_SAMPLE_COUNT);
+
     let mut sample_counts = adapter.get_texture_format_features(color_format).flags.supported_sample_counts();
     sample_counts.sort_unstable_by_key(|count| Reverse(*count));
 
-    sample_counts.into_iter().find(|count| *count <= MAX_SAMPLE_COUNT).unwrap_or(1)
+    sample_counts.into_iter().find(|count| *count <= max_sample_count).unwrap_or(1)
 }

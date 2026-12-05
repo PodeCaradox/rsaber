@@ -22,7 +22,7 @@ pub struct Render {
     query_set: QuerySet,
     query_resolve_buf: Buffer,
     query_result_buf: Buffer,
-    frame_time: Arc<AtomicI32>, // [ms]
+    frame_time: Arc<AtomicI32>, // [us], GPU time of the frame (at 144 Hz, the budget is 6944 us).
     scene_mgr: SceneManager,
     inner: RefCell<Inner>,
 }
@@ -164,7 +164,7 @@ impl Render {
                         let values: &[u64] = bytemuck::cast_slice(&buf);
                         let start = values[0];
                         let end = values[1];
-                        t = (end.wrapping_sub(start) as f64 * ts_period as f64 / 1_000_000.0) as i32;
+                        t = (end.wrapping_sub(start) as f64 * ts_period as f64 / 1_000.0) as i32; // [ns] -> [us]
                         assert!(t >= 0);
                     }
 

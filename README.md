@@ -113,6 +113,27 @@ cargo install rsaber_pcvr
 rsaber_pcvr
 ```
 
+### Steam Frame (standalone)
+
+The pcvr target runs natively on the headset (rsaber_pcvr_linux_arm64, built by the `steam-frame` workflow on every push).
+When it detects a Steam Frame, it:
+
+- renders at the native panel resolution (2160x2160 per eye) with 4x MSAA,
+- asks the runtime for sustained high CPU/GPU clock levels (XR_EXT_performance_settings),
+- places notes for the predicted display time of each frame, so they move smoothly at high refresh rates and match the predicted saber poses.
+
+SteamVR only exposes the currently active refresh rate to applications, so select 144 Hz (experimental) in the headset settings.
+The about window shows the detected hardware profile, render size and refresh rate; the stats window shows the GPU time per frame
+(budget at 144 Hz: 6944 µs).
+
+Tuning via environment variables (e.g. as launch options: `RSABER_MSAA=2 %command%`):
+
+| Variable            | Example   | Effect                                                     |
+|---------------------|-----------|------------------------------------------------------------|
+| RSABER_RESOLUTION   | 1920x1920 | Render size per eye                                        |
+| RSABER_MSAA         | 2         | Maximum MSAA sample count (1 = off)                        |
+| RSABER_REFRESH_RATE | 120       | Requested refresh rate (if the runtime allows switching)   |
+
 ## Suggested Reading
 
 - [Essence of linear algebra (excellent stuff, highly recommended)](https://www.youtube.com/watch?v=fNk_zzaMoSs&list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab)

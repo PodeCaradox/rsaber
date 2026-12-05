@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::env;
 use std::ffi::CString;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,16 @@ use crate::output::{DEPTH_FORMAT, NEAR_Z, FAR_Z, Frame, OutputDevice, OutputDevi
 type OutputViewMat = [ViewMat; 2];
 
 const XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME: &[u8] = b"XR_VALVE_frame_controller_interaction\0"; // See https://partner.steamgames.com/doc/steamframe/engines/custom .
+
+const VALVE_VENDOR_ID: u32 = 10462; // 0x28de
+const STEAM_FRAME_PANEL_SIZE: (u32, u32) = (2160, 2160); // Native LCD resolution per eye.
+const MAX_DISPLAY_LEAD_NS: i64 = 100_000_000; // Upper bound for (predicted display time - now), to reject bogus values.
+
+// Environment variables to tune the output without recompiling:
+// - RSABER_RESOLUTION: render size per eye, e.g. "2160x2160".
+// - RSABER_REFRESH_RATE: requested display refresh rate [Hz], e.g. "120" (only if the runtime allows switching).
+const ENV_RESOLUTION: &str = "RSABER_RESOLUTION";
+const ENV_REFRESH_RATE: &str = "RSABER_REFRESH_RATE";
 
 const WGPU_FORMATS: [TextureFormat; 2] = [TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb];
 const NOTRUNNING_SLEEP: f32 = 0.1; // [s]
@@ -48,6 +59,7 @@ pub struct XROutput {
     xr_right_scroll: XRScroll,
     xr_left_haptic: openxr::Action<openxr::Haptic>,
     xr_right_haptic: openxr::Action<openxr::Haptic>,
+    xr_time_conv: bool, // Is xr_inst.now() usable? See calc_display_instant().
     xr_inst: openxr::Instance,
 }
 
@@ -78,7 +90,7 @@ struct Origin {
 #[expect(clippy::large_enum_variant)]
 enum Begin<'a> {
     NoRender,
-    Frame((XRFrame<'a>, Option<XRPose>, Option<XRPose>)),
+    Frame((XRFrame<'a>, Option<XRPose>, Option<XRPose>, Option<Instant>)),
 }
 
 struct XRScroll {
@@ -91,7 +103,18 @@ enum XRHardware {
     Generic,
     Oculus_Quest2,
     Sony_PlayStationVR2,
-    // TODO: Do we need tweaks for Valve_SteamFrame?
+    Valve_SteamFrame,
+}
+
+impl XRHardware {
+    fn get_name(&self) -> &'static str {
+        match self {
+            Self::Generic => "Generic",
+            Self::Oculus_Quest2 => "Meta Quest 2",
+            Self::Sony_PlayStationVR2 => "Sony PlayStation VR2",
+            Self::Valve_SteamFrame => "Valve Steam Frame",
+        }
+    }
 }
 
 impl XROutput {
@@ -140,6 +163,25 @@ impl XROutput {
             xr_ext.fb_display_refresh_rate = true;
         }
 
+        // Used to request sustained high CPU/GPU clock levels, see below.
+
+        if xr_ext_avail.ext_performance_settings {
+            xr_ext.ext_performance_settings = true;
+        }
+
+        // Used to convert OpenXR time to system time, see calc_display_instant().
+
+        cfg_select! {
+            target_os = "windows" => {
+                let xr_time_conv = xr_ext_avail.khr_win32_convert_performance_counter_time;
+                xr_ext.khr_win32_convert_performance_counter_time = xr_time_conv;
+            },
+            _ => {
+                let xr_time_conv = xr_ext_avail.khr_convert_timespec_time;
+                xr_ext.khr_convert_timespec_time = xr_time_conv;
+            },
+        }
+
         // For the time being, OpenXR rust binding doesn't support Steam Frame interaction
         // profile extension natively, so we have to use ExtensionSet->other.
         // TODO: On openxr upgrade, check if it is supporting extension.
@@ -160,8 +202,13 @@ impl XROutput {
         let xr_system_prop = xr_inst.system_properties(xr_system).expect("OpenXR system_properties() failed");
         let xr_hardware = if xr_system_prop.vendor_id == 10291 && xr_system_prop.system_name == "Oculus Quest2" {
             XRHardware::Oculus_Quest2
-        } else if xr_system_prop.vendor_id == 10462 && xr_system_prop.system_name == "SteamVR/OpenXR : playstation_vr2" {
+        } else if xr_system_prop.vendor_id == VALVE_VENDOR_ID && xr_system_prop.system_name == "SteamVR/OpenXR : playstation_vr2" {
             XRHardware::Sony_PlayStationVR2
+        } else if xr_system_prop.vendor_id == VALVE_VENDOR_ID && (xr_system_prop.system_name.to_lowercase().contains("frame") || cfg!(target_arch = "aarch64")) {
+            // The system name reported on Steam Frame is not documented, so in addition treat
+            // SteamVR on arm64 (= running standalone on the headset) as Steam Frame.
+
+            XRHardware::Valve_SteamFrame
         } else {
             XRHardware::Generic
         };
@@ -291,13 +338,42 @@ impl XROutput {
 
         let (xr_session, xr_waiter, xr_stream) = unsafe { xr_inst.create_session_with_guard::<openxr::Vulkan>(xr_system, &xr_session_create_info, Box::new(Arc::clone(&drop_guard))) }.expect("Unable to create OpenXR session");
 
-        // Set display refresh rate to max.
+        // Set display refresh rate to max (or to the one closest to RSABER_REFRESH_RATE).
+        // Note: SteamVR (incl. Steam Frame) only exposes the refresh rate which is currently in use,
+        // so there the rate (e.g. 144 Hz) has to be selected in the headset settings. The request is
+        // a no-op then, but we still learn the actual rate for the diagnostics.
+
+        let mut refresh_rate_opt = None;
 
         if xr_ext.fb_display_refresh_rate {
-            let rates = xr_session.enumerate_display_refresh_rates().expect("Unable to query display refresh rates");
-            if let Some(rate) = rates.into_iter().reduce(f32::max) {
-                xr_session.request_display_refresh_rate(rate).expect("Unable to set display refresh rate");
-            }
+            let rates = xr_session.enumerate_display_refresh_rates().unwrap_or_default();
+            let wanted_rate_opt = env::var(ENV_REFRESH_RATE).ok().and_then(|value| value.trim().parse::<f32>().ok());
+
+            let rate_opt = match wanted_rate_opt {
+                Some(wanted_rate) => rates.iter().copied().min_by(|rate1, rate2| (rate1 - wanted_rate).abs().total_cmp(&(rate2 - wanted_rate).abs())),
+                None => rates.iter().copied().reduce(f32::max),
+            };
+
+            // Failure is not fatal, we just keep running at the current rate.
+
+            refresh_rate_opt = match rate_opt {
+                Some(rate) if xr_session.request_display_refresh_rate(rate).is_ok() => Some(rate),
+                _ => xr_session.get_display_refresh_rate().ok(),
+            };
+        }
+
+        // At 144 Hz there are only 6.9 ms per frame, so ask the runtime to keep CPU and GPU at the
+        // highest sustainable clock levels instead of letting it start in a power saving state.
+
+        let mut perf_level_set = false;
+
+        if let Some(perf_settings) = xr_inst.exts().ext_performance_settings.as_ref() { // Only loaded if the extension is enabled.
+            let results = [openxr::sys::PerfSettingsDomainEXT::CPU, openxr::sys::PerfSettingsDomainEXT::GPU].map(|domain| {
+                let result = unsafe { (perf_settings.perf_settings_set_performance_level)(xr_session.as_raw(), domain, openxr::sys::PerfSettingsLevelEXT::SUSTAINED_HIGH) };
+                result == openxr::sys::Result::SUCCESS
+            });
+
+            perf_level_set = results.into_iter().all(|ok| ok);
         }
 
         // Query color formats.
@@ -346,7 +422,7 @@ impl XROutput {
         let (device, queue) = unsafe { wgpu_adapter.create_device_from_hal(wgpu_hal_dev, &device_desc) }.expect("wgpu create_device_from_hal() failed");
 
         let adapter_info = device.adapter_info();
-        let diags = vec![
+        let mut diags = vec![
             format!("Adapter: {}", adapter_info.name),
             format!("Driver: {}/{}", adapter_info.driver, adapter_info.driver_info),
             format!("XR: {}/{}", xr_system_prop.vendor_id, xr_system_prop.system_name),
@@ -358,8 +434,9 @@ impl XROutput {
         assert!(xr_views.len() == 2); // Make sure we have stereo configuration.
         assert!(xr_views[0] == xr_views[1]);
 
-        let mut width = xr_views[0].recommended_image_rect_width;
-        let mut height = xr_views[0].recommended_image_rect_height;
+        let xr_view = &xr_views[0];
+        let mut width = xr_view.recommended_image_rect_width;
+        let mut height = xr_view.recommended_image_rect_height;
 
         match xr_hardware {
             XRHardware::Oculus_Quest2 => {
@@ -376,9 +453,23 @@ impl XROutput {
                 width = 2000;
                 height = 2040;
             },
+            XRHardware::Valve_SteamFrame => {
+                // Render at native panel resolution: the runtime recommendation depends on the
+                // (possibly automatic) render resolution setting of SteamVR.
+
+                (width, height) = STEAM_FRAME_PANEL_SIZE;
+            },
             _ => (),
         }
-        
+
+        if let Some((env_width, env_height)) = env::var(ENV_RESOLUTION).ok().and_then(|value| parse_resolution(&value)) {
+            width = env_width;
+            height = env_height;
+        }
+
+        width = width.min(xr_view.max_image_rect_width);
+        height = height.min(xr_view.max_image_rect_height);
+
         let xr_swapchain_create_info = openxr::SwapchainCreateInfo {
             create_flags: openxr::SwapchainCreateFlags::EMPTY,
             usage_flags: openxr::SwapchainUsageFlags::COLOR_ATTACHMENT,
@@ -567,6 +658,14 @@ impl XROutput {
         let xr_left_space = xr_left_action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).expect("OpenXR create_space() failed");
         let xr_right_space = xr_right_action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).expect("OpenXR create_space() failed");
 
+        diags.push(format!("Hardware profile: {}", xr_hardware.get_name()));
+        diags.push(format!("Render size: {}x{} per eye (recommended: {}x{}), MSAA: {}x", width, height, xr_view.recommended_image_rect_width, xr_view.recommended_image_rect_height, sample_count));
+        diags.push(format!(
+            "Refresh rate: {}, CPU/GPU level: {}",
+            refresh_rate_opt.map_or_else(|| "unknown".to_string(), |rate| format!("{rate:.0} Hz")),
+            if perf_level_set { "sustained high" } else { "runtime default" },
+        ));
+
         let output_info = OutputInfo::new(color_format, DEPTH_FORMAT, sample_count, 2, diags);
         let output_device = Rc::new(OutputDevice::new(&device, &queue, output_info));
 
@@ -595,6 +694,7 @@ impl XROutput {
             xr_right_scroll,
             xr_left_haptic,
             xr_right_haptic,
+            xr_time_conv,
             xr_inst,
         }
     }
@@ -629,10 +729,11 @@ impl XROutput {
             State::Ready | State::Visible | State::Focused => {
                 match self.begin(inner) {
                     Begin::NoRender => (),
-                    Begin::Frame((frame, pose_l_opt, pose_r_opt)) => {
+                    Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt)) => {
                         let scene_input = SceneInput {
                             pose_l_opt: pose_l_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                             pose_r_opt: pose_r_opt.as_ref().map(|pose| pose as &dyn ScenePose),
+                            display_instant_opt,
                         };
 
                         main.render(frame, &scene_input);
@@ -705,6 +806,8 @@ impl XROutput {
             xr_stream.end(display_t, openxr::EnvironmentBlendMode::OPAQUE, &[]).expect("OpenXR end() failed");
             return Begin::NoRender;
         }
+
+        let display_instant_opt = self.calc_display_instant(display_t);
 
         // Acquire next image from swapchain.
 
@@ -804,7 +907,23 @@ impl XROutput {
         let pose_r_opt = self.calc_pose(focused, origin, &right_location, click_r, scroll_r, &self.xr_right_haptic);
         
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos);
-        Begin::Frame((frame, pose_l_opt, pose_r_opt))
+        Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt))
+    }
+
+    fn calc_display_instant(&self, display_t: openxr::Time) -> Option<Instant> {
+        // Convert the predicted display time of the frame to Instant, so scenes can animate for the
+        // moment when the frame is actually visible (the controller poses are predicted for that
+        // moment as well). This is done by sampling both clocks at (nearly) the same time.
+
+        if !self.xr_time_conv {
+            return None;
+        }
+
+        let now = Instant::now();
+        let xr_now = self.xr_inst.now().ok()?;
+
+        let lead = (display_t.as_nanos() - xr_now.as_nanos()).clamp(0, MAX_DISPLAY_LEAD_NS);
+        Some(now + Duration::from_nanos(lead.try_into().unwrap()))
     }
 
     fn calc_scroll(&self, scroll: &XRScroll, ts_diff: f32) -> ScenePoseScroll {
@@ -1030,6 +1149,16 @@ impl ScenePose for XRPose {
         let event = openxr::HapticVibration::new().duration(openxr::Duration::MIN_HAPTIC).frequency(openxr::FREQUENCY_UNSPECIFIED).amplitude(1.0);
         self.haptic.apply_feedback(&self.xr_session, openxr::Path::NULL, &event).expect("OpenXR apply_feedback() failed");
     }
+}
+
+fn parse_resolution(value: &str) -> Option<(u32, u32)> {
+    // Parse "<width>x<height>", e.g. "2160x2160".
+
+    let (width, height) = value.trim().split_once(['x', 'X'])?;
+    let width: u32 = width.trim().parse().ok()?;
+    let height: u32 = height.trim().parse().ok()?;
+
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn perspective(fov: &openxr::Fovf, near: f32, far: f32) -> Matrix4<f32> {

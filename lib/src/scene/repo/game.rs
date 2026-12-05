@@ -1,8 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-
-#[cfg(feature = "test")]
 use std::time::Instant;
 
 use cgmath::{Angle, Deg, InnerSpace, Matrix4, One, Quaternion, Rotation3, Vector3};
@@ -845,7 +843,14 @@ impl Scene for Game {
             if audio_info.handle.at_eof() {
                 done = true;
             } else if let Some(ts) = audio_info.ts.get_timestamp() {
-                self.update_objs(inner, ts as f32, scene_input); // TODO: or use 64 bit ts?
+                // Advance the audio timestamp to the moment when the frame becomes visible:
+                // - Objects are drawn where they are when the user sees them, in sync with the
+                //   audio and with the (predicted) saber poses used for hit detection.
+                // - It removes the scheduling jitter of this call, which would otherwise show up
+                //   as judder of fast moving objects at high refresh rates.
+
+                let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
+                self.update_objs(inner, (ts + lead) as f32, scene_input); // TODO: or use 64 bit ts?
             }
         } else {
             #[cfg(feature = "test")]
