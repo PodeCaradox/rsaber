@@ -219,5 +219,13 @@ pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
     let mut models = crate::render::model::BsModels::new(vertex_data, index_data, meshes, reflection_opt);
     models.set_note_glows(load_tex("note_arrow_glow.tex"), load_tex("note_circle_glow.tex"));
 
+    // Fake glows of the sabers and the walls (optional).
+
+    for name in crate::render::model::BS_TEXTURES {
+        if let Some(tex) = load_tex(&format!("{name}.tex")) {
+            models.set_texture(name, tex);
+        }
+    }
+
     Some(std::rc::Rc::new(models))
 }
