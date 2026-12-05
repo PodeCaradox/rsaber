@@ -101,6 +101,7 @@ CLASS_GAMEOBJECT = 1
 CLASS_TRANSFORM = 4
 CLASS_MESHRENDERER = 23
 CLASS_MESHFILTER = 33
+CLASS_CUBEMAP = 89
 CLASS_MONOBEHAVIOUR = 114
 CLASS_CANVAS = 223
 CLASS_RECTTRANSFORM = 224
@@ -1462,6 +1463,108 @@ def _mesh_tris(go, extra_transforms):
     return pos, nrm, tris
 
 
+def _rgb565(c):
+    r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+    return ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))
+
+
+def _decode_dxt1(data, w, h):
+    """DXT1 (BC1) blocks -> RGBA8, rows in the order of the blocks."""
+    out = bytearray(w * h * 4)
+    p = 0
+    for by in range(max(1, (h + 3) // 4)):
+        for bx in range(max(1, (w + 3) // 4)):
+            c0, c1, bits = struct.unpack_from("<HHI", data, p)
+            p += 8
+            a, b = _rgb565(c0), _rgb565(c1)
+            if c0 > c1:
+                pal = (bytes(a + (255,)), bytes(b + (255,)),
+                       bytes(tuple((2 * a[i] + b[i]) // 3 for i in range(3)) + (255,)),
+                       bytes(tuple((a[i] + 2 * b[i]) // 3 for i in range(3)) + (255,)))
+            else:
+                pal = (bytes(a + (255,)), bytes(b + (255,)), bytes(tuple((a[i] + b[i]) // 2 for i in range(3)) + (255,)), bytes(4))
+            for py in range(4):
+                y = by * 4 + py
+                if y >= h:
+                    break
+                for px in range(4):
+                    x = bx * 4 + px
+                    if x >= w:
+                        break
+                    o = (y * w + x) * 4
+                    out[o:o + 4] = pal[(bits >> (2 * (py * 4 + px))) & 3]
+    return bytes(out)
+
+
+def _texture_data(env, tex):
+    sd = tex.get("m_StreamData") or {}
+    if sd.get("size"):
+        res = env.get_resource(sd.get("path", ""))
+        if res is None:
+            return None
+        return bytes(res[sd["offset"]:sd["offset"] + sd["size"]])
+    data = tex.get("image data")
+    return bytes(data) if data else None
+
+
+def export_note_reflection(env, note_cube, model_dir):
+    """Reflection cube map of the note material (Custom/NoteHD): notes_reflection.bin =
+    "RCUB", size, mip count, then RGBA8 (sRGB) face by face (+x, -x, +y, -y, +z, -z in Unity
+    axes), each face with all mip levels."""
+    tex = None
+    for c in note_cube["m_Component"]:
+        mr = note_cube["__file"].deref(c["component"])
+        if mr is None or mr["__class_id"] != CLASS_MESHRENDERER:
+            continue
+        for m in mr.get("m_Materials", []):
+            mat = mr["__file"].deref(m)
+            if mat is None:
+                continue
+            for entry in mat["m_SavedProperties"]["m_TexEnvs"]:
+                t = mat["__file"].deref(entry["second"]["m_Texture"])
+                if t is not None and t["__class_id"] == CLASS_CUBEMAP:
+                    tex = t
+                    break
+    if tex is None:
+        print("  Note reflection: not found")
+        return False
+
+    size, mips, fmt = tex["m_Width"], max(1, tex.get("m_MipCount", 1)), tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if fmt not in (3, 4, 10) or data is None or tex["m_Height"] != size:
+        print("  Note reflection: unsupported texture (format {})".format(fmt))
+        return False
+
+    def mip_len(m):
+        ms = max(1, size >> m)
+        if fmt == 10:
+            return ((ms + 3) // 4) ** 2 * 8
+        return ms * ms * (3 if fmt == 3 else 4)
+
+    face_len = sum(mip_len(m) for m in range(mips))
+    if len(data) < 6 * face_len:
+        print("  Note reflection: incomplete texture data")
+        return False
+
+    out = bytearray(b"RCUB" + struct.pack("<II", size, mips))
+    for face in range(6):
+        off = face * face_len
+        for m in range(mips):
+            ms = max(1, size >> m)
+            raw = data[off:off + mip_len(m)]
+            off += mip_len(m)
+            if fmt == 10:
+                out += _decode_dxt1(raw, ms, ms)
+            elif fmt == 4:
+                out += raw
+            else:
+                out += b"".join(raw[i:i + 3] + b"\xff" for i in range(0, len(raw), 3))
+
+    with open(os.path.join(model_dir, "notes_reflection.bin"), "wb") as f:
+        f.write(out)
+    return True
+
+
 class ModelStore:
     def __init__(self):
         self.vertices = bytearray()
@@ -1504,8 +1607,10 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         return (v[0] * scale, v[2] * scale, v[1] * scale)
 
     note = _node_of(env, "NormalGameNote")
+    note_cube = None
     if note is not None:
         cube = _child(note, "NoteCube")
+        note_cube = cube
         body = _mesh_tris(cube, []) if cube is not None else None
         if body is not None:
             pos, nrm, tris = body
@@ -1586,7 +1691,11 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         json.dump({"format": FORMAT, "vertex_count": store.vertex_count, "index_count": store.index_count, "meshes": store.meshes,
                    "note": "Imported from a local Beat Saber installation for personal use. Do not redistribute."}, f, indent=1)
 
-    print("  Models: {}".format(", ".join(sorted(store.meshes))))
+    names = sorted(store.meshes)
+    if note_cube is not None and export_note_reflection(env, note_cube, model_dir):
+        names.append("note reflection")
+
+    print("  Models: {}".format(", ".join(names)))
 
 
 def main():

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use hashbrown::{Equivalent, HashMap};
 use ordered_float::OrderedFloat;
-use wgpu::{AddressMode, BindGroup, BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, Buffer, BufferAddress, BufferDescriptor, BufferSize, ColorTargetState, CommandBuffer, CommandEncoder, CommandEncoderDescriptor, CompareFunction, DepthStencilState, Device, Extent3d, FilterMode, FragmentState, MipmapFilterMode, MultisampleState, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState, QuerySet, QuerySetDescriptor, Queue, QueueWriteBufferView, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBorderColor, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, SubmissionIndex, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode};
+use wgpu::{AddressMode, BindGroup, BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, Buffer, BufferAddress, BufferDescriptor, BufferSize, ColorTargetState, CommandBuffer, CommandEncoder, CommandEncoderDescriptor, CompareFunction, DepthStencilState, Device, Extent3d, FilterMode, FragmentState, MipmapFilterMode, MultisampleState, Origin3d, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState, QuerySet, QuerySetDescriptor, Queue, QueueWriteBufferView, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBorderColor, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, SubmissionIndex, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::asset::AssetManagerRc;
@@ -467,6 +467,64 @@ impl OutputDevice {
             format,
             usage: TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING, // TODO: let the caller specify the usages?
             view_formats: &[],
+        })
+    }
+
+    // Cube texture (6 layers) with mip levels, data: face by face, each face with all mip levels.
+    pub fn create_texture_cube(&self, size: u32, mip_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let mut offset = 0;
+
+        for face in 0..6 {
+            for mip in 0..mip_count {
+                let mip_size = (size >> mip).max(1);
+                let len = (mip_size * mip_size * bytes_per_texel) as usize;
+
+                self.queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: mip,
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: face,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    &data[offset..offset + len],
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mip_size * bytes_per_texel),
+                        rows_per_image: Some(mip_size),
+                    },
+                    Extent3d {
+                        width: mip_size,
+                        height: mip_size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                offset += len;
+            }
+        }
+
+        texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::Cube),
+            ..Default::default()
         })
     }
 

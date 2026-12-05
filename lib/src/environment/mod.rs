@@ -167,5 +167,27 @@ pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
         meshes.insert(name, (mesh.index_start, mesh.index_count, mesh.vertex_start as i32));
     }
 
-    Some(std::rc::Rc::new(crate::render::model::BsModels::new(vertex_data, index_data, meshes)))
+    // Reflection cube map of the notes (optional): "RCUB", size, mip count, RGBA8 data.
+
+    let reflection_opt = fs::read(dir.join("notes_reflection.bin")).ok().and_then(|bin| {
+        if bin.len() < 12 || &bin[0..4] != b"RCUB" {
+            return None;
+        }
+
+        let size = u32::from_le_bytes(bin[4..8].try_into().ok()?);
+        let mip_count = u32::from_le_bytes(bin[8..12].try_into().ok()?);
+        if !(1..=4096).contains(&size) || mip_count == 0 || mip_count > 32 - size.leading_zeros() {
+            return None;
+        }
+
+        let face_len: usize = (0..mip_count).map(|mip| ((size >> mip).max(1) as usize).pow(2) * 4).sum();
+        let data = bin[12..].to_vec();
+        (data.len() == face_len * 6).then_some(crate::render::model::CubeData {
+            size,
+            mip_count,
+            data,
+        })
+    });
+
+    Some(std::rc::Rc::new(crate::render::model::BsModels::new(vertex_data, index_data, meshes, reflection_opt)))
 }

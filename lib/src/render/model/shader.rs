@@ -109,8 +109,10 @@ pub struct SamplerId(u32);
 pub struct TextureId(u32);
 
 pub enum BindLayoutType {
-    Sampler,
-    Texture,
+    Sampler, // Array
+    Texture, // Array
+    SingleSampler,
+    SingleTextureCube,
 }
 
 type BindLayout = (BindLayoutType, u32);
@@ -604,6 +606,78 @@ impl InstEnvLitBuf {
     }
 }
 
+// Note like Beat Saber's Custom/NoteHD: reflection of a cube map in the color of the note,
+// darker at the rim, bloom fog (see pn_note.wgsl).
+const INST_NOTE_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See vertex shader->@location().
+    12 => Float32x4, // color
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub struct InstNote {
+    reflection_opt: Option<(Sampler, TextureView)>,
+}
+
+impl InstNote {
+    fn new() -> Self {
+        Self {
+            reflection_opt: None,
+        }
+    }
+
+    pub fn has_reflection(&self) -> bool {
+        self.reflection_opt.is_some()
+    }
+
+    // Reflection cube map (the bind group needs it).
+    pub fn set_reflection(&mut self, sampler: &Sampler, texture: &TextureView) {
+        self.reflection_opt = Some((sampler.clone(), texture.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTextureCube, 1), // 1
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (sampler, texture) = self.reflection_opt.as_ref().expect("Note reflection is not set");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 1, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::TextureView(texture),
+                },
+            ]
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstNoteBuf {
+    color: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstNoteBuf {
+    pub fn fill(color: &Color, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: [color.0[0], color.0[1], color.0[2], 1.0],
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -619,6 +693,7 @@ pub mod InstShaderSize {
     pub static Mirror: usize = mem::size_of::<super::InstMirrorBuf>();
     pub static Additive: usize = mem::size_of::<super::InstPhongColorBuf>();
     pub static EnvLit: usize = mem::size_of::<super::InstEnvLitBuf>();
+    pub static Note: usize = mem::size_of::<super::InstNoteBuf>();
 }
 
 #[derive(Clone)]
@@ -633,6 +708,7 @@ pub enum InstShaderType {
     Mirror,
     Additive, // Like PhongColor, but added to the frame (emissive glow meshes).
     EnvLit,
+    Note,
 }
 
 impl InstShaderType {
@@ -648,6 +724,7 @@ impl InstShaderType {
             InstShaderType::Mirror => "mirror",
             InstShaderType::Additive => "phongc",
             InstShaderType::EnvLit => "envlit",
+            InstShaderType::Note => "note",
         }
     }
 
@@ -663,6 +740,7 @@ impl InstShaderType {
             InstShaderType::Mirror => (InstShaderSize::Mirror, INST_MIRROR_ATTRS.as_slice()),
             InstShaderType::Additive => (InstShaderSize::Additive, INST_PHONGCOLOR_ATTRS.as_slice()),
             InstShaderType::EnvLit => (InstShaderSize::EnvLit, INST_ENVLIT_ATTRS.as_slice()),
+            InstShaderType::Note => (InstShaderSize::Note, INST_NOTE_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -684,6 +762,7 @@ impl InstShaderType {
             InstShaderType::Mirror => true, // Drawn after the reflections, see EnvMesh.
             InstShaderType::Additive => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::EnvLit => false,
+            InstShaderType::Note => false,
         }
     }
 
@@ -720,6 +799,7 @@ impl InstShaderType {
                 blend_state: BlendState::ALPHA_BLENDING,
             },
             InstShaderType::EnvLit => ShaderPipelineConfig::default(),
+            InstShaderType::Note => ShaderPipelineConfig::default(),
         }
     }
 
@@ -735,6 +815,7 @@ impl InstShaderType {
             InstShaderType::Mirror => InstShaderImplType::Mirror(InstMirror::new()),
             InstShaderType::Additive => InstShaderImplType::PhongColor(InstPhongColor::new()),
             InstShaderType::EnvLit => InstShaderImplType::EnvLit(InstEnvLit::new()),
+            InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
         }
     }
 }
@@ -773,6 +854,7 @@ pub enum InstShaderImplType {
     Trail(InstTrail),
     Mirror(InstMirror),
     EnvLit(InstEnvLit),
+    Note(InstNote),
 }
 
 impl InstShaderImplType {
@@ -787,16 +869,26 @@ impl InstShaderImplType {
                     binding: i.try_into().unwrap(), // See vertex/fragment shader->@binding().
                     visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                     ty: match t {
-                        BindLayoutType::Sampler => BindingType::Sampler(SamplerBindingType::Filtering),
+                        BindLayoutType::Sampler | BindLayoutType::SingleSampler => BindingType::Sampler(SamplerBindingType::Filtering),
                         BindLayoutType::Texture => BindingType::Texture {
                             sample_type: TextureSampleType::Float {
                                 filterable: true,
                             },
                             view_dimension: TextureViewDimension::D2,
                             multisampled: false,
-                        }
-                    },  
-                    count: NonZeroU32::new(*count),
+                        },
+                        BindLayoutType::SingleTextureCube => BindingType::Texture {
+                            sample_type: TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: TextureViewDimension::Cube,
+                            multisampled: false,
+                        },
+                    },
+                    count: match t {
+                        BindLayoutType::Sampler | BindLayoutType::Texture => NonZeroU32::new(*count),
+                        BindLayoutType::SingleSampler | BindLayoutType::SingleTextureCube => None,
+                    },
                 }
             }));
 
@@ -822,6 +914,7 @@ impl InstShaderImplType {
             InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -836,6 +929,7 @@ impl InstShaderImplType {
             InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

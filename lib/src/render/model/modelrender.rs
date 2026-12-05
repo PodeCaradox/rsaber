@@ -16,7 +16,7 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -66,6 +66,12 @@ fn fog_uv(fog_clip: vec4<f32>) -> vec2<f32> {
 
 fn fog_color(fog_clip: vec4<f32>) -> vec3<f32> {
     return textureSample(fog_tex, fog_smp, fog_uv(fog_clip)).rgb;
+}
+
+// Position of the camera (eye) of a view: the eye is mapped to (0, 0, c, 0) by the projection.
+fn view_cam_pos(view: u32) -> vec3<f32> {
+    let h = uni.inv_view_m[view] * vec4<f32>(0.0, 0.0, 1.0, 0.0);
+    return h.xyz / h.w;
 }
 
 // Amount of fog (0 = none, 1 = only fog). fog: start offset, scale, height scale, height offset.
@@ -140,6 +146,10 @@ pub trait Model {
     }
 
     fn fill_env_lit(&self, _inst_index: u16) -> InstEnvLitBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_note(&self, _inst_index: u16) -> InstNoteBuf {
         panic!("Method is not implemented");
     }
 }
@@ -595,7 +605,8 @@ impl ModelRenderer {
             (Trail, fill_trail),
             (Mirror, fill_mirror),
             (Additive, fill_phong_color),
-            (EnvLit, fill_env_lit)
+            (EnvLit, fill_env_lit),
+            (Note, fill_note)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {

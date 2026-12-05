@@ -6,7 +6,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstNoteBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub enum CubeSymbol {
@@ -58,19 +58,35 @@ impl ModelFactory for CubeParam {
     }
 
     fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
-        if let Some(models) = &self.models_opt && let Some(mesh) = models.create_mesh(output_device.clone(), &[
-            ("note_body_l", InstShaderType::PhongColor), // 0
-            ("note_body_r", InstShaderType::PhongColor), // 1
-            ("note_arrow", InstShaderType::PhongColor), // 2
-            ("note_dot", InstShaderType::PhongColor), // 3
-        ]) {
-            return mesh;
+        if let Some(models) = &self.models_opt {
+            // With the reflection of Beat Saber, the body is shaded like Beat Saber's notes.
+
+            let body_sh_type = if models.has_reflection() { InstShaderType::Note } else { InstShaderType::PhongColor };
+
+            if let Some(mesh) = models.create_mesh(output_device.clone(), &[
+                ("note_body_l", body_sh_type.clone()), // 0
+                ("note_body_r", body_sh_type), // 1
+                ("note_arrow", InstShaderType::PhongColor), // 2
+                ("note_dot", InstShaderType::PhongColor), // 3
+            ]) {
+                return mesh;
+            }
         }
 
         Self::get_mesh(asset_mgr, output_device)
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        // The note shader needs the reflection cube map.
+
+        if let Some(models) = &self.models_opt {
+            for inst_sh_impl in inst_sh_impls.iter_mut() {
+                if let InstShaderImplType::Note(note) = inst_sh_impl && !note.has_reflection() && let Some((sampler, texture)) = models.get_reflection(&output_device) {
+                    note.set_reflection(&sampler, &texture);
+                }
+            }
+        }
+
         Cube::new(self, handle)
     }
 }
@@ -201,7 +217,31 @@ impl Cube {
     }
 }
 
+impl Cube {
+    fn get_transform(&self, inst_index: u16) -> (Vector3<f32>, Vector3<f32>, Quaternion<f32>) {
+        let inner = self.inner.borrow();
+
+        let (pos, rot) = match inner.mode {
+            CubeMode::Single => (inner.pos, inner.rot),
+            CubeMode::Sliced => match inst_index {
+                0 => (inner.pos_l, inner.rot_l),
+                1 => (inner.pos_r, inner.rot_r),
+                _ => panic!("Mode is Sliced"),
+            }
+        };
+
+        (Vector3::new(inner.scale, inner.scale, inner.scale), pos, rot)
+    }
+}
+
 impl Model for Cube {
+    fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
+        assert!(inst_index < 2);
+
+        let (scale, pos, rot) = self.get_transform(inst_index);
+        InstNoteBuf::fill(&self.param.body_color, &scale, &rot, &pos)
+    }
+
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
         let (color, phong_param) = match inst_index {
             0 | 1 => (&self.param.body_color, &self.param.body_phong_param),
