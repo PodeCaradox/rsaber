@@ -446,6 +446,96 @@ impl InstGlowBuf {
     }
 }
 
+const INST_TRAIL_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
+    10 => Float32x3, // p0: base of the newer sample
+    11 => Float32x3, // p1: tip of the newer sample
+    12 => Float32x3, // p2: base of the older sample
+    13 => Float32x3, // p3: tip of the older sample
+    14 => Float32x3, // color
+    15 => Float32x4, // fade: alpha of newer/older sample, white of newer/older sample
+];
+
+// Additive saber trail segment (see p_trail.wgsl).
+pub struct InstTrail;
+
+impl InstTrail {
+    fn new() -> Self {
+        Self {
+        }
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        empty_bind_layouts()
+    }
+
+    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
+        panic!("No bind entries");
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstTrailBuf {
+    corners: [[f32; 3]; 4],
+    color: Color,
+    fade: [f32; 4],
+}
+
+impl InstTrailBuf {
+    pub fn fill(corners: &[[f32; 3]; 4], color: &Color, fade: &[f32; 4]) -> Self {
+        Self {
+            corners: *corners,
+            color: *color,
+            fade: *fade,
+        }
+    }
+}
+
+// Like PhongColor, but alpha blended (phong_param: ambient, diffuse, specular, alpha), used
+// for mirror floors which show the reflections of the lights (see pn_mirror.wgsl).
+const INST_MIRROR_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+    11 => Float32x3, // color
+    12 => Float32x4, // mirror_param
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub struct InstMirror;
+
+impl InstMirror {
+    fn new() -> Self {
+        Self {
+        }
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        empty_bind_layouts()
+    }
+
+    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
+        panic!("No bind entries");
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstMirrorBuf {
+    color: Color,
+    mirror_param: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstMirrorBuf {
+    pub fn fill(color: &Color, mirror_param: &[f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: *color,
+            mirror_param: *mirror_param,
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -457,6 +547,8 @@ pub mod InstShaderSize {
     pub static Window: usize = mem::size_of::<super::InstWindowBuf>();
     pub static Obstacle: usize = mem::size_of::<super::InstObstacleBuf>();
     pub static Glow: usize = mem::size_of::<super::InstGlowBuf>();
+    pub static Trail: usize = mem::size_of::<super::InstTrailBuf>();
+    pub static Mirror: usize = mem::size_of::<super::InstMirrorBuf>();
 }
 
 #[derive(Clone)]
@@ -467,6 +559,8 @@ pub enum InstShaderType {
     Window,
     Obstacle,
     Glow,
+    Trail,
+    Mirror,
 }
 
 impl InstShaderType {
@@ -478,6 +572,8 @@ impl InstShaderType {
             InstShaderType::Window => "window",
             InstShaderType::Obstacle => "obstacle",
             InstShaderType::Glow => "glow",
+            InstShaderType::Trail => "trail",
+            InstShaderType::Mirror => "mirror",
         }
     }
 
@@ -489,6 +585,8 @@ impl InstShaderType {
             InstShaderType::Window => (InstShaderSize::Window, INST_WINDOW_ATTRS.as_slice()),
             InstShaderType::Obstacle => (InstShaderSize::Obstacle, INST_OBSTACLE_ATTRS.as_slice()),
             InstShaderType::Glow => (InstShaderSize::Glow, INST_GLOW_ATTRS.as_slice()),
+            InstShaderType::Trail => (InstShaderSize::Trail, INST_TRAIL_ATTRS.as_slice()),
+            InstShaderType::Mirror => (InstShaderSize::Mirror, INST_MIRROR_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -503,9 +601,11 @@ impl InstShaderType {
             InstShaderType::SimpleColor => false,
             InstShaderType::PhongColor => false,
             InstShaderType::Grid => false,
-            InstShaderType::Window => false,
+            InstShaderType::Window => true, // Windows can be transparent (e.g. HUD).
             InstShaderType::Obstacle => true,
             InstShaderType::Glow => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::Trail => true,
+            InstShaderType::Mirror => true, // Drawn after the reflections, see EnvMesh.
         }
     }
 
@@ -514,12 +614,15 @@ impl InstShaderType {
             InstShaderType::SimpleColor => ShaderPipelineConfig::default(),
             InstShaderType::PhongColor => ShaderPipelineConfig::default(),
             InstShaderType::Grid => ShaderPipelineConfig::default(),
-            InstShaderType::Window => ShaderPipelineConfig::default(),
+            InstShaderType::Window => ShaderPipelineConfig {
+                depth_write_enabled: true,
+                blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            },
             InstShaderType::Obstacle => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -534,6 +637,10 @@ impl InstShaderType {
                     },
                 },
             },
+            InstShaderType::Mirror => ShaderPipelineConfig {
+                depth_write_enabled: true,
+                blend_state: BlendState::ALPHA_BLENDING,
+            },
         }
     }
 
@@ -545,6 +652,8 @@ impl InstShaderType {
             InstShaderType::Window => InstShaderImplType::Window(InstWindow::new()),
             InstShaderType::Obstacle => InstShaderImplType::Obstacle(InstObstacle::new()),
             InstShaderType::Glow => InstShaderImplType::Glow(InstGlow::new()),
+            InstShaderType::Trail => InstShaderImplType::Trail(InstTrail::new()),
+            InstShaderType::Mirror => InstShaderImplType::Mirror(InstMirror::new()),
         }
     }
 }
@@ -580,6 +689,8 @@ pub enum InstShaderImplType {
     Window(InstWindow),
     Obstacle(InstObstacle),
     Glow(InstGlow),
+    Trail(InstTrail),
+    Mirror(InstMirror),
 }
 
 impl InstShaderImplType {
@@ -626,6 +737,8 @@ impl InstShaderImplType {
             InstShaderImplType::Window(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Obstacle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -637,6 +750,8 @@ impl InstShaderImplType {
             InstShaderImplType::Window(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Obstacle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Trail(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

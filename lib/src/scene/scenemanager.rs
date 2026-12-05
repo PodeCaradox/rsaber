@@ -46,6 +46,11 @@ pub trait ScenePose {
     fn get_scroll(&self) -> ScenePoseScroll;
     fn get_render(&self) -> bool;
     fn apply_haptic(&self);
+
+    // Haptic pulse with duration [s] and amplitude [0..1] (like the haptic presets of Beat Saber).
+    fn apply_haptic_preset(&self, _duration: f32, _amplitude: f32) {
+        self.apply_haptic();
+    }
 }
 
 pub type ScenePoseScroll = (f32, f32);

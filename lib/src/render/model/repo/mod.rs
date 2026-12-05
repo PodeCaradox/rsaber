@@ -19,6 +19,9 @@ pub use pointer::*;
 mod saber;
 pub use saber::*;
 
+mod trail;
+pub use trail::*;
+
 mod tubelight;
 pub use tubelight::*;
 

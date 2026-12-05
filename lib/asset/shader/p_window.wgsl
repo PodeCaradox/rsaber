@@ -48,7 +48,9 @@ struct VertexOut {
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let sampl = bind_samplers[in.sampler_id];
     let texture = bind_textures[in.texture_id];
-    var color = textureSample(texture, sampl, in.tex_coord).rgb;
+    let texel = textureSample(texture, sampl, in.tex_coord);
+    var color = texel.rgb; // Premultiplied alpha.
+    var alpha = texel.a;
 
     // Do antialias at the edges.
 
@@ -59,11 +61,13 @@ struct VertexOut {
     
     if (diff.x >= 0) {
         color *= 1.0 - diff.x / fw.x;
+        alpha *= 1.0 - diff.x / fw.x;
     }
     
     if (diff.y >= 0) {
         color *= 1.0 - diff.y / fw.y;
+        alpha *= 1.0 - diff.y / fw.y;
     }
 
-    return vec4(color, 1);
+    return vec4(color, alpha);
 }

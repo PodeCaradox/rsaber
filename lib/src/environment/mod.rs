@@ -100,3 +100,8 @@ pub fn load(name: &str) -> Option<PackData> {
     let dir = find_pack(name)?;
     load_pack(&dir).ok()
 }
+
+// Directory with the imported Beat Saber hit sounds (see tools/bs_env_import).
+pub fn find_sounds_dir() -> Option<PathBuf> {
+    get_dirs().into_iter().map(|dir| dir.join("sounds")).find(|dir| dir.join("HitShortLeft1.wav").is_file())
+}

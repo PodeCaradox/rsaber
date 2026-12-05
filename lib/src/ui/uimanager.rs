@@ -484,9 +484,19 @@ impl TargetPixel for Rgba { // Taken from slint->internal/core/software_renderer
         self.r = (self.r as u16 * a / 255) as u8 + color.red;
         self.g = (self.g as u16 * a / 255) as u8 + color.green;
         self.b = (self.b as u16 * a / 255) as u8 + color.blue;
+        self.a = (self.a as u16 * a / 255) as u8 + color.alpha; // Premultiplied alpha, used for transparent windows (e.g. HUD).
     }
 
     fn from_rgb(r: u8, g: u8, b: u8) -> Self {
         Self::new(r, g, b)
+    }
+
+    fn background() -> Self {
+        Self {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        }
     }
 }

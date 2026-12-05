@@ -6,3 +6,6 @@ pub use fader::*;
 
 mod file;
 pub use file::*;
+
+mod hitsound;
+pub use hitsound::*;

@@ -13,6 +13,10 @@ use crate::util::StatsRc;
 mod game;
 pub use game::*;
 
+mod gameplay;
+
+mod saberfx;
+
 mod menu;
 pub use menu::*;
 

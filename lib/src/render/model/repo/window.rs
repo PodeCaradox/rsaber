@@ -203,6 +203,12 @@ impl Window {
 }
 
 impl Model for Window {
+    fn get_pos(&self, inst_index: u16) -> Vector3<f32> {
+        assert!(inst_index == 0);
+
+        self.inner.borrow().pos
+    }
+
     fn fill_window(&self, inst_index: u16) -> InstWindowBuf {
         assert!(inst_index == 0);
 

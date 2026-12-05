@@ -22,9 +22,11 @@ import glob
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
+import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -675,6 +677,69 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     return True
 
 
+# --- Sounds -------------------------------------------------------------------
+
+SOUND_NAMES = re.compile(r"^(HitShortLeft|HitShortRight|HitLongLeft|HitLongRight|BadCut)\d+$")
+
+
+def fsb5_pcm16(data):
+    """Raw PCM16 data of the first sample of an FSB5 container."""
+    if data[:4] != b"FSB5":
+        raise ValueError("Not an FSB5 container")
+    version, _num_samples, sample_headers_size, name_table_size, data_size, mode = struct.unpack_from("<6I", data, 4)
+    if mode != 2:
+        raise ValueError("Not PCM16 (mode {})".format(mode))
+    header_size = 0x3C if version == 1 else 0x40
+    raw = struct.unpack_from("<Q", data, header_size)[0]
+    data_offset = ((raw >> 6) & 0x0FFFFFFF) * 16
+    data_start = header_size + sample_headers_size + name_table_size
+    return data[data_start + data_offset:data_start + data_size]
+
+
+def export_sounds(shared_bundles, out_dir):
+    """Hit sounds (PCM) as WAV files: out_dir/sounds/<name>.wav"""
+    env = Environment()
+    for path in shared_bundles:
+        env.load_bundle(path)
+
+    sound_dir = os.path.join(out_dir, "sounds")
+    count = 0
+
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != 83:  # AudioClip
+                continue
+            try:
+                clip = sf.read(path_id)
+            except Exception:
+                continue
+
+            name = clip.get("m_Name", "")
+            if not SOUND_NAMES.match(name) or clip.get("m_CompressionFormat") != 0:
+                continue
+
+            res = clip.get("m_Resource", {})
+            data = env.get_resource(res.get("m_Source", ""))
+            if data is None:
+                continue
+
+            try:
+                pcm = fsb5_pcm16(data[res["m_Offset"]:res["m_Offset"] + res["m_Size"]])
+            except Exception as e:
+                print("  Sound {} skipped: {}".format(name, e))
+                continue
+
+            os.makedirs(sound_dir, exist_ok=True)
+            with wave.open(os.path.join(sound_dir, name + ".wav"), "wb") as w:
+                w.setnchannels(max(1, clip.get("m_Channels", 1)))
+                w.setsampwidth(2)
+                w.setframerate(clip.get("m_Frequency", 44100))
+                w.writeframes(pcm)
+            count += 1
+
+    print("  Hit sounds: {} exported".format(count))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -701,6 +766,11 @@ def main():
                 ok += 1
         except Exception as e:
             print("  {} failed: {}".format(name, e))
+    try:
+        export_sounds(shared, args.out_dir)
+    except Exception as e:
+        print("  Hit sounds failed: {}".format(e))
+
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 
 

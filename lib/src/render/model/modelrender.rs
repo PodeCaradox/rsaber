@@ -15,7 +15,7 @@ use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstGlowBuf, InstGridBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstGlowBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -85,6 +85,14 @@ pub trait Model {
     }
 
     fn fill_glow(&self, _inst_index: u16) -> InstGlowBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_trail(&self, _inst_index: u16) -> InstTrailBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_mirror(&self, _inst_index: u16) -> InstMirrorBuf {
         panic!("Method is not implemented");
     }
 }
@@ -446,7 +454,9 @@ impl ModelRenderer {
             (Grid, fill_grid),
             (Window, fill_window),
             (Obstacle, fill_obstacle),
-            (Glow, fill_glow)
+            (Glow, fill_glow),
+            (Trail, fill_trail),
+            (Mirror, fill_mirror)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
