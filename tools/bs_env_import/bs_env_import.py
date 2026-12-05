@@ -650,8 +650,13 @@ def provider_counts(provider):
 
 def material_lights(scene):
     """Renderers colored by lights (MaterialLightWithId, InstancedMaterialLightWithId):
-    id(renderer node) -> [(light id, intensity, color property)]."""
+    id(renderer node) -> [(light id, intensity, color property)]. How the color of the light is
+    set (Beat Saber: ColorWasSet of the light, SetColor of the MaterialPropertyBlockColorSetter)
+    is stored in scene.light_opts[(id(renderer node), light id, property)]:
+    [alpha multiplier, min alpha, rgb mode (0: color, 1: * light alpha, 2: * alpha), rgb
+    multiplier, saturate alpha, setter: rgb * alpha]."""
     res = {}
+    scene.light_opts = {}
     for node in scene.nodes:
         if not node.active:
             continue
@@ -659,7 +664,14 @@ def material_lights(scene):
             if name == "MaterialLightWithId":
                 rn = scene.node_of_pptr(comp, comp.get("_meshRenderer"))
                 if rn is not None:
-                    res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_alphaIntensity", 1.0), comp.get("_colorProperty", "_Color")))
+                    lid, prop = comp.get("_ID", -1), comp.get("_colorProperty", "_Color")
+                    res.setdefault(id(rn), []).append((lid, comp.get("_alphaIntensity", 1.0), prop))
+                    scene.light_opts[(id(rn), lid, prop)] = [
+                        round(comp.get("_alphaIntensity", 1.0), 5), 0.0,
+                        1 if comp.get("_multiplyColorWithAlpha", 0) else 0,
+                        round(comp.get("_colorMultiplier", 1.0), 5) if comp.get("_multiplyColor", 0) else 1.0,
+                        False, False,
+                    ]
             elif name == "InstancedMaterialLightWithId":
                 setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
                 ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
@@ -668,7 +680,13 @@ def material_lights(scene):
                 for ptr in ctrl.get("_renderers", []):
                     rn = scene.node_of_pptr(ctrl, ptr)
                     if rn is not None:
-                        res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_intensity", 1.0), setter.get("_property", "_Color")))
+                        lid, prop = comp.get("_ID", -1), setter.get("_property", "_Color")
+                        res.setdefault(id(rn), []).append((lid, comp.get("_intensity", 1.0), prop))
+                        scene.light_opts[(id(rn), lid, prop)] = [
+                            round(comp.get("_intensity", 1.0), 5), round(comp.get("_minAlpha", 0.0), 5),
+                            int(comp.get("_multiplyColorByAlpha", 0)), 1.0,
+                            bool(comp.get("_saturateIntensity", 0)), bool(setter.get("_multiplyWithAlpha", 0)),
+                        ]
     return res
 
 
@@ -820,6 +838,114 @@ def _light_intensity_data(comp):
     return out
 
 
+# Textures of the surfaces (dirt, emission): one texture array per environment, every texture
+# resized to TEX_ARRAY_SIZE (square), RGBA8 (sRGB) with all mip levels (needs Pillow).
+TEX_ARRAY_SIZE = 512
+TEX_ARRAY_FILE = "textures.tex"
+TEX_ARRAY_MAX_LAYERS = 64
+
+
+def _texture_rgba_image(env, tex):
+    """Mip level 0 of a 2D texture as PIL RGBA image (sRGB), rows as stored by Unity
+    (texture coordinate v = 0 is the first row), None if not supported."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if data is None or w <= 0 or h <= 0:
+        return None
+    data = bytes(data)
+    try:
+        if fmt == 1:  # Alpha8
+            a = Image.frombytes("L", (w, h), data[:w * h])
+            img = Image.merge("RGBA", (Image.new("L", (w, h), 255),) * 3 + (a,))
+        elif fmt == 63:  # R8
+            r = Image.frombytes("L", (w, h), data[:w * h])
+            img = Image.merge("RGBA", (r, r, r, Image.new("L", (w, h), 255)))
+        elif fmt == 3:  # RGB24
+            img = Image.frombytes("RGB", (w, h), data[:w * h * 3]).convert("RGBA")
+        elif fmt == 4:  # RGBA32
+            img = Image.frombytes("RGBA", (w, h), data[:w * h * 4])
+        elif fmt == 5:  # ARGB32
+            img = Image.frombytes("RGBA", (w, h), data[:w * h * 4], "raw", "ARGB")
+        elif fmt == 10:  # DXT1
+            img = Image.frombytes("RGBA", (w, h), _decode_dxt1(data, w, h)[:w * h * 4])
+        elif fmt in (12, 25):  # DXT5, BC7
+            bw, bh = (w + 3) // 4 * 4, (h + 3) // 4 * 4
+            size = (bw // 4) * (bh // 4) * 16
+            img = Image.frombytes("RGBA", (bw, bh), data[:size], "bcn", 3 if fmt == 12 else 7).crop((0, 0, w, h))
+        else:
+            return None
+    except Exception:
+        return None
+
+    if tex.get("m_ColorSpace", 1) == 0:
+        # Linear texture: stored as sRGB like the others (rsaber samples them as sRGB).
+        def to_srgb(v):
+            return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+        lut = [max(0, min(255, int(round(255.0 * to_srgb(i / 255.0))))) for i in range(256)]
+        r, g, b, a = img.split()
+        img = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), a))
+    return img
+
+
+class TextureStore:
+    """Textures of the environment surfaces, see TEX_ARRAY_SIZE."""
+
+    def __init__(self, env):
+        self.env = env
+        self.index = {}  # (file, path id) -> layer or None
+        self.layers = []  # PIL images
+
+    def add(self, mat, prop):
+        """Layer of a texture of a material (property name), None if not available."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        tex = mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None
+        if tex is None or tex.get("__class_id") != 28:
+            return None
+        key = (tex["__file"].name, tex["__path_id"])
+        if key not in self.index:
+            img = _texture_rgba_image(self.env, tex) if len(self.layers) < TEX_ARRAY_MAX_LAYERS else None
+            if img is None:
+                self.index[key] = None
+            else:
+                from PIL import Image
+                self.index[key] = len(self.layers)
+                self.layers.append(img.resize((TEX_ARRAY_SIZE, TEX_ARRAY_SIZE), Image.LANCZOS))
+        return self.index[key]
+
+    @staticmethod
+    def st(mat, prop):
+        """Scale and offset of the texture coordinates of a texture property."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        if entry is None:
+            return [1.0, 1.0, 0.0, 0.0]
+        sc, of = entry["second"]["m_Scale"], entry["second"]["m_Offset"]
+        return [round(sc["x"], 6), round(sc["y"], 6), round(of["x"], 6), round(of["y"], 6)]
+
+    def write(self, pack_dir):
+        """Texture array file: "RTX3", size, mip count, layer count, then RGBA8 (sRGB) layer by
+        layer, each layer with all mip levels. Returns the file name or None."""
+        if not self.layers:
+            return None
+        from PIL import Image
+        size = TEX_ARRAY_SIZE
+        mips = size.bit_length()
+        out = bytearray(b"RTX3" + struct.pack("<III", size, mips, len(self.layers)))
+        for img in self.layers:
+            level = img
+            for m in range(mips):
+                s = max(1, size >> m)
+                if level.size != (s, s):
+                    level = level.resize((s, s), Image.BOX)
+                out += level.tobytes()
+        with open(os.path.join(pack_dir, TEX_ARRAY_FILE), "wb") as f:
+            f.write(out)
+        return TEX_ARRAY_FILE
+
+
 def export_baked(scene, pack_dir):
     """Baked lighting of the environment (Beat Saber: BakedLightDataLoader, BakedReflectionProbe):
     2 lightmaps and 2 reflection probe cube maps whose color channels are the light of up to 6
@@ -898,16 +1024,70 @@ def export_baked(scene, pack_dir):
     return out
 
 
-def material_entry(scene, mat):
+def srgb4(c, default):
+    return [round(c[k], 4) for k in ("r", "g", "b", "a")] if c is not None else default
+
+
+def emission_mode(mat, kws=None):
+    """Emission of Custom/SimpleLit supported by rsaber: 1 emission texture
+    (_EMISSIONTEXTURE_SIMPLE), 2 vertex color (_VERTEXMODE_EMISSION), 0 none."""
+    kws = material_keywords(mat) if kws is None else kws
+    if "_EMISSIONTEXTURE_SIMPLE" in kws and "_EMISSION_TEXTURE_SOURCE_SDF" not in kws and "_EMISSIONCOLORTYPE_GRADIENT" not in kws:
+        return 1
+    if "_VERTEXMODE_EMISSION" in kws:
+        return 2
+    return 0
+
+
+def material_emission(scene, mat, kws, fl, col, light_entries):
+    """Emission of Custom/SimpleLit (see emission_mode), None if none. light_entries: lights of
+    the renderer [(light id, intensity, property, options)] (see material_lights)."""
+    mode = emission_mode(mat, kws)
+    if mode == 0:
+        return None
+    textures = getattr(scene, "textures", None)
+    if mode == 1:
+        prop = "_EmissionTexColor"
+        layer = textures.add(mat, "_EmissionTex") if textures is not None else None
+        if layer is None:
+            return None
+        uvm = col.get("_InputUvMultiplier", {"r": 1.0, "g": 1.0})
+        st = TextureStore.st(mat, "_EmissionTex")
+        speed = col.get("_EmissionTexSpeed", {"r": 0.0, "g": 0.0})
+        out = {
+            "mode": 1,
+            "tex": layer,
+            "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
+            "speed": [round(speed["r"], 5), round(speed["g"], 5)],
+            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
+        }
+    else:
+        prop = "_EmissionColor"
+        out = {
+            "mode": 2,
+            "threshold": round(fl.get("_EmissionThreshold", 0.0), 5),
+            "strength": round(fl.get("_EmissionStrength", 1.0), 5),
+        }
+    out["color"] = srgb4(col.get(prop), [0.0, 0.0, 0.0, 1.0])
+    out["fog_suppression"] = round(fl.get("_MainEffectFogSuppression", 0.0), 5)
+    light = next((e for e in light_entries if e[2] == prop), None)
+    if light is not None:
+        out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    return out
+
+
+def material_entry(scene, mat, light_entries=()):
     """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
-    ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog."""
+    ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog.
+    light_entries: lights of the renderer, see material_emission."""
     shader = scene.shader_name(mat)
     kws = material_keywords(mat)
     fl = mat_props(mat, "m_Floats")
     col = mat_props(mat, "m_Colors")
+    textures = getattr(scene, "textures", None)
 
     if shader == "Custom/SimpleLit":
-        return {
+        entry = {
             "color": srgb3(col.get("_Color"), [1.0, 1.0, 1.0]),
             "nominal": srgb3(col.get("_NominalDiffuseLevel"), [0.0, 0.0, 0.0]),
             "ambient_mul": round(fl.get("_AmbientMultiplier", 1.0), 4),
@@ -935,8 +1115,57 @@ def material_entry(scene, mat):
             "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "vertex_ms": "_VERTEXMODE_METALSMOOTHNESS" in kws,
         }
+        # Dirt texture (OCCLUSION): the lit color is multiplied by 1 + intensity * (dirt - 1).
+        if "OCCLUSION" in kws and not any(k.startswith("_OCCLUSION_SOURCE") for k in kws) and textures is not None:
+            layer = textures.add(mat, "_DirtTex")
+            if layer is not None:
+                uvm = col.get("_InputUvMultiplier", {"r": 1.0, "g": 1.0})
+                st = TextureStore.st(mat, "_DirtTex")
+                entry["dirt"] = {
+                    "tex": layer,
+                    "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
+                    "intensity": round(fl.get("_OcclusionIntensity", 1.0), 5),
+                }
+        emission = material_emission(scene, mat, kws, fl, col, light_entries)
+        if emission is not None:
+            entry["emission"] = emission
+        return entry
 
-    # Other shaders (mirrors, water, ...): their color with reflections, fogged.
+    if shader == "Custom/Mirror":
+        # Mirror floor: lightmap * tint (Beat Saber also adds the mirrored scene, which rsaber
+        # approximates with the reflections of the lights) * dirt texture, fogged.
+        entry = {
+            "color": srgb3(col.get("_TintColor"), [1.0, 1.0, 1.0]),
+            "nominal": [0.0, 0.0, 0.0],
+            "ambient_mul": 1.0,
+            "ambient_min": 0.0,
+            "diffuse": False,
+            "specular": False,
+            "smoothness": 0.8,
+            "metallic": round(fl.get("_Metallic", 0.0), 4),
+            "specular_intensity": 1.0,
+            "reflection": 0.5,
+            "fog": True,
+            "height_fog": False,
+            "fog_start": round(fl.get("_FogStartOffset", 0.0), 4),
+            "fog_scale": round(fl.get("_FogScale", 1.0), 4),
+            "fog_height_scale": 1.0,
+            "fog_height_offset": 0.0,
+            "lightmap": "LIGHTMAP" in kws,
+        }
+        if not entry["lightmap"]:
+            entry["diffuse"] = entry["specular"] = True
+        if "ENABLE_DIRT" in kws and textures is not None:
+            layer = textures.add(mat, "_DirtTex")
+            if layer is not None:
+                entry["dirt"] = {
+                    "tex": layer,
+                    "st": TextureStore.st(mat, "_DirtTex"),
+                    "intensity": round(fl.get("_DirtIntensity", 1.0), 5),
+                }
+        return entry
+
+    # Other shaders (water, ...): their color with reflections, fogged.
     base = col.get("_TintColor") if shader == "Custom/Mirror" else None
     if base is None:
         base = col.get("_Color")
@@ -1500,6 +1729,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     # Static geometry.
 
     mat_lights = material_lights(scene)
+    scene.textures = TextureStore(env)
 
     for node in scene.nodes:
         if not node.active:
@@ -1560,8 +1790,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
             weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
         weights = {lid: min(1.5, w) for lid, w in weights.items()}
+        emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
         for lid, inten, prop in node_lights:
             # The light colors the emission (texture) or lights the mesh like a point light.
+            if prop == emission_prop:
+                continue  # Emission of the material (see material_emission).
             if prop in ("_EmissionTexColor", "_EmissionColor"):
                 weights[lid] = weights.get(lid, 0.0) + 4.0 * inten
             elif "PointLight" in prop:
@@ -1585,7 +1818,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             entry["emissive"] = emissive
             entry["lights"] = []
         else:
-            mat = material_entry(scene, mats[0])
+            mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
             color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
             if color_light is not None:
                 mat["color_light"] = color_light
@@ -1641,6 +1874,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     baked = export_baked(scene, pack_dir)
     if baked is not None:
         pack["baked"] = baked
+    tex_file = scene.textures.write(pack_dir)
+    if tex_file is not None:
+        pack["textures"] = tex_file
     with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)

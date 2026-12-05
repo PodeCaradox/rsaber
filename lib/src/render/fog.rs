@@ -82,6 +82,7 @@ pub struct FogFrame {
     pub bake_lightmap: [[f32; 4]; BAKE_IDS], // Linear colors of the bake ids for the lightmaps
     pub bake_probe: [[f32; 4]; BAKE_IDS], // Linear colors of the bake ids for the reflection probes, w: highlights
     pub probe: [[f32; 4]; 3], // Reflection probe: position (w: lod offset), box min, box max
+    pub time: f32, // Time of the song [s] (e.g. moving textures)
 }
 
 // Bake ids of the baked lighting (Beat Saber: A..F).
@@ -100,6 +101,7 @@ impl Default for FogFrame {
             bake_lightmap: [[0.0; 4]; BAKE_IDS],
             bake_probe: [[0.0; 4]; BAKE_IDS],
             probe: [[0.0; 4]; 3],
+            time: 0.0,
         }
     }
 }

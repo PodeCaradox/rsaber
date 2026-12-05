@@ -3,11 +3,11 @@ use std::rc::Rc;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
 use wgpu::util::BufferInitDescriptor;
-use wgpu::{BufferUsages, FilterMode, MipmapFilterMode, Sampler, TextureFormat, TextureView};
+use wgpu::{AddressMode, BufferUsages, FilterMode, MipmapFilterMode, TextureFormat};
 
 use crate::asset::AssetManagerRc;
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
-use crate::render::model::{Color, EnvLitParam, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{Color, EnvLitParam, EnvLitResources, EnvLitSource, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Texture of the baked lighting of an environment: RGB8 (sRGB) with all mip levels, cube maps
@@ -30,22 +30,32 @@ impl EnvTexture {
     }
 }
 
+// Textures of the surfaces of an environment (dirt, emission): RGBA8 (sRGB), square layers of
+// the same size with all mip levels, layer by layer.
+pub struct EnvTextureArray {
+    pub size: u32,
+    pub mip_count: u32,
+    pub layer_count: u32,
+    pub data: Vec<u8>,
+}
+
 // Mesh data of an environment, loaded at runtime (see environment module).
 pub struct EnvMeshData {
     vertex_data: Vec<u8>, // VertexPosNormalExt
     index_data: Vec<u8>, // u16
     submeshes: Vec<(u32, u32, i32)>, // (index start, index count, base vertex)
-    baked: RefCell<EnvBaked>,
+    surfaces: RefCell<Vec<EnvLitParam>>, // Static parameters of the lit surfaces (see add_surface())
+    gpu: RefCell<EnvGpu>,
 }
 
-// Textures of the baked lighting: lightmap 1, 2, reflection probe 1, 2.
-enum EnvBaked {
-    Data([Option<EnvTexture>; 4]),
-    Gpu(Sampler, [TextureView; 4]),
+// Textures of the baked lighting (lightmap 1, 2, reflection probe 1, 2) and of the surfaces.
+enum EnvGpu {
+    Data([Option<EnvTexture>; 4], Option<EnvTextureArray>),
+    Uploaded(EnvLitResources),
 }
 
 impl EnvMeshData {
-    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2]) -> Self {
+    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2], textures_opt: Option<EnvTextureArray>) -> Self {
         let [lightmap1, lightmap2] = lightmaps;
         let [probe1, probe2] = probes;
 
@@ -53,15 +63,26 @@ impl EnvMeshData {
             vertex_data,
             index_data,
             submeshes,
-            baked: RefCell::new(EnvBaked::Data([lightmap1, lightmap2, probe1, probe2])),
+            surfaces: RefCell::new(Vec::new()),
+            gpu: RefCell::new(EnvGpu::Data([lightmap1, lightmap2, probe1, probe2], textures_opt)),
         }
     }
 
-    // GPU textures of the baked lighting (black if not available), uploaded on first use.
-    fn get_baked_textures(&self, output_device: &OutputDeviceRc) -> (Sampler, [TextureView; 4]) {
-        let mut baked = self.baked.borrow_mut();
+    // Adds the static parameters of a lit surface, returns its index (see InstEnvLitBuf). All
+    // surfaces have to be added before the first frame is rendered.
+    pub fn add_surface(&self, param: &EnvLitParam) -> u32 {
+        let mut surfaces = self.surfaces.borrow_mut();
+        surfaces.push(*param);
+        (surfaces.len() - 1) as u32
+    }
+}
 
-        if let EnvBaked::Data(textures) = &*baked {
+impl EnvLitSource for EnvMeshData {
+    // GPU resources (black textures if not available), uploaded on first use.
+    fn get_resources(&self, output_device: &OutputDeviceRc) -> EnvLitResources {
+        let mut gpu = self.gpu.borrow_mut();
+
+        if let EnvGpu::Data(textures, array_opt) = &*gpu {
             let format = TextureFormat::Rgba8UnormSrgb;
 
             let lightmap = |tex_opt: &Option<EnvTexture>| match tex_opt {
@@ -74,7 +95,7 @@ impl EnvMeshData {
                 None => output_device.create_texture_cube(1, 1, format, 4, &[0, 0, 0, 255].repeat(6)),
             };
 
-            let views = [lightmap(&textures[0]), lightmap(&textures[1]), probe(&textures[2]), probe(&textures[3])];
+            let baked = [lightmap(&textures[0]), lightmap(&textures[1]), probe(&textures[2]), probe(&textures[3])];
 
             let sampler = output_device.create_sampler(&OutputSamplerDesc {
                 mag_filter: FilterMode::Linear,
@@ -83,12 +104,46 @@ impl EnvMeshData {
                 ..Default::default()
             });
 
-            *baked = EnvBaked::Gpu(sampler, views);
+            let repeat_sampler = output_device.create_sampler(&OutputSamplerDesc {
+                address_mode_u: AddressMode::Repeat,
+                address_mode_v: AddressMode::Repeat,
+                address_mode_w: AddressMode::Repeat,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::Linear,
+                anisotropy_clamp: 4,
+                ..Default::default()
+            });
+
+            let textures = match array_opt {
+                Some(array) => output_device.create_texture_2d_array(array.size, array.mip_count, array.layer_count, format, 4, &array.data),
+                None => output_device.create_texture_2d_array(1, 1, 1, format, 4, &[255, 255, 255, 255]),
+            };
+
+            // At least one surface, a binding must not be empty.
+            let mut surfaces = self.surfaces.borrow().clone();
+            if surfaces.is_empty() {
+                surfaces.push(EnvLitParam::default());
+            }
+
+            let surfaces = output_device.create_buffer_init(&BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&surfaces),
+                usage: BufferUsages::STORAGE,
+            });
+
+            *gpu = EnvGpu::Uploaded(EnvLitResources {
+                sampler,
+                baked,
+                repeat_sampler,
+                textures,
+                surfaces,
+            });
         }
 
-        match &*baked {
-            EnvBaked::Gpu(sampler, views) => (sampler.clone(), views.clone()),
-            EnvBaked::Data(_) => unreachable!(),
+        match &*gpu {
+            EnvGpu::Uploaded(res) => res.clone(),
+            EnvGpu::Data(_, _) => unreachable!(),
         }
     }
 }
@@ -271,20 +326,23 @@ impl Model for EnvMesh {
 }
 
 // Environment mesh shaded like Beat Saber's environment surfaces (see pn_envlit.wgsl).
+// surface: index of the static parameters (see EnvMeshData->add_surface()).
 pub struct EnvLitMeshParam {
     data: Rc<EnvMeshData>,
     submesh: u16,
-    lit: EnvLitParam,
+    surface: u32,
+    color: [f32; 3],
 }
 
 impl EnvLitMeshParam {
-    pub fn new(data: Rc<EnvMeshData>, submesh: u16, lit: &EnvLitParam) -> Self {
+    pub fn new(data: Rc<EnvMeshData>, submesh: u16, surface: u32, color: &[f32; 3]) -> Self {
         assert!((submesh as usize) < data.submeshes.len());
 
         Self {
             data,
             submesh,
-            lit: *lit,
+            surface,
+            color: *color,
         }
     }
 }
@@ -300,23 +358,24 @@ impl ModelFactory for EnvLitMeshParam {
         build_mesh(&self.data, output_device, InstShaderType::EnvLit)
     }
 
-    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
-        // The shader needs the textures of the baked lighting.
+    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        // The shader needs the textures and the surfaces (uploaded when the first frame is
+        // rendered, all surfaces are known then).
 
         for inst_sh_impl in inst_sh_impls.iter_mut() {
-            if let InstShaderImplType::EnvLit(env_lit) = inst_sh_impl && !env_lit.has_textures() {
-                let (sampler, textures) = self.data.get_baked_textures(&output_device);
-                env_lit.set_textures(&sampler, &textures);
+            if let InstShaderImplType::EnvLit(env_lit) = inst_sh_impl && !env_lit.has_source() {
+                env_lit.set_source(Rc::clone(&self.data) as Rc<dyn EnvLitSource>);
             }
         }
 
         EnvLitMesh {
             submesh: self.submesh,
-            lit: self.lit,
+            surface: self.surface,
             handle,
             inner: RefCell::new(LitInner {
-                color: self.lit.color,
+                color: self.color,
                 reflection: [0.0; 3],
+                emission: [0.0; 4],
                 scale: Vector3::new(1.0, 1.0, 1.0),
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
@@ -327,7 +386,7 @@ impl ModelFactory for EnvLitMeshParam {
 
 pub struct EnvLitMesh {
     submesh: u16,
-    lit: EnvLitParam,
+    surface: u32,
     handle: ModelHandle,
     inner: RefCell<LitInner>,
 }
@@ -335,6 +394,7 @@ pub struct EnvLitMesh {
 struct LitInner {
     color: [f32; 3],
     reflection: [f32; 3],
+    emission: [f32; 4],
     scale: Vector3<f32>,
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
@@ -355,6 +415,11 @@ impl EnvLitMesh {
         self.inner.borrow_mut().reflection = *reflection;
     }
 
+    // Emission color (Beat Saber: _EmissionColor or _EmissionTexColor): linear color, alpha.
+    pub fn set_emission(&self, emission: &[f32; 4]) {
+        self.inner.borrow_mut().emission = *emission;
+    }
+
     pub fn set_transform(&self, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
         let mut inner = self.inner.borrow_mut();
         inner.scale = *scale;
@@ -368,6 +433,6 @@ impl Model for EnvLitMesh {
         assert!(inst_index == self.submesh);
 
         let inner = self.inner.borrow();
-        InstEnvLitBuf::fill(&self.lit, &inner.color, &inner.reflection, &inner.scale, &inner.rot, &inner.pos)
+        InstEnvLitBuf::fill(self.surface, &inner.color, &inner.reflection, &inner.emission, &inner.scale, &inner.rot, &inner.pos)
     }
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::EnvTexture;
+use crate::render::model::{EnvTexture, EnvTextureArray};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -54,6 +54,44 @@ pub struct Pack {
     pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
     #[serde(default)]
     pub baked: Option<PackBaked>,
+    #[serde(default)]
+    pub textures: Option<String>, // Texture array of the surfaces ("RTX3", see the importer).
+}
+
+// Dirt texture of a surface (Beat Saber: OCCLUSION of Custom/SimpleLit, ENABLE_DIRT of
+// Custom/Mirror): the color is multiplied by 1 + intensity * (dirt - 1).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackDirt {
+    pub tex: u32, // Layer of the texture array
+    pub st: [f32; 4], // Scale, offset of the texture coordinates (uv0)
+    #[serde(default = "one")]
+    pub intensity: f32,
+}
+
+// Emission of a surface (Beat Saber: Custom/SimpleLit with _EMISSIONTEXTURE_SIMPLE or
+// _VERTEXMODE_EMISSION).
+#[derive(Deserialize, Clone)]
+pub struct PackEmission {
+    pub mode: u32, // 1: emission texture, 2: vertex color
+    #[serde(default)]
+    pub tex: u32,
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub speed: [f32; 2],
+    #[serde(default = "one")]
+    pub brightness: f32,
+    #[serde(default)]
+    pub threshold: f32,
+    #[serde(default = "one")]
+    pub strength: f32,
+    pub color: [f32; 4], // Gamma, alpha
+    #[serde(default)]
+    pub fog_suppression: f32,
+    // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
+    // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
+    #[serde(default)]
+    pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
 }
 
 // Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe): the color channels of
@@ -266,6 +304,10 @@ pub struct PackMat {
     pub box_pos_offset: [f32; 3],
     #[serde(default)]
     pub vertex_ms: bool, // Metallic and smoothness are scaled by the vertex color (r, a).
+    #[serde(default)]
+    pub dirt: Option<PackDirt>,
+    #[serde(default)]
+    pub emission: Option<PackEmission>,
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
@@ -560,6 +602,31 @@ pub struct PackData {
     pub index_data: Vec<u8>,
     pub lightmaps: [Option<EnvTexture>; 2],
     pub probes: [Option<EnvTexture>; 2], // Cube maps
+    pub textures_opt: Option<EnvTextureArray>,
+}
+
+// Texture array file of the surfaces ("RTX3", see the importer): RGBA8 (sRGB), square layers
+// with all mip levels, layer by layer.
+fn load_tex_array(path: &Path) -> Option<EnvTextureArray> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX3" {
+        return None;
+    }
+
+    let get = |offset: usize| u32::from_le_bytes([bin[offset], bin[offset + 1], bin[offset + 2], bin[offset + 3]]);
+    let (size, mip_count, layer_count) = (get(4), get(8), get(12));
+    if !(1..=4096).contains(&size) || mip_count == 0 || mip_count > 32 - size.leading_zeros() || !(1..=256).contains(&layer_count) {
+        return None;
+    }
+
+    let layer_len: usize = (0..mip_count).map(|mip| (size >> mip).max(1) as usize).map(|s| s * s * 4).sum();
+    let data = bin[16..].to_vec();
+    (data.len() == layer_len * layer_count as usize).then_some(EnvTextureArray {
+        size,
+        mip_count,
+        layer_count,
+        data,
+    })
 }
 
 pub fn load_pack(dir: &Path) -> Result<PackData, String> {
@@ -650,11 +717,24 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         None => ([None, None], [None, None]),
     };
 
+    let textures_opt = pack.textures.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_array(&dir.join(file)));
+
+    // Texture layers of the surfaces must exist.
+
+    let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
+    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
+    for mat in mats {
+        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.mode == 1 && emission.tex >= layer_count) {
+            return Err("Environment refers to unknown texture".to_string());
+        }
+    }
+
     Ok(PackData {
         pack,
         vertex_data,
         index_data,
         lightmaps,
         probes,
+        textures_opt,
     })
 }

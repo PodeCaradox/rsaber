@@ -56,6 +56,7 @@ impl Surface {
             Surface::Lit(model, mat) => {
                 model.set_color(&mat.color(states));
                 model.set_reflection(&mat.reflection(lights, states));
+                model.set_emission(&mat.emission(states));
             },
         }
     }
@@ -614,6 +615,7 @@ impl EnvRuntime {
             pack.meshes.iter().map(|mesh| (mesh.index_start, mesh.index_count, mesh.vertex_start as i32)).collect(),
             if baked.lightmaps { pack_data.lightmaps } else { [None, None] },
             if baked.probes { pack_data.probes } else { [None, None] },
+            pack_data.textures_opt,
         ));
 
         let glows = if !pack.meshes.is_empty() {
@@ -1066,7 +1068,7 @@ impl EnvRuntime {
         // Bloom fog, sky and directional lights.
 
         if let Some(fog_env) = &mut self.fog_env_opt {
-            fog_env.update(&self.states, &self.palette, self.show.is_boost());
+            fog_env.update(&self.states, &self.palette, self.show.is_boost(), ts);
         }
 
         // Particles.
@@ -1222,7 +1224,7 @@ fn create_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, me
 }
 
 fn create_lit_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32, mat: &Rc<SurfaceMat>) -> Surface {
-    let model = model_reg.create(EnvLitMeshParam::new(Rc::clone(mesh_data), mesh as u16, &mat.lit));
+    let model = model_reg.create(EnvLitMeshParam::new(Rc::clone(mesh_data), mesh as u16, mat.get_surface(mesh_data), &mat.get_initial_color()));
     model.set_visible(true);
     Surface::Lit(model, Rc::clone(mat))
 }
