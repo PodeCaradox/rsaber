@@ -113,7 +113,7 @@ pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
         format: u32,
         vertex_count: u32,
         index_count: u32,
-        meshes: hashbrown::HashMap<String, ModelMesh>,
+        meshes: std::collections::HashMap<String, ModelMesh>,
     }
 
     #[derive(serde::Deserialize)]
