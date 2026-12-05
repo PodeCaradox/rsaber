@@ -471,13 +471,14 @@ impl InstGlowBuf {
     }
 }
 
-const INST_TRAIL_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
-    10 => Float32x3, // p0: base of the newer sample
-    11 => Float32x3, // p1: tip of the newer sample
-    12 => Float32x3, // p2: base of the older sample
-    13 => Float32x3, // p3: tip of the older sample
-    14 => Float32x3, // color
-    15 => Float32x4, // fade: alpha of newer/older sample, white of newer/older sample
+const INST_TRAIL_ATTRS: [VertexAttribute; 7] = vertex_attr_array![ // See vertex shader->@location().
+    9 => Float32x3, // p0: bottom of the newer row
+    10 => Float32x3, // p1: top of the newer row
+    11 => Float32x3, // p2: bottom of the older row
+    12 => Float32x3, // p3: top of the older row
+    13 => Float32x4, // color0: color of the newer row (linear, alpha)
+    14 => Float32x4, // color1: color of the older row
+    15 => Float32x2, // v: texture coordinate (age / duration) of the newer/older row
 ];
 
 // Additive saber trail segment (see p_trail.wgsl).
@@ -502,16 +503,16 @@ impl InstTrail {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstTrailBuf {
     corners: [[f32; 3]; 4],
-    color: Color,
-    fade: [f32; 4],
+    colors: [[f32; 4]; 2],
+    v: [f32; 2],
 }
 
 impl InstTrailBuf {
-    pub fn fill(corners: &[[f32; 3]; 4], color: &Color, fade: &[f32; 4]) -> Self {
+    pub fn fill(corners: &[[f32; 3]; 4], colors: &[[f32; 4]; 2], v: &[f32; 2]) -> Self {
         Self {
             corners: *corners,
-            color: *color,
-            fade: *fade,
+            colors: *colors,
+            v: *v,
         }
     }
 }
@@ -920,6 +921,117 @@ impl InstParticleBuf {
     }
 }
 
+// Saber like in Beat Saber (see pn_saber.wgsl): handle (Custom/SimpleLit, dark color with
+// a rim in the saber color), blade (Custom/SaberBlade, white with the saber color in the
+// middle) and glowing edges (Custom/GlowingInstancedLW, white).
+const INST_SABER_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+    10 => Float32x4, // color: rgb (linear), mode
+    11 => Float32x4, // color2: rgb (linear)
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub const SABER_MODE_HANDLE: f32 = 0.0;
+pub const SABER_MODE_BLADE: f32 = 1.0;
+pub const SABER_MODE_EDGES: f32 = 2.0;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstSaberBuf {
+    color: [f32; 4],
+    color2: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstSaberBuf {
+    // mode: SABER_MODE_*
+    pub fn fill(color: &Color, color2: &Color, mode: f32, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: [color.0[0], color.0[1], color.0[2], mode],
+            color2: [color2.0[0], color2.0[1], color2.0[2], 0.0],
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
+// Fake glows of Beat Saber without bloom post-processing, added to the frame: sabers
+// (Custom/Parametric3SliceSprite, see p_saberglow.wgsl).
+const INST_FAKEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See vertex shader->@location().
+    11 => Float32x4, // color: rgb (linear), alpha
+    12 => Float32x4, // size: depends on the shader
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstFakeGlowBuf {
+    color: [f32; 4],
+    size: [f32; 4],
+    rot: [f32; 4],
+    pos: [f32; 3],
+}
+
+impl InstFakeGlowBuf {
+    pub fn fill(color: &[f32; 4], size: &[f32; 4], model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: *color,
+            size: *size,
+            rot: (*model_rot).into(),
+            pos: (*model_pos).into(),
+        }
+    }
+}
+
+// A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.
+pub struct InstTexture {
+    texture_opt: Option<(Sampler, TextureView)>,
+}
+
+impl InstTexture {
+    fn new() -> Self {
+        Self {
+            texture_opt: None,
+        }
+    }
+
+    pub fn has_texture(&self) -> bool {
+        self.texture_opt.is_some()
+    }
+
+    // The bind group needs the texture.
+    pub fn set_texture(&mut self, sampler: &Sampler, texture: &TextureView) {
+        self.texture_opt = Some((sampler.clone(), texture.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTexture2D, 1), // 1
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (sampler, texture) = self.texture_opt.as_ref().expect("Texture is not set");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 1, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::TextureView(texture),
+                },
+            ]
+        })
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -940,6 +1052,8 @@ pub mod InstShaderSize {
     pub static NoteArrow: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowAdd: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
+    pub static Saber: usize = mem::size_of::<super::InstSaberBuf>();
+    pub static SaberGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
 }
 
 #[derive(Clone)]
@@ -959,6 +1073,8 @@ pub enum InstShaderType {
     NoteArrow, // Opaque.
     NoteGlowAdd, // Added to the frame.
     NoteGlowDot, // Premultiplied alpha.
+    Saber, // Opaque.
+    SaberGlow, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -977,6 +1093,8 @@ impl InstShaderType {
             InstShaderType::Note => "note",
             InstShaderType::Particle => "particle",
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
+            InstShaderType::Saber => "saber",
+            InstShaderType::SaberGlow => "saberglow",
         }
     }
 
@@ -997,6 +1115,8 @@ impl InstShaderType {
             InstShaderType::NoteArrow => (InstShaderSize::NoteArrow, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowAdd => (InstShaderSize::NoteGlowAdd, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
+            InstShaderType::Saber => (InstShaderSize::Saber, INST_SABER_ATTRS.as_slice()),
+            InstShaderType::SaberGlow => (InstShaderSize::SaberGlow, INST_FAKEGLOW_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1022,6 +1142,8 @@ impl InstShaderType {
             InstShaderType::Particle => false, // See is_late().
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
+            InstShaderType::Saber => false,
+            InstShaderType::SaberGlow => true, // Must be drawn after opaque objects (no depth write).
         }
     }
 
@@ -1043,7 +1165,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1069,6 +1191,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
+            InstShaderType::Saber => ShaderPipelineConfig::default(),
         }
     }
 
@@ -1087,6 +1210,8 @@ impl InstShaderType {
             InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
             InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
+            InstShaderType::Saber => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bind group.
+            InstShaderType::SaberGlow => InstShaderImplType::Texture(InstTexture::new()),
         }
     }
 }
@@ -1128,6 +1253,7 @@ pub enum InstShaderImplType {
     Note(InstNote),
     Particle(InstParticle),
     NoteGlow(InstNoteGlow),
+    Texture(InstTexture),
 }
 
 impl InstShaderImplType {
@@ -1197,6 +1323,7 @@ impl InstShaderImplType {
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Texture(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -1214,6 +1341,7 @@ impl InstShaderImplType {
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Texture(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

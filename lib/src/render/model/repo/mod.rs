@@ -25,6 +25,9 @@ pub use pointer::*;
 mod saber;
 pub use saber::*;
 
+mod saberglow;
+pub use saberglow::*;
+
 mod trail;
 pub use trail::*;
 

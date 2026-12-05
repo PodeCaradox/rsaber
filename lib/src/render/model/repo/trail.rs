@@ -6,10 +6,10 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstShaderImplType, InstShaderType, InstTrailBuf, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{InstShaderImplType, InstShaderType, InstTrailBuf, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
-// One segment of a saber trail (see p_trail.wgsl).
+// One segment of a saber trail between two rows of Beat Saber's trail mesh (see p_trail.wgsl).
 #[derive(Default)]
 pub struct TrailParam;
 
@@ -64,8 +64,8 @@ pub struct TrailSegment {
 
 struct Inner {
     corners: [[f32; 3]; 4],
-    color: Color,
-    fade: [f32; 4],
+    colors: [[f32; 4]; 2],
+    v: [f32; 2],
 }
 
 impl TrailSegment {
@@ -74,8 +74,8 @@ impl TrailSegment {
             handle,
             inner: RefCell::new(Inner {
                 corners: [[0.0; 3]; 4],
-                color: Color([0.0, 0.0, 0.0]),
-                fade: [0.0; 4],
+                colors: [[0.0; 4]; 2],
+                v: [0.0; 2],
             }),
         }
     }
@@ -86,12 +86,13 @@ impl TrailSegment {
         }
     }
 
-    // corners: bottom/tip of the newer sample, bottom/tip of the older sample.
-    pub fn set(&self, corners: &[[f32; 3]; 4], color: &Color, fade: &[f32; 4]) {
+    // corners: bottom/top of the newer row, bottom/top of the older row; colors: linear color
+    // and alpha of the rows; v: texture coordinate of the rows (age / trail duration).
+    pub fn set(&self, corners: &[[f32; 3]; 4], colors: &[[f32; 4]; 2], v: &[f32; 2]) {
         let mut inner = self.inner.borrow_mut();
         inner.corners = *corners;
-        inner.color = *color;
-        inner.fade = *fade;
+        inner.colors = *colors;
+        inner.v = *v;
     }
 }
 
@@ -111,6 +112,6 @@ impl Model for TrailSegment {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
-        InstTrailBuf::fill(&inner.corners, &inner.color, &inner.fade)
+        InstTrailBuf::fill(&inner.corners, &inner.colors, &inner.v)
     }
 }

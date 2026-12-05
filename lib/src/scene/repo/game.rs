@@ -709,7 +709,7 @@ impl Game {
         // Setup sabers.
 
         let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt.clone());
-        let saber_fxs = [SaberFx::new(&mut model_reg, color_l), SaberFx::new(&mut model_reg, color_r)];
+        let saber_fxs = [SaberFx::new(&mut model_reg, color_l, models_opt.clone()), SaberFx::new(&mut model_reg, color_r, models_opt.clone())];
 
         // Cut effects and flying texts (like in Beat Saber).
 
