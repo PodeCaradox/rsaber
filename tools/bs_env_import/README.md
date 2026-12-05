@@ -32,3 +32,21 @@ environment colors can be switched off.
 Supported so far: environments with the classic light setup (light switch
 effects), e.g. InterscopeEnvironment. Rings and rotating lasers (e.g. the default
 environment) are not supported yet.
+
+## Purchased DLC songs
+
+`bs_dlc_import.py` converts the purchased music packs (folder `DLC/Levels` of
+the Beat Saber installation) into map zip files, which rsaber lists like other
+local maps (put them into the `maps` folder next to the executable). Only for
+the own use, the files must not be shared.
+
+```
+python bs_dlc_import.py "<Beat Saber dir>" <output dir> [song folder names ...]
+```
+
+- Song infos (name, artist, mapper, BPM, environment) are read from the pack
+  bundles of the game, the beatmaps and light shows (v4) from the DLC bundles.
+- The audio is stored by FMOD (FSB5, Vorbis). It is repackaged into Ogg Vorbis
+  without re-encoding; the Vorbis setup headers are taken from the
+  `UnityPlayer.dll` of the installation.
+- Already imported songs are skipped. Covers are not imported yet.

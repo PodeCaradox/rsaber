@@ -459,7 +459,11 @@ def read_node(r, node, sf):
         v = r.unpack(fmt)[0]
     elif t == "string":
         size = r.i32()
-        v = r.bytes(size).decode("utf-8", "replace")
+        v = r.bytes(size)
+        try:
+            v = v.decode("utf-8")
+        except UnicodeDecodeError:
+            pass # Binary data (e.g. TextAsset with gzip data): keep the bytes.
         if node.children and node.children[0].meta_flag & 0x4000:
             r.align(4)
     elif t == "TypelessData":

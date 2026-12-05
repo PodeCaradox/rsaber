@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Imports the purchased Beat Saber DLC songs (music packs) as rsaber maps.
+
+Only for the own use: the songs are read from the own Beat Saber installation, nothing of it
+is part of rsaber. Each song is written as a zip file (like the maps from beatsaver.com):
+Info.dat (v4), the beatmaps and light shows, AudioData.dat and the song as Ogg Vorbis.
+
+Usage:
+    python bs_dlc_import.py <Beat Saber folder> <output folder> [song ids...]
+
+Example (Windows):
+    python bs_dlc_import.py "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Beat Saber" ..\\..\\dlc
+
+Songs which were already imported are skipped (delete the zip file to import it again).
+"""
+
+import argparse
+import glob
+import gzip
+import json
+import os
+import re
+import sys
+import time
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from unityreader import Environment  # noqa: E402
+import fsb5ogg  # noqa: E402
+
+CLASS_TEXT_ASSET = 49
+CLASS_AUDIO_CLIP = 83
+CLASS_MONOBEHAVIOUR = 114
+
+DIFFICULTIES = ["Easy", "Normal", "Hard", "Expert", "ExpertPlus"]
+
+# Beat Saber: note jump speed, if the map doesn't define it (BeatmapDifficultyMethods).
+DEFAULT_NJS = [10.0, 10.0, 10.0, 12.0, 16.0]
+
+SONG_FILENAME = "song.ogg"
+AUDIO_DATA_FILENAME = "AudioData.dat"
+
+
+def script_name(sf, mb):
+    try:
+        ms = sf.deref(mb.get("m_Script"))
+    except Exception:
+        return None
+    return ms.get("m_ClassName") if ms is not None else None
+
+
+def mono_behaviours(env):
+    for sf in list(env.files.values()):
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_MONOBEHAVIOUR:
+                continue
+            try:
+                mb = sf.read(path_id)
+            except Exception:
+                continue
+            yield sf, mb, script_name(sf, mb)
+
+
+def load_level_metadata(bundle_dir):
+    """Song name, artist, mapper, BPM, environment etc. of all levels (from the pack bundles)."""
+
+    levels = {}
+    paths = sorted(glob.glob(os.path.join(bundle_dir, "*_pack_assets_all_*.bundle")))
+
+    for i, path in enumerate(paths):
+        print("  Metadata %d/%d: %s" % (i + 1, len(paths), os.path.basename(path).split("_pack_")[0]), flush=True)
+
+        env = Environment()
+        try:
+            env.load_bundle(path)
+        except Exception as e:
+            print("    skipped (%s)" % e)
+            continue
+
+        for sf, mb, name in mono_behaviours(env):
+            if name != "BeatmapLevelSO":
+                continue
+
+            def env_name(value):
+                return value.get("_environmentName", "") if isinstance(value, dict) else ""
+
+            sets = []
+            for preview_set in mb.get("_previewDifficultyBeatmapSets", []):
+                sets.append([{
+                    "difficulty": d.get("_difficulty", 0),
+                    "env_idx": d.get("_environmentNameIdx", 0),
+                    "color_scheme_idx": d.get("_beatmapColorSchemeIdx", 0),
+                    "njs": d.get("_noteJumpMovementSpeed", 0.0),
+                    "offset": d.get("_noteJumpStartBeatOffset", 0.0),
+                } for d in preview_set.get("_previewDifficultyBeatmaps", [])])
+
+            levels[mb.get("_levelID", "")] = {
+                "song_name": mb.get("_songName", ""),
+                "song_sub_name": mb.get("_songSubName", ""),
+                "song_author": mb.get("_songAuthorName", ""),
+                "level_author": mb.get("_levelAuthorName", ""),
+                "bpm": mb.get("_beatsPerMinute", 0.0),
+                "lufs": mb.get("_integratedLufs", 0.0),
+                "preview_start": mb.get("_previewStartTime", 0.0),
+                "preview_duration": mb.get("_previewDuration", 10.0),
+                "duration": mb.get("_songDuration", 0.0),
+                "environment": env_name(mb.get("_environmentName")),
+                "environment_all_directions": env_name(mb.get("_allDirectionsEnvironmentName")),
+                "environments": [env_name(e) for e in mb.get("_environmentNames", [])],
+                "sets": sets,
+            }
+
+    return levels
+
+
+def text_asset_bytes(sf, pptr):
+    asset = sf.deref(pptr)
+    if asset is None:
+        return None, None
+
+    data = asset.get("m_Script")
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+
+    return asset.get("m_Name", ""), data
+
+
+def gunzip(name, data):
+    return gzip.decompress(data) if name.endswith(".gz") else data
+
+
+def strip_gz(name):
+    return name[:-3] if name.endswith(".gz") else name
+
+
+def safe_filename(name):
+    return re.sub(r"[^A-Za-z0-9 ._-]+", "", name).strip() or "song"
+
+
+def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
+    env = Environment()
+    bundle = env.load_bundle(bundle_path)
+
+    level_data = None
+    level_sf = None
+    for sf, mb, name in mono_behaviours(env):
+        if name == "BeatmapLevelDataSO":
+            level_data = mb
+            level_sf = sf
+            break
+
+    if level_data is None:
+        raise ValueError("no level data")
+
+    level_id = level_data.get("m_Name", "")
+    if level_id.endswith("BeatmapLevelData"):
+        level_id = level_id[:-len("BeatmapLevelData")]
+
+    meta = meta_by_id.get(level_id)
+    if meta is None:
+        lower = {k.lower(): v for k, v in meta_by_id.items()}
+        meta = lower.get(level_id.lower())
+    if meta is None:
+        raise ValueError("no metadata for %s" % level_id)
+
+    title = meta["song_name"] + (" " + meta["song_sub_name"] if meta["song_sub_name"] else "")
+    out_path = os.path.join(out_dir, safe_filename("%s - %s" % (meta["song_author"], title)) + ".zip")
+    if os.path.exists(out_path) and os.path.getmtime(out_path) >= os.path.getmtime(bundle_path):
+        return out_path, False
+
+    files = {}
+
+    # Audio: the FSB5 sound bank of the AudioClip (stored in the .resource file of the bundle).
+
+    clip = level_sf.deref(level_data["_audioClip"])
+    if clip is None:
+        raise ValueError("audio clip missing")
+
+    resource = clip["m_Resource"]
+    resource_name = resource["m_Source"].split("/")[-1]
+    resource_data = bundle.files.get(resource_name)
+    if resource_data is None:
+        resource_data = next((v for k, v in bundle.files.items() if k.lower() == resource_name.lower()), None)
+    if resource_data is None:
+        raise ValueError("audio resource missing")
+
+    resource_data = resource_data if isinstance(resource_data, (bytes, bytearray)) else resource_data.data
+    fsb = bytes(resource_data[resource["m_Offset"]:resource["m_Offset"] + resource["m_Size"]])
+    ogg, duration = fsb5ogg.fsb5_to_ogg(fsb, setup_headers)
+    files[SONG_FILENAME] = ogg
+
+    # Audio data (BPM).
+
+    name, data = text_asset_bytes(level_sf, level_data["_audioDataAsset"])
+    if data is None:
+        raise ValueError("audio data missing")
+    files[AUDIO_DATA_FILENAME] = gunzip(name, data)
+
+    # Beatmaps and light shows.
+
+    environments = meta["environments"] or [meta["environment"] or "DefaultEnvironment"]
+    all_directions_env_idx = None
+
+    difficulty_beatmaps = []
+    for set_index, beatmap_set in enumerate(level_data.get("_difficultyBeatmapSets", [])):
+        characteristic = beatmap_set.get("_beatmapCharacteristicSerializedName", "Standard")
+        preview = meta["sets"][set_index] if set_index < len(meta["sets"]) else []
+
+        for beatmap in beatmap_set.get("_difficultyBeatmaps", []):
+            difficulty = beatmap.get("_difficulty", 0)
+            difficulty_name = DIFFICULTIES[difficulty] if 0 <= difficulty < len(DIFFICULTIES) else "Expert"
+            info = next((p for p in preview if p["difficulty"] == difficulty), {})
+
+            name, data = text_asset_bytes(level_sf, beatmap["_beatmapAsset"])
+            if data is None:
+                continue
+            beatmap_filename = "%s%s.dat" % (characteristic if characteristic != "Standard" else "", difficulty_name)
+            files[beatmap_filename] = gunzip(name, data)
+
+            lightshow_filename = ""
+            if beatmap.get("_lightshowAsset"):
+                name, data = text_asset_bytes(level_sf, beatmap["_lightshowAsset"])
+                if data is not None:
+                    lightshow_filename = strip_gz(name).replace(".lightshow", "Lightshow") + ".dat"
+                    files[lightshow_filename] = gunzip(name, data)
+
+            env_idx = info.get("env_idx", 0)
+            if characteristic in ("360Degree", "90Degree") and meta["environment_all_directions"]:
+                if all_directions_env_idx is None:
+                    environments.append(meta["environment_all_directions"])
+                    all_directions_env_idx = len(environments) - 1
+                env_idx = all_directions_env_idx
+
+            njs = info.get("njs", 0.0) or DEFAULT_NJS[min(max(difficulty, 0), 4)]
+
+            entry = {
+                "characteristic": characteristic,
+                "difficulty": difficulty_name,
+                "beatmapAuthors": {"mappers": [meta["level_author"]] if meta["level_author"] else [], "lighters": []},
+                "environmentNameIdx": env_idx,
+                "beatmapColorSchemeIdx": info.get("color_scheme_idx", 0),
+                "noteJumpMovementSpeed": njs,
+                "noteJumpStartBeatOffset": info.get("offset", 0.0),
+                "beatmapDataFilename": beatmap_filename,
+            }
+            if lightshow_filename:
+                entry["lightshowDataFilename"] = lightshow_filename
+            difficulty_beatmaps.append(entry)
+
+    if not difficulty_beatmaps:
+        raise ValueError("no beatmaps")
+
+    info_dat = {
+        "version": "4.0.1",
+        "song": {
+            "title": meta["song_name"],
+            "subTitle": meta["song_sub_name"],
+            "author": meta["song_author"],
+        },
+        "audio": {
+            "songFilename": SONG_FILENAME,
+            "songDuration": meta["duration"] or duration,
+            "audioDataFilename": AUDIO_DATA_FILENAME,
+            "bpm": meta["bpm"],
+            "lufs": meta["lufs"],
+            "previewStartTime": meta["preview_start"],
+            "previewDuration": meta["preview_duration"],
+        },
+        "songPreviewFilename": SONG_FILENAME,
+        "coverImageFilename": "",
+        "environmentNames": environments,
+        "colorSchemes": [],
+        "difficultyBeatmaps": difficulty_beatmaps,
+    }
+    files["Info.dat"] = json.dumps(info_dat, indent=2).encode("utf-8")
+
+    tmp_path = out_path + ".tmp"
+    with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for filename, data in files.items():
+            compress = zipfile.ZIP_STORED if filename == SONG_FILENAME else zipfile.ZIP_DEFLATED
+            zf.writestr(zipfile.ZipInfo(filename, date_time=(2020, 1, 1, 0, 0, 0)), data, compress_type=compress)
+    os.replace(tmp_path, out_path)
+
+    return out_path, True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Imports the purchased Beat Saber DLC songs as rsaber maps (only for the own use).")
+    parser.add_argument("beat_saber_dir", help="Beat Saber installation folder")
+    parser.add_argument("out_dir", help="Output folder for the map zip files")
+    parser.add_argument("songs", nargs="*", help="Only these songs (folder names in DLC/Levels)")
+    args = parser.parse_args()
+
+    bs_dir = args.beat_saber_dir
+    levels_dir = os.path.join(bs_dir, "DLC", "Levels")
+    bundle_dir = os.path.join(bs_dir, "Beat Saber_Data", "StreamingAssets", "aa", "StandaloneWindows64")
+    player_dll = os.path.join(bs_dir, "UnityPlayer.dll")
+
+    for path in (levels_dir, bundle_dir, player_dll):
+        if not os.path.exists(path):
+            sys.exit("Not found: %s" % path)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    level_dirs = sorted(d for d in os.listdir(levels_dir) if os.path.isdir(os.path.join(levels_dir, d)))
+    if args.songs:
+        wanted = {s.lower() for s in args.songs}
+        level_dirs = [d for d in level_dirs if d.lower() in wanted]
+
+    print("Beat Saber DLC: %d songs" % len(level_dirs))
+    print("Reading the song infos ...")
+    t0 = time.time()
+    meta_by_id = load_level_metadata(bundle_dir)
+    print("  %d songs known (%.0fs)" % (len(meta_by_id), time.time() - t0))
+
+    setup_headers = fsb5ogg.SetupHeaders(player_dll)
+
+    imported = skipped = failed = 0
+    for i, level_dir in enumerate(level_dirs):
+        bundles = [f for f in glob.glob(os.path.join(levels_dir, level_dir, "*")) if os.path.isfile(f)]
+        if not bundles:
+            continue
+
+        try:
+            out_path, done = import_level(bundles[0], meta_by_id, setup_headers, args.out_dir)
+        except Exception as e:
+            failed += 1
+            print("[%d/%d] %s: FEHLER %s" % (i + 1, len(level_dirs), level_dir, e), flush=True)
+            continue
+
+        if done:
+            imported += 1
+            print("[%d/%d] %s" % (i + 1, len(level_dirs), os.path.basename(out_path)), flush=True)
+        else:
+            skipped += 1
+
+    print("Fertig: %d importiert, %d schon vorhanden, %d Fehler (%.0fs)" % (imported, skipped, failed, time.time() - t0))
+
+
+if __name__ == "__main__":
+    main()
