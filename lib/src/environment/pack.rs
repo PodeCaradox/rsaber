@@ -71,43 +71,111 @@ pub struct PackDirt {
 }
 
 // Emission of a surface (Beat Saber: Custom/SimpleLit with _EMISSIONTEXTURE_SIMPLE or
-// _VERTEXMODE_EMISSION).
+// _VERTEXMODE_EMISSION): the emission (2 channels) of the source, distorted, masked and times the
+// brightness gives the color (or the coordinate in a gradient texture).
 #[derive(Deserialize, Clone)]
 pub struct PackEmission {
-    pub mode: u32, // 1: emission texture, 2: vertex color, 3: 3D noise in a color gradient
+    pub mode: u32, // Source, 1: emission texture, 2: vertex color, 3: 3D noise (SDF)
     #[serde(default)]
-    pub tex: u32,
+    pub tex: u32, // Emission texture: layer of the texture array
     #[serde(default = "lightmap_st")]
-    pub st: [f32; 4],
+    pub st: [f32; 4], // Emission texture: scale, offset of the texture coordinates
     #[serde(default)]
-    pub speed: [f32; 2],
+    pub speed: [f32; 2], // Emission texture: panning (texture coordinates per 20 s)
+    #[serde(default = "one2")]
+    pub uv_mul: [f32; 2], // Multiplier of the texture coordinates (uv0)
     #[serde(default = "one")]
     pub brightness: f32,
     #[serde(default)]
-    pub threshold: f32,
+    pub threshold: f32, // Vertex color
     #[serde(default = "one")]
-    pub strength: f32,
+    pub strength: f32, // Vertex color
     pub color: [f32; 4], // Gamma, alpha
     #[serde(default)]
     pub fog_suppression: f32,
-    // 3D noise in a color gradient (mode 3): gradient(noise(world position * scale + offset) *
-    // noise intensity * brightness, gradient position) * gradient intensity.
-    #[serde(default = "half")]
-    pub gradient_pos: f32,
-    #[serde(default = "one")]
-    pub gradient_intensity: f32,
-    #[serde(default)]
-    pub gradient_alpha: bool,
+    // 3D noise: noise(world position (Unity's axes) * scale + offset + panning * time) * intensity.
     #[serde(default = "one")]
     pub noise_scale: f32,
     #[serde(default)]
     pub noise_offset: [f32; 3],
+    #[serde(default)]
+    pub noise_panning: [f32; 3],
     #[serde(default = "one")]
     pub noise_intensity: f32,
+    #[serde(default)]
+    pub distortion: Option<PackDistortion>, // Of the emission texture coordinates
+    #[serde(default)]
+    pub mask: Option<PackMask>,
+    #[serde(default)]
+    pub mask2: Option<PackMask>,
+    #[serde(default)]
+    pub gradient: Option<PackGradient>, // None: the color
+    // Time (s): the time of the song + offset or only the offset (frozen).
+    #[serde(default)]
+    pub time_freeze: bool,
+    #[serde(default)]
+    pub time_offset: f32,
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
     #[serde(default)]
     pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
+}
+
+// Distortion of the emission texture coordinates: uv + 2 * strength / 10 * axes * texture - 1.
+#[derive(Deserialize, Clone)]
+pub struct PackDistortion {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub panning: [f32; 2], // Texture coordinates per 10 s
+    #[serde(default)]
+    pub strength: f32,
+    #[serde(default = "one2")]
+    pub axes: [f32; 2],
+}
+
+// Emission mask: emission * lerp(1, mask, intensity) or emission + mask * intensity (add).
+#[derive(Deserialize, Clone)]
+pub struct PackMask {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub speed: [f32; 2], // Texture coordinates per 20 s
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub add: bool,
+}
+
+// Color of the emission from a gradient texture: saturate(emission * gradient(emission 2,
+// fract(position + speed * time / 20))) * intensity.
+#[derive(Deserialize, Clone)]
+pub struct PackGradient {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default = "half")]
+    pub pos: f32,
+    #[serde(default)]
+    pub speed: f32,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub alpha: bool, // The emission is the alpha of the gradient.
+}
+
+impl PackEmission {
+    // Layers of the texture array used.
+    fn layers(&self) -> impl Iterator<Item = u32> {
+        let tex = (self.mode == 1).then_some(self.tex);
+        tex.into_iter()
+            .chain(self.distortion.as_ref().map(|d| d.tex))
+            .chain(self.mask.as_ref().map(|m| m.tex))
+            .chain(self.mask2.as_ref().map(|m| m.tex))
+            .chain(self.gradient.as_ref().map(|g| g.tex))
+    }
 }
 
 // Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe): the color channels of
@@ -612,6 +680,10 @@ fn yes() -> bool {
     true
 }
 
+fn one2() -> [f32; 2] {
+    [1.0; 2]
+}
+
 fn one4() -> [f32; 4] {
     [1.0; 4]
 }
@@ -768,7 +840,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
     let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
     for mat in mats {
-        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| (emission.mode == 1 || emission.mode == 3) && emission.tex >= layer_count) {
+        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.layers().any(|layer| layer >= layer_count)) {
             return Err("Environment refers to unknown texture".to_string());
         }
     }

@@ -10,7 +10,7 @@ use cgmath::Vector3;
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -288,25 +288,71 @@ impl SurfaceMat {
             None => ([-1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]),
         };
 
+        // Static parameters, the emission is added below.
+
+        let mut lit = EnvLitParam {
+            ambient: [ambient[0], ambient[1], ambient[2], 0.0],
+            param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
+            fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
+            lightmap_st,
+            probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
+            probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
+            dirt,
+            dirt_st,
+            emission_st: [1.0, 1.0, 0.0, 0.0],
+            antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
+            distortion: [-1.0, 0.0, 0.0, 0.0],
+            distortion_st: [1.0, 1.0, 0.0, 0.0],
+            mask: [-1.0, 0.0, 0.0, 0.0],
+            mask_st: [1.0, 1.0, 0.0, 0.0],
+            mask2: [-1.0, 0.0, 0.0, 0.0],
+            mask2_st: [1.0, 1.0, 0.0, 0.0],
+            gradient: [-1.0, 0.0, 0.0, 0.0],
+            gradient_st: [1.0, 1.0, 0.0, 0.0],
+            ..Default::default()
+        };
         // Emission.
 
-        let mut emission_param = [0.0; 4];
-        let mut emission_st = [1.0, 1.0, 0.0, 0.0];
-        let mut emission2 = [0.0; 4];
-        let mut emission3 = [0.0; 4];
         let mut emission = [0.0; 4];
         let mut emission_light_opt = None;
 
         if let Some(e) = &mat.emission && (e.mode == ENVLIT_EMISSION_TEXTURE || e.mode == ENVLIT_EMISSION_VERTEX || e.mode == ENVLIT_EMISSION_NOISE) {
-            emission_param = [e.mode as f32, e.tex as f32, e.brightness, e.fog_suppression];
-            emission_st = e.st;
+            let mut emission_flags = 0;
 
-            if e.mode == ENVLIT_EMISSION_NOISE {
-                emission2 = [e.gradient_pos, e.gradient_intensity, e.noise_scale, if e.gradient_alpha { 1.0 } else { 0.0 }];
-                emission3 = [e.noise_offset[0], e.noise_offset[1], e.noise_offset[2], e.noise_intensity];
-            } else {
-                emission2 = [e.speed[0], e.speed[1], e.threshold, e.strength];
+            lit.emission = [e.mode as f32, e.tex as f32, e.brightness, e.fog_suppression];
+            lit.emission_st = e.st;
+            lit.emission2 = [e.speed[0], e.speed[1], e.threshold, e.strength];
+            lit.emission3 = [e.noise_offset[0], e.noise_offset[1], e.noise_offset[2], e.noise_intensity];
+            lit.emission4 = [e.noise_panning[0], e.noise_panning[1], e.noise_panning[2], e.noise_scale];
+            lit.emission5 = [e.uv_mul[0], e.uv_mul[1], if e.time_freeze { 1.0 } else { 0.0 }, e.time_offset];
+
+            if let Some(d) = &e.distortion {
+                lit.distortion = [d.tex as f32, d.strength, d.axes[0], d.axes[1]];
+                lit.distortion_st = d.st;
+                lit.distortion2 = [d.panning[0], d.panning[1], 0.0, 0.0];
             }
+            if let Some(m) = &e.mask {
+                lit.mask = [m.tex as f32, m.intensity, m.speed[0], m.speed[1]];
+                lit.mask_st = m.st;
+                if m.add {
+                    emission_flags |= ENVLIT_EMISSION_MASK_ADD;
+                }
+            }
+            if let Some(m) = &e.mask2 {
+                lit.mask2 = [m.tex as f32, m.intensity, m.speed[0], m.speed[1]];
+                lit.mask2_st = m.st;
+                if m.add {
+                    emission_flags |= ENVLIT_EMISSION_MASK2_ADD;
+                }
+            }
+            if let Some(g) = &e.gradient {
+                lit.gradient = [g.tex as f32, g.pos, g.speed, g.intensity];
+                lit.gradient_st = g.st;
+                if g.alpha {
+                    emission_flags |= ENVLIT_EMISSION_GRADIENT_ALPHA;
+                }
+            }
+            lit.distortion2[2] = emission_flags as f32;
 
             // Unity: material colors are converted to linear.
             emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
@@ -323,21 +369,7 @@ impl SurfaceMat {
         }
 
         Self {
-            lit: EnvLitParam {
-                ambient: [ambient[0], ambient[1], ambient[2], 0.0],
-                param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
-                fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
-                lightmap_st,
-                probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
-                probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
-                dirt,
-                dirt_st,
-                emission: emission_param,
-                emission_st,
-                emission2,
-                emission3,
-                antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
-            },
+            lit,
             color,
             color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),
             reflection,

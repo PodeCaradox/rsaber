@@ -958,8 +958,15 @@ class TextureStore:
                 self.index[key] = None
             else:
                 from PIL import Image
+                # Enlarged like the GPU samples the texture (bilinear), reduced with Lanczos.
+                for axis in (0, 1):
+                    size = list(img.size)
+                    if size[axis] != TEX_ARRAY_SIZE:
+                        filt = Image.BILINEAR if size[axis] < TEX_ARRAY_SIZE else Image.LANCZOS
+                        size[axis] = TEX_ARRAY_SIZE
+                        img = img.resize(tuple(size), filt)
                 self.index[key] = len(self.layers)
-                self.layers.append(img.resize((TEX_ARRAY_SIZE, TEX_ARRAY_SIZE), Image.LANCZOS))
+                self.layers.append(img)
         return self.index[key]
 
     @staticmethod
@@ -1075,69 +1082,111 @@ def srgb4(c, default):
 
 
 def emission_mode(mat, kws=None):
-    """Emission of Custom/SimpleLit supported by rsaber: 1 emission texture
-    (_EMISSIONTEXTURE_SIMPLE), 2 vertex color (_VERTEXMODE_EMISSION), 3 3D noise in a color
-    gradient (_EMISSION_TEXTURE_SOURCE_SDF, _EMISSIONCOLORTYPE_GRADIENT), 0 none."""
+    """Source of the emission of Custom/SimpleLit supported by rsaber: 1 emission texture
+    (_EMISSIONTEXTURE_SIMPLE), 3 3D noise (_EMISSION_TEXTURE_SOURCE_SDF), 2 vertex color
+    (_VERTEXMODE_EMISSION), 0 none."""
     kws = material_keywords(mat) if kws is None else kws
-    if "_EMISSIONTEXTURE_SIMPLE" in kws and "_EMISSION_TEXTURE_SOURCE_SDF" in kws and "_EMISSIONCOLORTYPE_GRADIENT" in kws:
-        return 3
-    if "_EMISSIONTEXTURE_SIMPLE" in kws and "_EMISSION_TEXTURE_SOURCE_SDF" not in kws and "_EMISSIONCOLORTYPE_GRADIENT" not in kws:
+    if "_EMISSIONTEXTURE_SIMPLE" in kws:
+        if "_EMISSION_TEXTURE_SOURCE_SDF" in kws:
+            return 3
+        if "_EMISSION_TEXTURE_SOURCE_FILL" in kws or "_EMISSION_TEXTURE_SOURCE_MPM_G" in kws:
+            return 0
         return 1
     if "_VERTEXMODE_EMISSION" in kws:
         return 2
     return 0
 
 
+def _uv2(c, default):
+    return [round(c["r"], 6), round(c["g"], 6)] if c is not None else default
+
+
 def material_emission(scene, mat, kws, fl, col, light_entries):
-    """Emission of Custom/SimpleLit (see emission_mode), None if none. light_entries: lights of
-    the renderer [(light id, intensity, property, options)] (see material_lights)."""
+    """Emission of Custom/SimpleLit (see emission_mode), None if none: the emission (2 channels)
+    of the source, distorted (DISTORTION_SIMPLE, _DISTORTION_TARGET_EMISSIONTEX), masked
+    (EMISSION_MASK, SECONDARY_EMISSION_MASK) and times the brightness gives the color (or the
+    coordinate in a gradient texture, _EMISSIONCOLORTYPE_GRADIENT), without the SDF points and
+    the float FX events of the light groups. light_entries: lights of the renderer [(light id,
+    intensity, property, options)] (see material_lights)."""
     mode = emission_mode(mat, kws)
     if mode == 0:
         return None
     textures = getattr(scene, "textures", None)
-    if mode == 1:
-        prop = "_EmissionTexColor"
-        layer = textures.add(mat, "_EmissionTex") if textures is not None else None
-        if layer is None:
-            return None
-        uvm = col.get("_InputUvMultiplier", {"r": 1.0, "g": 1.0})
-        st = TextureStore.st(mat, "_EmissionTex")
-        speed = col.get("_EmissionTexSpeed", {"r": 0.0, "g": 0.0})
-        out = {
-            "mode": 1,
-            "tex": layer,
-            "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
-            "speed": [round(speed["r"], 5), round(speed["g"], 5)],
-            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
-        }
-    elif mode == 3:
-        # Emission = gradient(3D noise at the world position * noise intensity * brightness),
-        # without the SDF points and the float FX events of the light groups.
-        prop = "_EmissionTexColor"
-        noise = getattr(scene, "noise3d", None)
-        layer = textures.add(mat, "_EmissionGradientTex") if textures is not None else None
-        if layer is None or noise is None or not noise.add(mat, "_SDFNoiseTex"):
-            return None
-        offset = col.get("_SDFNoiseOffset", {"r": 0.0, "g": 0.0, "b": 0.0})
-        out = {
-            "mode": 3,
-            "tex": layer,
-            "st": TextureStore.st(mat, "_EmissionGradientTex"),
-            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
-            "gradient_pos": round(fl.get("_EmissionGradientPosition", 0.5) % 1.0, 5),
-            "gradient_intensity": round(fl.get("_EmissionGradientIntensity", 1.0), 5),
-            "gradient_alpha": fl.get("_EmissionGradientAffectsAlpha", 0.0) > 0.5,
-            "noise_scale": round(fl.get("_SDFNoiseScale", 1.0), 6),
-            "noise_offset": [round(offset[k], 5) for k in ("r", "g", "b")],
-            "noise_intensity": round(fl.get("_SDFNoiseIntensity", 1.0), 5),
-        }
-    else:
+    if mode == 2:
         prop = "_EmissionColor"
         out = {
             "mode": 2,
             "threshold": round(fl.get("_EmissionThreshold", 0.0), 5),
             "strength": round(fl.get("_EmissionStrength", 1.0), 5),
         }
+    else:
+        prop = "_EmissionTexColor"
+        if textures is None:
+            return None
+        out = {
+            "mode": mode,
+            "uv_mul": _uv2(col.get("_InputUvMultiplier"), [1.0, 1.0]),
+            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
+        }
+        if mode == 1:
+            layer = textures.add(mat, "_EmissionTex")
+            if layer is None:
+                return None
+            out["tex"] = layer
+            out["st"] = TextureStore.st(mat, "_EmissionTex")
+            out["speed"] = _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
+            if "DISTORTION_SIMPLE" in kws and "_DISTORTION_TARGET_EMISSIONTEX" in kws:
+                layer = textures.add(mat, "_DistortionTex")
+                if layer is not None:
+                    out["distortion"] = {
+                        "tex": layer,
+                        "st": TextureStore.st(mat, "_DistortionTex"),
+                        "panning": _uv2(col.get("_DistortionPanning"), [0.0, 0.0]),
+                        "strength": round(fl.get("_DistortionStrength", 0.0), 5),
+                        "axes": _uv2(col.get("_DistortionAxes"), [1.0, 1.0]),
+                    }
+        else:
+            noise = getattr(scene, "noise3d", None)
+            if noise is None or not noise.add(mat, "_SDFNoiseTex"):
+                return None
+            out["noise_scale"] = round(fl.get("_SDFNoiseScale", 1.0), 6)
+            out["noise_offset"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoiseOffset"))]
+            out["noise_panning"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoisePanning"))]
+            out["noise_intensity"] = round(fl.get("_SDFNoiseIntensity", 1.0), 5)
+        # Masks: emission * lerp(1, mask, intensity) or emission + mask * intensity (add; masked
+        # add approximated by add).
+        masks = (
+            ("mask", "EMISSION_MASK", "_EmissionMask", "_MASKBLEND_ADD", "_MASKBLEND_MASKED_ADD"),
+            ("mask2", "SECONDARY_EMISSION_MASK", "_SecondaryEmissionMask", "_SECONDARY_MASK_BLEND_ADD", "_SECONDARY_MASK_BLEND_MASKED_ADD"),
+        )
+        for key, kw, tex_prop, add_kw, masked_add_kw in masks:
+            if kw not in kws:
+                continue
+            layer = textures.add(mat, tex_prop)
+            if layer is None:
+                continue
+            out[key] = {
+                "tex": layer,
+                "st": TextureStore.st(mat, tex_prop),
+                "speed": _uv2(col.get(tex_prop + "Speed"), [0.0, 0.0]),
+                "intensity": round(fl.get(tex_prop + "Intensity", 1.0), 5),
+                "add": add_kw in kws or masked_add_kw in kws,
+            }
+        if "_EMISSIONCOLORTYPE_GRADIENT" in kws:
+            layer = textures.add(mat, "_EmissionGradientTex")
+            if layer is not None:
+                out["gradient"] = {
+                    "tex": layer,
+                    "st": TextureStore.st(mat, "_EmissionGradientTex"),
+                    "pos": round(fl.get("_EmissionGradientPosition", 0.5) % 1.0, 5),
+                    "speed": round(fl.get("_EmissionGradientPanningSpeed", 0.0), 5),
+                    "intensity": round(fl.get("_EmissionGradientIntensity", 1.0), 5),
+                    "alpha": fl.get("_EmissionGradientAffectsAlpha", 0.0) > 0.5,
+                }
+        if "_CUSTOM_TIME_FREEZE" in kws:
+            out["time_freeze"] = True
+        if fl.get("_TimeOffset", 0.0):
+            out["time_offset"] = round(fl["_TimeOffset"], 5)
     out["color"] = srgb4(col.get(prop), [0.0, 0.0, 0.0, 1.0])
     out["fog_suppression"] = round(fl.get("_MainEffectFogSuppression", 0.0), 5)
     light = next((e for e in light_entries if e[2] == prop), None)

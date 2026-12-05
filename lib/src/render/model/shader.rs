@@ -589,7 +589,12 @@ pub const ENVLIT_VERTEX_MS: u32 = 128; // Metallic and smoothness scaled by the 
 
 pub const ENVLIT_EMISSION_TEXTURE: u32 = 1; // Emission texture (_EMISSIONTEXTURE_SIMPLE).
 pub const ENVLIT_EMISSION_VERTEX: u32 = 2; // Emission by the vertex color (_VERTEXMODE_EMISSION).
-pub const ENVLIT_EMISSION_NOISE: u32 = 3; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
+pub const ENVLIT_EMISSION_NOISE: u32 = 3;
+
+// Flags of the emission (EnvLitParam.distortion2.z).
+pub const ENVLIT_EMISSION_MASK_ADD: u32 = 1;
+pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
+pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
 
 // GPU resources of the environment surfaces (see EnvMeshData): sampler of the baked lighting,
 // lightmap 1, 2 (2D), reflection probe 1, 2 (cube), repeating sampler, textures of the surfaces
@@ -703,10 +708,21 @@ pub struct EnvLitParam {
     pub dirt: [f32; 4], // texture layer (< 0: none), intensity, unused, unused
     pub dirt_st: [f32; 4], // scale, offset of the texture coordinates (uv0)
     pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
-    pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates (uv0)
-    pub emission2: [f32; 4], // texture: speed (uv/s), vertex: threshold, strength, noise: gradient position, gradient intensity, noise scale, gradient alpha
+    pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates
+    pub emission2: [f32; 4], // texture: speed (uv per 20 s), vertex color: threshold, strength
     pub emission3: [f32; 4], // noise: offset, intensity
     pub antiflicker: [f32; 4], // distance offset, distance scale, strength (0: off), unused
+    pub emission4: [f32; 4], // noise: panning, scale
+    pub emission5: [f32; 4], // uv0 multiplier, time frozen (1: only the offset), time offset
+    pub distortion: [f32; 4], // texture layer (< 0: none), strength, axes
+    pub distortion_st: [f32; 4],
+    pub distortion2: [f32; 4], // panning (uv per 10 s), flags (ENVLIT_EMISSION_MASK_ADD, ...), unused
+    pub mask: [f32; 4], // texture layer (< 0: none), intensity, speed (uv per 20 s)
+    pub mask_st: [f32; 4],
+    pub mask2: [f32; 4],
+    pub mask2_st: [f32; 4],
+    pub gradient: [f32; 4], // texture layer (< 0: none), position, speed (per 20 s), intensity
+    pub gradient_st: [f32; 4],
 }
 
 #[repr(C)]
