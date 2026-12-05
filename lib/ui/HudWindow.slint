@@ -25,10 +25,27 @@ export component ComboHud inherits WindowBase {
     in property<int> score;
     in property<string> percent: "100,0 %";
     in property<string> rank: "SS";
+    in property<int> fps; // Frame rate of the renderer (0: not known yet).
 
     VerticalLayout {
         alignment: start;
         spacing: 0px;
+
+        // Frame rate above the upper line (e.g. to check whether the Steam Frame holds 144 Hz).
+
+        Text {
+            height: 63px;
+            text: root.fps > 0 ? "\{root.fps} FPS" : "";
+            color: Const.bs-hud-dim;
+            font-size: 44px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            height: 7px;
+        }
 
         FullComboLine {
             shown: root.full-combo;

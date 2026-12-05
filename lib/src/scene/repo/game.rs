@@ -118,6 +118,7 @@ pub struct Game {
     score_hud_weak: slintimpl::Weak<ScoreHud>,
     energy_hud_weak: slintimpl::Weak<EnergyHud>,
     song_duration: f32,
+    stats: StatsRc,
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     rg: RenderGraph,
@@ -286,6 +287,7 @@ struct Inner {
     env_opt: Option<EnvRuntime>,
     saber_fxs: [SaberFx; 2],
     game_stats: GameStats,
+    hud_fps: u32,
 }
 
 type AliveObjs = Vec<Box<dyn Obj>>;
@@ -649,13 +651,15 @@ impl Game {
 
         let hud_rot = Quaternion::from_angle_x(Deg(-20.0)); // Tilted towards the player.
 
-        // Left: combo, score, percentage and rank. Right: multiplier and song progress.
+        // Left: combo, score, percentage and rank, above them the frame rate (its row of 70 px
+        // extends the panel upwards, 3 mm per px). Right: multiplier and song progress.
 
-        let combo_hud = model_reg.create(WindowParam::new(400, 610, || ComboHud::new().unwrap()));
+        let combo_rot = Quaternion::from_angle_z(Deg(8.0)) * hud_rot;
+        let combo_hud = model_reg.create(WindowParam::new(400, 680, || ComboHud::new().unwrap()));
         combo_hud.set_visible(true);
-        combo_hud.set_scale(1.2, 1.83);
-        combo_hud.set_pos(&Vector3::new(-2.0, 7.0, 0.92));
-        combo_hud.set_rot(&(Quaternion::from_angle_z(Deg(8.0)) * hud_rot));
+        combo_hud.set_scale(1.2, 2.04);
+        combo_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105)));
+        combo_hud.set_rot(&combo_rot);
 
         let score_hud = model_reg.create(WindowParam::new(400, 350, || ScoreHud::new().unwrap()));
         score_hud.set_visible(true);
@@ -781,7 +785,7 @@ impl Game {
 
         // Setup render graph.
 
-        let rgb = RenderGraphBuilder::new(asset_mgr, output_device, stats);
+        let rgb = RenderGraphBuilder::new(asset_mgr, output_device, Arc::clone(&stats));
 
         if let Some(fog) = &fog_opt {
             let _fog_renderer: Rc<FogRenderer> = rgb
@@ -837,6 +841,7 @@ impl Game {
             env_opt,
             saber_fxs,
             game_stats: GameStats::new(hit_sounds_opt, cut_fx, flying_texts),
+            hud_fps: 0,
         };
         
         Ok(Self {
@@ -858,6 +863,7 @@ impl Game {
             score_hud_weak,
             energy_hud_weak,
             song_duration,
+            stats,
             saber_l,
             saber_r,
             rg,
@@ -1266,6 +1272,24 @@ impl Scene for Game {
             // Pause menu: pointer like in the main menu.
 
             scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, &[&self.pause_window], scene_input);
+        }
+
+        // Frame rate above the combo (the render loop counts the frames of each second).
+
+        let fps = self.stats.get_inner().fps;
+
+        if fps != inner.hud_fps {
+            inner.hud_fps = fps;
+
+            self.ui_loop.add_callback({
+                let combo_hud_weak = self.combo_hud_weak.clone();
+
+                move || {
+                    if let Some(window) = combo_hud_weak.upgrade() {
+                        window.set_fps(fps.try_into().unwrap_or(i32::MAX));
+                    }
+                }
+            });
         }
 
         // If we are finished, then go to menu.
