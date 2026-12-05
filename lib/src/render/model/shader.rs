@@ -32,16 +32,37 @@ pub struct VertexPosNormal {
     pub normal: [f32; 3],
 }
 
+// Environment meshes: also texture coordinates (uv1: lightmap) and colors. The shaders are the
+// same as for VertexPosNormal (pn_*), they use the additional attributes if needed.
+const VERTEX_POSNORMALEXT_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+    0 => Float32x3, // pos
+    1 => Float32x3, // normal
+    2 => Float32x2, // uv0
+    3 => Float32x2, // uv1
+    4 => Unorm8x4, // color
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct VertexPosNormalExt {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub color: [u8; 4],
+}
+
 pub enum VertexShaderType {
     Pos,
     PosNormal,
+    PosNormalExt,
 }
 
 impl VertexShaderType {
     pub fn get_name(&self) -> &str {
         match self {
             VertexShaderType::Pos => "p",
-            VertexShaderType::PosNormal => "pn",
+            VertexShaderType::PosNormal | VertexShaderType::PosNormalExt => "pn",
         }
     }
 
@@ -49,6 +70,7 @@ impl VertexShaderType {
         let (array_stride, attributes) = match self {
             VertexShaderType::Pos => (mem::size_of::<VertexPos>(), VERTEX_POS_ATTRS.as_slice()),
             VertexShaderType::PosNormal => (mem::size_of::<VertexPosNormal>(), VERTEX_POSNORMAL_ATTRS.as_slice()),
+            VertexShaderType::PosNormalExt => (mem::size_of::<VertexPosNormalExt>(), VERTEX_POSNORMALEXT_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -541,12 +563,15 @@ impl InstMirrorBuf {
 
 // Environment surface like Beat Saber's Custom/SimpleLit: ambient, 5 directional lights
 // (diffuse, specular), reflections of the lights and bloom fog (see pn_envlit.wgsl).
-const INST_ENVLIT_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ENVLIT_ATTRS: [VertexAttribute; 11] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x3, // color
     9 => Float32x3, // ambient
     10 => Float32x3, // reflection
     11 => Float32x4, // param: smoothness, metallic, specular intensity, flags
     12 => Float32x4, // fog: start offset, scale, height scale, height offset
+    5 => Float32x4, // lightmap_st: scale, offset of the lightmap texture coordinates
+    6 => Float32x4, // probe: box projection size offset, reflection probe intensity
+    7 => Float32x4, // probe2: box projection position offset
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -556,21 +581,70 @@ pub const ENVLIT_DIFFUSE: u32 = 1;
 pub const ENVLIT_SPECULAR: u32 = 2;
 pub const ENVLIT_FOG: u32 = 4;
 pub const ENVLIT_HEIGHT_FOG: u32 = 8;
+pub const ENVLIT_LIGHTMAP: u32 = 16; // Baked lightmap.
+pub const ENVLIT_PROBE: u32 = 32; // Baked reflection probe.
+pub const ENVLIT_BOX: u32 = 64; // Box projection of the reflection probe.
+pub const ENVLIT_VERTEX_MS: u32 = 128; // Metallic and smoothness scaled by the vertex color.
 
-pub struct InstEnvLit;
+// Textures of the baked lighting: lightmap 1, 2 (2D), reflection probe 1, 2 (cube).
+pub struct InstEnvLit {
+    textures_opt: Option<(Sampler, [TextureView; 4])>,
+}
 
 impl InstEnvLit {
     fn new() -> Self {
         Self {
+            textures_opt: None,
         }
     }
 
-    fn get_bind_layouts(&self) -> BindLayouts {
-        empty_bind_layouts()
+    pub fn has_textures(&self) -> bool {
+        self.textures_opt.is_some()
     }
 
-    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
-        panic!("No bind entries");
+    pub fn set_textures(&mut self, sampler: &Sampler, textures: &[TextureView; 4]) {
+        self.textures_opt = Some((sampler.clone(), textures.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTexture2D, 1), // 1
+            (BindLayoutType::SingleTexture2D, 1), // 2
+            (BindLayoutType::SingleTextureCube, 1), // 3
+            (BindLayoutType::SingleTextureCube, 1), // 4
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (sampler, textures) = self.textures_opt.as_ref().expect("Environment textures are not set");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&textures[0]),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&textures[1]),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&textures[2]),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(&textures[3]),
+                },
+            ]
+        })
     }
 }
 
@@ -581,6 +655,9 @@ pub struct EnvLitParam {
     pub ambient: [f32; 3], // Linear
     pub param: [f32; 4], // smoothness, metallic, specular intensity, flags
     pub fog: [f32; 4], // start offset, scale, height scale, height offset
+    pub lightmap_st: [f32; 4], // scale, offset of the lightmap texture coordinates
+    pub probe: [f32; 4], // box projection size offset, reflection probe intensity
+    pub probe2: [f32; 4], // box projection position offset
 }
 
 #[repr(C)]
@@ -591,6 +668,9 @@ pub struct InstEnvLitBuf {
     reflection: [f32; 3],
     param: [f32; 4],
     fog: [f32; 4],
+    lightmap_st: [f32; 4],
+    probe: [f32; 4],
+    probe2: [f32; 4],
     model_buf: ModelBuf,
 }
 
@@ -602,6 +682,9 @@ impl InstEnvLitBuf {
             reflection: *reflection,
             param: lit.param,
             fog: lit.fog,
+            lightmap_st: lit.lightmap_st,
+            probe: lit.probe,
+            probe2: lit.probe2,
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }

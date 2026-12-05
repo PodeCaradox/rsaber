@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
-use crate::environment::fogenv::{FogEnv, Prepass, SurfaceMat};
+use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
@@ -593,13 +593,28 @@ impl EnvRuntime {
         let get_group = |group: i32| usize::try_from(group).ok().filter(|group| *group < pack.groups.len());
         let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
 
+        // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
+
+        let baked = if fog_opt.is_some() && pack.baked.as_ref().is_some_and(|baked| !baked.bake_lights.is_empty()) {
+            BakedAvail {
+                lightmaps: pack_data.lightmaps.iter().any(Option::is_some),
+                probes: pack_data.probes.iter().any(Option::is_some),
+            }
+        } else {
+            BakedAvail::default()
+        };
+
+        let probe_lod_offset = pack_data.probes.iter().flatten().map(|probe| probe.skipped_mips).next().unwrap_or(0) as f32;
+
         // Meshes.
 
-        let mesh_data = Rc::new(EnvMeshData {
-            vertex_data: pack_data.vertex_data,
-            index_data: pack_data.index_data,
-            submeshes: pack.meshes.iter().map(|mesh| (mesh.index_start, mesh.index_count, mesh.vertex_start as i32)).collect(),
-        });
+        let mesh_data = Rc::new(EnvMeshData::new(
+            pack_data.vertex_data,
+            pack_data.index_data,
+            pack.meshes.iter().map(|mesh| (mesh.index_start, mesh.index_count, mesh.vertex_start as i32)).collect(),
+            if baked.lightmaps { pack_data.lightmaps } else { [None, None] },
+            if baked.probes { pack_data.probes } else { [None, None] },
+        ));
 
         let glows = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter_map(|renderer| {
@@ -624,7 +639,7 @@ impl EnvRuntime {
 
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
-                let model = create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot);
+                let model = create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot, baked, renderer.lightmap_st);
 
                 let scale = to_vec(&renderer.scale);
                 let rot = to_quat(&renderer.rot);
@@ -744,11 +759,11 @@ impl EnvRuntime {
 
         // Track lane rings.
 
-        let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights)));
+        let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights, baked)));
 
         // Bloom fog, sky and directional lights.
 
-        let fog_env_opt = fog_opt.map(|fog| FogEnv::new(&pack, fog, &get_slot));
+        let fog_env_opt = fog_opt.map(|fog| FogEnv::new(&pack, fog, &get_slot, probe_lod_offset));
 
         // Particles (dust), only with the look of Beat Saber (bloom fog).
 
@@ -1191,10 +1206,11 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>
     (model, Vector3::new(glow_radius, glow_radius, length))
 }
 
-fn create_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32, mat_opt: Option<&PackMat>, get_slot: &dyn Fn(i32) -> Option<usize>) -> Surface {
+// lightmap_st: scale and offset of the lightmap texture coordinates of the renderer.
+fn create_surface(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32, mat_opt: Option<&PackMat>, get_slot: &dyn Fn(i32) -> Option<usize>, baked: BakedAvail, lightmap_st: [f32; 4]) -> Surface {
     match mat_opt {
         Some(mat) => {
-            let mat = Rc::new(SurfaceMat::new(mat, get_slot));
+            let mat = Rc::new(SurfaceMat::new(mat, get_slot, baked, lightmap_st));
             create_lit_surface(model_reg, mesh_data, mesh, &mat)
         },
         None => {
@@ -1217,12 +1233,19 @@ fn create_ring_set(
     mesh_data: &Rc<EnvMeshData>,
     get_slot: &dyn Fn(i32) -> Option<usize>,
     get_lights: &dyn Fn(&[(i32, f32)]) -> Box<[(usize, f32)]>,
+    baked: BakedAvail,
 ) -> RingSet {
     let count = ring_set.count as usize;
 
+    // The rings move, they are not in the lightmaps (only the reflection probes).
+    let baked = BakedAvail {
+        lightmaps: false,
+        ..baked
+    };
+
     let mesh_elems = Box::from_iter(ring_set.meshes.iter().map(|mesh| RingMeshElem {
         base: Color::from_srgb_float(mesh.color[0], mesh.color[1], mesh.color[2]).0,
-        mat_opt: mesh.mat.as_ref().map(|mat| Rc::new(SurfaceMat::new(mat, get_slot))),
+        mat_opt: mesh.mat.as_ref().map(|mat| Rc::new(SurfaceMat::new(mat, get_slot, baked, [1.0, 1.0, 0.0, 0.0]))),
         lights: get_lights(&mesh.lights[..]),
         scale: to_vec(&mesh.scale),
         rot: to_quat(&mesh.rot),
@@ -1237,7 +1260,7 @@ fn create_ring_set(
         for (mesh, elem) in ring_set.meshes.iter().zip(mesh_elems.iter()) {
             mesh_models.push(match &elem.mat_opt {
                 Some(mat) => create_lit_surface(model_reg, mesh_data, mesh.mesh, mat),
-                None => create_surface(model_reg, mesh_data, mesh.mesh, None, get_slot),
+                None => create_surface(model_reg, mesh_data, mesh.mesh, None, get_slot, baked, [1.0, 1.0, 0.0, 0.0]),
             });
         }
 

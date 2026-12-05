@@ -79,7 +79,13 @@ pub struct FogFrame {
     pub sky: Box<[[f32; 4]; SKY_TEXELS]>, // Linear
     pub sky_tint: [f32; 4], // Linear
     pub dir_lights: [DirLight; DIR_LIGHTS],
+    pub bake_lightmap: [[f32; 4]; BAKE_IDS], // Linear colors of the bake ids for the lightmaps
+    pub bake_probe: [[f32; 4]; BAKE_IDS], // Linear colors of the bake ids for the reflection probes, w: highlights
+    pub probe: [[f32; 4]; 3], // Reflection probe: position (w: lod offset), box min, box max
 }
+
+// Bake ids of the baked lighting (Beat Saber: A..F).
+pub const BAKE_IDS: usize = 6;
 
 impl Default for FogFrame {
     fn default() -> Self {
@@ -91,6 +97,9 @@ impl Default for FogFrame {
             sky: Box::new([[0.0; 4]; SKY_TEXELS]),
             sky_tint: [0.0; 4],
             dir_lights: [DirLight { radius: 100.0, ..Default::default() }; DIR_LIGHTS],
+            bake_lightmap: [[0.0; 4]; BAKE_IDS],
+            bake_probe: [[0.0; 4]; BAKE_IDS],
+            probe: [[0.0; 4]; 3],
         }
     }
 }

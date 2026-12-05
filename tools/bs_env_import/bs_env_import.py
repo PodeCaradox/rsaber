@@ -411,6 +411,7 @@ class MeshStore:
         self.meshes = []
         self.index = {}
         self.vertices = bytearray()
+        self.vertex_ext = bytearray()  # uv0, uv1 (lightmap), color (RGBA8) per vertex
         self.indices = bytearray()
         self.vertex_count = 0
         self.index_count = 0
@@ -434,9 +435,15 @@ class MeshStore:
             self.index[key] = None
             return None
 
+        uv0, uv1, colors = m.get("uv0"), m.get("uv1"), m.get("colors")
         for i, p in enumerate(pos):
             n = nrm[i] if nrm else (0.0, 1.0, 0.0)
             self.vertices += struct.pack("<6f", p[0], p[2], p[1], n[0], n[2], n[1])
+            t0 = uv0[i] if uv0 else (0.0, 0.0)
+            t1 = uv1[i] if uv1 else t0  # Unity: without UV1 the lightmap uses UV0.
+            c = colors[i] if colors else (1.0, 1.0, 1.0, 1.0)
+            c = tuple(c) + (1.0,) * (4 - len(c))
+            self.vertex_ext += struct.pack("<4f4B", t0[0], t0[1], t1[0], t1[1], *(max(0, min(255, int(round(v * 255)))) for v in c[:4]))
         self.indices += struct.pack("<{}H".format(len(idx)), *idx)
         if len(idx) % 2:
             self.indices += struct.pack("<H", 0)  # Keep 4 byte alignment.
@@ -719,6 +726,163 @@ def srgb3(c, default):
     return [round(c[k], 4) for k in ("r", "g", "b")] if c is not None else default
 
 
+def vec4_xyz(c):
+    """Vector property (stored like a color) -> (x, y, z)."""
+    if c is None:
+        return (0.0, 0.0, 0.0)
+    return (c.get("r", 0.0), c.get("g", 0.0), c.get("b", 0.0))
+
+
+def _texture_rgb(env, tex):
+    """RGB of all mip levels (and faces) of a texture, rows as stored by Unity:
+    (width, height, mip count, face count, bytes) or None."""
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    mips = max(1, tex.get("m_MipCount", 1))
+    faces = 6 if tex["__class_id"] == CLASS_CUBEMAP else 1
+    data = _texture_data(env, tex)
+    if data is None:
+        return None
+
+    def mip_len(m):
+        mw, mh = max(1, w >> m), max(1, h >> m)
+        if fmt in (10, 12, 25):
+            return ((mw + 3) // 4) * ((mh + 3) // 4) * (8 if fmt == 10 else 16)
+        return mw * mh * {3: 3, 4: 4}.get(fmt, 0)
+
+    if fmt not in (3, 4, 10, 12, 25):
+        return None
+    face_len = sum(mip_len(m) for m in range(mips))
+    if len(data) < faces * face_len:
+        return None
+
+    out = bytearray()
+    for face in range(faces):
+        off = face * face_len
+        for m in range(mips):
+            mw, mh = max(1, w >> m), max(1, h >> m)
+            raw = bytes(data[off:off + mip_len(m)])
+            off += mip_len(m)
+            if fmt == 3:
+                out += raw
+            elif fmt == 4:
+                out += b"".join(raw[i:i + 3] for i in range(0, len(raw), 4))
+            elif fmt == 10:
+                rgba = _decode_dxt1(raw, mw, mh)
+                out += b"".join(rgba[i:i + 3] for i in range(0, len(rgba), 4))
+            else:
+                try:
+                    from PIL import Image
+                except ImportError:
+                    return None
+                bw, bh = (mw + 3) // 4 * 4, (mh + 3) // 4 * 4
+                img = Image.frombytes("RGBA", (bw, bh), raw, "bcn", 3 if fmt == 12 else 7).crop((0, 0, mw, mh))
+                out += img.convert("RGB").tobytes()
+
+    out = bytes(out)
+    if tex.get("m_ColorSpace", 1) == 0:
+        # Linear texture: stored as sRGB like the others (rsaber samples them as sRGB).
+        def to_srgb(v):
+            return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+        out = out.translate(bytes(max(0, min(255, int(round(255.0 * to_srgb(i / 255.0))))) for i in range(256)))
+    return w, h, mips, faces, out
+
+
+# Largest size of the baked reflections (the smaller mip levels are kept, see export_baked).
+MAX_PROBE_SIZE = 256
+
+
+def _write_rgb_texture(path, tex_rgb, max_size=None):
+    """Texture file: "RTX2", width, height, mip count, face count, skipped mip levels, then RGB8
+    (sRGB) face by face, each face with all mip levels."""
+    w, h, mips, faces, data = tex_rgb
+    skip = 0
+    if max_size is not None:
+        while (w >> skip) > max_size and skip + 1 < mips:
+            skip += 1
+
+    out = bytearray(b"RTX2" + struct.pack("<IIIII", max(1, w >> skip), max(1, h >> skip), mips - skip, faces, skip))
+    face_len = sum(max(1, w >> m) * max(1, h >> m) * 3 for m in range(mips))
+    skip_len = sum(max(1, w >> m) * max(1, h >> m) * 3 for m in range(skip))
+    for face in range(faces):
+        out += data[face * face_len + skip_len:(face + 1) * face_len]
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def export_baked(scene, pack_dir):
+    """Baked lighting of the environment (Beat Saber: BakedLightDataLoader, BakedReflectionProbe,
+    LightmapLightWithIds): 2 lightmaps and 2 reflection probe cube maps whose color channels
+    are the light of up to 6 bake ids (lightmap1.tex, lightmap2.tex, probe1.tex, probe2.tex) and
+    the lights of the bake ids (colored by the light show)."""
+    env = scene.env
+    loader = probe = None
+    bake_lights = []
+    for node in scene.nodes:
+        for cls, comp in node.comps:
+            if cls == "BakedLightDataLoader":
+                loader = (node, comp)
+            elif cls == "BakedReflectionProbe":
+                probe = (node, comp)
+            elif cls == "LightmapLightWithIds" and node.active:
+                lights = []
+                for ref in comp.get("_lightIntensityData", []):
+                    d = comp["__file"].deref(ref) if isinstance(ref, dict) and "m_PathID" in ref else ref
+                    if isinstance(d, dict) and d.get("_lightId", -1) >= 0:
+                        lights.append([d["_lightId"], round(d.get("_intensity", 1.0), 5), round(d.get("_probeHighlightsIntensityMultiplier", 1.0), 5)])
+                bake_lights.append({
+                    "bake_id": comp.get("_bakeId", 0),
+                    "mix": comp.get("_mixType", 0),
+                    "intensity": round(comp.get("_intensity", 1.0), 5),
+                    "probe_intensity": round(comp.get("_probeIntensity", 1.0), 5),
+                    "lights": lights,
+                })
+
+    if not bake_lights:
+        return None  # Without bake ids the baked light is black.
+
+    out = {"bake_lights": sorted(bake_lights, key=lambda b: b["bake_id"])}
+
+    if loader is not None:
+        so = loader[1]["__file"].deref(loader[1].get("_lightmapData"))
+        files = []
+        for i, key in enumerate(("_lightmap1", "_lightmap2")):
+            tex = so["__file"].deref(so.get(key)) if so is not None else None
+            rgb = _texture_rgb(env, tex) if tex is not None else None
+            if rgb is not None:
+                _write_rgb_texture(os.path.join(pack_dir, "lightmap%d.tex" % (i + 1)), rgb)
+                files.append("lightmap%d.tex" % (i + 1))
+            else:
+                files.append("")
+        if any(files):
+            out["lightmaps"] = files
+
+    if probe is not None:
+        node, comp = probe
+        so = comp["__file"].deref(comp.get("_reflectionProbeData"))
+        files = []
+        for i, key in enumerate(("_reflectionProbeCubemap1", "_reflectionProbeCubemap2")):
+            tex = so["__file"].deref(so.get(key)) if so is not None else None
+            rgb = _texture_rgb(env, tex) if tex is not None else None
+            if rgb is not None:
+                _write_rgb_texture(os.path.join(pack_dir, "probe%d.tex" % (i + 1)), rgb, MAX_PROBE_SIZE)
+                files.append("probe%d.tex" % (i + 1))
+            else:
+                files.append("")
+        if any(files):
+            size = vec3(comp.get("_size", {"x": 0, "y": 0, "z": 0}))
+            center = vadd(node.pos, vec3(comp.get("_offset", {"x": 0, "y": 0, "z": 0})))
+            lo = to_rs_v(vsub(center, vscale(size, 0.5)))
+            hi = to_rs_v(vadd(center, vscale(size, 0.5)))
+            out["probe"] = {
+                "cubemaps": files,
+                "pos": to_rs_v(node.pos),
+                "min": [min(a, b) for a, b in zip(lo, hi)],
+                "max": [max(a, b) for a, b in zip(lo, hi)],
+            }
+
+    return out
+
+
 def material_entry(scene, mat):
     """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
     ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog."""
@@ -745,6 +909,14 @@ def material_entry(scene, mat):
             "fog_scale": round(fl.get("_FogScale", 1.0), 4),
             "fog_height_scale": round(fl.get("_FogHeightScale", 1.0), 4),
             "fog_height_offset": round(fl.get("_FogHeightOffset", 0.0), 4),
+            # Baked lighting (see export_baked): lightmap colored by the lights, reflection probe
+            # (box projection), metallic and smoothness scaled by the vertex color (r, a).
+            "lightmap": "LIGHTMAP" in kws,
+            "probe": "REFLECTION_PROBE" in kws,
+            "box": "REFLECTION_PROBE_BOX_PROJECTION" in kws,
+            "box_size_offset": to_rs_s(vec4_xyz(col.get("_ReflectionProbeBoxProjectionSizeOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
+            "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
+            "vertex_ms": "_VERTEXMODE_METALSMOOTHNESS" in kws,
         }
 
     # Other shaders (mirrors, water, ...): their color with reflections, fogged.
@@ -1389,6 +1561,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             "lights": lights,
             "group": group_of(node),
         }
+        if mr.get("m_LightmapIndex", 0xFFFF) < 0xFFFE:
+            st = mr.get("m_LightmapTilingOffset", {})
+            entry["lightmap_st"] = [round(st.get(k, d), 6) for k, d in (("x", 1.0), ("y", 1.0), ("z", 0.0), ("w", 0.0))]
         if emissive is not None:
             entry["emissive"] = emissive
             entry["lights"] = []
@@ -1440,13 +1615,19 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "sky": export_sky(scene),
         "dir_lights": export_dir_lights(scene),
         "particles": export_particles(scene),
+        "vertex_ext": True,
     }
 
     pack_dir = os.path.join(out_dir, scene_name)
     os.makedirs(pack_dir, exist_ok=True)
+
+    baked = export_baked(scene, pack_dir)
+    if baked is not None:
+        pack["baked"] = baked
     with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)
+        f.write(store.vertex_ext)
     with open(os.path.join(pack_dir, "env.json"), "w") as f:
         json.dump(pack, f, indent=1)
 

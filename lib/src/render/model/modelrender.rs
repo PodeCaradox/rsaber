@@ -14,7 +14,7 @@ use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry,
 use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
-use crate::render::fog::{DIR_LIGHTS, FogSharedRc};
+use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
 use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstNoteGlowBuf, InstParticleBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
@@ -33,6 +33,9 @@ struct Uni {
     dir_light_dir: [[f32; 4]; DIR_LIGHTS], // xyz: towards the light, w: radius
     dir_light_pos: [[f32; 4]; DIR_LIGHTS],
     dir_light_color: [[f32; 4]; DIR_LIGHTS],
+    bake_lightmap: [[f32; 4]; BAKE_IDS], // Baked lighting, see FogFrame.
+    bake_probe: [[f32; 4]; BAKE_IDS],
+    probe: [[f32; 4]; 3],
     // Rest is filled by Frame->get_view_m() and the inverse view matrices. // TODO: Or have an additional, output-specific buffer?
 }
 
@@ -49,6 +52,9 @@ struct Uni {
     dir_light_dir: array<vec4<f32>, 5>,
     dir_light_pos: array<vec4<f32>, 5>,
     dir_light_color: array<vec4<f32>, 5>,
+    bake_lightmap: array<vec4<f32>, 6>,
+    bake_probe: array<vec4<f32>, 6>,
+    probe: array<vec4<f32>, 3>,
     view_m: array<mat4x4<f32>, #VIEW_LEN#>,
     inv_view_m: array<mat4x4<f32>, #VIEW_LEN#>,
 }
@@ -774,6 +780,10 @@ impl RenderNodeExec for ModelRenderer {
                 uni.dir_light_pos[i] = [light.pos[0], light.pos[1], light.pos[2], 1.0];
                 uni.dir_light_color[i] = [light.color[0], light.color[1], light.color[2], 0.0];
             }
+
+            uni.bake_lightmap = fog_frame.bake_lightmap;
+            uni.bake_probe = fog_frame.bake_probe;
+            uni.probe = fog_frame.probe;
         }
 
         let view_m_bytes = frame.get_view_m();

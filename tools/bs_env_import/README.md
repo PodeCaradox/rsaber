@@ -6,7 +6,8 @@ reads the environments from **your own** Beat Saber installation and writes
 environment packs for rsaber. The packs are for personal use only: don't commit
 or redistribute them.
 
-Requirements: Python 3.8+, no third party packages.
+Requirements: Python 3.8+, no third party packages (Pillow is used for the BC7
+textures of the baked lighting of some environments, without it they are skipped).
 
 ```
 python3 bs_env_import.py "<Beat Saber dir>" <output dir> [EnvironmentName ...]

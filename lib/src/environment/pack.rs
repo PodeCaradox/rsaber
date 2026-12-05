@@ -7,10 +7,12 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
+use crate::render::model::EnvTexture;
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
 const VERTEX_SIZE: usize = 6 * 4; // VertexPosNormal
+const VERTEX_EXT_SIZE: usize = 4 * 4 + 4; // uv0, uv1, color (RGBA8)
 
 #[derive(Deserialize)]
 pub struct Pack {
@@ -48,6 +50,68 @@ pub struct Pack {
     pub dir_lights: Vec<PackDirLight>,
     #[serde(default)]
     pub particles: Vec<PackParticles>,
+    #[serde(default)]
+    pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
+    #[serde(default)]
+    pub baked: Option<PackBaked>,
+}
+
+// Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe, LightmapLightWithIds):
+// the color channels of 2 lightmaps and 2 reflection probe cube maps are the light of up to 6
+// bake ids, whose colors come from the lights of the light show.
+#[derive(Deserialize)]
+pub struct PackBaked {
+    pub bake_lights: Vec<PackBakeLight>,
+    #[serde(default)]
+    pub lightmaps: Vec<String>, // Texture files (empty: none).
+    #[serde(default)]
+    pub probe: Option<PackProbe>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackBakeLight {
+    pub bake_id: i32, // 1..6
+    #[serde(default)]
+    pub mix: i32, // 0: maximum, 1: sum
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default = "one")]
+    pub probe_intensity: f32,
+    #[serde(default)]
+    pub lights: Vec<(i32, f32, f32)>, // (light id, intensity, probe highlights intensity)
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackProbe {
+    pub cubemaps: Vec<String>, // Texture files (empty: none).
+    pub pos: [f32; 3],
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+// Texture file of the baked lighting ("RTX2", see the importer): RGB8 (sRGB) with all mip
+// levels, cube maps face by face (Unity's order: +x, -x, +y, -y, +z, -z in Unity's axes).
+fn load_tex_rgb(path: &Path, faces: u32) -> Option<EnvTexture> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 24 || &bin[0..4] != b"RTX2" {
+        return None;
+    }
+
+    let get = |offset: usize| u32::from_le_bytes([bin[offset], bin[offset + 1], bin[offset + 2], bin[offset + 3]]);
+    let (width, height, mip_count, file_faces, skipped_mips) = (get(4), get(8), get(12), get(16), get(20));
+    if file_faces != faces || !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() || skipped_mips > 16 {
+        return None;
+    }
+
+    let face_len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize * 3).sum();
+    let data = bin[24..].to_vec();
+    (data.len() == face_len * faces as usize).then_some(EnvTexture {
+        width,
+        height,
+        mip_count,
+        skipped_mips,
+        data,
+    })
 }
 
 // Simple particle system (Beat Saber: e.g. DustPS with the material SimpleParticle): small
@@ -175,6 +239,19 @@ pub struct PackMat {
     pub fog_height_offset: f32,
     #[serde(default)]
     pub color_light: Option<(i32, f32)>, // The color is set by a light: (light id, intensity)
+    // Baked lighting, see PackBaked.
+    #[serde(default)]
+    pub lightmap: bool,
+    #[serde(default)]
+    pub probe: bool,
+    #[serde(default, rename = "box")]
+    pub box_projection: bool,
+    #[serde(default)]
+    pub box_size_offset: [f32; 3],
+    #[serde(default)]
+    pub box_pos_offset: [f32; 3],
+    #[serde(default)]
+    pub vertex_ms: bool, // Metallic and smoothness are scaled by the vertex color (r, a).
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
@@ -321,6 +398,12 @@ pub struct PackRenderer {
     pub emissive: Option<(i32, f32)>, // (light id, intensity): glows in the color of the light.
     #[serde(default)]
     pub mat: Option<PackMat>,
+    #[serde(default = "lightmap_st")]
+    pub lightmap_st: [f32; 4], // Scale and offset of the lightmap texture coordinates.
+}
+
+fn lightmap_st() -> [f32; 4] {
+    [1.0, 1.0, 0.0, 0.0]
 }
 
 // Light tube along local +z, starting at pos.
@@ -459,8 +542,10 @@ fn one4() -> [f32; 4] {
 
 pub struct PackData {
     pub pack: Pack,
-    pub vertex_data: Vec<u8>,
+    pub vertex_data: Vec<u8>, // VertexPosNormalExt
     pub index_data: Vec<u8>,
+    pub lightmaps: [Option<EnvTexture>; 2],
+    pub probes: [Option<EnvTexture>; 2], // Cube maps
 }
 
 pub fn load_pack(dir: &Path) -> Result<PackData, String> {
@@ -479,8 +564,26 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         return Err("Environment data is truncated".to_string());
     }
 
-    let vertex_data = bin[..vertex_size].to_vec();
     let index_data = bin[vertex_size..vertex_size + index_size].to_vec();
+
+    // Vertexes with texture coordinates and colors (VertexPosNormalExt). Older imports don't
+    // have them.
+
+    let ext_size = pack.vertex_count as usize * VERTEX_EXT_SIZE;
+    let ext_opt = pack.vertex_ext.then(|| bin.get(vertex_size + index_size..vertex_size + index_size + ext_size)).flatten();
+
+    let mut vertex_data = Vec::with_capacity(pack.vertex_count as usize * (VERTEX_SIZE + VERTEX_EXT_SIZE));
+    for i in 0..pack.vertex_count as usize {
+        vertex_data.extend_from_slice(&bin[i * VERTEX_SIZE..(i + 1) * VERTEX_SIZE]);
+
+        match ext_opt {
+            Some(ext) => vertex_data.extend_from_slice(&ext[i * VERTEX_EXT_SIZE..(i + 1) * VERTEX_EXT_SIZE]),
+            None => {
+                vertex_data.extend_from_slice(&[0; 16]); // uv0, uv1
+                vertex_data.extend_from_slice(&[255; 4]); // color
+            },
+        }
+    }
 
     // Validate meshes, so invalid data can't reach the GPU.
 
@@ -521,9 +624,23 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         }
     }
 
+    // Baked lighting.
+
+    let load_tex = |files: &[String], index: usize, faces: u32| files.get(index).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgb(&dir.join(file), faces));
+
+    let (lightmaps, probes) = match &pack.baked {
+        Some(baked) => {
+            let cubemaps = baked.probe.as_ref().map(|probe| probe.cubemaps.clone()).unwrap_or_default();
+            ([load_tex(&baked.lightmaps, 0, 1), load_tex(&baked.lightmaps, 1, 1)], [load_tex(&cubemaps, 0, 6), load_tex(&cubemaps, 1, 6)])
+        },
+        None => ([None, None], [None, None]),
+    };
+
     Ok(PackData {
         pack,
         vertex_data,
         index_data,
+        lightmaps,
+        probes,
     })
 }

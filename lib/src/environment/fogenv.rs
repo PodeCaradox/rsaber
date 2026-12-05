@@ -6,9 +6,9 @@
 use cgmath::Vector3;
 
 use crate::environment::lightshow::{EnvPalette, Rgba};
-use crate::environment::pack::{Pack, PackLightMix, PackMat, PackTube};
-use crate::render::fog::{DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_DIFFUSE, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_SPECULAR, EnvLitParam};
+use crate::environment::pack::{Pack, PackBakeLight, PackLightMix, PackMat, PackTube};
+use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -193,8 +193,16 @@ pub struct SurfaceMat {
     reflection: [f32; 3], // Factor of the reflected light colors
 }
 
+// Which baked lighting textures the environment has.
+#[derive(Clone, Copy, Default)]
+pub struct BakedAvail {
+    pub lightmaps: bool,
+    pub probes: bool,
+}
+
 impl SurfaceMat {
-    pub fn new(mat: &PackMat, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+    // lightmap_st: scale and offset of the lightmap texture coordinates of the renderer.
+    pub fn new(mat: &PackMat, get_slot: &dyn Fn(i32) -> Option<usize>, baked: BakedAvail, lightmap_st: [f32; 4]) -> Self {
         let color = gamma_to_linear3(&mat.color);
         let nominal = gamma_to_linear3(&mat.nominal);
         let ambient = nominal.map(|c| (c * mat.ambient_mul).max(mat.ambient_min));
@@ -212,10 +220,28 @@ impl SurfaceMat {
         if mat.height_fog {
             flags |= ENVLIT_HEIGHT_FOG;
         }
+        if mat.lightmap && baked.lightmaps {
+            flags |= ENVLIT_LIGHTMAP;
+        }
+        if mat.probe && baked.probes {
+            flags |= ENVLIT_PROBE;
+
+            if mat.box_projection {
+                flags |= ENVLIT_BOX;
+            }
+        }
+        if mat.vertex_ms {
+            flags |= ENVLIT_VERTEX_MS;
+        }
 
         // Beat Saber: reflection probe intensity * lerp(1, color, metallic) * 2 (0.2 + 0.8 metallic) * smoothness
+        // (only an approximation without the baked reflection probe, see reflection()).
         let metallic = mat.metallic.clamp(0.0, 1.0);
-        let reflection = color.map(|c| mat.reflection * (1.0 + (c - 1.0) * metallic) * 2.0 * (0.2 + 0.8 * metallic) * mat.smoothness);
+        let reflection = if flags & ENVLIT_PROBE != 0 {
+            [0.0; 3]
+        } else {
+            color.map(|c| mat.reflection * (1.0 + (c - 1.0) * metallic) * 2.0 * (0.2 + 0.8 * metallic) * mat.smoothness)
+        };
 
         Self {
             lit: EnvLitParam {
@@ -223,6 +249,9 @@ impl SurfaceMat {
                 ambient,
                 param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
                 fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
+                lightmap_st,
+                probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
+                probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
             },
             color,
             color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),
@@ -287,11 +316,81 @@ pub struct FogEnv {
     dir_lights: Box<[DirLightInst]>,
     sky_opt: Option<SkyInst>,
     sky_boost_opt: Option<bool>, // Boost state of the current gradient
+    bake_lights: Box<[BakeLight]>,
+    probe: [[f32; 4]; 3],
+}
+
+// Light of a bake id (Beat Saber: LightmapLightWithIds).
+struct BakeLight {
+    index: usize, // 0..BAKE_IDS
+    max_mix: bool,
+    intensity: f32,
+    probe_intensity: f32,
+    lights: Box<[(usize, f32, f32)]>, // (slot, intensity, probe highlights intensity)
+}
+
+impl BakeLight {
+    fn new(pack: &PackBakeLight, get_slot: &dyn Fn(i32) -> Option<usize>) -> Option<Self> {
+        let index = usize::try_from(pack.bake_id - 1).ok().filter(|index| *index < BAKE_IDS)?;
+
+        Some(Self {
+            index,
+            max_mix: pack.mix == 0,
+            intensity: pack.intensity,
+            probe_intensity: pack.probe_intensity,
+            lights: Box::from_iter(pack.lights.iter().filter_map(|(light_id, intensity, probe)| get_slot(*light_id).map(|slot| (slot, *intensity, *probe)))),
+        })
+    }
+
+    // Linear colors for the lightmaps and the reflection probes (w: highlights), Beat Saber:
+    // LightmapLightWithIds.ProcessNewColorData (without a BakedLightsNormalizer).
+    fn eval(&self, states: &[Rgba]) -> ([f32; 4], [f32; 4]) {
+        let mut lightmap = [0.0f32; 4];
+        let mut probe = [0.0f32; 4];
+
+        for (slot, intensity, probe_highlights) in self.lights.iter() {
+            let c = state_to_gamma(&states[*slot]);
+
+            let f = intensity * c[3];
+            let l = [c[0] * f, c[1] * f, c[2] * f, c[3]];
+
+            let g = linear_to_gamma(c[3]) * intensity;
+            let p = [c[0] * g, c[1] * g, c[2] * g, c[3] * 2.0 * intensity * probe_highlights];
+
+            if self.max_mix {
+                for i in 0..3 {
+                    lightmap[i] = lightmap[i].max(l[i]);
+                }
+                for i in 0..4 {
+                    probe[i] = probe[i].max(p[i]);
+                }
+            } else {
+                for i in 0..4 {
+                    lightmap[i] += l[i];
+                    probe[i] += p[i];
+                }
+            }
+        }
+
+        (
+            [gamma_to_linear(lightmap[0] * self.intensity), gamma_to_linear(lightmap[1] * self.intensity), gamma_to_linear(lightmap[2] * self.intensity), lightmap[3] * self.intensity],
+            [gamma_to_linear(probe[0] * self.probe_intensity), gamma_to_linear(probe[1] * self.probe_intensity), gamma_to_linear(probe[2] * self.probe_intensity), probe[3] * self.probe_intensity],
+        )
+    }
 }
 
 impl FogEnv {
-    pub fn new(pack: &Pack, fog: FogSharedRc, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+    // probe_lod_offset: mip levels of the reflection probes which were left out by the import.
+    pub fn new(pack: &Pack, fog: FogSharedRc, get_slot: &dyn Fn(i32) -> Option<usize>, probe_lod_offset: f32) -> Self {
         let param = pack.fog.map(|fog| [fog.attenuation, fog.offset, fog.height_start, fog.height_height]).unwrap_or([0.002, 0.0, -300.0, 10.0]);
+
+        let bake_lights: Box<[BakeLight]> = pack.baked.as_ref().map_or_else(|| Box::from([]), |baked| Box::from_iter(baked.bake_lights.iter().filter_map(|bake_light| BakeLight::new(bake_light, get_slot))));
+
+        let probe = pack.baked.as_ref().and_then(|baked| baked.probe.as_ref()).map_or([[0.0; 4]; 3], |probe| [
+            [probe.pos[0], probe.pos[1], probe.pos[2], probe_lod_offset],
+            [probe.min[0], probe.min[1], probe.min[2], 0.0],
+            [probe.max[0], probe.max[1], probe.max[2], 0.0],
+        ]);
 
         let dir_lights = Box::from_iter(pack.dir_lights.iter().take(DIR_LIGHTS).map(|light| DirLightInst {
             pos: light.pos,
@@ -316,6 +415,8 @@ impl FogEnv {
             dir_lights,
             sky_opt,
             sky_boost_opt: None,
+            bake_lights,
+            probe,
         }
     }
 
@@ -324,6 +425,17 @@ impl FogEnv {
 
         frame.enabled = self.enabled;
         frame.param = self.param;
+
+        // Baked lighting.
+
+        frame.bake_lightmap = [[0.0; 4]; BAKE_IDS];
+        frame.bake_probe = [[0.0; 4]; BAKE_IDS];
+        for bake_light in self.bake_lights.iter() {
+            let (lightmap, probe) = bake_light.eval(states);
+            frame.bake_lightmap[bake_light.index] = lightmap;
+            frame.bake_probe[bake_light.index] = probe;
+        }
+        frame.probe = self.probe;
 
         // Directional lights (Beat Saber: LightManager, (color * intensity).linear).
 

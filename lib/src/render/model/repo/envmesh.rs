@@ -2,19 +2,95 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
-use wgpu::BufferUsages;
 use wgpu::util::BufferInitDescriptor;
+use wgpu::{BufferUsages, FilterMode, MipmapFilterMode, Sampler, TextureFormat, TextureView};
 
 use crate::asset::AssetManagerRc;
-use crate::output::OutputDeviceRc;
+use crate::output::{OutputDeviceRc, OutputSamplerDesc};
 use crate::render::model::{Color, EnvLitParam, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
+// Texture of the baked lighting of an environment: RGB8 (sRGB) with all mip levels, cube maps
+// face by face (each face with all mip levels).
+pub struct EnvTexture {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    pub skipped_mips: u32, // Mip levels of the original which were left out (lod offset).
+    pub data: Vec<u8>,
+}
+
+impl EnvTexture {
+    fn to_rgba(&self) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(self.data.len() / 3 * 4);
+        for rgb in self.data.chunks_exact(3) {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        rgba
+    }
+}
+
 // Mesh data of an environment, loaded at runtime (see environment module).
 pub struct EnvMeshData {
-    pub vertex_data: Vec<u8>, // VertexPosNormal
-    pub index_data: Vec<u8>, // u16
-    pub submeshes: Vec<(u32, u32, i32)>, // (index start, index count, base vertex)
+    vertex_data: Vec<u8>, // VertexPosNormalExt
+    index_data: Vec<u8>, // u16
+    submeshes: Vec<(u32, u32, i32)>, // (index start, index count, base vertex)
+    baked: RefCell<EnvBaked>,
+}
+
+// Textures of the baked lighting: lightmap 1, 2, reflection probe 1, 2.
+enum EnvBaked {
+    Data([Option<EnvTexture>; 4]),
+    Gpu(Sampler, [TextureView; 4]),
+}
+
+impl EnvMeshData {
+    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2]) -> Self {
+        let [lightmap1, lightmap2] = lightmaps;
+        let [probe1, probe2] = probes;
+
+        Self {
+            vertex_data,
+            index_data,
+            submeshes,
+            baked: RefCell::new(EnvBaked::Data([lightmap1, lightmap2, probe1, probe2])),
+        }
+    }
+
+    // GPU textures of the baked lighting (black if not available), uploaded on first use.
+    fn get_baked_textures(&self, output_device: &OutputDeviceRc) -> (Sampler, [TextureView; 4]) {
+        let mut baked = self.baked.borrow_mut();
+
+        if let EnvBaked::Data(textures) = &*baked {
+            let format = TextureFormat::Rgba8UnormSrgb;
+
+            let lightmap = |tex_opt: &Option<EnvTexture>| match tex_opt {
+                Some(tex) => output_device.create_texture_2d_mips(tex.width, tex.height, tex.mip_count, format, 4, &tex.to_rgba()),
+                None => output_device.create_texture_2d_mips(1, 1, 1, format, 4, &[0, 0, 0, 255]),
+            };
+
+            let probe = |tex_opt: &Option<EnvTexture>| match tex_opt {
+                Some(tex) => output_device.create_texture_cube(tex.width, tex.mip_count, format, 4, &tex.to_rgba()),
+                None => output_device.create_texture_cube(1, 1, format, 4, &[0, 0, 0, 255].repeat(6)),
+            };
+
+            let views = [lightmap(&textures[0]), lightmap(&textures[1]), probe(&textures[2]), probe(&textures[3])];
+
+            let sampler = output_device.create_sampler(&OutputSamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::Linear,
+                ..Default::default()
+            });
+
+            *baked = EnvBaked::Gpu(sampler, views);
+        }
+
+        match &*baked {
+            EnvBaked::Gpu(sampler, views) => (sampler.clone(), views.clone()),
+            EnvBaked::Data(_) => unreachable!(),
+        }
+    }
 }
 
 // All environment meshes share one Mesh, each submesh is one environment mesh.
@@ -73,7 +149,7 @@ fn build_mesh(data: &EnvMeshData, output_device: OutputDeviceRc, inst_sh_type: I
         usage: BufferUsages::INDEX,
     });
 
-    Mesh::new(vertex_buf, index_buf, VertexShaderType::PosNormal, submeshes)
+    Mesh::new(vertex_buf, index_buf, VertexShaderType::PosNormalExt, submeshes)
 }
 
 // Like EnvMesh, but unlit and added to the frame: emissive meshes which glow in the
@@ -224,7 +300,16 @@ impl ModelFactory for EnvLitMeshParam {
         build_mesh(&self.data, output_device, InstShaderType::EnvLit)
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        // The shader needs the textures of the baked lighting.
+
+        for inst_sh_impl in inst_sh_impls.iter_mut() {
+            if let InstShaderImplType::EnvLit(env_lit) = inst_sh_impl && !env_lit.has_textures() {
+                let (sampler, textures) = self.data.get_baked_textures(&output_device);
+                env_lit.set_textures(&sampler, &textures);
+            }
+        }
+
         EnvLitMesh {
             submesh: self.submesh,
             lit: self.lit,
