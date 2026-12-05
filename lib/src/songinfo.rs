@@ -27,6 +27,7 @@ use serde::de::{Error as de_Error, Visitor};
 use serde_json::{Error as json_Error, Value};
 
 use crate::asset::{AssetError, AssetManagerRc};
+use crate::lightbox::EventBoxGroup;
 use crate::render::model::Color;
 use crate::songdef::SongDifficulty;
 
@@ -306,8 +307,8 @@ impl BeatmapInfo {
 
         // Beatmap v4: light events are stored in a separate lightshow file.
 
-        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
-            return Ok(beatmap.with_events(events, boost_events));
+        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events, event_box_groups)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
+            return Ok(beatmap.with_events(events, boost_events).with_event_box_groups(event_box_groups));
         }
 
         Ok(beatmap)
@@ -763,6 +764,7 @@ pub struct Beatmap {
     bombs: Box<[Bomb]>,
     events: Box<[LightEvent]>,
     boost_events: Box<[BoostEvent]>,
+    event_box_groups: Vec<EventBoxGroup>,
 }
 
 // Basic beatmap event (lights, laser speeds, ring rotation, ...).
@@ -845,6 +847,7 @@ impl Beatmap {
             bombs: bombs.into_boxed_slice(),
             events: Box::from([]),
             boost_events: Box::from([]),
+            event_box_groups: Vec::new(),
         })
     }
 
@@ -855,6 +858,7 @@ impl Beatmap {
             bombs: bombs.into_boxed_slice(),
             events: Box::from([]),
             boost_events: Box::from([]),
+            event_box_groups: Vec::new(),
         }
     }
 
@@ -862,6 +866,16 @@ impl Beatmap {
         self.events = events.into_boxed_slice();
         self.boost_events = boost_events.into_boxed_slice();
         self
+    }
+
+    fn with_event_box_groups(mut self, event_box_groups: Vec<EventBoxGroup>) -> Self {
+        self.event_box_groups = event_box_groups;
+        self
+    }
+
+    // Event boxes for the light groups of the environment ("v3 lights").
+    pub fn get_event_box_groups(&self) -> &[EventBoxGroup] {
+        &self.event_box_groups
     }
 
     pub fn get_events(&self) -> &[LightEvent] {
@@ -1701,7 +1715,7 @@ fn parse_boost_events(raw_events: &[Value], time_key: &str, on_key: &str) -> Vec
 }
 
 // Beatmap v4 lightshow file.
-fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>)> {
+fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>)> {
     let asset_file = asset_mgr.open(&format!("/{}", filename))?;
     let buf = asset_file.read_str()?;
     let value: Value = serde_json::from_str(&buf)?;
@@ -1752,7 +1766,7 @@ fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<L
     events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
     boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
 
-    Ok((events, boost_events))
+    Ok((events, boost_events, crate::lightbox::parse_v4(&value)))
 }
 
 fn get_version(top_value: &Value) -> Result<&str> {

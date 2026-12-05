@@ -32,6 +32,59 @@ pub struct Pack {
     pub groups: Vec<PackGroup>,
     #[serde(default)]
     pub rings: Vec<PackRingSet>,
+    #[serde(default)]
+    pub light_groups: Vec<PackLightGroup>,
+    #[serde(default)]
+    pub anim_nodes: Vec<PackAnimNode>,
+    #[serde(default)]
+    pub rotation_targets: Vec<PackAnimTarget>,
+    #[serde(default)]
+    pub translation_targets: Vec<PackAnimTarget>,
+}
+
+// Light group of the newer lighting system ("v3 lights"): element i has light id
+// start_light_id + i. The counts are the group sizes for the event box filters.
+#[derive(Deserialize)]
+pub struct PackLightGroup {
+    pub id: i32,
+    pub start_light_id: i32,
+    pub count: i32,
+    #[serde(default)]
+    pub color_count: i32,
+    #[serde(default)]
+    pub rotation_counts: [i32; 3],
+    #[serde(default)]
+    pub translation_counts: [i32; 3],
+    #[serde(default)]
+    pub color: bool,
+}
+
+// Transform animated by light groups: world = parent * pre * local, where Beat Saber
+// replaces the local rotation (rotation targets) or local position (translation targets).
+#[derive(Deserialize)]
+pub struct PackAnimNode {
+    #[serde(default = "no_group")]
+    pub parent: i32,
+    pub pre_pos: [f32; 3],
+    pub pre_rot: [f32; 4],
+    pub pre_scale: [f32; 3],
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Deserialize)]
+pub struct PackAnimTarget {
+    pub group: i32,
+    pub element: i32,
+    pub axis: i32, // Unity axis: 0 = x, 1 = y, 2 = z
+    pub node: u32,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub limits: [f32; 2], // Translation
+    #[serde(default)]
+    pub dist_limits: [f32; 2],
 }
 
 // Track lane rings (Beat Saber: TrackLaneRingsManager): ring prefab, spacing and the
@@ -126,6 +179,8 @@ pub struct PackRenderer {
     pub lights: Vec<(i32, f32)>, // (light id, weight): approximation of the baked lighting
     #[serde(default = "no_group")]
     pub group: i32,
+    #[serde(default = "no_group")]
+    pub anim: i32, // Animated node, the transform is relative to it.
 }
 
 // Light tube along local +z, starting at pos.
@@ -146,6 +201,8 @@ pub struct PackTube {
     pub white: f32,
     #[serde(default = "no_group")]
     pub group: i32,
+    #[serde(default = "no_group")]
+    pub anim: i32, // Animated node, the transform is relative to it.
 }
 
 #[derive(Deserialize, Clone)]
@@ -277,6 +334,17 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         if renderer.mesh as usize >= pack.meshes.len() {
             return Err("Environment renderer refers to unknown mesh".to_string());
         }
+    }
+
+    let anim_len = pack.anim_nodes.len();
+    for (index, node) in pack.anim_nodes.iter().enumerate() {
+        if node.parent >= index as i32 {
+            return Err("Environment animated nodes are invalid".to_string());
+        }
+    }
+    if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
+        || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
+        return Err("Environment refers to unknown animated node".to_string());
     }
 
     for ring_set in &pack.rings {

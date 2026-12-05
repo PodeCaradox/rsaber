@@ -30,15 +30,18 @@ import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from unityreader import Environment, decode_mesh  # noqa: E402
+from unityreader import Environment, decode_mesh, get_reference  # noqa: E402
 
 FORMAT = 1
 
 DEFAULT_ENVS = ["InterscopeEnvironment"]
 
 # Scene name -> bundle name prefix, if they differ.
+# Scene name -> bundle prefix, for scenes whose bundle is named differently.
 SCENE_ALIASES = {
     "DefaultEnvironment": "thefirstenvironment",
+    "GreenDayGrenadeEnvironment": "greendayenvironment",
+    "Halloween2Environment": "halloweenenvironment",
 }
 
 COLOR_SO_NAMES = {
@@ -79,6 +82,7 @@ CLASS_MESHFILTER = 33
 CLASS_MONOBEHAVIOUR = 114
 CLASS_CANVAS = 223
 CLASS_RECTTRANSFORM = 224
+CLASS_ASSETBUNDLE = 142
 
 
 # --- Math (Unity space: x right, y up, z forward, left-handed) ----------------
@@ -431,6 +435,189 @@ class MeshStore:
         return self.index[key]
 
 
+# --- Light groups (Beat Saber lighting with event boxes, "v3 lights") ---------
+
+def compose(a, b):
+    """Transform a (pos, rot, scale) followed by b, like Unity (lossy scale)."""
+    return (vadd(a[0], qrot(a[1], vmul(a[2], b[0]))), qnorm(qmul(a[1], b[1])), vmul(a[2], b[2]))
+
+
+IDENTITY = ((0, 0, 0), (0, 0, 0, 1), (1, 1, 1))
+
+
+def local_of(node):
+    tr = node.tr
+    return (vec3(tr["m_LocalPosition"]), quat(tr["m_LocalRotation"]), vec3(tr["m_LocalScale"]))
+
+
+def chain(top, node):
+    """Composition of the local transforms below top (exclusive) down to node (inclusive)."""
+    path = []
+    while node is not None and node is not top:
+        path.append(node)
+        node = node.parent
+    t = IDENTITY
+    for n in reversed(path):
+        t = compose(t, local_of(n))
+    return t
+
+
+def rs_trs(t):
+    return {"pos": to_rs_v(t[0]), "rot": to_rs_q(t[1]), "scale": to_rs_s(t[2])}
+
+
+def export_light_groups(scene):
+    """Light groups with their color, rotation and translation elements. Beat Saber sets the local
+    rotation (rotation groups) and the local position (translation groups) of the element
+    transforms directly, these transforms become animated nodes."""
+
+    groups = {}  # id(LightGroup component) -> entry
+    lg_by_path = {}
+
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "LightGroup":
+                continue
+            so = comp["__file"].deref(comp.get("_lightGroupSO"))
+            if so is None:
+                continue
+            count = so.get("_numberOfElements", 0)
+            entry = {
+                "id": so.get("_groupId", -1),
+                "start_light_id": so.get("_startLightId", 0),
+                "count": count,
+                "color_count": count,
+                "rotation_counts": [count, count, count],
+                "translation_counts": [count, count, count],
+                "color": False,
+            }
+            provider = get_reference(so, so.get("_countProvider"))
+            if provider is not None and provider["type"].get("class"):
+                counts = provider_counts(provider)
+                if counts is None:
+                    print("  Light group {}: count provider {} not supported: {}".format(entry["id"], provider["type"]["class"], json.dumps(provider["data"], default=str)[:300]))
+                else:
+                    entry.update(counts)
+            if entry["id"] < 0:
+                continue
+            groups[id(comp)] = entry
+            lg_by_path[(comp["__file"].name, comp["__path_id"])] = entry
+
+    def group_of_ptr(owner, ptr):
+        comp = owner["__file"].deref(ptr)
+        if comp is None:
+            return None
+        return lg_by_path.get((comp["__file"].name, comp["__path_id"]))
+
+    anim_index = {}  # id(node) -> anim node index (assigned later)
+    anim_order = []
+    rotation_targets = []
+    translation_targets = []
+
+    def add_anim(node):
+        if id(node) not in anim_index:
+            anim_index[id(node)] = None
+            anim_order.append(node)
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "LightColorGroup":
+                g = group_of_ptr(comp, comp.get("_lightGroup"))
+                if g is not None:
+                    g["color"] = True
+            elif name == "LightRotationGroup":
+                g = group_of_ptr(comp, comp.get("_lightGroup"))
+                if g is None:
+                    continue
+                for axis, key in enumerate(("_xTransforms", "_yTransforms", "_zTransforms")):
+                    mirror = bool(comp.get("_mirror" + "XYZ"[axis], 0))
+                    for element, ptr in enumerate(comp.get(key, [])):
+                        tn = scene.node_of_pptr(comp, ptr)
+                        if tn is None:
+                            continue
+                        add_anim(tn)
+                        rotation_targets.append({"group": g["id"], "element": element, "axis": axis, "_node": tn, "mirror": mirror})
+            elif name == "LightTranslationGroup":
+                g = group_of_ptr(comp, comp.get("_lightGroup"))
+                if g is None:
+                    continue
+                lists = [comp.get(k, []) for k in ("_xTransforms", "_yTransforms", "_zTransforms")]
+                for element in range(g["count"]):
+                    for axis in range(3):
+                        if element >= len(lists[axis]):
+                            continue
+                        tn = scene.node_of_pptr(comp, lists[axis][element])
+                        if tn is None:
+                            continue
+                        c = "xyz"[axis]
+                        limits = comp.get("_{}TranslationLimits".format(c), {"x": -1.0, "y": 1.0})
+                        dist = comp.get("_{}DistributionLimits".format(c), {"x": -1.0, "y": 1.0})
+                        add_anim(tn)
+                        translation_targets.append({
+                            "group": g["id"], "element": element, "axis": axis, "_node": tn,
+                            "mirror": bool(comp.get("_mirror" + c.upper(), 0)),
+                            "limits": [round(limits["x"], 5), round(limits["y"], 5)],
+                            "dist_limits": [round(dist["x"], 5), round(dist["y"], 5)],
+                        })
+
+    # Animated nodes, parents first (scene.nodes is in depth first order).
+    order = {id(n): i for i, n in enumerate(scene.nodes)}
+    anim_order.sort(key=lambda n: order[id(n)])
+    anim_nodes = []
+    for index, node in enumerate(anim_order):
+        anim_index[id(node)] = index
+    for node in anim_order:
+        parent = node.parent
+        while parent is not None and id(parent) not in anim_index:
+            parent = parent.parent
+        pre = chain(parent, node.parent) if node.parent is not None else IDENTITY
+        if parent is not None and node.parent is parent:
+            pre = IDENTITY
+        entry = {"parent": anim_index[id(parent)] if parent is not None else -1}
+        entry.update({"pre_" + k: v for k, v in rs_trs(pre).items()})
+        entry.update(rs_trs(local_of(node)))
+        anim_nodes.append(entry)
+
+    for t in rotation_targets + translation_targets:
+        t["node"] = anim_index[id(t.pop("_node"))]
+
+    def anim_of(node):
+        """Nearest animated node (the node itself or an ancestor) and the transform relative to it."""
+        n = node
+        while n is not None and id(n) not in anim_index:
+            n = n.parent
+        if n is None:
+            return -1, None
+        return anim_index[id(n)], chain(n, node)
+
+    light_groups = sorted(groups.values(), key=lambda g: g["id"])
+    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of
+
+
+def provider_counts(provider):
+    """Element counts of a count provider (LightGroupCountProviderDefault / ...Composite)."""
+    data = provider.get("data", {})
+    cls = provider["type"].get("class")
+    if cls == "LightGroupCountProviderDefault" and isinstance(data.get("_count"), int):
+        c = data["_count"]
+        return {"count": c, "color_count": c, "rotation_counts": [c, c, c], "translation_counts": [c, c, c]}
+    sets = data.get("_sets")
+    if cls != "LightGroupCountProviderComposite" or not isinstance(sets, list):
+        return None
+    color = 0
+    rotation = [0, 0, 0]
+    translation = [0, 0, 0]
+    for s in sets:
+        c = s.get("_count", s.get("count", 0)) if isinstance(s, dict) else 0
+        color = max(color, c)
+        for axis in range(3):
+            rotation[axis] = max(rotation[axis], c)
+            translation[axis] = max(translation[axis], c)
+    return {"color_count": color, "rotation_counts": rotation, "translation_counts": translation}
+
+
 def tube_entry(node, comp, pos, rot, scale):
     """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
     tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
@@ -612,6 +799,23 @@ def export_rings(scene, store):
     return rings
 
 
+def scene_file_of(env, bundle, scene_name):
+    """Serialized file of a scene. A scene bundle can contain several scenes, the AssetBundle
+    object maps the scene paths to the files (m_SceneHashes)."""
+    scene_files = [env.files[name.lower()] for name in bundle.files if name.lower() in env.files]
+    for sf in scene_files:
+        for pid, o in sf.objects.items():
+            if o.class_id != CLASS_ASSETBUNDLE:
+                continue
+            for entry in sf.read(pid).get("m_SceneHashes", []):
+                path, cab = entry.get("first", ""), entry.get("second", "")
+                stem = os.path.splitext(os.path.basename(path))[0]
+                if stem.lower() == scene_name.lower() and cab.lower() in env.files:
+                    return env.files[cab.lower()]
+    # Fallback: the serialized file with the most game objects.
+    return max(scene_files, key=lambda sf: sum(1 for o in sf.objects.values() if o.class_id == CLASS_GAMEOBJECT))
+
+
 def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
     scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
@@ -628,9 +832,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     if assets_bundle:
         env.load_bundle(assets_bundle)
 
-    # The scene file is the serialized file of the scene bundle with the most game objects.
-    scene_files = [env.files[name.lower()] for name in bundle.files if name.lower() in env.files]
-    scene_sf = max(scene_files, key=lambda sf: sum(1 for o in sf.objects.values() if o.class_id == CLASS_GAMEOBJECT))
+    scene_sf = scene_file_of(env, bundle, scene_name)
     scene = Scene(env, scene_sf)
 
     colors = None
@@ -737,6 +939,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     })
                     node_group[id(tn)] = len(groups) - 1
 
+    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of = export_light_groups(scene)
+
     # Lights (tubes).
 
     for node in scene.nodes:
@@ -749,6 +953,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             if t is None:
                 continue
             t["group"] = group_of(node)
+            anim, rel = anim_of(node)
+            if anim >= 0:
+                tr = tube_entry(node, comp, *rel)
+                t["pos"], t["rot"], t["anim"] = tr["pos"], tr["rot"], anim
             tubes.append(t)
 
     # Static geometry.
@@ -804,7 +1012,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
         lights = [[lid, round(min(1.5, w), 4)] for lid, w in sorted(weights.items()) if w > 0.02]
 
-        renderers.append({
+        entry = {
             "name": node.name,
             "mesh": mesh_index,
             "pos": to_rs_v(node.pos),
@@ -813,7 +1021,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             "color": [round(c, 4) for c in color],
             "lights": lights,
             "group": group_of(node),
-        })
+        }
+        anim, rel = anim_of(node)
+        if anim >= 0:
+            entry.update(rs_trs(rel))
+            entry["anim"] = anim
+        renderers.append(entry)
 
     rings = export_rings(scene, store)
 
@@ -843,6 +1056,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "light_switch": light_switch,
         "groups": groups,
         "rings": rings,
+        "light_groups": light_groups,
+        "anim_nodes": anim_nodes,
+        "rotation_targets": rotation_targets,
+        "translation_targets": translation_targets,
     }
 
     pack_dir = os.path.join(out_dir, scene_name)
@@ -853,8 +1070,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     with open(os.path.join(pack_dir, "env.json"), "w") as f:
         json.dump(pack, f, indent=1)
 
-    print("  {}: {} meshes, {} renderers, {} lights, {} light groups, {} effects, {} ring sets ({:.1f}s)".format(
-        scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), len(rings), time.time() - t0))
+    print("  {}: {} meshes, {} renderers, {} lights, {} light switches, {} effects, {} ring sets, {} light groups, {} animated nodes ({:.1f}s)".format(
+        scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), len(rings), len(light_groups), len(anim_nodes), time.time() - t0))
     return True
 
 

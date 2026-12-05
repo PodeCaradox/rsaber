@@ -8,6 +8,8 @@ use std::path::{self, PathBuf};
 
 use crate::APP_NAME;
 
+mod lightgroups;
+
 mod lightshow;
 pub use lightshow::EnvPalette;
 

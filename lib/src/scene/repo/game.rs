@@ -691,7 +691,9 @@ impl Game {
                 bpm_info.get_ts(event.bpm_pos).map(|ts| (ts, event.on))
             }).collect();
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, settings.env_effects)
+            let beat_to_time = |beat: f32| bpm_info.get_ts(beat);
+
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects)
         });
 
         // Setup sabers.

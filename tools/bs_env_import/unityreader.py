@@ -315,7 +315,9 @@ class SerializedType:
         self.class_id = 0
         self.script_type_index = -1
         self.tree = None
-        self.class_name = None  # For ref types.
+        self.class_name = None  # For ref types ([SerializeReference]): class, namespace, assembly.
+        self.namespace = None
+        self.assembly = None
 
 
 class ObjectInfo:
@@ -400,8 +402,8 @@ class SerializedFile:
             if self.version >= 21:
                 if is_ref:
                     t.class_name = r.cstr()
-                    r.cstr()
-                    r.cstr()
+                    t.namespace = r.cstr()
+                    t.assembly = r.cstr()
                 else:
                     n = r.i32()
                     for _ in range(n):
@@ -474,7 +476,7 @@ def read_node(r, node, sf):
     elif t == "Array":
         v = read_array(r, node, sf)
     elif t == "ManagedReferencesRegistry":
-        raise NotImplementedError("ManagedReferencesRegistry")
+        v = read_references(r, node, sf)
     else:
         v = {}
         for c in node.children:
@@ -484,6 +486,44 @@ def read_node(r, node, sf):
         r.align(4)
 
     return v
+
+
+def read_references(r, node, sf):
+    """[SerializeReference] objects (registry version 2): {"version": 2, "RefIds": [{"rid", "type", "data"}]}.
+    The data layout of each object comes from the ref types of the serialized file."""
+    version = r.i32()
+    if version != 2:
+        raise NotImplementedError("ManagedReferencesRegistry version {}".format(version))
+    ref_ids = next((c for c in node.children if c.name == "RefIds"), None)
+    elem = ref_ids.children[0].children[1] if ref_ids is not None and ref_ids.children and ref_ids.children[0].type == "Array" else None
+    if elem is None:
+        raise NotImplementedError("ManagedReferencesRegistry layout")
+    rid_node = next(c for c in elem.children if c.name == "rid")
+    type_node = next(c for c in elem.children if c.name == "type")
+    objects = []
+    for _ in range(r.i32()):
+        rid = read_node(r, rid_node, sf)
+        ref_type = read_node(r, type_node, sf)
+        data = {}
+        cls, ns, asm = ref_type.get("class", ""), ref_type.get("ns", ""), ref_type.get("asm", "")
+        if cls:
+            tree = next((t.tree for t in sf.ref_types if t.class_name == cls and t.namespace == ns and t.assembly == asm), None)
+            if tree is None:
+                raise NotImplementedError("Unknown reference type {}".format(cls))
+            data = read_node(r, tree, sf)
+        objects.append({"rid": rid, "type": ref_type, "data": data})
+    return {"version": version, "RefIds": objects}
+
+
+def get_reference(obj, ptr):
+    """Object of a [SerializeReference] field ({"rid": n}) of a read object, or None."""
+    rid = (ptr or {}).get("rid")
+    for key, value in obj.items():
+        if isinstance(value, dict) and "RefIds" in value:
+            for ref in value["RefIds"]:
+                if ref["rid"] == rid:
+                    return ref
+    return None
 
 
 def read_array(r, arr_node, sf):

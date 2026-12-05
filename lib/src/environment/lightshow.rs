@@ -16,6 +16,7 @@ const HIGHLIGHT_ALPHA: f32 = 1.0;
 // Linear color + intensity (alpha).
 pub type Rgba = [f32; 4];
 
+#[derive(Clone)]
 pub struct EnvPalette {
     env0: [f32; 3],
     env1: [f32; 3],
@@ -48,6 +49,19 @@ impl EnvPalette {
             env1_boost: map_colors.env1_boost_opt.map(|color| color.0).unwrap_or(if has_map_colors { env1 } else { Color::from_srgb_float(pack_colors.env1_boost[0], pack_colors.env1_boost[1], pack_colors.env1_boost[2]).0 }),
             envw_boost: Color::from_srgb_float(pack_colors.envw_boost[0], pack_colors.envw_boost[1], pack_colors.envw_boost[2]).0,
             supports_boost: pack_colors.supports_boost || map_colors.env0_boost_opt.is_some(),
+        }
+    }
+
+    // Color of a light group event: 0 = color 0, 1 = color 1, 2 = white (Beat Saber ColorManager).
+    pub fn get_type_color(&self, color_type: i32, boost: bool) -> [f32; 3] {
+        let boost = boost && self.supports_boost;
+        match (color_type, boost) {
+            (1, false) => self.env1,
+            (1, true) => self.env1_boost,
+            (2, false) => self.envw,
+            (2, true) => self.envw_boost,
+            (_, false) => self.env0,
+            (_, true) => self.env0_boost,
         }
     }
 
@@ -169,6 +183,11 @@ impl LightShow {
             effects,
             prev_ts: f32::NEG_INFINITY,
         }
+    }
+
+    // Color boost state of the last update.
+    pub fn is_boost(&self) -> bool {
+        self.boost_index_opt.is_some_and(|index| self.boost_events[index].1)
     }
 
     pub fn get_light_ids(&self) -> impl Iterator<Item = i32> + '_ {

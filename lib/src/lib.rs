@@ -20,6 +20,8 @@ mod circbuf;
 
 mod environment;
 
+mod lightbox;
+
 mod macros {
     pub use rsaber_macros::*;
 }

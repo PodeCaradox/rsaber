@@ -6,10 +6,12 @@
 
 use std::rc::Rc;
 
-use cgmath::{Deg, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
+use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
+use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{PackData, PackGroup, PackRingSet, PackTube};
+use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackRingSet, PackTube};
+use crate::lightbox::EventBoxGroup;
 use crate::render::model::{Color, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
@@ -37,6 +39,7 @@ struct RendererInst {
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
     group_opt: Option<usize>,
+    anim_opt: Option<usize>, // Transform is relative to this animated node.
 }
 
 struct TubeInst {
@@ -47,6 +50,140 @@ struct TubeInst {
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
     group_opt: Option<usize>,
+    anim_opt: Option<usize>,
+}
+
+// Position, rotation, scale (composed like Unity transforms, lossy scale).
+#[derive(Clone, Copy)]
+struct Trs {
+    pos: Vector3<f32>,
+    rot: Quaternion<f32>,
+    scale: Vector3<f32>,
+}
+
+impl Trs {
+    fn identity() -> Self {
+        Self {
+            pos: Vector3::zero(),
+            rot: Quaternion::one(),
+            scale: Vector3::new(1.0, 1.0, 1.0),
+        }
+    }
+
+    fn new(pos: &[f32; 3], rot: &[f32; 4], scale: &[f32; 3]) -> Self {
+        Self {
+            pos: to_vec(pos),
+            rot: to_quat(rot),
+            scale: to_vec(scale),
+        }
+    }
+
+    fn then(&self, other: &Trs) -> Trs {
+        Trs {
+            pos: self.pos + self.rot * self.scale.mul_element_wise(other.pos),
+            rot: self.rot * other.rot,
+            scale: self.scale.mul_element_wise(other.scale),
+        }
+    }
+}
+
+// Transform animated by light groups (Beat Saber sets its local rotation or position).
+struct AnimNodeInst {
+    parent_opt: Option<usize>,
+    pre: Trs,
+    local: Trs,
+    rotations: Vec<(usize, Vector3<f32>, bool)>, // (timeline, rsaber axis, mirror)
+    translations: Vec<(usize, usize, [f32; 2], [f32; 2], bool)>, // (timeline, Unity axis, limits, distribution limits, mirror)
+}
+
+struct AnimState {
+    nodes: Box<[AnimNodeInst]>,
+    rotation_timelines: Vec<Box<[RotationEvent]>>,
+    translation_timelines: Vec<Box<[TranslationEvent]>>,
+    world: Vec<Trs>,
+}
+
+impl AnimState {
+    fn new(pack_nodes: &[PackAnimNode], pack: &crate::environment::pack::Pack, events: &mut lightgroups::LightGroupEvents) -> Self {
+        let mut nodes: Vec<AnimNodeInst> = pack_nodes.iter().map(|node| AnimNodeInst {
+            parent_opt: usize::try_from(node.parent).ok(),
+            pre: Trs::new(&node.pre_pos, &node.pre_rot, &node.pre_scale),
+            local: Trs::new(&node.pos, &node.rot, &node.scale),
+            rotations: Vec::new(),
+            translations: Vec::new(),
+        }).collect();
+
+        let mut rotation_timelines = Vec::new();
+        for target in pack.rotation_targets.iter() {
+            // Unity axes x (right), y (up), z (forward) in rsaber space.
+            let axis = match target.axis {
+                0 => Vector3::unit_x(),
+                1 => Vector3::unit_z(),
+                _ => Vector3::unit_y(),
+            };
+
+            let timeline = events.rotations.remove(&(target.group, target.element, target.axis)).unwrap_or_else(|| Box::from([]));
+            nodes[target.node as usize].rotations.push((rotation_timelines.len(), axis, target.mirror));
+            rotation_timelines.push(timeline);
+        }
+
+        let mut translation_timelines = Vec::new();
+        for target in pack.translation_targets.iter() {
+            let timeline = events.translations.remove(&(target.group, target.element, target.axis)).unwrap_or_else(|| Box::from([]));
+            nodes[target.node as usize].translations.push((translation_timelines.len(), target.axis as usize, target.limits, target.dist_limits, target.mirror));
+            translation_timelines.push(timeline);
+        }
+
+        let len = nodes.len();
+
+        Self {
+            nodes: nodes.into_boxed_slice(),
+            rotation_timelines,
+            translation_timelines,
+            world: vec![Trs::identity(); len],
+        }
+    }
+
+    fn update(&mut self, ts: f32) {
+        for index in 0..self.nodes.len() {
+            let node = &self.nodes[index];
+            let mut local = node.local;
+
+            // Rotation groups set the local rotation (LightRotationEventHandler, transform mode 0).
+            if !node.rotations.is_empty() {
+                let mut rot = Quaternion::one();
+                for (timeline, axis, mirror) in node.rotations.iter() {
+                    let angle = lightgroups::eval_rotation(&self.rotation_timelines[*timeline], ts);
+                    let angle = if *mirror { -angle } else { angle };
+                    // Unity rotation sense (left-handed) -> rsaber (right-handed).
+                    rot = rot * Quaternion::from_axis_angle(*axis, Deg(-angle));
+                }
+                local.rot = rot;
+            }
+
+            // Translation groups set the local position of the masked axes.
+            if !node.translations.is_empty() {
+                let mut unity_pos = [0.0f32; 3];
+                for (timeline, axis, limits, distribution_limits, mirror) in node.translations.iter() {
+                    unity_pos[*axis] = lightgroups::eval_translation(&self.translation_timelines[*timeline], ts, *limits, *distribution_limits, *mirror);
+                }
+                local.pos = Vector3::new(unity_pos[0], unity_pos[2], unity_pos[1]);
+            }
+
+            let parent = node.parent_opt.map_or(Trs::identity(), |parent| self.world[parent]);
+            self.world[index] = parent.then(&node.pre).then(&local);
+        }
+    }
+
+    fn apply(&self, node: usize, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) -> (Vector3<f32>, Quaternion<f32>, Vector3<f32>) {
+        let trs = self.world[node].then(&Trs {
+            pos: *pos,
+            rot: *rot,
+            scale: *scale,
+        });
+
+        (trs.scale, trs.rot, trs.pos)
+    }
 }
 
 struct RotateParam {
@@ -345,6 +482,9 @@ pub struct EnvRuntime {
     pairs: Box<[PairParam]>,
     ring_sets: Box<[RingSet]>,
     events: Box<[EnvEvent]>, // Events of the moving effects.
+    group_colors: Box<[(usize, Box<[ColorEvent]>)]>, // (slot, color events of a light group element)
+    anim_opt: Option<AnimState>,
+    palette: EnvPalette,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -358,12 +498,39 @@ pub struct EnvRuntime {
 
 impl EnvRuntime {
     // events: (ts, event type, value, float value), sorted by ts.
-    pub fn new(model_reg: &mut ModelRegistry, pack_data: PackData, palette: &EnvPalette, events: &[(f32, i32, i32, f32)], boost_events: Vec<(f32, bool)>, effects: EnvEffects) -> Self {
+    // event_box_groups: light group events of the map, beat_to_time: beat -> ts.
+    pub fn new(
+        model_reg: &mut ModelRegistry,
+        pack_data: PackData,
+        palette: &EnvPalette,
+        events: &[(f32, i32, i32, f32)],
+        boost_events: Vec<(f32, bool)>,
+        event_box_groups: &[EventBoxGroup],
+        beat_to_time: &dyn Fn(f32) -> Option<f32>,
+        effects: EnvEffects,
+    ) -> Self {
         let pack = pack_data.pack;
 
         let show = LightShow::new(&pack.light_switch, palette, events, boost_events, effects);
 
-        let mut slots: Vec<i32> = show.get_light_ids().collect();
+        // Light groups ("v3 lights"): events per element, element i has light id start + i.
+
+        let mut group_events = if !pack.light_groups.is_empty() && !event_box_groups.is_empty() {
+            lightgroups::unpack(event_box_groups, &pack.light_groups, beat_to_time)
+        } else {
+            lightgroups::LightGroupEvents::default()
+        };
+
+        let mut group_color_events: Vec<(i32, Box<[ColorEvent]>)> = Vec::new();
+        for light_group in pack.light_groups.iter().filter(|light_group| light_group.color) {
+            for element in 0..light_group.count.clamp(0, 1024) {
+                if let Some(events) = group_events.colors.remove(&(light_group.id, element)) {
+                    group_color_events.push((light_group.start_light_id + element, events));
+                }
+            }
+        }
+
+        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _)| *light_id)).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -399,6 +566,7 @@ impl EnvRuntime {
                     rot,
                     pos,
                     group_opt: get_group(renderer.group),
+                    anim_opt: usize::try_from(renderer.anim).ok(),
                 }
             }))
         } else {
@@ -421,6 +589,7 @@ impl EnvRuntime {
                 rot,
                 pos,
                 group_opt: get_group(tube.group),
+                anim_opt: usize::try_from(tube.anim).ok(),
             }
         }));
 
@@ -538,6 +707,10 @@ impl EnvRuntime {
             }))
         };
 
+        let group_colors = Box::from_iter(group_color_events.into_iter().filter_map(|(light_id, events)| get_slot(light_id).map(|slot| (slot, events))));
+
+        let anim_opt = (!pack.anim_nodes.is_empty()).then(|| AnimState::new(&pack.anim_nodes, &pack, &mut group_events));
+
         let slots_len = slots.len();
         let groups_len = groups.len();
         let pairs_len = pairs.len();
@@ -553,6 +726,9 @@ impl EnvRuntime {
             pairs: pairs.into_boxed_slice(),
             ring_sets,
             events: move_events,
+            group_colors,
+            anim_opt,
+            palette: palette.clone(),
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -597,6 +773,24 @@ impl EnvRuntime {
 
         for (state, light_id) in self.states.iter_mut().zip(self.slots.iter()) {
             *state = self.show.get_state(*light_id, ts);
+        }
+
+        // Light groups: the color of an element replaces the state once its events started.
+
+        if !self.group_colors.is_empty() {
+            let boost = self.show.is_boost();
+            let palette = &self.palette;
+            let get_color = |color_type: i32| palette.get_type_color(color_type, boost);
+
+            for (slot, events) in self.group_colors.iter() {
+                if let Some(state) = lightgroups::eval_color(events, ts, &get_color) {
+                    self.states[*slot] = state;
+                }
+            }
+        }
+
+        if let Some(anim) = &mut self.anim_opt {
+            anim.update(ts);
         }
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
@@ -686,7 +880,10 @@ impl EnvRuntime {
             if intensity > MIN_VISIBLE {
                 tube.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
-                if let Some(group) = tube.group_opt {
+                if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {
+                    let (_, rot, pos) = anim.apply(node, &Vector3::new(1.0, 1.0, 1.0), &tube.rot, &tube.pos);
+                    tube.model.set_transform(&tube.scale, &rot, &pos);
+                } else if let Some(group) = tube.group_opt {
                     let (rot, pos) = self.poses[group].apply(&tube.rot, &tube.pos);
                     tube.model.set_transform(&tube.scale, &rot, &pos);
                 }
@@ -702,7 +899,10 @@ impl EnvRuntime {
         for renderer in self.renderers.iter() {
             renderer.model.set_color(&Color(lit_color(&renderer.base, &renderer.lights, &self.states)));
 
-            if let Some(group) = renderer.group_opt {
+            if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
+                let (scale, rot, pos) = anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos);
+                renderer.model.set_transform(&scale, &rot, &pos);
+            } else if let Some(group) = renderer.group_opt {
                 let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
                 renderer.model.set_transform(&renderer.scale, &rot, &pos);
             }
