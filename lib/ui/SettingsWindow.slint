@@ -1,20 +1,52 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+// Player options like the panel left of the level selection in Beat Saber: modifiers
+// ("MODS") and settings ("EINSTELLUNGEN").
+
 global LocalConst {
-    out property<color> background: #0b1020;
-    out property<color> row-background: #ffffff0c;
-    out property<color> row-hover-background: #ffffff1c;
-    out property<color> accent: #1f8fff;
-    out property<color> off: #3a4358;
-    out property<color> text: #ffffff;
-    out property<color> text-dim: #9aa6bf;
-    out property<length> row-height: 64px;
-    out property<length> radius: 10px;
+    out property<length> row-height: 70px;
 }
 
-component ToggleRow {
+component Tab {
+    in property<string> text;
+    in property<bool> active;
+
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 60px;
+
+    Rectangle {
+        background: root.active ? #ffffff14 : (touch.has-hover ? #ffffff0c : #00000000);
+
+        Text {
+            text: root.text;
+            color: root.active ? #ffffff : Const.bs-text-dim;
+            font-family: Const.bs-font-slanted;
+            font-size: 34px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            y: parent.height - 4px;
+            height: 4px;
+            background: root.active ? Const.bs-cyan-light : #00000000;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Toggle like a modifier of Beat Saber: the row is highlighted, if it is active.
+component ModifierRow {
     in property<string> label;
+    in property<string> value; // e.g. "-50 %"
     in property<string> hint;
     in-out property<bool> checked;
 
@@ -23,13 +55,26 @@ component ToggleRow {
     min-height: LocalConst.row-height;
 
     Rectangle {
-        background: touch.has-hover ? LocalConst.row-hover-background : LocalConst.row-background;
-        border-radius: LocalConst.radius;
+        border-radius: 6px;
+        background: root.checked ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? #ffffff1a : #ffffff0c);
 
         HorizontalLayout {
             padding-left: 18px;
             padding-right: 18px;
             spacing: 12px;
+
+            Rectangle {
+                width: 30px;
+
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 4px;
+                    border-width: 3px;
+                    border-color: #ffffff;
+                    background: root.checked ? #ffffff : #00000000;
+                }
+            }
 
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -37,39 +82,26 @@ component ToggleRow {
 
                 Text {
                     text: root.label;
-                    color: LocalConst.text;
-                    font-size: 24px;
+                    color: #ffffff;
+                    font-family: Const.bs-font-slanted;
+                    font-size: 32px;
                 }
 
                 if (root.hint != "") : Text {
                     text: root.hint;
-                    color: LocalConst.text-dim;
-                    font-size: 15px;
+                    color: root.checked ? #ffffffc8 : Const.bs-text-dim;
+                    font-family: Const.bs-font-slanted;
+                    font-size: 22px;
                     wrap: word-wrap;
                 }
             }
 
-            Rectangle {
-                width: 76px;
-
-                pill := Rectangle {
-                    width: 76px;
-                    height: 36px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 18px;
-                    background: root.checked ? LocalConst.accent : LocalConst.off;
-
-                    Rectangle {
-                        width: 30px;
-                        height: 30px;
-                        y: 3px;
-                        x: root.checked ? pill.width - self.width - 3px : 3px;
-                        border-radius: 15px;
-                        background: #ffffff;
-
-                        animate x { duration: 120ms; }
-                    }
-                }
+            if (root.value != "") : Text {
+                text: root.value;
+                color: root.checked ? #ffffff : Const.bs-cyan-light;
+                font-family: Const.bs-font-slanted;
+                font-size: 30px;
+                vertical-alignment: center;
             }
         }
     }
@@ -88,16 +120,18 @@ component Segment {
 
     callback clicked();
 
-    min-height: 52px;
+    min-height: 56px;
+    horizontal-stretch: 1;
 
     Rectangle {
-        border-radius: LocalConst.radius;
-        background: root.active ? LocalConst.accent : (touch.has-hover ? LocalConst.row-hover-background : LocalConst.row-background);
+        border-radius: 6px;
+        background: root.active ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? #ffffff1a : #ffffff0c);
 
         Text {
             text: root.text;
-            color: LocalConst.text;
-            font-size: 20px;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 28px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -111,9 +145,9 @@ component Segment {
 }
 
 export component SettingsWindow inherits WindowBase {
-    default-font-family: Const.default-font-family;
-    default-font-size: 22px;
-    background: LocalConst.background;
+    default-font-family: Const.bs-font-slanted;
+    default-font-size: 28px;
+    background: #00000000;
 
     in-out property<bool> reduce-debris: true;
     in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
@@ -122,110 +156,156 @@ export component SettingsWindow inherits WindowBase {
     in-out property<bool> no-fail: false;
     in property<string> env-info;
 
+    property<int> tab: 0;
+
     callback changed();
 
+    Rectangle {
+        border-radius: 10px;
+        background: Const.bs-panel;
+    }
+
     VerticalLayout {
-        padding: 22px;
+        padding: 18px;
         spacing: 12px;
         alignment: start;
 
-        Text {
-            text: "SPIELER-OPTIONEN";
-            color: LocalConst.text;
-            font-size: 32px;
-            horizontal-alignment: center;
-        }
-
-        Rectangle {
-            height: 2px;
-            background: #ffffff26;
-        }
-
-        ToggleRow {
-            label: "Kein Scheitern (No Fail)";
-            hint: "Song läuft bei leerer Energie weiter, halbe Punkte";
-            checked <=> root.no-fail;
-
-            toggled => {
-                root.changed();
-            }
-        }
-
-        ToggleRow {
-            label: "Debris reduzieren";
-            hint: "Geschnittene Blöcke verschwinden sofort";
-            checked <=> root.reduce-debris;
-
-            toggled => {
-                root.changed();
-            }
-        }
-
-        Text {
-            text: "Umgebungseffekte";
-            color: LocalConst.text-dim;
-            font-size: 20px;
-        }
-
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 4px;
 
-            Segment {
-                text: "Alle";
-                active: root.env-effects == 0;
+            Tab {
+                text: "MODS";
+                active: root.tab == 0;
 
                 clicked => {
-                    root.env-effects = 0;
-                    root.changed();
+                    root.tab = 0;
                 }
             }
 
-            Segment {
-                text: "Strobe-Filter";
-                active: root.env-effects == 1;
+            Tab {
+                text: "EINSTELLUNGEN";
+                active: root.tab == 1;
 
                 clicked => {
-                    root.env-effects = 1;
-                    root.changed();
+                    root.tab = 1;
+                }
+            }
+        }
+
+        if (root.tab == 0) : VerticalLayout {
+            spacing: 10px;
+
+            HorizontalLayout {
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 14px;
+
+                Text {
+                    text: "Max. Rang";
+                    color: #ffffff;
+                    font-size: 40px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "SS";
+                    color: Const.bs-cyan-light;
+                    font-size: 48px;
+                    vertical-alignment: center;
                 }
             }
 
-            Segment {
-                text: "Keine";
-                active: root.env-effects == 2;
+            ModifierRow {
+                label: "Kein Scheitern";
+                value: "-50 %";
+                hint: "Bei leerer Energie geht es weiter (halbe Punkte)";
+                checked <=> root.no-fail;
 
-                clicked => {
-                    root.env-effects = 2;
+                toggled => {
                     root.changed();
                 }
             }
         }
 
-        ToggleRow {
-            label: "Beat-Saber-Umgebung";
-            hint: "Importierte Umgebung der Map verwenden";
-            checked <=> root.bs-environment;
+        if (root.tab == 1) : VerticalLayout {
+            spacing: 10px;
 
-            toggled => {
-                root.changed();
+            ModifierRow {
+                label: "Weniger Trümmer";
+                hint: "Geschnittene Blöcke verschwinden sofort";
+                checked <=> root.reduce-debris;
+
+                toggled => {
+                    root.changed();
+                }
             }
-        }
 
-        ToggleRow {
-            label: "Farben der Umgebung";
-            hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
-            checked <=> root.env-colors;
-
-            toggled => {
-                root.changed();
+            Text {
+                text: "Umgebungseffekte";
+                color: Const.bs-text-dim;
+                font-size: 28px;
             }
-        }
 
-        Text {
-            text: root.env-info;
-            color: LocalConst.text-dim;
-            font-size: 16px;
-            wrap: word-wrap;
+            HorizontalLayout {
+                spacing: 8px;
+
+                Segment {
+                    text: "Alle";
+                    active: root.env-effects == 0;
+
+                    clicked => {
+                        root.env-effects = 0;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Strobe-Filter";
+                    active: root.env-effects == 1;
+
+                    clicked => {
+                        root.env-effects = 1;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Keine";
+                    active: root.env-effects == 2;
+
+                    clicked => {
+                        root.env-effects = 2;
+                        root.changed();
+                    }
+                }
+            }
+
+            ModifierRow {
+                label: "Beat-Saber-Umgebung";
+                hint: "Importierte Umgebung der Map verwenden";
+                checked <=> root.bs-environment;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            ModifierRow {
+                label: "Farben der Umgebung";
+                hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
+                checked <=> root.env-colors;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            Text {
+                text: root.env-info;
+                color: Const.bs-text-dim;
+                font-size: 22px;
+                wrap: word-wrap;
+            }
         }
     }
 }

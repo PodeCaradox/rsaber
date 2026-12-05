@@ -518,6 +518,7 @@ impl Menu {
                                                     &difficulties,
                                                     stats,
                                                     false,
+                                                    false,
                                                 );
 
                                                 items.push(item);
