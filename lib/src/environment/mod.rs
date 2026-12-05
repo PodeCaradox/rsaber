@@ -8,6 +8,15 @@ use std::path::{self, PathBuf};
 
 use crate::APP_NAME;
 
+mod lightshow;
+pub use lightshow::EnvPalette;
+
+mod pack;
+pub use pack::{PackColors, PackData, load_pack};
+
+mod runtime;
+pub use runtime::EnvRuntime;
+
 const ENV_ENVS: &str = "RSABER_ENVS";
 const ENVS_DIR: &str = "environments";
 pub const PACK_FILE: &str = "env.json";
@@ -80,4 +89,14 @@ pub fn get_env_info() -> String {
         let names: Vec<_> = packs.iter().map(|(name, _)| name.trim_end_matches("Environment")).collect();
         format!("Importierte Umgebungen: {}", names.join(", "))
     }
+}
+
+// Loads the imported environment with the given name (e.g. "InterscopeEnvironment").
+pub fn load(name: &str) -> Option<PackData> {
+    if name.is_empty() {
+        return None;
+    }
+
+    let dir = find_pack(name)?;
+    load_pack(&dir).ok()
 }

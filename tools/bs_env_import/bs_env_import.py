@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""Import Beat Saber environments for rsaber from YOUR OWN Beat Saber installation.
+
+Bring your own assets: this tool and rsaber don't contain any Beat Saber data.
+The environment geometry and light setup is read from the local Beat Saber
+installation and written to an rsaber environment pack (env.json + env.bin),
+which is meant for personal use only. Don't redistribute the generated packs.
+
+Usage:
+    python3 bs_env_import.py "<Beat Saber dir>" <output dir> [EnvironmentName ...]
+    python3 bs_env_import.py "<Beat Saber dir>" --list
+
+Example:
+    python3 bs_env_import.py "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Beat Saber" environments InterscopeEnvironment
+
+The output dir is e.g. "environments" next to the rsaber executable.
+No third party Python packages are needed.
+"""
+
+import argparse
+import glob
+import json
+import math
+import os
+import struct
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from unityreader import Environment, decode_mesh  # noqa: E402
+
+FORMAT = 1
+
+DEFAULT_ENVS = ["InterscopeEnvironment"]
+
+# Scene name -> bundle name prefix, if they differ.
+SCENE_ALIASES = {
+    "DefaultEnvironment": "thefirstenvironment",
+}
+
+COLOR_SO_NAMES = {
+    "EnvironmentColor0": "env0",
+    "EnvironmentColor1": "env1",
+    "EnvironmentColorW": "envw",
+    "EnvironmentColor0Boost": "env0_boost",
+    "EnvironmentColor1Boost": "env1_boost",
+    "EnvironmentColorWBoost": "envw_boost",
+}
+
+SKIP_SHADERS = {
+    "Custom/SetDepthOnly",
+    "Custom/TransparentNeonLight",
+    "Custom/Parametric3SliceSprite",
+    "Custom/ParametricBoxFakeGlow",
+    "Custom/UnlitSpectrogram",
+}
+
+# Components which mark a game object (and its children) as not static geometry.
+SKIP_SUBTREE_COMPONENTS = {
+    "CoreGameHUDController",
+    "Spectrogram",
+    "GameEnergyUIPanel",
+}
+
+SKIP_OBJECT_COMPONENTS = {
+    "ParametricBoxController",
+    "Parametric3SliceSpriteController",
+    "DisableWhenMirrorIsEnabled",
+    "RectangleFakeGlow",
+}
+
+CLASS_GAMEOBJECT = 1
+CLASS_TRANSFORM = 4
+CLASS_MESHRENDERER = 23
+CLASS_MESHFILTER = 33
+CLASS_MONOBEHAVIOUR = 114
+CLASS_CANVAS = 223
+CLASS_RECTTRANSFORM = 224
+
+
+# --- Math (Unity space: x right, y up, z forward, left-handed) ----------------
+
+def qmul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def qrot(q, v):
+    x, y, z, w = q
+    vx, vy, vz = v
+    tx = 2 * (y * vz - z * vy)
+    ty = 2 * (z * vx - x * vz)
+    tz = 2 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
+def vadd(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def vsub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def vmul(a, b):
+    return (a[0] * b[0], a[1] * b[1], a[2] * b[2])
+
+
+def vscale(a, s):
+    return (a[0] * s, a[1] * s, a[2] * s)
+
+
+def vdot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def vlen(a):
+    return math.sqrt(vdot(a, a))
+
+
+def qnorm(q):
+    n = math.sqrt(sum(c * c for c in q)) or 1.0
+    return tuple(c / n for c in q)
+
+
+# Conversion to rsaber space (x right, y forward, z up, right-handed).
+
+def to_rs_v(v):
+    return [round(v[0], 5), round(v[2], 5), round(v[1], 5)]
+
+
+def to_rs_q(q):
+    q = qnorm(q)
+    return [round(-q[0], 6), round(-q[2], 6), round(-q[1], 6), round(q[3], 6)]
+
+
+def to_rs_s(s):
+    return [round(s[0], 5), round(s[2], 5), round(s[1], 5)]
+
+
+def seg_dist(p, a, b):
+    ab = vsub(b, a)
+    t = vdot(vsub(p, a), ab) / max(vdot(ab, ab), 1e-9)
+    t = min(1.0, max(0.0, t))
+    return vlen(vsub(p, vadd(a, vscale(ab, t))))
+
+
+def vec3(d):
+    return (d["x"], d["y"], d["z"])
+
+
+def quat(d):
+    return (d["x"], d["y"], d["z"], d["w"])
+
+
+def rgb(d):
+    return [round(d["r"], 5), round(d["g"], 5), round(d["b"], 5)]
+
+
+# --- Scene -------------------------------------------------------------------
+
+class Node:
+    __slots__ = ("go", "tr", "name", "pos", "rot", "scale", "active", "parent", "comps", "children")
+
+
+class Scene:
+    def __init__(self, env, sf):
+        self.env = env
+        self.sf = sf
+        self.nodes = []
+        self.by_transform = {}  # (file name, path id) -> Node
+        self.by_go = {}
+        self.shader_names = {}
+
+        for path_id, o in sf.objects.items():
+            if o.class_id in (CLASS_TRANSFORM, CLASS_RECTTRANSFORM):
+                tr = sf.read(path_id)
+                if tr["m_Father"]["m_PathID"] == 0:
+                    self._walk(tr, None, (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), True, 0)
+
+    def cls(self, mb):
+        ms = mb["__file"].deref(mb.get("m_Script"))
+        if ms is not None and ms.get("m_ClassName"):
+            return ms["m_ClassName"]
+        if "_width" in mb and "_length" in mb and "_center" in mb:
+            return "TubeBloomPrePassLight"
+        return "?"
+
+    def _walk(self, tr, parent, ppos, prot, pscale, pactive, depth):
+        f = tr["__file"]
+        go = f.deref(tr["m_GameObject"])
+        if go is None:
+            return
+
+        lpos = vec3(tr["m_LocalPosition"])
+        lrot = quat(tr["m_LocalRotation"])
+        lscale = vec3(tr["m_LocalScale"])
+
+        n = Node()
+        n.go = go
+        n.tr = tr
+        n.name = go["m_Name"]
+        n.pos = vadd(ppos, qrot(prot, vmul(pscale, lpos)))
+        n.rot = qnorm(qmul(prot, lrot))
+        n.scale = vmul(pscale, lscale)
+        # The scene root is activated by Beat Saber at runtime.
+        n.active = pactive and (go["m_IsActive"] or depth == 0)
+        n.parent = parent
+        n.children = []
+        n.comps = []
+
+        gf = go["__file"]
+        for c in go["m_Component"]:
+            comp = gf.deref(c["component"])
+            if comp is None:
+                continue
+            cid = comp["__class_id"]
+            name = self.cls(comp) if cid == CLASS_MONOBEHAVIOUR else cid
+            n.comps.append((name, comp))
+
+        self.nodes.append(n)
+        self.by_transform[(f.name, tr["__path_id"])] = n
+        self.by_go[(gf.name, go["__path_id"])] = n
+        if parent is not None:
+            parent.children.append(n)
+
+        for ch in tr["m_Children"]:
+            ctr = f.deref(ch)
+            if ctr is not None:
+                self._walk(ctr, n, n.pos, n.rot, n.scale, n.active, depth + 1)
+
+    def node_of_pptr(self, owner, pptr):
+        """Node of a PPtr to a Transform, GameObject or Component."""
+        obj = owner["__file"].deref(pptr)
+        if obj is None:
+            return None
+        cid = obj["__class_id"]
+        if cid in (CLASS_TRANSFORM, CLASS_RECTTRANSFORM):
+            return self.by_transform.get((obj["__file"].name, obj["__path_id"]))
+        if cid == CLASS_GAMEOBJECT:
+            return self.by_go.get((obj["__file"].name, obj["__path_id"]))
+        go = obj["__file"].deref(obj.get("m_GameObject"))
+        if go is None:
+            return None
+        return self.by_go.get((go["__file"].name, go["__path_id"]))
+
+    def shader_name(self, mat):
+        key = (mat["__file"].name, mat["m_Shader"]["m_PathID"])
+        if key not in self.shader_names:
+            name = ""
+            try:
+                sh = mat["__file"].deref(mat["m_Shader"])
+                if sh:
+                    name = sh.get("m_ParsedForm", {}).get("m_Name", "") or sh.get("m_Name", "")
+            except Exception:
+                pass
+            self.shader_names[key] = name
+        return self.shader_names[key]
+
+
+def is_under(node, pred):
+    while node is not None:
+        if pred(node):
+            return True
+        node = node.parent
+    return False
+
+
+def has_comp(node, names):
+    return any(name in names for name, _ in node.comps)
+
+
+def mat_props(mat, kind):
+    res = {}
+    for p in mat["m_SavedProperties"][kind]:
+        res[p["first"]] = p["second"]
+    return res
+
+
+# --- Import ------------------------------------------------------------------
+
+def find_bundle_dir(bs_dir):
+    cands = glob.glob(os.path.join(bs_dir, "Beat Saber_Data", "StreamingAssets", "aa", "*"))
+    cands = [c for c in cands if os.path.isdir(c) and glob.glob(os.path.join(c, "*_scenes_all_*.bundle"))]
+    if not cands:
+        raise SystemExit("Beat Saber bundles not found below {}".format(bs_dir))
+    return cands[0]
+
+
+def find_bundle(bundle_dir, prefix, kind):
+    res = glob.glob(os.path.join(bundle_dir, "{}_{}_all_*.bundle".format(prefix, kind)))
+    return res[0] if res else None
+
+
+def scene_bundles(bundle_dir):
+    """Map scene name -> bundle prefix by looking at the bundle file names."""
+    res = {}
+    for path in glob.glob(os.path.join(bundle_dir, "*environment_scenes_all_*.bundle")):
+        prefix = os.path.basename(path).split("_scenes_all_")[0]
+        res[prefix] = path
+    return res
+
+
+def color_ref(scene, owner, pptr):
+    """Resolve a ColorSO reference to {"base": name, "mul": [r, g, b, a]} or {"color": [...]}."""
+    so = owner["__file"].deref(pptr)
+    if so is None:
+        return None
+    mul = [1.0, 1.0, 1.0, 1.0]
+    if "_baseColor" in so:
+        m = so.get("_multiplierColor")
+        if m:
+            mul = [m["r"], m["g"], m["b"], m["a"]]
+        so = so["__file"].deref(so["_baseColor"])
+        if so is None:
+            return None
+    name = so.get("m_Name", "")
+    if name in COLOR_SO_NAMES:
+        return {"base": COLOR_SO_NAMES[name], "mul": [round(x, 5) for x in mul]}
+    c = so.get("_color")
+    if c:
+        return {"color": [round(c["r"] * mul[0], 5), round(c["g"] * mul[1], 5), round(c["b"] * mul[2], 5)], "mul": [1, 1, 1, round(c["a"] * mul[3], 5)]}
+    return None
+
+
+def find_color_scheme(env, wanted_name=None):
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_MONOBEHAVIOUR:
+                continue
+            try:
+                mb = sf.read(path_id)
+            except Exception:
+                continue
+            if "_colorScheme" in mb and isinstance(mb["_colorScheme"], dict) and "_saberAColor" in mb["_colorScheme"]:
+                if wanted_name and mb.get("m_Name") != wanted_name:
+                    continue
+                cs = mb["_colorScheme"]
+                return {
+                    "saber_a": rgb(cs["_saberAColor"]),
+                    "saber_b": rgb(cs["_saberBColor"]),
+                    "obstacle": rgb(cs["_obstaclesColor"]),
+                    "env0": rgb(cs["_environmentColor0"]),
+                    "env1": rgb(cs["_environmentColor1"]),
+                    "envw": rgb(cs.get("_environmentColorW", cs["_environmentColor1"])),
+                    "env0_boost": rgb(cs["_environmentColor0Boost"]),
+                    "env1_boost": rgb(cs["_environmentColor1Boost"]),
+                    "envw_boost": rgb(cs.get("_environmentColorWBoost", cs["_environmentColor1Boost"])),
+                    "supports_boost": bool(cs.get("_supportsEnvironmentColorBoost", 0)),
+                }
+    return None
+
+
+# Default colors of Beat Saber's default color scheme (from bsmg.wiki).
+FALLBACK_COLORS = {
+    "saber_a": [0.7843137, 0.07843138, 0.07843138],
+    "saber_b": [0.1568627, 0.5568627, 0.8235294],
+    "obstacle": [1.0, 0.1882353, 0.1882353],
+    "env0": [0.85, 0.08499997, 0.08499997],
+    "env1": [0.1882353, 0.675294, 1.0],
+    "envw": [0.7254902, 0.7254902, 0.7254902],
+    "env0_boost": [0.85, 0.08499997, 0.08499997],
+    "env1_boost": [0.1882353, 0.675294, 1.0],
+    "envw_boost": [0.7254902, 0.7254902, 0.7254902],
+    "supports_boost": False,
+}
+
+
+class MeshStore:
+    def __init__(self):
+        self.meshes = []
+        self.index = {}
+        self.vertices = bytearray()
+        self.indices = bytearray()
+        self.vertex_count = 0
+        self.index_count = 0
+
+    def add(self, mesh_obj):
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"])
+        if key in self.index:
+            return self.index[key]
+
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        pos = m["positions"]
+        nrm = m["normals"]
+        if not pos or len(pos) > 65535:
+            self.index[key] = None
+            return None
+
+        idx = []
+        for sub in m["submeshes"]:
+            idx += sub
+        if not idx:
+            self.index[key] = None
+            return None
+
+        for i, p in enumerate(pos):
+            n = nrm[i] if nrm else (0.0, 1.0, 0.0)
+            self.vertices += struct.pack("<6f", p[0], p[2], p[1], n[0], n[2], n[1])
+        self.indices += struct.pack("<{}H".format(len(idx)), *idx)
+        if len(idx) % 2:
+            self.indices += struct.pack("<H", 0)  # Keep 4 byte alignment.
+
+        aabb = mesh_obj.get("m_LocalAABB", {})
+        entry = {
+            "name": mesh_obj.get("m_Name", ""),
+            "vertex_start": self.vertex_count,
+            "vertex_count": len(pos),
+            "index_start": self.index_count,
+            "index_count": len(idx),
+            "center": vec3(aabb["m_Center"]) if aabb else (0, 0, 0),
+            "extent": vec3(aabb["m_Extent"]) if aabb else (0, 0, 0),
+        }
+        self.vertex_count += len(pos)
+        self.index_count += len(idx) + (len(idx) % 2)
+        self.meshes.append(entry)
+        self.index[key] = len(self.meshes) - 1
+        return self.index[key]
+
+
+def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
+    prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
+    scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
+    if scene_bundle is None:
+        print("  Scene bundle for {} not found, skipped.".format(scene_name))
+        return False
+
+    t0 = time.time()
+    env = Environment()
+    for path in shared_env_cache:
+        env.load_bundle(path)
+    bundle = env.load_bundle(scene_bundle)
+    assets_bundle = find_bundle(bundle_dir, prefix, "assets")
+    if assets_bundle:
+        env.load_bundle(assets_bundle)
+
+    # The scene file is the serialized file of the scene bundle with the most game objects.
+    scene_files = [env.files[name.lower()] for name in bundle.files if name.lower() in env.files]
+    scene_sf = max(scene_files, key=lambda sf: sum(1 for o in sf.objects.values() if o.class_id == CLASS_GAMEOBJECT))
+    scene = Scene(env, scene_sf)
+
+    colors = None
+    if assets_bundle:
+        env_assets = Environment()
+        env_assets.load_bundle(assets_bundle)
+        colors = find_color_scheme(env_assets)
+    if colors is None:
+        colors = dict(FALLBACK_COLORS)
+
+    store = MeshStore()
+    renderers = []
+    tubes = []
+    groups = []
+    light_switch = []
+    node_group = {}  # id(node) -> group index (applies to the subtree)
+
+    def group_of(node):
+        while node is not None:
+            g = node_group.get(id(node))
+            if g is not None:
+                return g
+            node = node.parent
+        return -1
+
+    # Effects which move parts of the environment.
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "LightSwitchEventEffect":
+                entry = {
+                    "event": comp["_event"],
+                    "light_id": comp["_lightsID"],
+                    "off_intensity": round(comp.get("_offColorIntensity", 0.0), 5),
+                    "on_start": bool(comp.get("_lightOnStart", 0)),
+                }
+                for key, out in (("_lightColor0", "color0"), ("_lightColor1", "color1"), ("_highlightColor0", "highlight0"), ("_highlightColor1", "highlight1"),
+                                 ("_lightColor0Boost", "color0_boost"), ("_lightColor1Boost", "color1_boost"), ("_highlightColor0Boost", "highlight0_boost"), ("_highlightColor1Boost", "highlight1_boost")):
+                    ref = color_ref(scene, comp, comp.get(key))
+                    if ref is not None:
+                        entry[out] = ref
+                light_switch.append(entry)
+
+            elif name == "HydraulicCarJumpEffect":
+                body = scene.node_of_pptr(comp, comp.get("_rigidbody"))
+                if body is not None:
+                    groups.append({
+                        "kind": "car_jump",
+                        "event": comp["_event"],
+                        "values": list(comp.get("_eventValues", [])),
+                        "strength": round(vec3(comp["_impulse"])[1], 4),
+                        "randomness": round(comp.get("_randomness", 0.0), 4),
+                        "min_delay": round(comp.get("_minDelayBetweenEvents", 0.0), 4),
+                    })
+                    node_group[id(body)] = len(groups) - 1
+
+            elif name == "LightPairSinMoveEventEffect":
+                for side, ev_key, tr_key in (("l", "_eventL", "_transformL"), ("r", "_eventR", "_transformR")):
+                    tn = scene.node_of_pptr(comp, comp.get(tr_key))
+                    if tn is None:
+                        continue
+                    prot = tn.parent.rot if tn.parent else (0, 0, 0, 1)
+                    pscale = tn.parent.scale if tn.parent else (1, 1, 1)
+                    start = qrot(prot, vmul(pscale, vec3(comp["_startPositionOffset"])))
+                    end = qrot(prot, vmul(pscale, vec3(comp["_endPositionOffset"])))
+                    groups.append({
+                        "kind": "sin_move",
+                        "side": side,
+                        "event": comp[ev_key],
+                        "switch_event": comp.get("_switchOverrideRandomValuesEvent", -1),
+                        "start": to_rs_v(start),
+                        "end": to_rs_v(end),
+                        "start_value_offset": round(comp.get("_startValueOffset", 0.0), 5),
+                    })
+                    node_group[id(tn)] = len(groups) - 1
+
+            elif name in ("LightPairRotationEventEffect", "LightRotationEventEffect"):
+                pairs = [("l", "_eventL", "_transformL"), ("r", "_eventR", "_transformR")] if name == "LightPairRotationEventEffect" else [("", "_event", "_transform")]
+                for side, ev_key, tr_key in pairs:
+                    tn = scene.node_of_pptr(comp, comp.get(tr_key)) if tr_key in comp else node
+                    if tn is None or ev_key not in comp:
+                        continue
+                    axis = qrot(tn.rot, vec3(comp.get("_rotationVector", {"x": 0, "y": 1, "z": 0})))
+                    groups.append({
+                        "kind": "rotate",
+                        "side": side,
+                        "event": comp[ev_key],
+                        "switch_event": comp.get("_switchOverrideRandomValuesEvent", -1),
+                        "pivot": to_rs_v(tn.pos),
+                        "axis": to_rs_v(axis),
+                    })
+                    node_group[id(tn)] = len(groups) - 1
+
+    # Lights (tubes).
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "TubeBloomPrePassLightWithId":
+                continue
+            tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
+            if tube is None:
+                continue
+            length = tube["_length"] * node.scale[1]
+            center = tube["_center"]
+            start = vadd(node.pos, qrot(node.rot, (0, -center * length, 0)))
+            tubes.append({
+                "light_id": comp["_ID"],
+                "pos": to_rs_v(start),
+                "rot": to_rs_q(node.rot),
+                "length": round(length, 4),
+                "width": round(tube["_width"] * max(node.scale[0], node.scale[2]), 4),
+                "intensity": round(tube.get("_colorAlphaMultiplier", 1.0), 4),
+                "bloom": round(tube.get("_bloomFogIntensityMultiplier", 1.0), 4),
+                "thin": bool(tube.get("_forceUseBakedGlow", 0)),
+                "white": round(tube.get("_boostToWhite", 0.0), 4),
+                "group": group_of(node),
+                "_seg": (start, vadd(node.pos, qrot(node.rot, (0, (1 - center) * length, 0)))),
+            })
+
+    # Static geometry.
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        if has_comp(node, SKIP_OBJECT_COMPONENTS):
+            continue
+        if is_under(node, lambda n: has_comp(n, SKIP_SUBTREE_COMPONENTS) or any(name == CLASS_CANVAS for name, _ in n.comps)):
+            continue
+
+        mr = next((c for name, c in node.comps if name == CLASS_MESHRENDERER), None)
+        mf = next((c for name, c in node.comps if name == CLASS_MESHFILTER), None)
+        if mr is None or mf is None or not mr.get("m_Enabled", 1):
+            continue
+
+        mats = [mr["__file"].deref(m) for m in mr.get("m_Materials", [])]
+        mats = [m for m in mats if m is not None]
+        if not mats:
+            continue
+        if any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
+            continue
+
+        mesh = mf["__file"].deref(mf.get("m_Mesh"))
+        if mesh is None:
+            continue
+        try:
+            mesh_index = store.add(mesh)
+        except Exception as e:
+            print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+            continue
+        if mesh_index is None:
+            continue
+
+        col = mat_props(mats[0], "m_Colors")
+        base = col.get("_Color", {"r": 0.5, "g": 0.5, "b": 0.5})
+        emis = col.get("_EmissionColor", {"r": 0, "g": 0, "b": 0})
+        tint = col.get("_TintColor")
+        if tint is not None and scene.shader_name(mats[0]) == "Custom/Mirror":
+            base = tint
+        color = [max(0.02, min(1.0, base[k] * 0.22 + emis[k] * 0.08)) for k in ("r", "g", "b")]
+
+        me = store.meshes[mesh_index]
+        center = vadd(node.pos, qrot(node.rot, vmul(node.scale, me["center"])))
+        radius = vlen(vmul(node.scale, me["extent"]))
+
+        weights = {}
+        for t in tubes:
+            d = seg_dist(center, *t["_seg"])
+            r0 = 3.0 + 0.5 * radius
+            w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
+            weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
+        lights = [[lid, round(min(1.5, w), 4)] for lid, w in sorted(weights.items()) if w > 0.02]
+
+        renderers.append({
+            "name": node.name,
+            "mesh": mesh_index,
+            "pos": to_rs_v(node.pos),
+            "rot": to_rs_q(node.rot),
+            "scale": to_rs_s(node.scale),
+            "color": [round(c, 4) for c in color],
+            "lights": lights,
+            "group": group_of(node),
+        })
+
+    for t in tubes:
+        del t["_seg"]
+    for m in store.meshes:
+        del m["center"]
+        del m["extent"]
+
+    version = ""
+    vfile = os.path.join(bs_dir, "BeatSaberVersion.txt")
+    if os.path.exists(vfile):
+        with open(vfile) as f:
+            version = f.read().strip()
+
+    pack = {
+        "format": FORMAT,
+        "name": scene_name,
+        "source": "Beat Saber {}".format(version).strip(),
+        "note": "Imported from a local Beat Saber installation for personal use. Do not redistribute.",
+        "colors": colors,
+        "vertex_count": store.vertex_count,
+        "index_count": store.index_count,
+        "meshes": store.meshes,
+        "renderers": renderers,
+        "tubes": tubes,
+        "light_switch": light_switch,
+        "groups": groups,
+    }
+
+    pack_dir = os.path.join(out_dir, scene_name)
+    os.makedirs(pack_dir, exist_ok=True)
+    with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
+        f.write(store.vertices)
+        f.write(store.indices)
+    with open(os.path.join(pack_dir, "env.json"), "w") as f:
+        json.dump(pack, f, indent=1)
+
+    print("  {}: {} meshes, {} renderers, {} lights, {} light groups, {} effects ({:.1f}s)".format(
+        scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), time.time() - t0))
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
+    ap.add_argument("bs_dir", help="Beat Saber installation directory")
+    ap.add_argument("out_dir", nargs="?", default="environments", help="Output directory (default: environments)")
+    ap.add_argument("envs", nargs="*", help="Environment scene names (default: {})".format(", ".join(DEFAULT_ENVS)))
+    ap.add_argument("--list", action="store_true", help="List available environment bundles")
+    args = ap.parse_args()
+
+    bundle_dir = find_bundle_dir(args.bs_dir)
+
+    if args.list:
+        for prefix in sorted(scene_bundles(bundle_dir)):
+            print(prefix)
+        return
+
+    shared = sorted(glob.glob(os.path.join(bundle_dir, "sharedassets_assets_all_*.bundle")))
+
+    envs = args.envs or DEFAULT_ENVS
+    ok = 0
+    print("Importing {} from {} ...".format(", ".join(envs), bundle_dir))
+    for name in envs:
+        try:
+            if import_env(args.bs_dir, bundle_dir, name, args.out_dir, shared):
+                ok += 1
+        except Exception as e:
+            print("  {} failed: {}".format(name, e))
+    print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
+
+
+if __name__ == "__main__":
+    main()

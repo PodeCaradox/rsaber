@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 
 use bytemuck::{Pod, Zeroable};
 use cgmath::{Quaternion, Vector3};
-use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Face, FrontFace, PolygonMode, PrimitiveState, PrimitiveTopology, Sampler, SamplerBindingType, ShaderStages, TextureSampleType, TextureView, TextureViewDimension, VertexAttribute, VertexStepMode, vertex_attr_array};
+use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState, Face, FrontFace, PolygonMode, PrimitiveState, PrimitiveTopology, Sampler, SamplerBindingType, ShaderStages, TextureSampleType, TextureView, TextureViewDimension, VertexAttribute, VertexStepMode, vertex_attr_array};
 
 use crate::output::{OutputBindGroupLayoutDesc, OutputDeviceRc, OutputVertexBufferLayout};
 use crate::util::IndexMap;
@@ -401,6 +401,51 @@ impl InstObstacleBuf {
     }
 }
 
+const INST_GLOW_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+    11 => Float32x3, // color
+    12 => Float32x4, // glow_param
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+// Additive glow, used for light tubes and lasers (see p_glow.wgsl).
+pub struct InstGlow;
+
+impl InstGlow {
+    fn new() -> Self {
+        Self {
+        }
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        empty_bind_layouts()
+    }
+
+    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
+        panic!("No bind entries");
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstGlowBuf {
+    color: Color,
+    glow_param: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstGlowBuf {
+    // glow_param: core width (fraction of glow width), glow intensity, white core intensity, end fade length (fraction of length).
+    pub fn fill(color: &Color, glow_param: &[f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color: *color,
+            glow_param: *glow_param,
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -411,6 +456,7 @@ pub mod InstShaderSize {
     pub static Grid: usize = mem::size_of::<super::InstGridBuf>();
     pub static Window: usize = mem::size_of::<super::InstWindowBuf>();
     pub static Obstacle: usize = mem::size_of::<super::InstObstacleBuf>();
+    pub static Glow: usize = mem::size_of::<super::InstGlowBuf>();
 }
 
 #[derive(Clone)]
@@ -420,6 +466,7 @@ pub enum InstShaderType {
     Grid,
     Window,
     Obstacle,
+    Glow,
 }
 
 impl InstShaderType {
@@ -430,6 +477,7 @@ impl InstShaderType {
             InstShaderType::Grid => "grid",
             InstShaderType::Window => "window",
             InstShaderType::Obstacle => "obstacle",
+            InstShaderType::Glow => "glow",
         }
     }
 
@@ -440,6 +488,7 @@ impl InstShaderType {
             InstShaderType::Grid => (InstShaderSize::Grid, INST_GRID_ATTRS.as_slice()),
             InstShaderType::Window => (InstShaderSize::Window, INST_WINDOW_ATTRS.as_slice()),
             InstShaderType::Obstacle => (InstShaderSize::Obstacle, INST_OBSTACLE_ATTRS.as_slice()),
+            InstShaderType::Glow => (InstShaderSize::Glow, INST_GLOW_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -456,6 +505,7 @@ impl InstShaderType {
             InstShaderType::Grid => false,
             InstShaderType::Window => false,
             InstShaderType::Obstacle => true,
+            InstShaderType::Glow => true, // Must be drawn after opaque objects (no depth write).
         }
     }
 
@@ -469,6 +519,21 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
+            InstShaderType::Glow => ShaderPipelineConfig {
+                depth_write_enabled: false,
+                blend_state: BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::Zero,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                },
+            },
         }
     }
 
@@ -479,6 +544,7 @@ impl InstShaderType {
             InstShaderType::Grid => InstShaderImplType::Grid(InstGrid::new()),
             InstShaderType::Window => InstShaderImplType::Window(InstWindow::new()),
             InstShaderType::Obstacle => InstShaderImplType::Obstacle(InstObstacle::new()),
+            InstShaderType::Glow => InstShaderImplType::Glow(InstGlow::new()),
         }
     }
 }
@@ -513,6 +579,7 @@ pub enum InstShaderImplType {
     Grid(InstGrid),
     Window(InstWindow),
     Obstacle(InstObstacle),
+    Glow(InstGlow),
 }
 
 impl InstShaderImplType {
@@ -558,6 +625,7 @@ impl InstShaderImplType {
             InstShaderImplType::Grid(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Window(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Obstacle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -568,6 +636,7 @@ impl InstShaderImplType {
             InstShaderImplType::Grid(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Window(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Obstacle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Glow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

@@ -1,0 +1,209 @@
+// Environment pack (env.json + env.bin), written by tools/bs_env_import.
+// Coordinates are already converted to rsaber space (x right, y forward, z up).
+
+use std::fs;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::environment::PACK_FILE;
+
+pub const PACK_FORMAT: u32 = 1;
+const PACK_BIN_FILE: &str = "env.bin";
+const VERTEX_SIZE: usize = 6 * 4; // VertexPosNormal
+
+#[derive(Deserialize)]
+pub struct Pack {
+    pub format: u32,
+    #[serde(default)]
+    pub name: String,
+    pub colors: PackColors,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    #[serde(default)]
+    pub meshes: Vec<PackMesh>,
+    #[serde(default)]
+    pub renderers: Vec<PackRenderer>,
+    #[serde(default)]
+    pub tubes: Vec<PackTube>,
+    #[serde(default)]
+    pub light_switch: Vec<PackLightSwitch>,
+    #[serde(default)]
+    pub groups: Vec<PackGroup>,
+}
+
+// sRGB colors of the default color scheme of the environment.
+#[derive(Deserialize, Clone)]
+pub struct PackColors {
+    pub saber_a: [f32; 3],
+    pub saber_b: [f32; 3],
+    pub obstacle: [f32; 3],
+    pub env0: [f32; 3],
+    pub env1: [f32; 3],
+    pub envw: [f32; 3],
+    pub env0_boost: [f32; 3],
+    pub env1_boost: [f32; 3],
+    pub envw_boost: [f32; 3],
+    #[serde(default)]
+    pub supports_boost: bool,
+}
+
+#[derive(Deserialize)]
+pub struct PackMesh {
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+    pub index_start: u32,
+    pub index_count: u32,
+}
+
+#[derive(Deserialize)]
+pub struct PackRenderer {
+    pub mesh: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub scale: [f32; 3],
+    pub color: [f32; 3], // sRGB
+    #[serde(default)]
+    pub lights: Vec<(i32, f32)>, // (light id, weight): approximation of the baked lighting
+    #[serde(default = "no_group")]
+    pub group: i32,
+}
+
+// Light tube along local +z, starting at pos.
+#[derive(Deserialize)]
+pub struct PackTube {
+    pub light_id: i32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub length: f32,
+    pub width: f32,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default = "one")]
+    pub bloom: f32,
+    #[serde(default)]
+    pub thin: bool,
+    #[serde(default)]
+    pub white: f32,
+    #[serde(default = "no_group")]
+    pub group: i32,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackColorRef {
+    pub base: Option<String>, // env0, env1, envw, env0_boost, ...
+    pub color: Option<[f32; 3]>, // Fixed sRGB color, if base is not set.
+    #[serde(default = "one4")]
+    pub mul: [f32; 4],
+}
+
+// Light switch event effect: maps an event type to a light id.
+#[derive(Deserialize)]
+pub struct PackLightSwitch {
+    pub event: i32,
+    pub light_id: i32,
+    #[serde(default)]
+    pub off_intensity: f32,
+    #[serde(default)]
+    pub on_start: bool,
+    pub color0: Option<PackColorRef>,
+    pub color1: Option<PackColorRef>,
+    pub highlight0: Option<PackColorRef>,
+    pub highlight1: Option<PackColorRef>,
+    pub color0_boost: Option<PackColorRef>,
+    pub color1_boost: Option<PackColorRef>,
+    pub highlight0_boost: Option<PackColorRef>,
+    pub highlight1_boost: Option<PackColorRef>,
+}
+
+// Effects which move parts of the environment.
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+pub enum PackGroup {
+    #[serde(rename = "car_jump")]
+    CarJump {
+        event: i32,
+        #[serde(default)]
+        values: Vec<i32>,
+        #[serde(default)]
+        randomness: f32,
+        #[serde(default)]
+        min_delay: f32,
+    },
+    #[serde(rename = "sin_move")]
+    SinMove {
+        event: i32,
+        start: [f32; 3],
+        end: [f32; 3],
+        #[serde(default)]
+        start_value_offset: f32,
+    },
+    #[serde(other)]
+    Other,
+}
+
+fn no_group() -> i32 {
+    -1
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn one4() -> [f32; 4] {
+    [1.0; 4]
+}
+
+pub struct PackData {
+    pub pack: Pack,
+    pub vertex_data: Vec<u8>,
+    pub index_data: Vec<u8>,
+}
+
+pub fn load_pack(dir: &Path) -> Result<PackData, String> {
+    let buf = fs::read_to_string(dir.join(PACK_FILE)).map_err(|e| format!("Unable to read environment: {}", e))?;
+    let pack: Pack = serde_json::from_str(&buf).map_err(|e| format!("Invalid environment: {}", e))?;
+
+    if pack.format != PACK_FORMAT {
+        return Err(format!("Unsupported environment format {}, please import it again", pack.format));
+    }
+
+    let bin = fs::read(dir.join(PACK_BIN_FILE)).map_err(|e| format!("Unable to read environment data: {}", e))?;
+
+    let vertex_size = pack.vertex_count as usize * VERTEX_SIZE;
+    let index_size = pack.index_count as usize * 2;
+    if bin.len() < vertex_size + index_size {
+        return Err("Environment data is truncated".to_string());
+    }
+
+    let vertex_data = bin[..vertex_size].to_vec();
+    let index_data = bin[vertex_size..vertex_size + index_size].to_vec();
+
+    // Validate meshes, so invalid data can't reach the GPU.
+
+    for mesh in &pack.meshes {
+        let vertex_end = mesh.vertex_start as u64 + mesh.vertex_count as u64;
+        let index_end = mesh.index_start as u64 + mesh.index_count as u64;
+
+        if mesh.index_count == 0 || mesh.vertex_count == 0 || vertex_end > pack.vertex_count as u64 || index_end > pack.index_count as u64 {
+            return Err("Environment mesh is out of range".to_string());
+        }
+
+        let indexes = &index_data[mesh.index_start as usize * 2..index_end as usize * 2];
+        if indexes.chunks_exact(2).any(|index| u16::from_le_bytes([index[0], index[1]]) as u32 >= mesh.vertex_count) {
+            return Err("Environment mesh index is out of range".to_string());
+        }
+    }
+
+    for renderer in &pack.renderers {
+        if renderer.mesh as usize >= pack.meshes.len() {
+            return Err("Environment renderer refers to unknown mesh".to_string());
+        }
+    }
+
+    Ok(PackData {
+        pack,
+        vertex_data,
+        index_data,
+    })
+}

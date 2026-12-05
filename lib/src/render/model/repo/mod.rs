@@ -4,6 +4,9 @@ pub use bomb::*;
 mod cube;
 pub use cube::*;
 
+mod envmesh;
+pub use envmesh::*;
+
 mod floor;
 pub use floor::*;
 
@@ -15,6 +18,9 @@ pub use pointer::*;
 
 mod saber;
 pub use saber::*;
+
+mod tubelight;
+pub use tubelight::*;
 
 mod window;
 pub use window::*;

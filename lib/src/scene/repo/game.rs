@@ -12,7 +12,8 @@ use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
-use crate::songinfo::{NoteCutDir, NoteType, ObstacleDepth, SongInfo};
+use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
+use crate::environment::{EnvPalette, EnvRuntime};
 use crate::settings::Settings;
 use crate::ui::{GameStatsWindow, UILoop, UIManagerRc};
 use crate::ui::slintimpl;
@@ -236,6 +237,7 @@ struct Inner {
     bomb_range_end: usize,
     prev_audio_ts: f32,
     prev_click: bool,
+    env_opt: Option<EnvRuntime>,
     game_stats: GameStats,
 }
 
@@ -269,11 +271,31 @@ impl Game {
 
         let beatmap_info = &song_info.get_beatmap_infos()[param.beatmap_info_index];
 
-        let color_scheme = if let Some(color_scheme_index) = beatmap_info.get_color_scheme_index_opt() && let Some(color_scheme) = song_info.get_color_scheme(color_scheme_index) { // TODO: provide strict mode
-            color_scheme
+        // Imported Beat Saber environment (if available, see tools/bs_env_import).
+
+        let pack_data_opt = if settings.bs_environment {
+            crate::environment::load(beatmap_info.get_environment_name())
         } else {
-            beatmap_info.get_def_color_scheme()
+            None
         };
+
+        let map_color_scheme_opt = if let Some(color_scheme_index) = beatmap_info.get_color_scheme_index_opt() && let Some(color_scheme) = song_info.get_color_scheme(color_scheme_index) { // TODO: provide strict mode
+            Some(color_scheme)
+        } else {
+            None
+        };
+
+        // Like in Beat Saber: if the map doesn't have its own colors, then the default colors
+        // of the environment are used.
+
+        let env_color_scheme_opt = pack_data_opt.as_ref().filter(|_| settings.env_colors_from_environment && map_color_scheme_opt.is_none() && !beatmap_info.has_custom_colors()).map(|pack_data| {
+            let colors = &pack_data.pack.colors;
+            let to_color = |c: &[f32; 3]| Color::from_srgb_float(c[0], c[1], c[2]);
+
+            ColorScheme::from_colors(to_color(&colors.saber_a), to_color(&colors.saber_b), to_color(&colors.obstacle))
+        });
+
+        let color_scheme = env_color_scheme_opt.as_ref().or(map_color_scheme_opt).unwrap_or_else(|| beatmap_info.get_def_color_scheme());
 
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
@@ -552,7 +574,7 @@ impl Game {
         // Setup floor.
         // TODO: This is not correct, just a quick hack to make wallmaps look good.
 
-        let (div_x, div_y) = if beatmap_info.get_env_removal().is_empty() {
+        let (div_x, div_y) = if beatmap_info.get_env_removal().is_empty() && pack_data_opt.is_none() {
             (30, 30)
         } else {
             (6, 6)
@@ -560,6 +582,22 @@ impl Game {
         
         create_floor(&mut model_reg, div_x, div_y);
         create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
+
+        // Setup environment and light show.
+
+        let env_opt = pack_data_opt.map(|pack_data| {
+            let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors());
+
+            let events: Vec<_> = beatmap.get_events().iter().filter_map(|event| {
+                bpm_info.get_ts(event.bpm_pos).map(|ts| (ts, event.event_type, event.value, event.float_value))
+            }).collect();
+
+            let boost_events: Vec<_> = beatmap.get_boost_events().iter().filter_map(|event| {
+                bpm_info.get_ts(event.bpm_pos).map(|ts| (ts, event.on))
+            }).collect();
+
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, settings.env_effects)
+        });
 
         // Setup sabers.
 
@@ -612,6 +650,7 @@ impl Game {
             bomb_range_end: 0,
             prev_audio_ts: 0.0, // TODO: is this correct to default it to 0?
             prev_click: true,
+            env_opt,
             game_stats: GameStats::new(cube_infos.len().try_into().unwrap(), bomb_infos.len().try_into().unwrap()),
         };
         
@@ -856,7 +895,13 @@ impl Scene for Game {
                 //   as judder of fast moving objects at high refresh rates.
 
                 let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
-                self.update_objs(inner, (ts + lead) as f32, scene_input); // TODO: or use 64 bit ts?
+                let audio_ts = (ts + lead) as f32; // TODO: or use 64 bit ts?
+
+                self.update_objs(inner, audio_ts, scene_input);
+
+                if let Some(env) = inner.env_opt.as_mut() {
+                    env.update(audio_ts);
+                }
             }
         } else {
             #[cfg(feature = "test")]

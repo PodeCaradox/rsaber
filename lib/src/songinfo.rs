@@ -182,6 +182,17 @@ pub struct ColorScheme {
     color_l: Color, // TODO: rename to note_l
     color_r: Color, // TODO: rename to note_r
     obstacle: Color,
+    env_colors: EnvColors,
+}
+
+// Light colors of the environment, if specified by the map.
+#[derive(Clone, Copy, Default)]
+pub struct EnvColors {
+    pub env0_opt: Option<Color>, // Left (red) lights
+    pub env1_opt: Option<Color>, // Right (blue) lights
+    pub envw_opt: Option<Color>, // White lights
+    pub env0_boost_opt: Option<Color>,
+    pub env1_boost_opt: Option<Color>,
 }
 
 impl ColorScheme {
@@ -190,7 +201,16 @@ impl ColorScheme {
             color_l,
             color_r,
             obstacle,
+            env_colors: EnvColors::default(),
         }
+    }
+
+    pub fn from_colors(color_l: Color, color_r: Color, obstacle: Color) -> Self {
+        Self::new(color_l, color_r, obstacle)
+    }
+
+    pub fn get_env_colors(&self) -> &EnvColors {
+        &self.env_colors
     }
 
     pub fn get_color_l(&self) -> &Color {
@@ -229,6 +249,9 @@ pub struct BeatmapInfo {
     notejump_speed: f32, // [m/s]
     notejump_bpm_offset: f32, // [bpm]
     env_removal: Box<[String]>,
+    environment_name: String,
+    custom_colors: bool,
+    lightshow_filename_opt: Option<String>,
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -246,6 +269,9 @@ impl BeatmapInfo {
             notejump_speed,
             notejump_bpm_offset,
             env_removal: env_removal.into_boxed_slice(),
+            environment_name: String::new(),
+            custom_colors: false,
+            lightshow_filename_opt: None,
             #[cfg(feature = "test")]
             test: false,
         }
@@ -263,6 +289,9 @@ impl BeatmapInfo {
             notejump_speed: 1.0,
             notejump_bpm_offset: 0.0,
             env_removal: Box::from([]),
+            environment_name: String::new(),
+            custom_colors: false,
+            lightshow_filename_opt: None,
             test: true,
         }
     }
@@ -273,7 +302,25 @@ impl BeatmapInfo {
             return Beatmap::test();
         }
 
-        Beatmap::load(Arc::clone(&self.asset_mgr), &self.filename)
+        let beatmap = Beatmap::load(Arc::clone(&self.asset_mgr), &self.filename)?;
+
+        // Beatmap v4: light events are stored in a separate lightshow file.
+
+        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
+            return Ok(beatmap.with_events(events, boost_events));
+        }
+
+        Ok(beatmap)
+    }
+
+    // Name of the environment (e.g. "InterscopeEnvironment"), empty if unknown.
+    pub fn get_environment_name(&self) -> &str {
+        &self.environment_name
+    }
+
+    // True, if the map defines its own colors (custom data).
+    pub fn has_custom_colors(&self) -> bool {
+        self.custom_colors
     }
 
     pub fn get_characteristic(&self) -> &str {
@@ -322,6 +369,11 @@ struct SongInfo_V2 {
     #[serde(rename = "_colorSchemes")]
     color_schemes_opt: Option<Vec<SongInfo_V2_ColorScheme>>,
 
+    #[serde(rename = "_environmentName", default)]
+    environment_name: String,
+    #[serde(rename = "_environmentNames", default)]
+    environment_names: Vec<String>,
+
     #[serde(rename = "_difficultyBeatmapSets")]
     beatmap_info_sets: Vec<SongInfo_V2_BeatmapInfoSet>,
 }
@@ -335,7 +387,14 @@ impl SongInfo_V2 {
                 let color_l = inner.color_l;
                 let color_r = inner.color_r;
                 let obstacle = inner.obstacle;
-                let color_scheme = ColorScheme::new(Color::from_srgb_float(color_l.r, color_l.g, color_l.b), Color::from_srgb_float(color_r.r, color_r.g, color_r.b), Color::from_srgb_float(obstacle.r, obstacle.g, obstacle.b));
+                let mut color_scheme = ColorScheme::new(Color::from_srgb_float(color_l.r, color_l.g, color_l.b), Color::from_srgb_float(color_r.r, color_r.g, color_r.b), Color::from_srgb_float(obstacle.r, obstacle.g, obstacle.b));
+                color_scheme.env_colors = EnvColors {
+                    env0_opt: inner.env0_opt.map(|c| c.to_color()),
+                    env1_opt: inner.env1_opt.map(|c| c.to_color()),
+                    envw_opt: inner.envw_opt.map(|c| c.to_color()),
+                    env0_boost_opt: inner.env0_boost_opt.map(|c| c.to_color()),
+                    env1_boost_opt: inner.env1_boost_opt.map(|c| c.to_color()),
+                };
                 color_schemes.push(color_scheme);
             }
         }
@@ -347,26 +406,47 @@ impl SongInfo_V2 {
             for raw_beatmap_info in raw_beatmap_info_set.beatmap_infos {
                 let mut def_color_scheme = ColorScheme::default();
                 let mut env_removal_opt = None;
+                let mut custom_colors = false;
 
                 if let Some(custom_data) = raw_beatmap_info.custom_data_opt {
                     if let Some(color) = custom_data.color_l_opt {
                         def_color_scheme.color_l = Color::from_srgb_float(color.r, color.g, color.b);
+                        custom_colors = true;
                     }
                     
                     if let Some(color) = custom_data.color_r_opt {
                         def_color_scheme.color_r = Color::from_srgb_float(color.r, color.g, color.b);
+                        custom_colors = true;
                     }
 
                     if let Some(color) = custom_data.obstacle_opt {
                         def_color_scheme.obstacle = Color::from_srgb_float(color.r, color.g, color.b);
+                        custom_colors = true;
                     }
+
+                    def_color_scheme.env_colors = EnvColors {
+                        env0_opt: custom_data.env_color_l_opt.map(|c| c.to_color()),
+                        env1_opt: custom_data.env_color_r_opt.map(|c| c.to_color()),
+                        envw_opt: custom_data.env_color_w_opt.map(|c| c.to_color()),
+                        env0_boost_opt: custom_data.env_color_l_boost_opt.map(|c| c.to_color()),
+                        env1_boost_opt: custom_data.env_color_r_boost_opt.map(|c| c.to_color()),
+                    };
+
+                    custom_colors |= def_color_scheme.env_colors.env0_opt.is_some() || def_color_scheme.env_colors.env1_opt.is_some();
 
                     env_removal_opt = custom_data.env_removal_opt;
                 }
 
                 let env_removal = env_removal_opt.unwrap_or_default();
 
-                let beatmap_info = BeatmapInfo::new(Arc::clone(&asset_mgr), characteristic.clone(), raw_beatmap_info.difficulty, raw_beatmap_info.color_scheme_index_opt, def_color_scheme, raw_beatmap_info.filename, raw_beatmap_info.notejump_speed, raw_beatmap_info.notejump_bpm_offset, env_removal);
+                let mut beatmap_info = BeatmapInfo::new(Arc::clone(&asset_mgr), characteristic.clone(), raw_beatmap_info.difficulty, raw_beatmap_info.color_scheme_index_opt, def_color_scheme, raw_beatmap_info.filename, raw_beatmap_info.notejump_speed, raw_beatmap_info.notejump_bpm_offset, env_removal);
+
+                beatmap_info.environment_name = raw_beatmap_info.environment_name_index_opt
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| self.environment_names.get(index).cloned())
+                    .unwrap_or_else(|| self.environment_name.clone());
+                beatmap_info.custom_colors = custom_colors;
+
                 beatmap_infos.push(beatmap_info);
             }
         }
@@ -389,6 +469,16 @@ struct SongInfo_V2_ColorScheme_Inner {
     color_r: FloatColor,
     #[serde(rename = "obstaclesColor")]
     obstacle: FloatColor,
+    #[serde(rename = "environmentColor0")]
+    env0_opt: Option<FloatColor>,
+    #[serde(rename = "environmentColor1")]
+    env1_opt: Option<FloatColor>,
+    #[serde(rename = "environmentColorW")]
+    envw_opt: Option<FloatColor>,
+    #[serde(rename = "environmentColor0Boost")]
+    env0_boost_opt: Option<FloatColor>,
+    #[serde(rename = "environmentColor1Boost")]
+    env1_boost_opt: Option<FloatColor>,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +501,8 @@ struct SongInfo_V2_BeatmapInfo {
     notejump_speed: f32,
     #[serde(rename = "_noteJumpStartBeatOffset")]
     notejump_bpm_offset: f32,
+    #[serde(rename = "_environmentNameIdx")]
+    environment_name_index_opt: Option<i32>,
     #[serde(rename = "_customData")]
     custom_data_opt: Option<SongInfo_V2_BeatmapInfo_CustomData>,
 }
@@ -423,6 +515,16 @@ struct SongInfo_V2_BeatmapInfo_CustomData {
     color_r_opt: Option<FloatColor>,
     #[serde(rename = "_obstacleColor")]
     obstacle_opt: Option<FloatColor>,
+    #[serde(rename = "_envColorLeft")]
+    env_color_l_opt: Option<FloatColor>,
+    #[serde(rename = "_envColorRight")]
+    env_color_r_opt: Option<FloatColor>,
+    #[serde(rename = "_envColorWhite")]
+    env_color_w_opt: Option<FloatColor>,
+    #[serde(rename = "_envColorLeftBoost")]
+    env_color_l_boost_opt: Option<FloatColor>,
+    #[serde(rename = "_envColorRightBoost")]
+    env_color_r_boost_opt: Option<FloatColor>,
     #[serde(rename = "_environmentRemoval")]
     env_removal_opt: Option<Vec<String>>,
 }
@@ -433,6 +535,8 @@ struct SongInfo_V4 {
     audio: SongInfo_V4_Audio,
     #[serde(rename = "colorSchemes")]
     color_schemes_opt: Option<Vec<SongInfo_V4_ColorScheme>>,
+    #[serde(rename = "environmentNames", default)]
+    environment_names: Vec<String>,
     #[serde(rename = "difficultyBeatmaps")]
     beatmap_infos: Vec<SongInfo_V4_BeatmapInfo>,
 }
@@ -450,14 +554,27 @@ impl SongInfo_V4 {
         let mut color_schemes = Vec::new();
         if let Some(raw_color_schemes) = self.color_schemes_opt {
             for raw_color_scheme in raw_color_schemes {
-                let color_scheme = ColorScheme::new(raw_color_scheme.color_l, raw_color_scheme.color_r, raw_color_scheme.obstacle);
+                let mut color_scheme = ColorScheme::new(raw_color_scheme.color_l, raw_color_scheme.color_r, raw_color_scheme.obstacle);
+                color_scheme.env_colors = EnvColors {
+                    env0_opt: raw_color_scheme.env0_opt,
+                    env1_opt: raw_color_scheme.env1_opt,
+                    envw_opt: raw_color_scheme.envw_opt,
+                    env0_boost_opt: raw_color_scheme.env0_boost_opt,
+                    env1_boost_opt: raw_color_scheme.env1_boost_opt,
+                };
                 color_schemes.push(color_scheme);
             }
         }
 
         let mut beatmap_infos = Vec::new();
         for raw_beatmap_info in self.beatmap_infos {
-            let beatmap_info = BeatmapInfo::new(Arc::clone(&asset_mgr), raw_beatmap_info.characteristic, raw_beatmap_info.difficulty, raw_beatmap_info.color_scheme_index_opt, ColorScheme::default(), raw_beatmap_info.filename, raw_beatmap_info.notejump_speed, raw_beatmap_info.notejump_bpm_offset, Vec::new());
+            let mut beatmap_info = BeatmapInfo::new(Arc::clone(&asset_mgr), raw_beatmap_info.characteristic, raw_beatmap_info.difficulty, raw_beatmap_info.color_scheme_index_opt, ColorScheme::default(), raw_beatmap_info.filename, raw_beatmap_info.notejump_speed, raw_beatmap_info.notejump_bpm_offset, Vec::new());
+
+            beatmap_info.environment_name = usize::try_from(raw_beatmap_info.environment_name_index).ok()
+                .and_then(|index| self.environment_names.get(index).cloned())
+                .unwrap_or_default();
+            beatmap_info.lightshow_filename_opt = raw_beatmap_info.lightshow_filename_opt;
+
             beatmap_infos.push(beatmap_info);
         }
 
@@ -491,6 +608,16 @@ struct SongInfo_V4_ColorScheme {
     color_r: Color,
     #[serde(rename = "obstaclesColor")]
     obstacle: Color,
+    #[serde(rename = "environmentColor0")]
+    env0_opt: Option<Color>,
+    #[serde(rename = "environmentColor1")]
+    env1_opt: Option<Color>,
+    #[serde(rename = "environmentColorW")]
+    envw_opt: Option<Color>,
+    #[serde(rename = "environmentColor0Boost")]
+    env0_boost_opt: Option<Color>,
+    #[serde(rename = "environmentColor1Boost")]
+    env1_boost_opt: Option<Color>,
 }
 
 #[derive(Deserialize)]
@@ -505,6 +632,10 @@ struct SongInfo_V4_BeatmapInfo {
     notejump_speed: f32,
     #[serde(rename = "noteJumpStartBeatOffset")]
     notejump_bpm_offset: f32,
+    #[serde(rename = "environmentNameIdx", default)]
+    environment_name_index: i32,
+    #[serde(rename = "lightshowDataFilename")]
+    lightshow_filename_opt: Option<String>,
 }
 
 // BPMMap
@@ -629,6 +760,24 @@ pub struct Beatmap {
     notes: Box<[Note]>,
     obstacles: Box<[Obstacle]>,
     bombs: Box<[Bomb]>,
+    events: Box<[LightEvent]>,
+    boost_events: Box<[BoostEvent]>,
+}
+
+// Basic beatmap event (lights, laser speeds, ring rotation, ...).
+#[derive(Clone, Copy)]
+pub struct LightEvent {
+    pub bpm_pos: f32,
+    pub event_type: i32,
+    pub value: i32,
+    pub float_value: f32,
+}
+
+// Color boost event.
+#[derive(Clone, Copy)]
+pub struct BoostEvent {
+    pub bpm_pos: f32,
+    pub on: bool,
 }
 
 impl Beatmap {
@@ -693,6 +842,8 @@ impl Beatmap {
             notes: notes.into_boxed_slice(),
             obstacles: obstacles.into_boxed_slice(),
             bombs: bombs.into_boxed_slice(),
+            events: Box::from([]),
+            boost_events: Box::from([]),
         })
     }
 
@@ -701,7 +852,23 @@ impl Beatmap {
             notes: notes.into_boxed_slice(),
             obstacles: obstacles.into_boxed_slice(),
             bombs: bombs.into_boxed_slice(),
+            events: Box::from([]),
+            boost_events: Box::from([]),
         }
+    }
+
+    fn with_events(mut self, events: Vec<LightEvent>, boost_events: Vec<BoostEvent>) -> Self {
+        self.events = events.into_boxed_slice();
+        self.boost_events = boost_events.into_boxed_slice();
+        self
+    }
+
+    pub fn get_events(&self) -> &[LightEvent] {
+        &self.events
+    }
+
+    pub fn get_boost_events(&self) -> &[BoostEvent] {
+        &self.boost_events
     }
 
     pub fn get_notes(&self) -> &[Note] {
@@ -912,6 +1079,8 @@ struct Beatmap_V2 {
     notes: Vec<Beatmap_V2_Note>,
     #[serde(rename = "_obstacles")]
     obstacles: Vec<Beatmap_V2_Obstacle>,
+    #[serde(rename = "_events", default)]
+    events: Vec<Value>, // Parsed leniently, see parse_events().
 }
 
 impl Beatmap_V2 {
@@ -1022,7 +1191,9 @@ impl Beatmap_V2 {
             obstacles.push(obstacle);
         }
 
-        Ok(Beatmap::new(notes, obstacles, bombs))
+        let (events, boost_events) = parse_events(&self.events, ("_time", "_type", "_value", "_floatValue"));
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events))
     }
 }
 
@@ -1096,6 +1267,10 @@ struct Beatmap_V3 {
     obstacles: Vec<Beatmap_V3_Obstacle>,
     #[serde(rename = "bombNotes")]
     bombs: Vec<Beatmap_V3_Bomb>,
+    #[serde(rename = "basicBeatmapEvents", default)]
+    events: Vec<Value>, // Parsed leniently, see parse_events().
+    #[serde(rename = "colorBoostBeatmapEvents", default)]
+    boost_events: Vec<Value>,
 }
 
 impl Beatmap_V3 {
@@ -1190,7 +1365,11 @@ impl Beatmap_V3 {
             bombs.push(bomb);
         }
 
-        Ok(Beatmap::new(notes, obstacles, bombs))
+        let (events, mut boost_events) = parse_events(&self.events, ("b", "et", "i", "f"));
+        boost_events.extend(parse_boost_events(&self.boost_events, "b", "o"));
+        boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events))
     }
 }
 
@@ -1383,6 +1562,12 @@ struct FloatColor { // TODO: validate: 0 <= value <= 1
     b: f32,
 }
 
+impl FloatColor {
+    fn to_color(&self) -> Color {
+        Color::from_srgb_float(self.r, self.g, self.b)
+    }
+}
+
 // Color
 
 impl<'de> Deserialize<'de> for Color {
@@ -1437,6 +1622,128 @@ impl<'de> Visitor<'de> for NoteCutDirVisitor { // TODO: ignore note if NoteCutDi
             _ => Err(E::custom("invalid cut direction")),
         }
     }    
+}
+
+// Events (lights). They are parsed leniently, invalid events are skipped, so
+// a broken lightshow doesn't prevent playing a map.
+
+fn json_f32(value: &Value, key: &str) -> Option<f32> {
+    value.get(key)?.as_f64().map(|v| v as f32)
+}
+
+fn json_bool(value: &Value, key: &str) -> Option<bool> {
+    match value.get(key)? {
+        Value::Bool(v) => Some(*v),
+        v => v.as_f64().map(|v| v != 0.0),
+    }
+}
+
+fn json_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value.get(key).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+// Light events with event type 5 are color boost events.
+fn parse_events(raw_events: &[Value], keys: (&str, &str, &str, &str)) -> (Vec<LightEvent>, Vec<BoostEvent>) {
+    let (time_key, type_key, value_key, float_key) = keys;
+
+    let mut events = Vec::new();
+    let mut boost_events = Vec::new();
+
+    for raw_event in raw_events {
+        let (Some(bpm_pos), Some(event_type)) = (json_f32(raw_event, time_key), json_f32(raw_event, type_key)) else {
+            continue;
+        };
+
+        let event_type = event_type as i32;
+        let value = json_f32(raw_event, value_key).unwrap_or(0.0) as i32;
+
+        if event_type == 5 {
+            boost_events.push(BoostEvent {
+                bpm_pos,
+                on: value == 1,
+            });
+        } else {
+            events.push(LightEvent {
+                bpm_pos,
+                event_type,
+                value,
+                float_value: json_f32(raw_event, float_key).unwrap_or(1.0),
+            });
+        }
+    }
+
+    events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
+    boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
+
+    (events, boost_events)
+}
+
+fn parse_boost_events(raw_events: &[Value], time_key: &str, on_key: &str) -> Vec<BoostEvent> {
+    raw_events.iter().filter_map(|raw_event| {
+        Some(BoostEvent {
+            bpm_pos: json_f32(raw_event, time_key)?,
+            on: json_bool(raw_event, on_key).unwrap_or(false),
+        })
+    }).collect()
+}
+
+// Beatmap v4 lightshow file.
+fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>)> {
+    let asset_file = asset_mgr.open(&format!("/{}", filename))?;
+    let buf = asset_file.read_str()?;
+    let value: Value = serde_json::from_str(&buf)?;
+
+    let mut events = Vec::new();
+    let mut boost_events = Vec::new();
+
+    let datas = json_array(&value, "basicEventsData");
+
+    for raw_event in json_array(&value, "basicEvents") {
+        let Some(bpm_pos) = json_f32(raw_event, "b") else {
+            continue;
+        };
+
+        let Some(data) = datas.get(json_f32(raw_event, "i").unwrap_or(0.0) as usize) else {
+            continue;
+        };
+
+        let event_type = json_f32(data, "t").unwrap_or(0.0) as i32;
+        let event_value = json_f32(data, "i").unwrap_or(0.0) as i32;
+
+        if event_type == 5 {
+            boost_events.push(BoostEvent {
+                bpm_pos,
+                on: event_value == 1,
+            });
+        } else {
+            events.push(LightEvent {
+                bpm_pos,
+                event_type,
+                value: event_value,
+                float_value: json_f32(data, "f").unwrap_or(1.0),
+            });
+        }
+    }
+
+    let boost_datas = json_array(&value, "colorBoostEventsData");
+
+    for raw_event in json_array(&value, "colorBoostEvents") {
+        let Some(bpm_pos) = json_f32(raw_event, "b") else {
+            continue;
+        };
+
+        if let Some(data) = boost_datas.get(json_f32(raw_event, "i").unwrap_or(0.0) as usize) {
+            boost_events.push(BoostEvent {
+                bpm_pos,
+                on: json_bool(data, "b").unwrap_or(false),
+            });
+        }
+    }
+
+    events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
+    boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
+
+    Ok((events, boost_events))
 }
 
 fn get_version(top_value: &Value) -> Result<&str> {

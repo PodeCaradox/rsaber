@@ -15,7 +15,7 @@ use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstGridBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstGlowBuf, InstGridBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -50,6 +50,12 @@ pub trait ModelFactory {
     }
 
     fn get_mesh(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh;
+
+    // Like get_mesh(), but the factory can provide data for the mesh (e.g. environment
+    // meshes loaded at runtime). The mesh is created once per model type and registry.
+    fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        Self::get_mesh(asset_mgr, output_device)
+    }
     fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], ui_manager: UIManagerRc) -> Self::Model;
 }
 
@@ -75,6 +81,10 @@ pub trait Model {
     }
 
     fn fill_obstacle(&self, _inst_index: u16) -> InstObstacleBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_glow(&self, _inst_index: u16) -> InstGlowBuf {
         panic!("Method is not implemented");
     }
 }
@@ -112,7 +122,7 @@ impl ModelRegistry {
         // see ModelRenderer->render().
 
         let model_info = self.model_infos.entry(F::get_id()).or_insert_with(|| {
-            let mesh = F::get_mesh(Arc::clone(&self.asset_mgr), Rc::clone(&self.output_device));
+            let mesh = factory.get_mesh_dyn(Arc::clone(&self.asset_mgr), Rc::clone(&self.output_device));
             let submeshes = mesh.get_submeshes();
 
             let inst_sh_impls = submeshes.iter().map(|submesh| submesh.get_inst_sh_type().create_impl()).collect();
@@ -435,7 +445,8 @@ impl ModelRenderer {
             (PhongColor, fill_phong_color),
             (Grid, fill_grid),
             (Window, fill_window),
-            (Obstacle, fill_obstacle)
+            (Obstacle, fill_obstacle),
+            (Glow, fill_glow)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
