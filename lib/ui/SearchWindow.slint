@@ -462,6 +462,8 @@ export component SearchWindow inherits WindowBase {
     in-out property<int> tab; // 0: music packs, 1: own maps, 2: favorites, 3: search
     in-out property<int> tab0-pack: -1; // Last selected pack of the tabs.
     in-out property<int> tab1-pack: -1;
+    in property<int> scroll-item: -1; // Level to scroll into view (e.g. the level played before) ...
+    in property<int> scroll-serial; // ... once this is changed.
 
     property<bool> has-grid: root.tab <= 1;
     property<int> grid-rows: root.show-detail ? 1 : 3;
@@ -611,10 +613,25 @@ export component SearchWindow inherits WindowBase {
                 height: parent.height;
 
                 if (root.has-grid) : Flickable {
+                    property<int> scroll-serial: root.scroll-serial;
+
+                    // Scroll the selected pack into view.
+                    function scroll-to-pack() {
+                        self.viewport-x = Math.max(Math.min(0px, self.width - self.viewport-width), Math.min(0px, (self.width - LocalConst.tile-step) / 2 - Math.floor(root.selected-pack.pos / root.grid-rows) * LocalConst.tile-step));
+                    }
+
                     width: parent.width;
                     height: parent.height;
                     viewport-width: Math.max(self.width, root.grid-cols * LocalConst.tile-step);
                     viewport-height: self.height;
+
+                    init => {
+                        self.scroll-to-pack();
+                    }
+
+                    changed scroll-serial => {
+                        self.scroll-to-pack();
+                    }
 
                     for pack[index] in root.packs : PackTile {
                         visible: pack.tab == root.tab;
@@ -721,8 +738,25 @@ export component SearchWindow inherits WindowBase {
                     spacing: 6px;
 
                     list := Flickable {
+                        property<int> scroll-serial: root.scroll-serial;
+
+                        // Scroll the requested level into view (in the middle of the list).
+                        function scroll-to-item() {
+                            if (root.scroll-item >= 0) {
+                                self.viewport-y = Math.max(Math.min(0px, self.height - self.viewport-height), Math.min(0px, (self.height - LocalConst.row-height) / 2 - root.scroll-item * LocalConst.row-height));
+                            }
+                        }
+
                         horizontal-stretch: 1;
                         viewport-height: root.items.length * LocalConst.row-height;
+
+                        init => {
+                            self.scroll-to-item();
+                        }
+
+                        changed scroll-serial => {
+                            self.scroll-to-item();
+                        }
 
                         for item[index] in root.items : Song {
                             y: index * LocalConst.row-height;

@@ -17,22 +17,78 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{AboutWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 const FADE_RATE: u8 = 80; // [dB/s]
 
-pub struct MenuParam;
+pub struct MenuParam {
+    results_opt: Option<LevelResults>,
+}
 
 impl MenuParam {
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
+            results_opt: None,
         }
     }
+
+    // Menu with the results of the level played before (like in Beat Saber).
+    pub fn with_results(mut self, results: LevelResults) -> Self {
+        self.results_opt = Some(results);
+        self
+    }
 }
+
+// Results of a level like in Beat Saber: shown in the menu after the level, in place of the
+// level selection.
+pub struct LevelResults {
+    pub cleared: bool, // Otherwise failed (energy reached zero).
+    pub title: String,
+    pub artist: String,
+    pub difficulty: SongDifficulty,
+    pub practice: bool,
+    pub score: u32,
+    pub rank: &'static str,
+    pub good_cuts: u32,
+    pub notes: u32, // Good cuts, bad cuts and misses.
+    pub max_combo: u32,
+    pub full_combo: bool,
+    pub asset_mgr: AssetManagerRc, // For the restart of the level.
+    pub beatmap_info_index: usize,
+}
+
+// Score with groups of thousands like in Beat Saber (e.g. "1 018 393").
+pub fn format_score(score: u32) -> String {
+    let digits = score.to_string();
+    let mut s = String::with_capacity(digits.len() + digits.len() / 3);
+
+    for (index, c) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            s.push(' ');
+        }
+
+        s.push(c);
+    }
+
+    s
+}
+
+// The level started last: the level selection shows it again after the level (like in
+// Beat Saber), with its pack, characteristic and difficulty.
+struct LastLevel {
+    tab: i32,
+    pack_id_opt: Option<String>,
+    download_url: String,
+    characteristic: String,
+    difficulty_int: i32,
+    cover_opt: Option<slintimpl::SharedPixelBuffer<slintimpl::Rgba8Pixel>>, // For the results.
+}
+
+static LAST_LEVEL: Mutex<Option<LastLevel>> = Mutex::new(None);
 
 impl SceneFactory for MenuParam {
     type Scene = Menu;
@@ -53,6 +109,9 @@ pub struct Menu {
     search_window_rx: Receiver<SearchMessage>,
     search_window_state_mutex: Arc<Mutex<SearchState>>,
     search_window: Rc<Window>,
+    results_window: Rc<Window>,
+    results_window_rx: Receiver<ResultsMessage>,
+    restart_opt: Option<RestartInfo>,
     poweredby_window: Rc<Window>,
     settings_window: Rc<Window>,
     saber_l: Rc<Saber>,
@@ -82,12 +141,25 @@ struct SearchState {
     preview_serial: usize,
 }
 
+enum ResultsMessage {
+    Continue,
+    Restart,
+}
+
+// The level of the results (for the restart button).
+struct RestartInfo {
+    asset_mgr: AssetManagerRc,
+    beatmap_info_index: usize,
+    practice: bool,
+}
+
 // Level selection like in Beat Saber: tabs with the music packs (imported from Beat Saber),
 // the own maps, the favorites and the search (local songs and BeatSaver).
 const PACK_ID_CUSTOM: &str = "rsaber:custom";
 const TAB_PACKS: i32 = 0;
 const TAB_CUSTOM: i32 = 1;
 const TAB_FAVORITES: i32 = 2;
+const TAB_SEARCH: i32 = 3;
 
 struct PackEntry {
     id: String,
@@ -125,7 +197,7 @@ enum UpdateItemOp {
 }
 
 impl Menu {
-    fn new(_param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
+    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
         // Prepare.
 
         let mut model_reg = ModelRegistry::new(Arc::clone(&asset_mgr), Rc::clone(&output_device), Rc::clone(&ui_manager));
@@ -387,12 +459,12 @@ impl Menu {
                                         (local_songs, false, entry.name.clone(), "Keine Level gefunden")
                                     },
                                     None if tab == TAB_PACKS => (Vec::new(), false, "Musikpakete".to_string(), "Keine Musikpakete: die Songs von Beat Saber lassen sich mit tools/bs_env_import/bs_dlc_import.py importieren."),
-                                    None => (Vec::new(), false, "Eigene Maps".to_string(), "Keine eigenen Maps (Ordner maps)."),
+                                    None => (Vec::new(), false, "Benutzerdefinierte Level".to_string(), "Du hast keine benutzerdefinierten Songs (Ordner maps)."),
                                 }
                             },
                             TAB_FAVORITES => {
                                 let local_songs = LocalSong::scan("").into_iter().filter(|local_song| favorites.iter().any(|favorite| favorite == local_song.get_url().as_str())).collect();
-                                (local_songs, false, "Favoriten".to_string(), "Noch keine Favoriten: Level mit dem Herz markieren.")
+                                (local_songs, false, "Favoriten".to_string(), "Keine Songs wurden zu den Favoriten hinzugefügt. Drücke auf das Herzsymbol neben dem Titel eines Songs, um ihn zu den Favoriten hinzuzufügen.")
                             },
                             _ => {
                                 // Search: local songs (all packs) and BeatSaver.
@@ -843,8 +915,26 @@ impl Menu {
                         };
                         let difficulty: SongDifficulty = difficulty_int.try_into().unwrap();
 
+                        // Remember the level: the level selection shows it again after the level.
+
+                        let tab = window.get_tab();
+                        let pack_id_opt = if tab == TAB_PACKS || tab == TAB_CUSTOM {
+                            usize::try_from(window.get_pack_index()).ok().and_then(|pack_index| window.get_packs().row_data(pack_index)).map(|pack| pack.id.to_string())
+                        } else {
+                            None
+                        };
+
+                        *LAST_LEVEL.lock().unwrap() = Some(LastLevel {
+                            tab,
+                            pack_id_opt,
+                            download_url: item.download_url.to_string(),
+                            characteristic: characteristic_name.clone(),
+                            difficulty_int,
+                            cover_opt: item.cover_img.to_rgba8().filter(|cover| cover.width() > 1), // Not the empty image.
+                        });
+
                         window.set_mode(SearchWindowMode::Message);
-                        window.set_message("Downloading...".into());
+                        window.set_message("Download läuft".into());
 
                         set_input_enabled(false);
 
@@ -1013,22 +1103,105 @@ impl Menu {
                     });
                 }
 
-                // Execute initial query (music packs, if there are any).
+                // Execute initial query: the music packs (if there are any), or the level
+                // played before with its pack (like in Beat Saber).
 
-                if !Self::get_pack_entries().iter().any(|entry| entry.tab == TAB_PACKS) {
+                let pack_entries = Self::get_pack_entries();
+                let last_level_opt = LAST_LEVEL.lock().unwrap().as_ref().filter(|last_level| last_level.tab != TAB_SEARCH).map(|last_level| {
+                    (last_level.tab, last_level.pack_id_opt.clone(), last_level.download_url.clone(), last_level.characteristic.clone(), last_level.difficulty_int)
+                });
+
+                if !pack_entries.iter().any(|entry| entry.tab == TAB_PACKS) {
                     window.set_tab(TAB_CUSTOM);
                 }
 
+                if let Some((tab, pack_id_opt, ..)) = &last_level_opt {
+                    window.set_tab(*tab);
+
+                    if let Some(pack_index) = pack_id_opt.as_ref().and_then(|pack_id| pack_entries.iter().position(|entry| &entry.id == pack_id)) {
+                        window.set_pack_index(pack_index as i32);
+                    }
+                }
+
                 search();
+
+                if let Some((_, _, download_url, characteristic_name, difficulty_int)) = last_level_opt {
+                    Self::select_level(&window, &download_url, &characteristic_name, difficulty_int);
+                }
 
                 window
             }
         });
 
+        let results_opt = param.results_opt;
+        let has_results = results_opt.is_some();
+
         let search_window = model_reg.create(window_param);
-        search_window.set_visible(true);
+        search_window.set_visible(!has_results); // Results first (see below).
         search_window.set_scale(3.6, 2.04);
         search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+
+        // Setup results window: after a level like in Beat Saber, in place of the level
+        // selection ("FORTFAHREN" shows the level selection, the restart button plays the
+        // level again).
+
+        let (results_window_tx, results_window_rx) = mailbox::mailbox();
+        let restart_opt = results_opt.as_ref().map(|results| RestartInfo {
+            asset_mgr: Arc::clone(&results.asset_mgr),
+            beatmap_info_index: results.beatmap_info_index,
+            practice: results.practice,
+        });
+
+        let window_param = WindowParam::new(1000, 760, move || {
+            let window = ResultsWindow::new().unwrap();
+
+            if let Some(results) = results_opt {
+                window.set_cleared(results.cleared);
+                window.set_level_title(results.title.into());
+                window.set_level_artist(results.artist.into());
+                window.set_difficulty(Self::get_difficulty_str(results.difficulty).into());
+                window.set_practice(results.practice);
+                window.set_rank(results.rank.into());
+                window.set_score(format_score(results.score).into());
+                window.set_good_cuts(results.good_cuts.to_string().into());
+                window.set_notes(results.notes.to_string().into());
+                window.set_full_combo(results.full_combo);
+                window.set_max_combo(results.max_combo.to_string().into());
+
+                if let Some(cover) = LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone()) {
+                    window.set_cover(slintimpl::Image::from_rgba8(cover));
+                    window.set_has_cover(true);
+                }
+            }
+
+            window.on_continue_clicked({
+                let results_window_tx = results_window_tx.clone();
+
+                move || {
+                    results_window_tx.send(ResultsMessage::Continue).unwrap();
+                }
+            });
+
+            window.on_restart_clicked({
+                let window_weak = window.as_weak();
+
+                move || {
+                    // The scene is going to be switched: no further input.
+
+                    let window = window_weak.unwrap();
+                    window.set_input_enabled(false);
+
+                    results_window_tx.send(ResultsMessage::Restart).unwrap();
+                }
+            });
+
+            window
+        });
+
+        let results_window = model_reg.create(window_param);
+        results_window.set_visible(has_results);
+        results_window.set_scale(2.4, 1.824); // 2.4 mm per px like the level selection.
+        results_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
 
         // Setup powered by window.
 
@@ -1094,6 +1267,9 @@ impl Menu {
             search_window_rx,
             search_window_state_mutex,
             search_window,
+            results_window,
+            results_window_rx,
+            restart_opt,
             poweredby_window,
             settings_window,
             saber_l,
@@ -1115,7 +1291,7 @@ impl Menu {
         if local_songs.iter().any(|local_song| local_song.get_pack_opt().is_none()) {
             entries.push(PackEntry {
                 id: PACK_ID_CUSTOM.to_string(),
-                name: "Eigene Maps".to_string(),
+                name: "Benutzerdefinierte Level".to_string(),
                 cover_opt: None,
                 tab: TAB_CUSTOM,
             });
@@ -1221,17 +1397,7 @@ impl Menu {
         let difficulty_ints_model = slintimpl::VecModel::default();
         difficulty_ints_model.set_vec(difficulty_ints);
 
-        // Like the difficulty buttons of Beat Saber.
-
-        let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| {
-            match difficulty {
-                SongDifficulty::Easy => "EASY",
-                SongDifficulty::Normal => "NORMAL",
-                SongDifficulty::Hard => "HARD",
-                SongDifficulty::Expert => "EXPERT",
-                SongDifficulty::ExpertPlus => "EXPERT+",
-            }.into()
-        }).collect();
+        let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| Self::get_difficulty_str(*difficulty).into()).collect();
         let difficulty_strs_model = slintimpl::VecModel::default();
         difficulty_strs_model.set_vec(difficulty_strs);
 
@@ -1255,6 +1421,34 @@ impl Menu {
     // Order of the characteristics in Beat Saber (BeatmapCharacteristicSO sorting order).
     fn get_characteristic_order(name: &str) -> usize {
         ["Standard", "OneSaber", "Legacy", "NoArrows", "360Degree", "90Degree", "Lightshow", "Lawless"].iter().position(|other| *other == name).unwrap_or(usize::MAX)
+    }
+
+    // Like the difficulty buttons of Beat Saber.
+    fn get_difficulty_str(difficulty: SongDifficulty) -> &'static str {
+        match difficulty {
+            SongDifficulty::Easy => "EASY",
+            SongDifficulty::Normal => "NORMAL",
+            SongDifficulty::Hard => "HARD",
+            SongDifficulty::Expert => "EXPERT",
+            SongDifficulty::ExpertPlus => "EXPERT+",
+        }
+    }
+
+    // Selects a level of the list (e.g. the level played before) with the characteristic and
+    // difficulty (or the next lower one), and scrolls it into view.
+    fn select_level(window: &SearchWindow, download_url: &str, characteristic_name: &str, difficulty_int: i32) {
+        let Some(item_index) = window.get_items().iter().position(|item| item.download_url.as_str() == download_url) else {
+            return;
+        };
+
+        window.invoke_select(item_index as i32);
+
+        let (characteristic_index, difficulty_index) = Self::find_selection(&window.get_detail_item(), characteristic_name, difficulty_int);
+        window.set_characteristic_index(characteristic_index as i32);
+        window.set_difficulty_index(difficulty_index as i32);
+
+        window.set_scroll_item(item_index as i32);
+        window.set_scroll_serial(window.get_scroll_serial() + 1);
     }
 
     // Selected (characteristic name, difficulty) of the level details.
@@ -1429,7 +1623,7 @@ impl Scene for Menu {
 
         // Handle UI events.
 
-        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.poweredby_window, &self.settings_window];
+        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.results_window, &self.poweredby_window, &self.settings_window];
         scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
 
         // Handle virtual keyboard.
@@ -1510,8 +1704,34 @@ impl Scene for Menu {
                     },
                     #[cfg(feature = "test")]
                     SearchMessage::TestStart => {
+                        *LAST_LEVEL.lock().unwrap() = None; // No level of the level selection.
+
                         let song_info = SongInfo::test(Arc::clone(&self.asset_mgr));
                         scene_mgr.load(GameParam::new(Arc::clone(&self.asset_mgr), song_info, 0, true)).expect("Unable to load scene");
+                    },
+                }
+            },
+            Err(e) => {
+                assert!(matches!(e, TryRecvError::Empty));
+            },
+        }
+
+        // Results: "FORTFAHREN" shows the level selection, the restart button plays the level again.
+
+        match self.results_window_rx.try_recv() {
+            Ok(msg) => {
+                let game_param_opt = match msg {
+                    ResultsMessage::Continue => None,
+                    ResultsMessage::Restart => self.restart_opt.as_ref().and_then(|restart| {
+                        SongInfo::load(Arc::clone(&restart.asset_mgr)).ok().map(|song_info| GameParam::new(Arc::clone(&restart.asset_mgr), song_info, restart.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(restart.practice))
+                    }),
+                };
+
+                match game_param_opt.map(|game_param| scene_mgr.load(game_param)) {
+                    Some(Ok(())) => (),
+                    _ => {
+                        self.results_window.set_visible(false);
+                        self.search_window.set_visible(true);
                     },
                 }
             },

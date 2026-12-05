@@ -22,7 +22,7 @@ export component ComboHud inherits WindowBase {
 
     in property<int> combo;
     in property<bool> full-combo: true; // No miss and no bad cut yet: lines around the combo.
-    in property<int> score;
+    in property<string> score: "0"; // Groups of thousands like in Beat Saber (e.g. "1 018 393").
     in property<string> percent: "100,0 %";
     in property<string> rank: "SS";
     in property<int> fps; // Frame rate of the renderer (0: not known yet).

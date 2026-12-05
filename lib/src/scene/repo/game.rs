@@ -13,7 +13,8 @@ use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
-use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
+use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, format_score};
+use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
@@ -119,6 +120,9 @@ pub struct Game {
     energy_hud_weak: slintimpl::Weak<EnergyHud>,
     song_duration: f32,
     stats: StatsRc,
+    song_title: String, // For the results (like in Beat Saber).
+    song_author: String,
+    difficulty: SongDifficulty,
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     rg: RenderGraph,
@@ -319,6 +323,7 @@ impl Game {
         let settings = Settings::get();
 
         let beatmap_info = &song_info.get_beatmap_infos()[param.beatmap_info_index];
+        let difficulty = beatmap_info.get_difficulty();
 
         // Imported Beat Saber environment (if available, see tools/bs_env_import).
 
@@ -864,6 +869,9 @@ impl Game {
             energy_hud_weak,
             song_duration,
             stats,
+            song_title: song_info.get_title().to_string(),
+            song_author: song_info.get_author().to_string(),
+            difficulty,
             saber_l,
             saber_r,
             rg,
@@ -1034,7 +1042,7 @@ impl Game {
                     if let Some(window) = combo_hud_weak.upgrade() {
                         window.set_combo(combo.try_into().unwrap_or(i32::MAX));
                         window.set_full_combo(full_combo);
-                        window.set_score(score.try_into().unwrap_or(i32::MAX));
+                        window.set_score(format_score(score).into());
                         window.set_rank(rank.into());
                         window.set_percent(percent.into());
                     }
@@ -1106,6 +1114,28 @@ impl Game {
         (x, z)
     }
 
+    // Results of the level for the menu (like in Beat Saber).
+    fn create_results(&self, inner: &Inner) -> LevelResults {
+        let scoring = inner.game_stats.get_scoring();
+        let (_, rank) = scoring.get_rank(self.no_fail);
+
+        LevelResults {
+            cleared: !inner.failed,
+            title: self.song_title.clone(),
+            artist: self.song_author.clone(),
+            difficulty: self.difficulty,
+            practice: self.practice,
+            score: scoring.get_modified_score(self.no_fail),
+            rank,
+            good_cuts: scoring.good_cuts,
+            notes: scoring.good_cuts + scoring.bad_cuts + scoring.misses,
+            max_combo: scoring.max_combo,
+            full_combo: scoring.bad_cuts == 0 && scoring.misses == 0,
+            asset_mgr: Arc::clone(&self.song_asset_mgr),
+            beatmap_info_index: self.beatmap_info_index,
+        }
+    }
+
     fn pause(&self, scene_mgr: &SceneManager, inner: &mut Inner, failed: bool) {
         inner.paused = true;
         inner.failed = failed;
@@ -1125,7 +1155,7 @@ impl Game {
 
             move || {
                 if let Some(window) = window_weak.upgrade() {
-                    window.set_heading(if failed { "LEVEL GESCHEITERT" } else { "PAUSE" }.into());
+                    window.set_heading(if failed { "LEVEL FEHLGESCHLAGEN" } else { "PAUSE" }.into());
                     window.set_can_continue(!failed);
                 }
             }
@@ -1169,6 +1199,7 @@ impl Scene for Game {
     fn update(&self, scene_mgr: &SceneManager, scene_input: &SceneInput) {
         let inner = &mut *self.inner.borrow_mut();
         let mut done = false;
+        let mut results = false; // Show the results in the menu (end of the level, or failed).
 
         // Pause menu (Beat Saber: menu button, here the firm click of the trigger).
 
@@ -1191,6 +1222,7 @@ impl Scene for Game {
             },
             PAUSE_ACTION_MENU => {
                 done = true;
+                results = inner.failed;
             },
             _ => (),
         }
@@ -1223,6 +1255,7 @@ impl Scene for Game {
 
                 if audio_info.handle.at_eof() {
                     done = true;
+                    results = true;
                 } else if let Some(ts) = audio_info.ts.get_timestamp() {
                     // Advance the audio timestamp to the moment when the frame becomes visible:
                     // - Objects are drawn where they are when the user sees them, in sync with the
@@ -1292,14 +1325,15 @@ impl Scene for Game {
             });
         }
 
-        // If we are finished, then go to menu.
+        // If we are finished, then go to menu (with the results like in Beat Saber).
 
         if done {
             if let Some(audio_info) = &self.audio_info_opt {
                 audio_info.handle.pause();
             }
 
-            scene_mgr.load(MenuParam::new()).expect("Unable to load scene");
+            let menu_param = if results { MenuParam::new().with_results(self.create_results(inner)) } else { MenuParam::new() };
+            scene_mgr.load(menu_param).expect("Unable to load scene");
         }
     }
 

@@ -2,7 +2,8 @@ import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
 // Player options like the panel left of the level selection in Beat Saber: modifiers
-// ("MODS") and settings ("EINSTELLUNGEN").
+// ("MODIFIKATOREN") and player settings ("SPIELEREINSTELLUNGEN"), with the texts of the
+// German Beat Saber.
 
 global LocalConst {
     out property<length> row-height: 70px;
@@ -24,7 +25,7 @@ component Tab {
             text: root.text;
             color: root.active ? #ffffff : Const.bs-text-dim;
             font-family: Const.bs-font-slanted;
-            font-size: 34px;
+            font-size: 30px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -174,7 +175,7 @@ export component SettingsWindow inherits WindowBase {
             spacing: 4px;
 
             Tab {
-                text: "MODS";
+                text: "MODIFIKATOREN";
                 active: root.tab == 0;
 
                 clicked => {
@@ -183,7 +184,7 @@ export component SettingsWindow inherits WindowBase {
             }
 
             Tab {
-                text: "EINSTELLUNGEN";
+                text: "SPIELEREINSTELLUNGEN";
                 active: root.tab == 1;
 
                 clicked => {
@@ -216,7 +217,7 @@ export component SettingsWindow inherits WindowBase {
             }
 
             ModifierRow {
-                label: "Kein Scheitern";
+                label: "Kein Fehlschlag";
                 value: "-50 %";
                 hint: "Bei leerer Energie geht es weiter (halbe Punkte)";
                 checked <=> root.no-fail;
@@ -231,7 +232,7 @@ export component SettingsWindow inherits WindowBase {
             spacing: 10px;
 
             ModifierRow {
-                label: "Weniger Trümmer";
+                label: "Rückstände reduzieren";
                 hint: "Geschnittene Blöcke verschwinden sofort";
                 checked <=> root.reduce-debris;
 
@@ -250,7 +251,7 @@ export component SettingsWindow inherits WindowBase {
                 spacing: 8px;
 
                 Segment {
-                    text: "Alle";
+                    text: "Alle Effekte";
                     active: root.env-effects == 0;
 
                     clicked => {
@@ -260,7 +261,7 @@ export component SettingsWindow inherits WindowBase {
                 }
 
                 Segment {
-                    text: "Strobe-Filter";
+                    text: "Kein Flackern";
                     active: root.env-effects == 1;
 
                     clicked => {
@@ -270,7 +271,7 @@ export component SettingsWindow inherits WindowBase {
                 }
 
                 Segment {
-                    text: "Keine";
+                    text: "Keine Effekte";
                     active: root.env-effects == 2;
 
                     clicked => {

@@ -110,7 +110,7 @@ export component PauseWindow inherits WindowBase {
                 }
 
                 PauseButton {
-                    text: "NEUSTART";
+                    text: "NEU STARTEN";
 
                     clicked => {
                         root.restart-clicked();
@@ -118,7 +118,7 @@ export component PauseWindow inherits WindowBase {
                 }
 
                 if (root.can-continue) : PauseButton {
-                    text: "WEITER";
+                    text: "FORTFAHREN";
                     primary: true;
 
                     clicked => {
