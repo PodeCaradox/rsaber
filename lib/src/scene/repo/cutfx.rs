@@ -16,6 +16,7 @@ use cgmath::{InnerSpace, Quaternion, Vector3};
 use crate::render::burnmark::BurnMarkSharedRc;
 use crate::render::model::{BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
 
+use super::bombfx::BombFx;
 use super::burnfx::BurnFx;
 use super::debrisfx::DebrisFx;
 
@@ -49,11 +50,16 @@ const CORE_LENGTH: f32 = 1.6; // [m]
 const CORE_OFFSET: f32 = 0.75; // [m] (behind the cut point)
 const CORE_START_LENGTH: f32 = 0.473; // Relative length at the start.
 
-// Bomb explosion.
-const BOMB_COUNT: usize = 28;
-const BOMB_SPEED: (f32, f32) = (2.0, 8.0); // [m/s]
-const BOMB_LIFETIME: (f32, f32) = (0.3, 0.9); // [s]
-const BOMB_COLOR: [f32; 3] = [0.9, 0.85, 0.8];
+// Bomb explosion (Beat Saber: BombExplosionEffect HD, _explosionPS with the material Sparkle):
+// white streaks from a sphere around the bomb, moving outwards. The debris is in BombFx.
+const BOMB_COUNT: usize = 70;
+const BOMB_SPEED: (f32, f32) = (5.0, 7.0); // [m/s]
+const BOMB_LIFETIME: (f32, f32) = (0.5, 0.7); // [s]
+const BOMB_RADIUS: f32 = 0.5; // [m]
+const BOMB_SIZE: f32 = 0.013; // [m]
+const BOMB_LENGTH_SCALE: f32 = 0.5;
+const BOMB_ALPHA_PEAK: f32 = 0.041; // Alpha over the lifetime: 0 -> 1 (at this time) -> 0
+const BOMB_ALPHA_MULTIPLIER: f32 = 3.0; // Squared alpha (SQUARE_ALPHA)
 
 // Saber clash.
 const CLASH_RATE: f32 = 70.0; // [particles/s]
@@ -92,6 +98,7 @@ enum Shape {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Cut, // Moves straight, fades out linearly.
+    Bomb, // Moves straight, fades in and out (squared alpha).
     BurnSparkle, // Falls, stretched along the velocity, fades out squared.
 }
 
@@ -118,6 +125,7 @@ pub struct CutFx {
     clash_acc: f32,
     wall_acc: [f32; 2],
     debris_opt: Option<DebrisFx>, // With the imported note models.
+    bomb_opt: Option<BombFx>, // With the imported bomb debris.
     burn: BurnFx,
     burn_colors: [[f32; 3]; 2], // Beat Saber: ColorForSaberType
     burn_sparkles: usize, // Alive
@@ -144,6 +152,7 @@ impl CutFx {
             clash_acc: 0.0,
             wall_acc: [0.0; 2],
             debris_opt: models_opt.and_then(|models| DebrisFx::new(model_reg, models)),
+            bomb_opt: models_opt.and_then(|models| BombFx::new(model_reg, models)),
             burn: BurnFx::new(model_reg, burn_marks, saber_colors),
             burn_colors: saber_colors.map(|color| color.0.map(|c| c.clamp(0.0, 1.0))),
             burn_sparkles: 0,
@@ -272,10 +281,26 @@ impl CutFx {
     pub fn spawn_bomb_explosion(&mut self, point: &V3) {
         for _ in 0..BOMB_COUNT {
             let dir = self.rand_dir();
+            let pos = point + dir * (BOMB_RADIUS * self.rand().cbrt());
             let speed = self.rand_range(BOMB_SPEED);
             let lifetime = self.rand_range(BOMB_LIFETIME);
 
-            self.spawn_streak(point + dir * 0.1, dir * speed, lifetime, SPARKLE_SIZE * 1.5, 2.0, BOMB_COLOR);
+            self.spawn(Particle {
+                kind: Kind::Bomb,
+                shape: Shape::Streak,
+                pos,
+                vel: dir * speed,
+                dir,
+                age: 0.0,
+                lifetime,
+                width: BOMB_SIZE,
+                length: BOMB_SIZE * BOMB_LENGTH_SCALE + speed * VELOCITY_SCALE,
+                color: [1.0; 3],
+            });
+        }
+
+        if let Some(bomb) = &mut self.bomb_opt {
+            bomb.spawn(point);
         }
     }
 
@@ -381,6 +406,10 @@ impl CutFx {
             debris.update(dt);
         }
 
+        if let Some(bomb) = &mut self.bomb_opt {
+            bomb.update(dt);
+        }
+
         for (slot, light) in self.particles.iter_mut().zip(self.lights.iter()) {
             let Some(particle) = slot else {
                 continue;
@@ -414,6 +443,11 @@ impl CutFx {
             let t = particle.age / particle.lifetime;
             let fade = match particle.kind {
                 Kind::Cut => (1.0 - t) * GAIN,
+                Kind::Bomb => {
+                    let alpha = if t < BOMB_ALPHA_PEAK { t / BOMB_ALPHA_PEAK } else { (1.0 - t) / (1.0 - BOMB_ALPHA_PEAK) };
+                    let a = BOMB_ALPHA_MULTIPLIER * alpha;
+                    a * a.min(1.0)
+                },
                 Kind::BurnSparkle => {
                     let a = BURN_SPARKLE_ALPHA * (1.0 - t);
                     a * a

@@ -222,11 +222,4 @@ impl DebrisFx {
             piece.model.set_transform(&state.scale, &state.rot, &(state.pos - state.rot * state.centroid));
         }
     }
-
-    pub fn clear(&mut self) {
-        for piece in self.pieces.iter_mut() {
-            piece.model.set_visible(false);
-            piece.state_opt = None;
-        }
-    }
 }

@@ -4,6 +4,9 @@ pub use billboard::*;
 mod bomb;
 pub use bomb::*;
 
+mod bombdebris;
+pub use bombdebris::*;
+
 mod bsmodels;
 pub use bsmodels::*;
 

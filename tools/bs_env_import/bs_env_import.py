@@ -103,6 +103,7 @@ CLASS_MESHRENDERER = 23
 CLASS_MESHFILTER = 33
 CLASS_CUBEMAP = 89
 CLASS_MONOBEHAVIOUR = 114
+CLASS_PARTICLESYSTEMRENDERER = 199
 CLASS_CANVAS = 223
 CLASS_RECTTRANSFORM = 224
 CLASS_ASSETBUNDLE = 142
@@ -1753,6 +1754,27 @@ def _node_with_script(env, go_name, class_name):
     return None
 
 
+def _bomb_debris_mesh(env):
+    """Mesh of the debris of the bomb explosion: BombExplosionEffect->_debrisPS, the mesh of its
+    ParticleSystemRenderer."""
+    go = _node_with_script(env, "BombExplosionEffect", "BombExplosionEffect")
+    if go is None:
+        return None
+    for c in go["m_Component"]:
+        comp = go["__file"].deref(c["component"])
+        if comp is None or comp["__class_id"] != CLASS_MONOBEHAVIOUR or "_debrisPS" not in comp:
+            continue
+        ps = comp["__file"].deref(comp["_debrisPS"])
+        ps_go = ps["__file"].deref(ps["m_GameObject"]) if ps is not None else None
+        if ps_go is None:
+            continue
+        for pc in ps_go["m_Component"]:
+            renderer = ps_go["__file"].deref(pc["component"])
+            if renderer is not None and renderer["__class_id"] == CLASS_PARTICLESYSTEMRENDERER and renderer.get("m_Mesh"):
+                return renderer["__file"].deref(renderer["m_Mesh"])
+    return None
+
+
 def _transform_of(go):
     for c in go["m_Component"]:
         comp = go["__file"].deref(c["component"])
@@ -2075,6 +2097,15 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         b = _mesh_tris(bomb_mesh, [])
         if b is not None:
             store.add("bomb", [to_note(p, 2.0) for p in b[0]], [to_note(n, 1.0) for n in b[1]], b[2])
+
+    # Debris of the bomb explosion (BombExplosionEffect, mesh particles of _debrisPS): meters.
+    debris = _bomb_debris_mesh(env)
+    if debris is not None:
+        m = decode_mesh(debris, debris["__file"])
+        pos = [to_note(p[:3], 1.0) for p in m["positions"]]
+        nrm = [to_note(n[:3], 1.0) for n in m["normals"]] if m["normals"] else [(0.0, 0.0, 1.0)] * len(pos)
+        tris = [tuple(sub[i:i + 3]) for sub in m["submeshes"] for i in range(0, len(sub) - 2, 3)]
+        store.add("bomb_debris", pos, nrm, tris)
 
     # Saber: along +z (0..1 m), mirrored from the left-handed Unity space.
 
