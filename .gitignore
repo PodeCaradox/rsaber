@@ -1,2 +1,8 @@
 *~
 /target
+
+# Python
+__pycache__/
+
+# Imported Beat Saber environments (personal use only, never commit)
+environments/

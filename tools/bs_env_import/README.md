@@ -1,0 +1,34 @@
+# Beat Saber environments for rsaber (bring your own assets)
+
+rsaber can show the environments of Beat Saber (geometry, light tubes, light
+groups and some effects), but it doesn't contain any Beat Saber data. This tool
+reads the environments from **your own** Beat Saber installation and writes
+environment packs for rsaber. The packs are for personal use only: don't commit
+or redistribute them.
+
+Requirements: Python 3.8+, no third party packages.
+
+```
+python3 bs_env_import.py "<Beat Saber dir>" <output dir> [EnvironmentName ...]
+python3 bs_env_import.py "<Beat Saber dir>" --list
+```
+
+Example (Windows, Steam):
+
+```
+python bs_env_import.py "C:\Program Files (x86)\Steam\steamapps\common\Beat Saber" environments InterscopeEnvironment
+```
+
+rsaber looks for packs in (first match wins):
+
+- `RSABER_ENVS` (list of directories),
+- `environments` next to the rsaber executable,
+- `~/.local/share/rsaber/environments` (Linux) or `%APPDATA%\rsaber\environments` (Windows).
+
+A pack is used, if its name matches the environment of the map (`_environmentName`
+in Info.dat). In the player options of the menu, the environment and the
+environment colors can be switched off.
+
+Supported so far: environments with the classic light setup (light switch
+effects), e.g. InterscopeEnvironment. Rings and rotating lasers (e.g. the default
+environment) are not supported yet.

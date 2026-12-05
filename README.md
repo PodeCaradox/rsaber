@@ -163,3 +163,11 @@ filtered by the query (title, artist and mapper). Only maps which rsaber can rea
 ## TODO
 
 - Have the option to dump/read assets from local files (this is for modders who don't want to recompile)
+
+
+### Beat Saber environments (bring your own assets)
+
+The environments of Beat Saber (geometry, light tubes and light show) can be
+imported from your own Beat Saber installation with
+[tools/bs_env_import](tools/bs_env_import/README.md). No Beat Saber data is part
+of this repository, the imported packs are for personal use only.
