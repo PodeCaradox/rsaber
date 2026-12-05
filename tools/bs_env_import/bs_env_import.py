@@ -1199,6 +1199,9 @@ def material_entry(scene, mat, light_entries=()):
         emission = material_emission(scene, mat, kws, fl, col, light_entries)
         if emission is not None:
             entry["emission"] = emission
+        # Smoothness reduced where the normal changes fast (less flickering reflections).
+        if "SPECULAR_ANTIFLICKER" in kws:
+            entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]
         return entry
 
     if shader == "Custom/Mirror":

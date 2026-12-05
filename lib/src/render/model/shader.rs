@@ -706,6 +706,7 @@ pub struct EnvLitParam {
     pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates (uv0)
     pub emission2: [f32; 4], // texture: speed (uv/s), vertex: threshold, strength, noise: gradient position, gradient intensity, noise scale, gradient alpha
     pub emission3: [f32; 4], // noise: offset, intensity
+    pub antiflicker: [f32; 4], // distance offset, distance scale, strength (0: off), unused
 }
 
 #[repr(C)]

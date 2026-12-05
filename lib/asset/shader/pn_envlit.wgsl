@@ -50,6 +50,7 @@ struct Surface {
     emission_st: vec4<f32>,
     emission2: vec4<f32>, // texture: speed (uv/s), vertex: threshold, strength, noise: gradient position, gradient intensity, noise scale, gradient alpha
     emission3: vec4<f32>, // noise: offset, intensity
+    antiflicker: vec4<f32>, // distance offset, distance scale, strength (0: off)
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -163,14 +164,26 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let uv1_dx = dpdx(in.uv1);
     let uv1_dy = dpdy(in.uv1);
 
+    let n = normalize(in.normal);
+    // Like Beat Saber: change of the interpolated (not normalized) normal.
+    let n_dx = dpdx(in.normal);
+    let n_dy = dpdy(in.normal);
+
     let flags = u32(surf.param.w + 0.5);
     let ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
-    let smoothness = surf.param.x * ms.y;
+    var smoothness = surf.param.x * ms.y;
     let metallic = surf.param.y * ms.x;
     let specular_intensity = surf.param.z;
 
-    let n = normalize(in.normal);
     let to_frag = in.world_pos - uni.cam_pos;
+
+    // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
+    // camera).
+    if surf.antiflicker.z > 0.0 {
+        let amount = clamp((surf.antiflicker.x - length(to_frag)) * surf.antiflicker.y, 0.0, 1.0) * surf.antiflicker.z;
+        let change = min(max(dot(n_dx, n_dx), dot(n_dy, n_dy)), 1.0);
+        smoothness += amount * (min(1.0 - pow(change, 0.333), smoothness) - smoothness);
+    }
     let v = to_frag * inverseSqrt(max(dot(to_frag, to_frag), 1e-8));
     let r = v - 2.0 * dot(v, n) * n;
 

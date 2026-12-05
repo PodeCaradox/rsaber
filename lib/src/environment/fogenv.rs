@@ -336,6 +336,7 @@ impl SurfaceMat {
                 emission_st,
                 emission2,
                 emission3,
+                antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
             },
             color,
             color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),

@@ -324,6 +324,10 @@ pub struct PackMat {
     pub dirt: Option<PackDirt>,
     #[serde(default)]
     pub emission: Option<PackEmission>,
+    // Smoothness reduced where the normal changes fast (Beat Saber: SPECULAR_ANTIFLICKER):
+    // distance offset, distance scale, strength.
+    #[serde(default)]
+    pub antiflicker: Option<[f32; 3]>,
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
