@@ -210,17 +210,33 @@ fn segment_segment_dist(p1: &Vector3<f32>, q1: &Vector3<f32>, p2: &Vector3<f32>,
     }).fold(f32::INFINITY, f32::min)
 }
 
-// Cut direction check, like in Beat Saber.
-pub fn is_cut_dir_ok(velocity: &Vector3<f32>, required_dir: &Vector3<f32>) -> bool {
-    // Project the movement onto the plane of the note (perpendicular to the depth axis).
+// Cut direction check like in Beat Saber (NoteBasicCutInfoHelper):
+// - The movement is transformed into the note space.
+// - Stabbing straight into the note (movement mostly along the depth axis, more than
+//   10 times the other components) is never a good cut, not even for dot notes.
+// - Otherwise the movement has to be within 60 degrees of the arrow direction, dot
+//   notes can be cut in any direction.
+pub fn is_cut_dir_ok(velocity: &Vector3<f32>, note_rot: &Quaternion<f32>, any: bool) -> bool {
+    // Note space: x lateral, y depth, z along the arrow (the arrow points to -z).
 
-    let v = Vector3::new(velocity.x, 0.0, velocity.z);
-    if v.magnitude2() < 1.0e-9 {
+    let v = note_rot.conjugate() * velocity;
+
+    let stab = v.y.abs() > v.x.abs() * 10.0 && v.y.abs() > v.z.abs() * 10.0;
+    if stab {
         return false;
     }
 
-    let cos = v.normalize().dot(*required_dir).clamp(-1.0, 1.0);
-    cos.acos().to_degrees() <= CUT_ANGLE_TOLERANCE
+    if any {
+        return true;
+    }
+
+    let lateral = Vector3::new(v.x, 0.0, v.z);
+    if lateral.magnitude2() < 1.0e-12 {
+        return false;
+    }
+
+    let cos = lateral.normalize().dot(Vector3::new(0.0, 0.0, -1.0)).clamp(-1.0, 1.0);
+    cos.acos().to_degrees() < CUT_ANGLE_TOLERANCE
 }
 
 // Accuracy: distance of the note center from the cut plane.

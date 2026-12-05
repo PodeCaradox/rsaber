@@ -1259,8 +1259,7 @@ impl Obj for CubeObj {
             };
 
             let velocity = motion.velocity_at(s);
-            let required_dir = rot * Vector3::new(0.0, 0.0, -1.0);
-            let good = index == saber_index && motion.get_tip_speed() >= MIN_CUT_SPEED && (cube_info.any || is_cut_dir_ok(&velocity, &required_dir));
+            let good = index == saber_index && motion.get_tip_speed() > MIN_CUT_SPEED && is_cut_dir_ok(&velocity, &rot, cube_info.any);
 
             pose.apply_haptic_preset(HAPTIC_CUT.0, HAPTIC_CUT.1);
 
