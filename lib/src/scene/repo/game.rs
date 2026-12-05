@@ -1085,7 +1085,7 @@ impl Game {
 
             move || {
                 if let Some(window) = window_weak.upgrade() {
-                    window.set_title(if failed { "LEVEL GESCHEITERT" } else { "PAUSE" }.into());
+                    window.set_heading(if failed { "LEVEL GESCHEITERT" } else { "PAUSE" }.into());
                     window.set_can_continue(!failed);
                 }
             }

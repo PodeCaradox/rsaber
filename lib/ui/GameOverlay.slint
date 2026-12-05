@@ -8,14 +8,14 @@ export component FlyingText inherits WindowBase {
     background: #00000000;
 
     in property<string> text;
-    in property<color> color: #ffffff;
+    in property<color> text-color: #ffffff;
     in property<length> text-size: 84px;
 
     Text {
         width: 100%;
         height: 100%;
         text: root.text;
-        color: root.color;
+        color: root.text-color;
         font-size: root.text-size;
         font-weight: 600;
         horizontal-alignment: center;
@@ -62,7 +62,7 @@ export component PauseWindow inherits WindowBase {
     default-font-family: Const.default-font-family;
     background: #00000000;
 
-    in property<string> title: "PAUSE";
+    in property<string> heading: "PAUSE";
     in property<string> subtitle;
     in property<bool> can-continue: true;
 
@@ -82,7 +82,7 @@ export component PauseWindow inherits WindowBase {
             alignment: center;
 
             Text {
-                text: root.title;
+                text: root.heading;
                 color: root.can-continue ? #ffffff : #ff5a5a;
                 font-size: 60px;
                 font-weight: 700;
