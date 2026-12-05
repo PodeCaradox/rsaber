@@ -783,6 +783,128 @@ def light_mix(comp):
     }
 
 
+def _euler_q(e):
+    """Unity Quaternion.Euler (degrees): z, then x, then y."""
+    def axis_q(axis, deg):
+        h = math.radians(deg) / 2
+        v = [0.0, 0.0, 0.0]
+        v[axis] = math.sin(h)
+        return (v[0], v[1], v[2], math.cos(h))
+    return qmul(axis_q(1, e.get("y", 0.0)), qmul(axis_q(0, e.get("x", 0.0)), axis_q(2, e.get("z", 0.0))))
+
+
+def _minmax(v, default=0.0):
+    """MinMaxCurve as (min, max): constant or random between two constants."""
+    if not isinstance(v, dict):
+        return (default, default)
+    state = v.get("minMaxState", 0)
+    mx = v.get("scalar", default)
+    if state == 3:
+        return (v.get("minScalar", mx), mx)
+    if state == 0:
+        return (mx, mx)
+    return None  # Curves are not supported.
+
+
+def _gradient_keys(g):
+    """Unity Gradient -> ([(t, a)], [(t, r, g, b)])."""
+    alphas = [(g.get("atime%d" % i, 0) / 65535.0, g["key%d" % i]["a"]) for i in range(g.get("m_NumAlphaKeys", 0))]
+    colors = [(g.get("ctime%d" % i, 0) / 65535.0, g["key%d" % i]["r"], g["key%d" % i]["g"], g["key%d" % i]["b"]) for i in range(g.get("m_NumColorKeys", 0))]
+    return alphas, colors
+
+
+def export_particles(scene):
+    """Dust (DustPS): simple particle systems with additive soft dots (material with the
+    shader Custom/CustomParticles), emitted in a sphere or hemisphere."""
+    out = []
+    for n in scene.nodes:
+        if not n.active or not n.name.startswith("DustPS"):
+            continue
+        ps = next((c for x, c in n.comps if x == 198), None)
+        psr = next((c for x, c in n.comps if x == 199), None)
+        if ps is None or psr is None or not psr.get("m_Enabled", 1):
+            continue
+        init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+        shape_type = shape.get("type")
+        if not shape.get("enabled") or shape_type not in (0, 2) or not emission.get("enabled", True):
+            continue
+        rate, life, speed, size = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
+        if None in (rate, life, speed, size) or init.get("size3D") or init.get("gravityModifier", {}).get("scalar", 0.0):
+            continue
+
+        start = init.get("startColor", {})
+        if start.get("minMaxState", 0) != 0:
+            continue
+        color = start.get("maxColor", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+
+        alpha_keys, color_keys = [], []
+        col_module = ps.get("ColorModule", {})
+        if col_module.get("enabled"):
+            grad = col_module.get("gradient", {})
+            if grad.get("minMaxState") == 1:
+                alpha_keys, color_keys = _gradient_keys(grad.get("maxGradient", {}))
+
+        mat = psr["__file"].deref(psr["m_Materials"][0]) if psr.get("m_Materials") else None
+        if mat is None:
+            continue
+        sh = mat["__file"].deref(mat["m_Shader"])
+        if sh is None or sh["m_ParsedForm"]["m_Name"] != "Custom/CustomParticles":
+            continue
+        kws = material_keywords(mat)
+        floats = {e["first"]: e["second"] for e in mat["m_SavedProperties"]["m_Floats"]}
+        tint = next((e["second"] for e in mat["m_SavedProperties"]["m_Colors"] if e["first"] == "_Color"), {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+
+        if "VERTEX_COLOR" not in kws:
+            # The particle colors are not used.
+            color = {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}
+            alpha_keys, color_keys = [], []
+
+        def linear(c):
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+        # Emission positions: shape space (unit sphere * radius, dome along +z) -> world.
+        # The shape scale applies after the shape rotation, so Beat Saber's dust (rotated
+        # hemisphere, scale y 0.5) reaches high into the sky like in the game.
+        srot = _euler_q(shape.get("m_Rotation", {}))
+        spos = shape.get("m_Position", {"x": 0.0, "y": 0.0, "z": 0.0})
+        sscale = shape.get("m_Scale", {"x": 1.0, "y": 1.0, "z": 1.0})
+        spos = (spos["x"], spos["y"], spos["z"])
+        sscale = (sscale["x"], sscale["y"], sscale["z"])
+
+        def to_world(v, point):
+            local = vmul(sscale, qrot(srot, v))
+            if point:
+                local = vadd(spos, local)
+            w = qrot(n.rot, vmul(n.scale, local))
+            return vadd(n.pos, w) if point else w
+
+        cols = [to_world(e, False) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+        origin = to_world((0.0, 0.0, 0.0), True)
+        matrix = []
+        for axis in (0, 2, 1):  # rsaber x, y, z = Unity x, z, y
+            matrix += [round(cols[0][axis], 6), round(cols[1][axis], 6), round(cols[2][axis], 6), round(origin[axis], 5)]
+
+        out.append({
+            "hemisphere": shape_type == 2,
+            "matrix": matrix,
+            "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+            "thickness": round(shape.get("radiusThickness", 1.0), 5),
+            "rate": round(rate[1], 5),
+            "max": int(init.get("maxNumParticles", 1000)),
+            "life": [round(life[0], 5), round(life[1], 5)],
+            "speed": [round(speed[0], 5), round(speed[1], 5)],
+            "size": [round(size[0], 5), round(size[1], 5)],
+            "color": [round(color[k], 5) for k in "rgba"],
+            "alpha_keys": [[round(t, 5), round(a, 5)] for t, a in alpha_keys],
+            "color_keys": [[round(c, 5) for c in key] for key in color_keys],
+            "tint": [round(linear(tint[k]), 5) for k in "rgb"] + [round(tint["a"], 5)],
+            "alpha_mul": round(floats.get("_AlphaMultiplier", 1.0), 5),
+            "intensity": round(floats.get("_Intensity", 1.0), 5),
+            "square_alpha": "SQUARE_ALPHA" in kws,
+        })
+    return out
+
+
 def export_fog(scene):
     """Parameters of the bloom fog (BloomFogEnvironment)."""
     for node in scene.nodes:
@@ -1317,6 +1439,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "fog": export_fog(scene),
         "sky": export_sky(scene),
         "dir_lights": export_dir_lights(scene),
+        "particles": export_particles(scene),
     }
 
     pack_dir = os.path.join(out_dir, scene_name)

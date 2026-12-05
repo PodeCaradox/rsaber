@@ -46,6 +46,38 @@ pub struct Pack {
     pub sky: Option<PackSky>,
     #[serde(default)]
     pub dir_lights: Vec<PackDirLight>,
+    #[serde(default)]
+    pub particles: Vec<PackParticles>,
+}
+
+// Simple particle system (Beat Saber: e.g. DustPS with the material SimpleParticle): small
+// additive billboards with Unity's default particle texture, emitted in a sphere or hemisphere.
+#[derive(Deserialize, Clone)]
+pub struct PackParticles {
+    #[serde(default)]
+    pub hemisphere: bool, // Half of the sphere with z >= 0 (shape space).
+    pub matrix: [f32; 12], // Shape space (x, y, z) -> world, 3 rows of a 3x4 matrix.
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub thickness: f32, // 1 = whole volume, 0 = surface.
+    pub rate: f32, // Particles per second.
+    pub max: u32,
+    pub life: [f32; 2], // Random between min and max (seconds).
+    pub speed: [f32; 2], // Random between min and max (m/s), random direction.
+    pub size: [f32; 2], // Random between min and max (m).
+    pub color: [f32; 4], // Start color.
+    #[serde(default)]
+    pub alpha_keys: Vec<[f32; 2]>, // (time, alpha) over the lifetime.
+    #[serde(default)]
+    pub color_keys: Vec<[f32; 4]>, // (time, r, g, b) over the lifetime.
+    #[serde(default = "one4")]
+    pub tint: [f32; 4], // Material color.
+    #[serde(default = "one")]
+    pub alpha_mul: f32,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub square_alpha: bool,
 }
 
 // Bloom fog of the environment (Beat Saber: BloomFogEnvironmentParams). Height is world z.

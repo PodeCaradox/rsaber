@@ -678,6 +678,46 @@ impl InstNoteBuf {
     }
 }
 
+// Small additive billboard facing the eye, like Beat Saber's CustomParticles with Unity's
+// default particle texture (see p_particle.wgsl).
+const INST_PARTICLE_ATTRS: [VertexAttribute; 2] = vertex_attr_array![ // See vertex shader->@location().
+    8 => Float32x4, // pos, size
+    9 => Float32x4, // color (rgb premultiplied by the intensity), alpha
+];
+
+pub struct InstParticle;
+
+impl InstParticle {
+    fn new() -> Self {
+        Self {
+        }
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        empty_bind_layouts()
+    }
+
+    fn create_bind_group(&self, _output_device: OutputDeviceRc, _bg_layout: &BindGroupLayout) -> BindGroup {
+        panic!("No bind entries");
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstParticleBuf {
+    pos_size: [f32; 4],
+    color: [f32; 4],
+}
+
+impl InstParticleBuf {
+    pub fn fill(pos: &Vector3<f32>, size: f32, color: &[f32; 4]) -> Self {
+        Self {
+            pos_size: [pos.x, pos.y, pos.z, size],
+            color: *color,
+        }
+    }
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -694,6 +734,7 @@ pub mod InstShaderSize {
     pub static Additive: usize = mem::size_of::<super::InstPhongColorBuf>();
     pub static EnvLit: usize = mem::size_of::<super::InstEnvLitBuf>();
     pub static Note: usize = mem::size_of::<super::InstNoteBuf>();
+    pub static Particle: usize = mem::size_of::<super::InstParticleBuf>();
 }
 
 #[derive(Clone)]
@@ -709,6 +750,7 @@ pub enum InstShaderType {
     Additive, // Like PhongColor, but added to the frame (emissive glow meshes).
     EnvLit,
     Note,
+    Particle,
 }
 
 impl InstShaderType {
@@ -725,6 +767,7 @@ impl InstShaderType {
             InstShaderType::Additive => "phongc",
             InstShaderType::EnvLit => "envlit",
             InstShaderType::Note => "note",
+            InstShaderType::Particle => "particle",
         }
     }
 
@@ -741,6 +784,7 @@ impl InstShaderType {
             InstShaderType::Additive => (InstShaderSize::Additive, INST_PHONGCOLOR_ATTRS.as_slice()),
             InstShaderType::EnvLit => (InstShaderSize::EnvLit, INST_ENVLIT_ATTRS.as_slice()),
             InstShaderType::Note => (InstShaderSize::Note, INST_NOTE_ATTRS.as_slice()),
+            InstShaderType::Particle => (InstShaderSize::Particle, INST_PARTICLE_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -763,7 +807,13 @@ impl InstShaderType {
             InstShaderType::Additive => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::EnvLit => false,
             InstShaderType::Note => false,
+            InstShaderType::Particle => false, // See is_late().
         }
+    }
+
+    // Drawn after the opaque objects without sorting (additive, no depth write).
+    pub fn is_late(&self) -> bool {
+        matches!(self, InstShaderType::Particle)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -779,7 +829,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -816,6 +866,7 @@ impl InstShaderType {
             InstShaderType::Additive => InstShaderImplType::PhongColor(InstPhongColor::new()),
             InstShaderType::EnvLit => InstShaderImplType::EnvLit(InstEnvLit::new()),
             InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
+            InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
         }
     }
 }
@@ -855,6 +906,7 @@ pub enum InstShaderImplType {
     Mirror(InstMirror),
     EnvLit(InstEnvLit),
     Note(InstNote),
+    Particle(InstParticle),
 }
 
 impl InstShaderImplType {
@@ -915,6 +967,7 @@ impl InstShaderImplType {
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -930,6 +983,7 @@ impl InstShaderImplType {
             InstShaderImplType::Mirror(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

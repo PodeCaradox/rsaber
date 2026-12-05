@@ -16,6 +16,8 @@ mod lightshow;
 pub use lightshow::EnvPalette;
 
 mod pack;
+
+mod particles;
 pub use pack::{PackColors, PackData, load_pack};
 
 mod runtime;

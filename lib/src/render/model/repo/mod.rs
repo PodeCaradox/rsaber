@@ -1,3 +1,6 @@
+mod billboard;
+pub use billboard::*;
+
 mod bomb;
 pub use bomb::*;
 

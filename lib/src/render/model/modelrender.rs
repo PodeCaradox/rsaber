@@ -16,7 +16,7 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstEnvLitBuf, InstGlowBuf, InstNoteBuf, InstParticleBuf, InstGridBuf, InstMirrorBuf, InstObstacleBuf, InstPhongColorBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -150,6 +150,10 @@ pub trait Model {
     }
 
     fn fill_note(&self, _inst_index: u16) -> InstNoteBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_particle(&self, _inst_index: u16) -> InstParticleBuf {
         panic!("Method is not implemented");
     }
 }
@@ -606,7 +610,8 @@ impl ModelRenderer {
             (Mirror, fill_mirror),
             (Additive, fill_phong_color),
             (EnvLit, fill_env_lit),
-            (Note, fill_note)
+            (Note, fill_note),
+            (Particle, fill_particle)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
@@ -806,7 +811,9 @@ impl RenderNodeExec for ModelRenderer {
                 if model_index_it_len > 0 {
                     let inst_index = inst_index as u16;
 
-                    if !submesh.get_inst_sh_type().is_sorted() {
+                    if submesh.get_inst_sh_type().is_late() {
+                        // Drawn after the opaque objects, see below.
+                    } else if !submesh.get_inst_sh_type().is_sorted() {
                         // Sorting is not needed (e.g. opaque objects), draw them.
 
                         let model_index_it = model_indexes.iter().copied();
@@ -832,6 +839,22 @@ impl RenderNodeExec for ModelRenderer {
 
         // Sort back-to-front. If distance is equal, then sort by render_info_index, inst_index
         // and model_index, so equal distance models are rendered in the same order, reducing flicker.
+
+        // Additive objects which don't need sorting (e.g. particles): after the opaque objects,
+        // one draw call per mesh.
+
+        for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
+            let render_info_index = render_info_index as u16;
+            let visibles = render_info.visibles.borrow();
+
+            for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
+                let model_index_it_len = model_indexes.len() as u32;
+                if model_index_it_len > 0 && submesh.get_inst_sh_type().is_late() {
+                    let model_index_it = model_indexes.iter().copied();
+                    Self::fill_and_draw(&mut render_pass, &self.buf, &mut buf_view, &self.render_infos, &mut inner.offsets, &mut current_render_info_index_opt, render_info_index, inst_index as u16, model_index_it, model_index_it_len, &mut stat_draw_calls);
+                }
+            }
+        }
 
         let sort_infos = &mut sort_infos[..sort_infos_len];
         sort_infos.sort_unstable_by(|sort_info1, sort_info2|

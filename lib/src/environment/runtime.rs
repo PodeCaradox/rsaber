@@ -12,6 +12,7 @@ use crate::environment::fogenv::{FogEnv, Prepass, SurfaceMat};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
+use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
 use crate::render::model::{Color, EnvGlowMesh, EnvGlowMeshParam, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
@@ -537,6 +538,7 @@ pub struct EnvRuntime {
     anim_opt: Option<AnimState>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
+    particle_systems: Box<[ParticleSystem]>,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -748,6 +750,14 @@ impl EnvRuntime {
 
         let fog_env_opt = fog_opt.map(|fog| FogEnv::new(&pack, fog, &get_slot));
 
+        // Particles (dust), only with the look of Beat Saber (bloom fog).
+
+        let particle_systems = if fog_env_opt.is_some() {
+            Box::from_iter(pack.particles.iter().map(|param| ParticleSystem::new(model_reg, param)))
+        } else {
+            Box::from([])
+        };
+
         // Events of the moving effects (Beat Saber removes all of them without effects).
 
         let mut event_types: Vec<i32> = Vec::new();
@@ -809,6 +819,7 @@ impl EnvRuntime {
             anim_opt,
             palette: palette.clone(),
             fog_env_opt,
+            particle_systems,
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -840,6 +851,10 @@ impl EnvRuntime {
 
         for ring_set in self.ring_sets.iter_mut() {
             ring_set.reset();
+        }
+
+        for particle_system in self.particle_systems.iter_mut() {
+            particle_system.reset();
         }
 
         self.event_index = 0;
@@ -1037,6 +1052,13 @@ impl EnvRuntime {
 
         if let Some(fog_env) = &mut self.fog_env_opt {
             fog_env.update(&self.states, &self.palette, self.show.is_boost());
+        }
+
+        // Particles.
+
+        let rng = &mut self.rng;
+        for particle_system in self.particle_systems.iter_mut() {
+            particle_system.update(dt, &mut || rng.value());
         }
     }
 
