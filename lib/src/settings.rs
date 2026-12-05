@@ -50,7 +50,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            reduce_debris: true,
+            reduce_debris: false, // Beat Saber: off (the cut notes break into two pieces).
             env_effects: EnvEffects::All,
             bs_environment: true,
             env_colors_from_environment: true,

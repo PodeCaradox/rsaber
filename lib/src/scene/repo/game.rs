@@ -713,7 +713,7 @@ impl Game {
 
         // Cut effects and flying texts (like in Beat Saber).
 
-        let cut_fx = CutFx::new(&mut model_reg);
+        let cut_fx = CutFx::new(&mut model_reg, models_opt.as_ref());
         let flying_texts = FlyingTexts::new(&mut model_reg, &ui_loop);
 
         // Pause menu with pointer (like in Beat Saber).
@@ -1400,12 +1400,21 @@ impl Obj for CubeObj {
                 return UpdateResult::Remove;
             }
 
-            cube_info.cube.sliced();
-
-            // Debris like in Beat Saber (NoteDebrisSpawner): the halves fly apart along the
-            // cut normal, with a part of the saber movement and of the note movement.
+            // Debris like in Beat Saber (NoteDebrisSpawner, NoteDebris): two pieces, cut along
+            // the saber plane (with the imported note model).
 
             let move_vec = Vector3::new(0.0, -zone_info.get_out_v(), 0.0);
+
+            if game_stats.spawn_note_debris(&cut_info, &pos, &rot, &move_vec, cube_info.time_to_next.get(), &cube_info.color) {
+                cube_info.cube.set_visible(false);
+                return UpdateResult::Remove;
+            }
+
+            // Otherwise the halves of the model fly apart along the cut normal, with a part of
+            // the saber movement and of the note movement.
+
+            cube_info.cube.sliced();
+
             let lifetime = (cube_info.time_to_next.get() + 0.05).clamp(0.2, 2.0);
 
             let move_dir = Vector3::new(0.0, -1.0, 0.0);
@@ -1724,6 +1733,10 @@ impl GameStats {
     // Current blade (bottom, top) of a saber.
     fn get_blade(&self, index: usize) -> Option<(Vector3<f32>, Vector3<f32>)> {
         self.movements[index].last().map(|sample| (sample.bottom, sample.top))
+    }
+
+    fn spawn_note_debris(&mut self, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, move_vec: &Vector3<f32>, time_to_next: f32, color: &Color) -> bool {
+        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE, color, time_to_next, move_vec)
     }
 
     fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, color: &Color) {

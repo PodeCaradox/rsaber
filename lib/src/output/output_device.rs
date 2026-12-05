@@ -520,6 +520,47 @@ impl OutputDevice {
         texture.create_view(&TextureViewDescriptor::default())
     }
 
+    // 3D texture without mip levels, data: x fastest, then y, then z.
+    pub fn create_texture_3d(&self, width: u32, height: u32, depth: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
+        let size = Extent3d {
+            width,
+            height,
+            depth_or_array_layers: depth,
+        };
+
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D3,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            data,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * bytes_per_texel),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+
+        texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D3),
+            ..Default::default()
+        })
+    }
+
     // Cube texture (6 layers) with mip levels, data: face by face, each face with all mip levels.
     pub fn create_texture_cube(&self, size: u32, mip_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
         let texture = self.device.create_texture(&TextureDescriptor {

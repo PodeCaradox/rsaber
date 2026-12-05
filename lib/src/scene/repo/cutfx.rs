@@ -10,7 +10,9 @@ use std::rc::Rc;
 
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
-use crate::render::model::{Color, ModelRegistry, TubeLight, TubeLightParam};
+use crate::render::model::{BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
+
+use super::debrisfx::DebrisFx;
 
 type V3 = Vector3<f32>;
 
@@ -90,10 +92,11 @@ pub struct CutFx {
     clash_glow: Rc<TubeLight>,
     clash_acc: f32,
     wall_acc: [f32; 2],
+    debris_opt: Option<DebrisFx>, // With the imported note models.
 }
 
 impl CutFx {
-    pub fn new(model_reg: &mut ModelRegistry) -> Self {
+    pub fn new(model_reg: &mut ModelRegistry, models_opt: Option<&Rc<BsModels>>) -> Self {
         let lights = Box::from_iter((0..MAX_PARTICLES).map(|_| {
             let light = model_reg.create(TubeLightParam::new());
             light.set_visible(false);
@@ -112,7 +115,19 @@ impl CutFx {
             clash_glow,
             clash_acc: 0.0,
             wall_acc: [0.0; 2],
+            debris_opt: models_opt.and_then(|models| DebrisFx::new(model_reg, models)),
         }
+    }
+
+    // Debris of a cut note like in Beat Saber, false if not available (no imported models).
+    #[expect(clippy::too_many_arguments)]
+    pub fn spawn_note_debris(&mut self, cut_point: &V3, cut_normal: &V3, saber_speed: f32, saber_dir: &V3, note_pos: &V3, note_rot: &Quaternion<f32>, note_scale: f32, color: &Color, time_to_next: f32, move_vec: &V3) -> bool {
+        let Some(debris) = &mut self.debris_opt else {
+            return false;
+        };
+
+        debris.spawn(cut_point, cut_normal, saber_speed, saber_dir, note_pos, note_rot, note_scale, color, time_to_next, move_vec);
+        true
     }
 
     fn rand(&mut self) -> f32 {
@@ -266,6 +281,10 @@ impl CutFx {
     }
 
     pub fn update(&mut self, dt: f32) {
+        if let Some(debris) = &mut self.debris_opt {
+            debris.update(dt);
+        }
+
         for (slot, light) in self.particles.iter_mut().zip(self.lights.iter()) {
             let Some(particle) = slot else {
                 continue;

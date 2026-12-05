@@ -15,6 +15,8 @@ pub use game::*;
 
 mod cutfx;
 
+mod debrisfx;
+
 mod flyingtext;
 
 mod gameplay;

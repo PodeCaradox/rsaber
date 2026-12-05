@@ -10,6 +10,9 @@ pub use bsmodels::*;
 mod cube;
 pub use cube::*;
 
+mod debris;
+pub use debris::*;
+
 mod envmesh;
 pub use envmesh::*;
 

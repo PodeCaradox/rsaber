@@ -136,6 +136,7 @@ pub enum BindLayoutType {
     SingleSampler,
     SingleTexture2D,
     SingleTextureCube,
+    SingleTexture3D,
 }
 
 type BindLayout = (BindLayoutType, u32);
@@ -880,6 +881,95 @@ impl InstNoteGlowBuf {
     }
 }
 
+// Debris of a cut note like Beat Saber's NoteDebrisHD (see pn_notedebris.wgsl): the note body,
+// cut along the saber plane, dissolving with a 3D noise texture over its lifetime.
+const INST_NOTEDEBRIS_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
+    9 => Float32x4, // cut plane: normal (model axes), offset [m]
+    10 => Float32x4, // cutout: noise texture offset (Unity axes), cutout 0..1
+    12 => Float32x4, // color
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub struct InstNoteDebris {
+    textures_opt: Option<(Sampler, TextureView, Sampler, TextureView)>,
+}
+
+impl InstNoteDebris {
+    fn new() -> Self {
+        Self {
+            textures_opt: None,
+        }
+    }
+
+    pub fn has_textures(&self) -> bool {
+        self.textures_opt.is_some()
+    }
+
+    // Reflection cube map and cutout noise (3D), the bind group needs them.
+    pub fn set_textures(&mut self, reflection_sampler: &Sampler, reflection: &TextureView, cutout_sampler: &Sampler, cutout: &TextureView) {
+        self.textures_opt = Some((reflection_sampler.clone(), reflection.clone(), cutout_sampler.clone(), cutout.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTextureCube, 1), // 1
+            (BindLayoutType::SingleSampler, 1), // 2
+            (BindLayoutType::SingleTexture3D, 1), // 3
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (reflection_sampler, reflection, cutout_sampler, cutout) = self.textures_opt.as_ref().expect("Note debris textures are not set");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(reflection_sampler),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(reflection),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(cutout_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(cutout),
+                },
+            ]
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstNoteDebrisBuf {
+    cut_plane: [f32; 4],
+    cutout: [f32; 4],
+    color: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstNoteDebrisBuf {
+    // cut_plane: normal (model axes) and offset [m], cutout: noise offset and cutout (0..1).
+    pub fn fill(color: &Color, cut_plane: &[f32; 4], cutout: &[f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            cut_plane: *cut_plane,
+            cutout: *cutout,
+            color: [color.0[0], color.0[1], color.0[2], 1.0],
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 // Small additive billboard facing the eye, like Beat Saber's CustomParticles with Unity's
 // default particle texture (see p_particle.wgsl).
 const INST_PARTICLE_ATTRS: [VertexAttribute; 2] = vertex_attr_array![ // See vertex shader->@location().
@@ -940,6 +1030,7 @@ pub mod InstShaderSize {
     pub static NoteArrow: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowAdd: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
+    pub static NoteDebris: usize = mem::size_of::<super::InstNoteDebrisBuf>();
 }
 
 #[derive(Clone)]
@@ -959,6 +1050,7 @@ pub enum InstShaderType {
     NoteArrow, // Opaque.
     NoteGlowAdd, // Added to the frame.
     NoteGlowDot, // Premultiplied alpha.
+    NoteDebris,
 }
 
 impl InstShaderType {
@@ -977,6 +1069,7 @@ impl InstShaderType {
             InstShaderType::Note => "note",
             InstShaderType::Particle => "particle",
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
+            InstShaderType::NoteDebris => "notedebris",
         }
     }
 
@@ -997,6 +1090,7 @@ impl InstShaderType {
             InstShaderType::NoteArrow => (InstShaderSize::NoteArrow, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowAdd => (InstShaderSize::NoteGlowAdd, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
+            InstShaderType::NoteDebris => (InstShaderSize::NoteDebris, INST_NOTEDEBRIS_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1022,6 +1116,7 @@ impl InstShaderType {
             InstShaderType::Particle => false, // See is_late().
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
+            InstShaderType::NoteDebris => false,
         }
     }
 
@@ -1069,6 +1164,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
+            InstShaderType::NoteDebris => ShaderPipelineConfig::default(),
         }
     }
 
@@ -1087,6 +1183,7 @@ impl InstShaderType {
             InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
             InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
+            InstShaderType::NoteDebris => InstShaderImplType::NoteDebris(InstNoteDebris::new()),
         }
     }
 }
@@ -1128,6 +1225,7 @@ pub enum InstShaderImplType {
     Note(InstNote),
     Particle(InstParticle),
     NoteGlow(InstNoteGlow),
+    NoteDebris(InstNoteDebris),
 }
 
 impl InstShaderImplType {
@@ -1164,10 +1262,17 @@ impl InstShaderImplType {
                             view_dimension: TextureViewDimension::Cube,
                             multisampled: false,
                         },
+                        BindLayoutType::SingleTexture3D => BindingType::Texture {
+                            sample_type: TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: TextureViewDimension::D3,
+                            multisampled: false,
+                        },
                     },
                     count: match t {
                         BindLayoutType::Sampler | BindLayoutType::Texture => NonZeroU32::new(*count),
-                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube => None,
+                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube | BindLayoutType::SingleTexture3D => None,
                     },
                 }
             }));
@@ -1197,6 +1302,7 @@ impl InstShaderImplType {
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::NoteDebris(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -1214,6 +1320,7 @@ impl InstShaderImplType {
             InstShaderImplType::Note(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Particle(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::NoteGlow(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::NoteDebris(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }
