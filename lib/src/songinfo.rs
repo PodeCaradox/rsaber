@@ -742,7 +742,8 @@ impl BPMMap_V4 {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct BPMMap_V4_Range { // TODO: impl validity checks
     #[serde(rename = "si")]
     start_sample_pos: u32,
@@ -901,8 +902,9 @@ pub enum NoteType {
     Right,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub enum NoteCutDir {
+    #[default]
     Up,
     Down,
     Left,
@@ -1439,7 +1441,12 @@ struct Beatmap_V3_Bomb {
 
 // For V4, there is no CustomJSONData support, see https://github.com/Aeroluna/CustomJSONData/issues/15 .
 
+// Beat Saber omits fields with default values (e.g. "i": 0, "x": 0, "b": 0), so all
+// fields have defaults.
+
 #[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
 struct Beatmap_V4 {
     #[serde(rename = "colorNotes")]
     notes: Vec<Beatmap_V4_Note>,
@@ -1501,7 +1508,8 @@ impl Beatmap_V4 {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_Note { 
     #[serde(rename = "b")]
     bpm_pos: f32,
@@ -1509,7 +1517,8 @@ struct Beatmap_V4_Note {
     data_index: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_NoteData { 
     x: i32,
     y: i32,
@@ -1519,7 +1528,8 @@ struct Beatmap_V4_NoteData {
     cut_dir: NoteCutDir,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_Obstacle { 
     #[serde(rename = "b")]
     bpm_pos: f32,
@@ -1527,7 +1537,8 @@ struct Beatmap_V4_Obstacle {
     data_index: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_ObstacleData { 
     x: i32,
     y: i32,
@@ -1539,7 +1550,8 @@ struct Beatmap_V4_ObstacleData {
     height: i32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_Bomb {
     #[serde(rename = "b")]
     bpm_pos: f32,
@@ -1547,7 +1559,8 @@ struct Beatmap_V4_Bomb {
     data_index: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V4_BombData {
     x: i32,
     y: i32,
@@ -1699,9 +1712,7 @@ fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<L
     let datas = json_array(&value, "basicEventsData");
 
     for raw_event in json_array(&value, "basicEvents") {
-        let Some(bpm_pos) = json_f32(raw_event, "b") else {
-            continue;
-        };
+        let bpm_pos = json_f32(raw_event, "b").unwrap_or(0.0); // Beat Saber omits default values.
 
         let Some(data) = datas.get(json_f32(raw_event, "i").unwrap_or(0.0) as usize) else {
             continue;
@@ -1728,9 +1739,7 @@ fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<L
     let boost_datas = json_array(&value, "colorBoostEventsData");
 
     for raw_event in json_array(&value, "colorBoostEvents") {
-        let Some(bpm_pos) = json_f32(raw_event, "b") else {
-            continue;
-        };
+        let bpm_pos = json_f32(raw_event, "b").unwrap_or(0.0);
 
         if let Some(data) = boost_datas.get(json_f32(raw_event, "i").unwrap_or(0.0) as usize) {
             boost_events.push(BoostEvent {
