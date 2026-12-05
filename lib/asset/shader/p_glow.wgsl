@@ -43,18 +43,19 @@ struct VertexOut {
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let u = min(length(in.local_pos.xy), 1.0);
-    let v = in.local_pos.z;
+    let dist = min(length(in.local_pos.xy), 1.0); // 0: axis of the tube, 1: edge of the glow
+    let along = in.local_pos.z; // 0..1 along the tube
 
-    let core_w = max(in.glow_param.x, 0.001);
-    let core = 1.0 - smoothstep(core_w * 0.5, core_w, u);
-    let glow = pow(1.0 - u, 3.0) * in.glow_param.y;
+    let core_width = max(in.glow_param.x, 0.001);
+    let core_factor = 1.0 - smoothstep(core_width * 0.5, core_width, dist);
+    let glow_factor = pow(1.0 - dist, 3.0) * in.glow_param.y;
 
-    let end_w = max(in.glow_param.w, 0.0001);
-    let ends = smoothstep(0.0, end_w, v) * smoothstep(0.0, end_w, 1.0 - v);
+    let end_width = max(in.glow_param.w, 0.0001);
+    let end_factor = smoothstep(0.0, end_width, along) * smoothstep(0.0, end_width, 1.0 - along);
 
     let peak = max(max(in.color.r, in.color.g), in.color.b);
-    let rgb = (in.color * (core + glow) + vec3(core * in.glow_param.z * peak)) * ends;
+    let white = vec3<f32>(core_factor * in.glow_param.z * peak);
+    let rgb = (in.color * (core_factor + glow_factor) + white) * end_factor;
 
-    return vec4(rgb, 0.0);
+    return vec4<f32>(rgb, 0.0);
 }

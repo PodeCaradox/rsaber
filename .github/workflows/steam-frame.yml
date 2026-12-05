@@ -63,3 +63,21 @@ jobs:
           --notes "Automatic build of ${GITHUB_SHA} (branch steam-frame-144hz)." \
           --prerelease \
           --target "${GITHUB_SHA}"
+
+  shaders:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Install naga
+      run: cargo install naga-cli --locked
+
+    - name: Validate shaders
+      run: |
+        for shader in lib/asset/shader/p_simplec.wgsl lib/asset/shader/pn_phongc.wgsl lib/asset/shader/p_glow.wgsl; do
+          echo "Validating $shader"
+          python3 tools/ci/preprocess_shader.py "$shader" > "/tmp/$(basename "$shader")"
+          naga "/tmp/$(basename "$shader")"
+        done
