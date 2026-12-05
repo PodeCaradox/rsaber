@@ -456,7 +456,8 @@ impl ModelRenderer {
             (Obstacle, fill_obstacle),
             (Glow, fill_glow),
             (Trail, fill_trail),
-            (Mirror, fill_mirror)
+            (Mirror, fill_mirror),
+            (Additive, fill_phong_color)
         );
 
         if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {

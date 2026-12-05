@@ -12,7 +12,7 @@ use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, Translati
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackRingSet, PackTube};
 use crate::lightbox::EventBoxGroup;
-use crate::render::model::{Color, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
+use crate::render::model::{Color, EnvGlowMesh, EnvGlowMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -21,6 +21,7 @@ const TUBE_GAIN: f32 = 0.55; // Brightness of light tubes.
 const TUBE_GLOW: f32 = 0.55; // Intensity of the glow around light tubes.
 const SURFACE_GAIN: f32 = 0.12; // How much the lights color the surfaces (approximation of baked lighting).
 const MIN_VISIBLE: f32 = 0.004;
+const GLOW_GAIN: f32 = 0.8; // Brightness of meshes glowing in the color of a light.
 
 const CAR_JUMP_VELOCITY: f32 = 2.0; // [m/s]
 const G: f32 = 9.81; // [m/s2]
@@ -44,6 +45,18 @@ struct RendererInst {
 
 struct TubeInst {
     model: Rc<TubeLight>,
+    slot_opt: Option<usize>,
+    gain: f32,
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>,
+    group_opt: Option<usize>,
+    anim_opt: Option<usize>,
+}
+
+// Mesh glowing in the color of a light (additive).
+struct GlowInst {
+    model: Rc<EnvGlowMesh>,
     slot_opt: Option<usize>,
     gain: f32,
     scale: Vector3<f32>,
@@ -476,6 +489,7 @@ pub struct EnvRuntime {
     slots: Box<[i32]>, // Light ids
     states: Vec<Rgba>, // [slot index]
     renderers: Box<[RendererInst]>,
+    glows: Box<[GlowInst]>,
     tubes: Box<[TubeInst]>,
     groups: Box<[GroupAnim]>,
     poses: Vec<GroupPose>, // [group index]
@@ -546,8 +560,29 @@ impl EnvRuntime {
             submeshes: pack.meshes.iter().map(|mesh| (mesh.index_start, mesh.index_count, mesh.vertex_start as i32)).collect(),
         });
 
+        let glows = if !pack.meshes.is_empty() {
+            Box::from_iter(pack.renderers.iter().filter_map(|renderer| {
+                let (light_id, intensity) = renderer.emissive?;
+                let model = model_reg.create(EnvGlowMeshParam::new(Rc::clone(&mesh_data), renderer.mesh as u16));
+                model.set_visible(false);
+
+                Some(GlowInst {
+                    model,
+                    slot_opt: get_slot(light_id),
+                    gain: GLOW_GAIN * intensity,
+                    scale: to_vec(&renderer.scale),
+                    rot: to_quat(&renderer.rot),
+                    pos: to_vec(&renderer.pos),
+                    group_opt: get_group(renderer.group),
+                    anim_opt: usize::try_from(renderer.anim).ok(),
+                })
+            }))
+        } else {
+            Box::from([])
+        };
+
         let renderers = if !pack.meshes.is_empty() {
-            Box::from_iter(pack.renderers.iter().map(|renderer| {
+            Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
                 let model = create_env_mesh(model_reg, &mesh_data, renderer.mesh);
 
                 let scale = to_vec(&renderer.scale);
@@ -720,6 +755,7 @@ impl EnvRuntime {
             slots: slots.into_boxed_slice(),
             states: vec![[0.0; 4]; slots_len],
             renderers,
+            glows,
             tubes,
             groups,
             poses: vec![GroupPose::translation(Vector3::zero()); groups_len],
@@ -891,6 +927,31 @@ impl EnvRuntime {
                 tube.model.set_visible(true);
             } else {
                 tube.model.set_visible(false);
+            }
+        }
+
+        // Meshes glowing in the color of a light.
+
+        for glow in self.glows.iter() {
+            let state = glow.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
+            let intensity = state[3] * glow.gain;
+
+            if intensity > MIN_VISIBLE {
+                glow.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
+
+                if let Some(anim) = &self.anim_opt && let Some(node) = glow.anim_opt {
+                    let (scale, rot, pos) = anim.apply(node, &glow.scale, &glow.rot, &glow.pos);
+                    glow.model.set_transform(&scale, &rot, &pos);
+                } else if let Some(group) = glow.group_opt {
+                    let (rot, pos) = self.poses[group].apply(&glow.rot, &glow.pos);
+                    glow.model.set_transform(&glow.scale, &rot, &pos);
+                } else {
+                    glow.model.set_transform(&glow.scale, &glow.rot, &glow.pos);
+                }
+
+                glow.model.set_visible(true);
+            } else {
+                glow.model.set_visible(false);
             }
         }
 

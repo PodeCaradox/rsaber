@@ -34,7 +34,20 @@ from unityreader import Environment, decode_mesh, get_reference  # noqa: E402
 
 FORMAT = 1
 
-DEFAULT_ENVS = ["InterscopeEnvironment"]
+DEFAULT_ENVS = [
+    # Classic lighting (basic events)
+    "DefaultEnvironment", "OriginsEnvironment", "TriangleEnvironment", "NiceEnvironment", "BigMirrorEnvironment",
+    "DragonsEnvironment", "KDAEnvironment", "MonstercatEnvironment", "CrabRaveEnvironment", "PanicEnvironment",
+    "RocketEnvironment", "GreenDayEnvironment", "GreenDayGrenadeEnvironment", "TimbalandEnvironment", "FitBeatEnvironment",
+    "LinkinParkEnvironment", "BTSEnvironment", "KaleidoscopeEnvironment", "InterscopeEnvironment", "SkrillexEnvironment",
+    "BillieEnvironment", "HalloweenEnvironment", "Halloween2Environment", "GagaEnvironment", "GlassDesertEnvironment",
+    # Light groups (event boxes)
+    "WeaveEnvironment", "PyroEnvironment", "EDMEnvironment", "TheSecondEnvironment", "LizzoEnvironment",
+    "TheWeekndEnvironment", "RockMixtapeEnvironment", "Dragons2Environment", "Panic2Environment", "QueenEnvironment",
+    "LinkinPark2Environment", "TheRollingStonesEnvironment", "LatticeEnvironment", "DaftPunkEnvironment", "HipHopEnvironment",
+    "ColliderEnvironment", "BritneyEnvironment", "Monstercat2Environment", "MetallicaEnvironment", "ColdplayEnvironment",
+    "HipHopMixtape2Environment", "ProdigyEnvironment", "Halloween2026Environment", "GridEnvironment", "PrismEnvironment",
+]
 
 # Scene name -> bundle name prefix, if they differ.
 # Scene name -> bundle prefix, for scenes whose bundle is named differently.
@@ -60,6 +73,15 @@ SKIP_SHADERS = {
     "Custom/ParametricBoxFakeGlow",
     "Custom/UnlitSpectrogram",
 }
+
+# Shaders of meshes which glow in the color of a light (additive), only imported if a light
+# colors them. Soft glow quads (names below) are left out, the light tubes have a glow.
+EMISSIVE_SHADERS = {
+    "Custom/CustomParticles",
+    "Custom/TransparentNeonLight",
+    "Custom/SimpleLightning",
+}
+GLOW_NAMES = ("glow", "flare", "bloom", "halo")
 
 # Components which mark a game object (and its children) as not static geometry.
 SKIP_SUBTREE_COMPONENTS = {
@@ -618,6 +640,30 @@ def provider_counts(provider):
     return {"color_count": color, "rotation_counts": rotation, "translation_counts": translation}
 
 
+def material_lights(scene):
+    """Renderers colored by lights (MaterialLightWithId, InstancedMaterialLightWithId):
+    id(renderer node) -> [(light id, intensity, color property)]."""
+    res = {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "MaterialLightWithId":
+                rn = scene.node_of_pptr(comp, comp.get("_meshRenderer"))
+                if rn is not None:
+                    res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_alphaIntensity", 1.0), comp.get("_colorProperty", "_Color")))
+            elif name == "InstancedMaterialLightWithId":
+                setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
+                ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
+                if ctrl is None:
+                    continue
+                for ptr in ctrl.get("_renderers", []):
+                    rn = scene.node_of_pptr(ctrl, ptr)
+                    if rn is not None:
+                        res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_intensity", 1.0), setter.get("_property", "_Color")))
+    return res
+
+
 def tube_entry(node, comp, pos, rot, scale):
     """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
     tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
@@ -961,6 +1007,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     # Static geometry.
 
+    mat_lights = material_lights(scene)
+
     for node in scene.nodes:
         if not node.active:
             continue
@@ -978,11 +1026,19 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         mats = [m for m in mats if m is not None]
         if not mats:
             continue
-        if any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
-            continue
 
         mesh = mf["__file"].deref(mf.get("m_Mesh"))
         if mesh is None:
+            continue
+
+        node_lights = [(lid, inten, prop) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0]
+        emissive = None
+        if scene.shader_name(mats[0]) in EMISSIVE_SHADERS:
+            emissive = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop in ("_Color", "_TintColor")), None)
+            label = "{} {}".format(node.name, mesh.get("m_Name", "")).lower()
+            if emissive is None or any(g in label for g in GLOW_NAMES):
+                continue
+        elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
             continue
         try:
             mesh_index = store.add(mesh)
@@ -1010,7 +1066,14 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             r0 = 3.0 + 0.5 * radius
             w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
             weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
-        lights = [[lid, round(min(1.5, w), 4)] for lid, w in sorted(weights.items()) if w > 0.02]
+        weights = {lid: min(1.5, w) for lid, w in weights.items()}
+        for lid, inten, prop in node_lights:
+            # The light colors the emission (texture) or lights the mesh like a point light.
+            if prop in ("_EmissionTexColor", "_EmissionColor"):
+                weights[lid] = weights.get(lid, 0.0) + 4.0 * inten
+            elif "PointLight" in prop:
+                weights[lid] = weights.get(lid, 0.0) + 2.0 * inten
+        lights = [[lid, round(w, 4)] for lid, w in sorted(weights.items()) if w > 0.02]
 
         entry = {
             "name": node.name,
@@ -1022,6 +1085,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             "lights": lights,
             "group": group_of(node),
         }
+        if emissive is not None:
+            entry["emissive"] = emissive
+            entry["lights"] = []
         anim, rel = anim_of(node)
         if anim >= 0:
             entry.update(rs_trs(rel))

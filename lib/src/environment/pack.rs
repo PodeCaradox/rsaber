@@ -181,6 +181,7 @@ pub struct PackRenderer {
     pub group: i32,
     #[serde(default = "no_group")]
     pub anim: i32, // Animated node, the transform is relative to it.
+    pub emissive: Option<(i32, f32)>, // (light id, intensity): glows in the color of the light.
 }
 
 // Light tube along local +z, starting at pos.

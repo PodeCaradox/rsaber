@@ -45,32 +45,94 @@ impl ModelFactory for EnvMeshParam {
     }
 
     fn get_mesh_dyn(&self, _asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
-        let data = &self.data;
-
-        let mut primitive_state = get_default_primitive_state();
-        primitive_state.cull_mode = None; // Imported meshes are not always closed.
-
-        let submeshes = Box::from_iter(data.submeshes.iter().map(|(index_start, index_count, base_vertex)| {
-            Submesh::new(*index_start, *index_start + *index_count, *base_vertex, primitive_state, InstShaderType::PhongColor)
-        }));
-
-        let vertex_buf = output_device.create_buffer_init(&BufferInitDescriptor {
-            label: None,
-            contents: &data.vertex_data,
-            usage: BufferUsages::VERTEX,
-        });
-
-        let index_buf = output_device.create_buffer_init(&BufferInitDescriptor {
-            label: None,
-            contents: &data.index_data,
-            usage: BufferUsages::INDEX,
-        });
-
-        Mesh::new(vertex_buf, index_buf, VertexShaderType::PosNormal, submeshes)
+        build_mesh(&self.data, output_device, InstShaderType::PhongColor)
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
         EnvMesh::new(self.submesh, self.phong_param, handle)
+    }
+}
+
+fn build_mesh(data: &EnvMeshData, output_device: OutputDeviceRc, inst_sh_type: InstShaderType) -> Mesh {
+    let mut primitive_state = get_default_primitive_state();
+    primitive_state.cull_mode = None; // Imported meshes are not always closed.
+
+    let submeshes = Box::from_iter(data.submeshes.iter().map(|(index_start, index_count, base_vertex)| {
+        Submesh::new(*index_start, *index_start + *index_count, *base_vertex, primitive_state, inst_sh_type.clone())
+    }));
+
+    let vertex_buf = output_device.create_buffer_init(&BufferInitDescriptor {
+        label: None,
+        contents: &data.vertex_data,
+        usage: BufferUsages::VERTEX,
+    });
+
+    let index_buf = output_device.create_buffer_init(&BufferInitDescriptor {
+        label: None,
+        contents: &data.index_data,
+        usage: BufferUsages::INDEX,
+    });
+
+    Mesh::new(vertex_buf, index_buf, VertexShaderType::PosNormal, submeshes)
+}
+
+// Like EnvMesh, but unlit and added to the frame: emissive meshes which glow in the
+// color of a light (e.g. light panels of the environments with light groups).
+pub struct EnvGlowMeshParam {
+    data: Rc<EnvMeshData>,
+    submesh: u16,
+}
+
+impl EnvGlowMeshParam {
+    pub fn new(data: Rc<EnvMeshData>, submesh: u16) -> Self {
+        assert!((submesh as usize) < data.submeshes.len());
+
+        Self {
+            data,
+            submesh,
+        }
+    }
+}
+
+impl ModelFactory for EnvGlowMeshParam {
+    type Model = EnvGlowMesh;
+
+    fn get_mesh(_asset_mgr: AssetManagerRc, _output_device: OutputDeviceRc) -> Mesh {
+        panic!("EnvGlowMesh needs mesh data, see get_mesh_dyn()");
+    }
+
+    fn get_mesh_dyn(&self, _asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        build_mesh(&self.data, output_device, InstShaderType::Additive)
+    }
+
+    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        EnvGlowMesh(EnvMesh::new(self.submesh, PhongParam::new(1.0, 0.0, 0.0, 0.0), handle))
+    }
+}
+
+pub struct EnvGlowMesh(EnvMesh);
+
+impl EnvGlowMesh {
+    pub fn set_visible(&self, visible: bool) {
+        self.0.set_visible(visible);
+    }
+
+    pub fn set_color(&self, color: &Color) {
+        self.0.set_color(color);
+    }
+
+    pub fn set_transform(&self, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
+        self.0.set_transform(scale, rot, pos);
+    }
+}
+
+impl Model for EnvGlowMesh {
+    fn get_pos(&self, _inst_index: u16) -> Vector3<f32> {
+        self.0.inner.borrow().pos
+    }
+
+    fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
+        self.0.fill_phong_color(inst_index)
     }
 }
 

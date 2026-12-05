@@ -549,6 +549,7 @@ pub mod InstShaderSize {
     pub static Glow: usize = mem::size_of::<super::InstGlowBuf>();
     pub static Trail: usize = mem::size_of::<super::InstTrailBuf>();
     pub static Mirror: usize = mem::size_of::<super::InstMirrorBuf>();
+    pub static Additive: usize = mem::size_of::<super::InstPhongColorBuf>();
 }
 
 #[derive(Clone)]
@@ -561,6 +562,7 @@ pub enum InstShaderType {
     Glow,
     Trail,
     Mirror,
+    Additive, // Like PhongColor, but added to the frame (emissive glow meshes).
 }
 
 impl InstShaderType {
@@ -574,6 +576,7 @@ impl InstShaderType {
             InstShaderType::Glow => "glow",
             InstShaderType::Trail => "trail",
             InstShaderType::Mirror => "mirror",
+            InstShaderType::Additive => "phongc",
         }
     }
 
@@ -587,6 +590,7 @@ impl InstShaderType {
             InstShaderType::Glow => (InstShaderSize::Glow, INST_GLOW_ATTRS.as_slice()),
             InstShaderType::Trail => (InstShaderSize::Trail, INST_TRAIL_ATTRS.as_slice()),
             InstShaderType::Mirror => (InstShaderSize::Mirror, INST_MIRROR_ATTRS.as_slice()),
+            InstShaderType::Additive => (InstShaderSize::Additive, INST_PHONGCOLOR_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -606,6 +610,7 @@ impl InstShaderType {
             InstShaderType::Glow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Trail => true,
             InstShaderType::Mirror => true, // Drawn after the reflections, see EnvMesh.
+            InstShaderType::Additive => true, // Must be drawn after opaque objects (no depth write).
         }
     }
 
@@ -622,7 +627,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -654,6 +659,7 @@ impl InstShaderType {
             InstShaderType::Glow => InstShaderImplType::Glow(InstGlow::new()),
             InstShaderType::Trail => InstShaderImplType::Trail(InstTrail::new()),
             InstShaderType::Mirror => InstShaderImplType::Mirror(InstMirror::new()),
+            InstShaderType::Additive => InstShaderImplType::PhongColor(InstPhongColor::new()),
         }
     }
 }
