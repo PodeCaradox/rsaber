@@ -14,7 +14,7 @@ use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
-use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
+use crate::songinfo::{ColorScheme, NjsTimeline, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
@@ -29,6 +29,7 @@ const GRID_SIZE: f32 = 0.6; // [m]
 const OBJ_SIZE: f32 = 0.5; // [m]
 const CUBE_BOMB_FLOOR: f32 = 0.6; // [m]
 const OBSTACLE_FLOOR: f32 = 0.1; // [m]
+const OBSTACLE_TOP: f32 = 3.1; // [m], Beat Saber: highest top of the walls
 
 const OFFSET_Y: f32 = 1.0; // When ts == obj.ts, then distance between the player and the front side of the object [m]
 
@@ -369,8 +370,14 @@ impl Game {
             notejump_speed
         );
 
-        let bpm_info = song_info.get_bpm_info().map_err(|e| format!("Unable to load bpm info: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
         let beatmap = beatmap_info.load().map_err(|e| format!("Unable to load beatmap: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
+        let bpm_info = song_info.get_bpm_info().map_err(|e| format!("Unable to load bpm info: {:?}", e))?.with_bpm_events(beatmap.get_bpm_events()); // TODO: instead of debug, use display trait for formatting error msg?
+
+        // Note jump speed changes of the map (v4.1): the speed of each object is the one at its
+        // time (Beat Saber changes the speed of the moving objects, see NjsTimeline).
+
+        let njs_timeline = NjsTimeline::new(beatmap.get_njs_events(), &|bpm_pos| bpm_info.get_ts(bpm_pos));
+        let njs_at = |ts: f32| if njs_timeline.is_empty() { notejump_speed } else { (notejump_speed + njs_timeline.get(ts)).max(0.01) };
 
         // Setup cubes.
         // TODO: instead of creating model object for each note/obstacle/bomb, calculate the upper
@@ -398,7 +405,7 @@ impl Game {
                 None => return None,
             };
 
-            let in23_out_v = note_data.get_notejump_speed_opt().unwrap_or(notejump_speed);
+            let in23_out_v = note_data.get_notejump_speed_opt().unwrap_or_else(|| njs_at(ts));
             let zone_info = Self::calc_zone_info(&base_zone_info, in23_out_v, ts_notejump - ts);
             let ts_spawn = ts - zone_info.get_in123_t();
 
@@ -423,7 +430,7 @@ impl Game {
                     symbol = CubeSymbol::Dot;
                     0.0
                 }
-            };
+            } - note_data.get_angle_offset(); // Beat Saber: cutDirectionAngleOffset (the angles of rsaber are mirrored)
 
             let color = match note_data.get_color_opt() {
                 Some(color) => color,
@@ -499,7 +506,7 @@ impl Game {
                 None => return None,
             };
 
-            let in23_out_v = obstacle_data.get_notejump_speed_opt().unwrap_or(notejump_speed);
+            let in23_out_v = obstacle_data.get_notejump_speed_opt().unwrap_or_else(|| njs_at(ts_start));
             let mut zone_info = Self::calc_zone_info(&base_zone_info, in23_out_v, ts_notejump - ts_start);
 
             if obstacle_data.get_fast() {
@@ -538,6 +545,15 @@ impl Game {
                 },
             };
             let mut scale_z = obstacle_data.get_height() * GRID_SIZE;
+
+            // Like Beat Saber (BeatmapObjectSpawnMovementData.GetObstacleSpawnData): walls start
+            // at the floor at the lowest and end at OBSTACLE_TOP at the highest (e.g. walls above
+            // the grid).
+
+            if !obstacle_data.has_custom_geometry() {
+                z = z.max(OBSTACLE_FLOOR);
+                scale_z = scale_z.min(OBSTACLE_TOP - z);
+            }
 
             // Make really small objects visible.
 
@@ -612,7 +628,7 @@ impl Game {
                 None => return None,
             };
 
-            let zone_info = Self::calc_zone_info(&base_zone_info, notejump_speed, ts_notejump - ts);
+            let zone_info = Self::calc_zone_info(&base_zone_info, njs_at(ts), ts_notejump - ts);
             let ts_spawn = ts - zone_info.get_in123_t();
 
             let bomb_param = BombParam::new(&BOMB_COLOR, &BOMB_PHONG_PARAM).with_models(models_opt.clone());
