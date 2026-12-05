@@ -171,9 +171,10 @@ impl LocalSong {
         let name = if author.is_empty() { title.to_string() } else { format!("{} - {}", title, author) };
 
         // Information which is only needed for the song list is taken from Info.dat directly
-        // (v2: "_" prefixed keys, v4: camelCase keys).
+        // (v2: "_" prefixed keys, v4: camelCase keys). A UTF-8 byte order mark is skipped (like
+        // SongInfo does).
 
-        let value: Value = serde_json::from_slice(&info)?;
+        let value: Value = serde_json::from_slice(info.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&info))?;
 
         let level_author = match get_str(&value, "/_levelAuthorName") {
             Some(level_author) => level_author.to_string(),

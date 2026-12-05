@@ -11,6 +11,7 @@ use crate::APP_NAME;
 mod fogenv;
 
 mod lightgroups;
+pub use lightgroups::ease; // Also used for the note jump speed events of the maps.
 
 mod lightshow;
 pub use lightshow::EnvPalette;

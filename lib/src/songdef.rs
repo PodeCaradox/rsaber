@@ -13,5 +13,6 @@ pub enum SongDifficulty {
     Normal,
     Hard,
     Expert,
+    #[serde(alias = "Expert+")] // Also accepted by Beat Saber (BeatmapDifficultyFromSerializedName).
     ExpertPlus,
 }

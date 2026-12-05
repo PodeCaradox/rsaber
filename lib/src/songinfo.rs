@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use cgmath::{Deg, Quaternion, Rotation3};
 use serde::{Deserialize, Deserializer};
-use serde::de::{Error as de_Error, Visitor};
+use serde::de::{DeserializeOwned, Error as de_Error, Visitor};
 use serde_json::{Error as json_Error, Value};
 
 use crate::asset::{AssetError, AssetManagerRc};
@@ -68,6 +68,7 @@ pub struct SongInfo {
     title: String,
     song_filename: String,
     bpm_selector: BPMSelector,
+    song_time_offset: f32, // [s], v2 Info "_songTimeOffset", see get_bpm_info()
     color_schemes: Box<[ColorScheme]>,
     beatmap_infos: Box<[BeatmapInfo]>,
 }
@@ -79,18 +80,20 @@ impl SongInfo {
 
         let asset_file = asset_mgr.open("/Info.dat")?;
         let buf = asset_file.read_str()?;
-        let value: Value = serde_json::from_str(&buf)?;
+        let value = parse_json(&buf)?;
 
-        match get_version(&value)? {
-            "2.0.0" | "2.1.0" => {
+        let version = get_version(&value)?;
+
+        match version_major(version) {
+            Some(2) => {
                 let info: SongInfo_V2 = serde_json::from_value(value)?;
                 info.build(asset_mgr)
             },
-            "4.0.0" | "4.0.1" => {
+            Some(4) => {
                 let info: SongInfo_V4 = serde_json::from_value(value)?;
                 info.build(asset_mgr)
             },
-            version => Err(Error::Build(format!("Unsupported info version: {}", version)))
+            _ => Err(Error::Build(format!("Unsupported info version: {}", version)))
         }
     }
 
@@ -104,6 +107,7 @@ impl SongInfo {
             title: "title".to_string(),
             song_filename: "song_filename".to_string(),
             bpm_selector: BPMSelector::Fixed(1.0),
+            song_time_offset: 0.0,
             color_schemes: Box::from([]),
             beatmap_infos: Box::from([beatmap_info]),
         }
@@ -123,6 +127,7 @@ impl SongInfo {
             title: format!("{}{}{}", title, space, sub_title),
             song_filename: format!("/{}", song_filename),
             bpm_selector,
+            song_time_offset: 0.0,
             color_schemes: color_schemes.into_boxed_slice(),
             beatmap_infos: beatmap_infos.into_boxed_slice(),
         }
@@ -141,9 +146,17 @@ impl SongInfo {
     }
 
     pub fn get_bpm_info(&self) -> Result<BPMInfo> {
-        Ok(match &self.bpm_selector {
-            BPMSelector::Fixed(bpm) => BPMInfo::Fixed(*bpm),
-            BPMSelector::Mapped(filename) => BPMInfo::Mapped(BPMMap::load(Arc::clone(&self.asset_mgr), filename)?),
+        let timing = match &self.bpm_selector {
+            BPMSelector::Fixed(bpm) => BPMTiming::Fixed(*bpm),
+            BPMSelector::Mapped(filename) => BPMTiming::Mapped(BPMMap::load(Arc::clone(&self.asset_mgr), filename)?),
+        };
+
+        // Beat Saber plays the map song_time_offset later than the audio (AudioTimeSyncController:
+        // map time = audio time - offset), so all times of the map are shifted by it.
+
+        Ok(BPMInfo {
+            timing,
+            song_time_offset: if self.song_time_offset.is_finite() { self.song_time_offset } else { 0.0 },
         })
     }
 
@@ -161,21 +174,38 @@ enum BPMSelector {
     Mapped(String),
 }
 
-pub enum BPMInfo {
+pub struct BPMInfo {
+    timing: BPMTiming,
+    song_time_offset: f32, // [s], see SongInfo::get_bpm_info()
+}
+
+enum BPMTiming {
     Fixed(f32),
     Mapped(BPMMap),
 }
 
 impl BPMInfo {
+    // BPM changes of the beatmap (v2: events with type 100, v3: bpmEvents), like Beat Saber's
+    // BpmTimeProcessor. Maps with AudioData (v4) have the BPM changes in the BPM map.
+    pub fn with_bpm_events(mut self, bpm_events: &[(f32, f32)]) -> Self {
+        if let BPMTiming::Fixed(bpm) = self.timing && !bpm_events.is_empty() {
+            self.timing = BPMTiming::Mapped(BPMMap::from_bpm_events(bpm, bpm_events));
+        }
+
+        self
+    }
+
     pub fn get_ts(&self, bpm_pos: f32) -> Option<f32> {
-        match self {
-            BPMInfo::Fixed(bpm) => {
+        let ts_opt = match &self.timing {
+            BPMTiming::Fixed(bpm) => {
                 Some(60.0 / bpm * bpm_pos)
             },
-            BPMInfo::Mapped(bpm_map) => {
+            BPMTiming::Mapped(bpm_map) => {
                 bpm_map.get_ts(bpm_pos)
             },
-        }
+        };
+
+        ts_opt.map(|ts| ts + self.song_time_offset)
     }
 }
 
@@ -257,6 +287,16 @@ pub struct BeatmapInfo {
     test: bool,
 }
 
+// Beat Saber (BeatmapDifficultyMethods): a map without a positive note jump speed uses the default
+// speed of the difficulty.
+fn default_notejump_speed(difficulty: SongDifficulty) -> f32 {
+    match difficulty {
+        SongDifficulty::Expert => 12.0,
+        SongDifficulty::ExpertPlus => 16.0,
+        _ => 10.0,
+    }
+}
+
 impl BeatmapInfo {
     #[expect(clippy::too_many_arguments)]
     fn new(asset_mgr: AssetManagerRc, characteristic: String, difficulty: SongDifficulty, mut color_scheme_index_opt: Option<i32>, def_color_scheme: ColorScheme, filename: String, notejump_speed: f32, notejump_bpm_offset: f32, env_removal: Vec<String>) -> Self {
@@ -267,8 +307,8 @@ impl BeatmapInfo {
             color_scheme_index_opt: color_scheme_index_opt.take_if(|color_scheme_index| *color_scheme_index >= 0).map(|color_scheme_index| color_scheme_index.try_into().unwrap()), // color_scheme_index can be negative, which is the same as not specified.
             def_color_scheme,
             filename,
-            notejump_speed,
-            notejump_bpm_offset,
+            notejump_speed: if notejump_speed > 0.0 { notejump_speed } else { default_notejump_speed(difficulty) },
+            notejump_bpm_offset: if notejump_bpm_offset.is_finite() { notejump_bpm_offset } else { 0.0 },
             env_removal: env_removal.into_boxed_slice(),
             environment_name: String::new(),
             custom_colors: false,
@@ -355,17 +395,19 @@ impl BeatmapInfo {
 
 #[derive(Deserialize)]
 struct SongInfo_V2 {
-    #[serde(rename = "_songAuthorName")]
+    #[serde(rename = "_songAuthorName", default)]
     author: String,
-    #[serde(rename = "_songName")]
+    #[serde(rename = "_songName", default)]
     title: String,
-    #[serde(rename = "_songSubName")]
+    #[serde(rename = "_songSubName", default)]
     sub_title: String,
 
     #[serde(rename = "_songFilename")]
     song_filename: String,
     #[serde(rename = "_beatsPerMinute")]
     bpm: f32, // TODO: validate > 0
+    #[serde(rename = "_songTimeOffset", default)]
+    song_time_offset: f32, // [s]
 
     #[serde(rename = "_colorSchemes")]
     color_schemes_opt: Option<Vec<SongInfo_V2_ColorScheme>>,
@@ -404,12 +446,12 @@ impl SongInfo_V2 {
         for raw_beatmap_info_set in self.beatmap_info_sets {
             let characteristic = raw_beatmap_info_set.characteristic;
 
-            for raw_beatmap_info in raw_beatmap_info_set.beatmap_infos {
+            for raw_beatmap_info in lenient_vec(raw_beatmap_info_set.beatmap_infos) {
                 let mut def_color_scheme = ColorScheme::default();
                 let mut env_removal_opt = None;
                 let mut custom_colors = false;
 
-                if let Some(custom_data) = raw_beatmap_info.custom_data_opt {
+                if let Some(custom_data) = raw_beatmap_info.custom_data_opt.0 {
                     if let Some(color) = custom_data.color_l_opt {
                         def_color_scheme.color_l = Color::from_srgb_float(color.r, color.g, color.b);
                         custom_colors = true;
@@ -452,7 +494,10 @@ impl SongInfo_V2 {
             }
         }
 
-        Ok(SongInfo::new(asset_mgr, self.author, self.title, self.sub_title, self.song_filename, BPMSelector::Fixed(self.bpm), color_schemes, beatmap_infos))
+        let mut song_info = SongInfo::new(asset_mgr, self.author, self.title, self.sub_title, self.song_filename, BPMSelector::Fixed(self.bpm), color_schemes, beatmap_infos);
+        song_info.song_time_offset = self.song_time_offset;
+
+        Ok(song_info)
     }
 }
 
@@ -487,7 +532,7 @@ struct SongInfo_V2_BeatmapInfoSet {
     #[serde(rename = "_beatmapCharacteristicName")]
     characteristic: String,
     #[serde(rename = "_difficultyBeatmaps")]
-    beatmap_infos: Vec<SongInfo_V2_BeatmapInfo>,
+    beatmap_infos: Vec<Lenient<SongInfo_V2_BeatmapInfo>>,
 }
 
 #[derive(Deserialize)]
@@ -498,14 +543,14 @@ struct SongInfo_V2_BeatmapInfo {
     color_scheme_index_opt: Option<i32>,
     #[serde(rename = "_beatmapFilename")]
     filename: String,
-    #[serde(rename = "_noteJumpMovementSpeed")]
+    #[serde(rename = "_noteJumpMovementSpeed", default)]
     notejump_speed: f32,
-    #[serde(rename = "_noteJumpStartBeatOffset")]
+    #[serde(rename = "_noteJumpStartBeatOffset", default)]
     notejump_bpm_offset: f32,
     #[serde(rename = "_environmentNameIdx")]
     environment_name_index_opt: Option<i32>,
-    #[serde(rename = "_customData")]
-    custom_data_opt: Option<SongInfo_V2_BeatmapInfo_CustomData>,
+    #[serde(rename = "_customData", default)]
+    custom_data_opt: Lenient<SongInfo_V2_BeatmapInfo_CustomData>, // Mod data: ignored if invalid
 }
 
 #[derive(Deserialize)]
@@ -539,7 +584,7 @@ struct SongInfo_V4 {
     #[serde(rename = "environmentNames", default)]
     environment_names: Vec<String>,
     #[serde(rename = "difficultyBeatmaps")]
-    beatmap_infos: Vec<SongInfo_V4_BeatmapInfo>,
+    beatmap_infos: Vec<Lenient<SongInfo_V4_BeatmapInfo>>,
 }
 
 impl SongInfo_V4 {
@@ -568,7 +613,7 @@ impl SongInfo_V4 {
         }
 
         let mut beatmap_infos = Vec::new();
-        for raw_beatmap_info in self.beatmap_infos {
+        for raw_beatmap_info in lenient_vec(self.beatmap_infos) {
             let mut beatmap_info = BeatmapInfo::new(Arc::clone(&asset_mgr), raw_beatmap_info.characteristic, raw_beatmap_info.difficulty, raw_beatmap_info.color_scheme_index_opt, ColorScheme::default(), raw_beatmap_info.filename, raw_beatmap_info.notejump_speed, raw_beatmap_info.notejump_bpm_offset, Vec::new());
 
             beatmap_info.environment_name = usize::try_from(raw_beatmap_info.environment_name_index).ok()
@@ -585,9 +630,11 @@ impl SongInfo_V4 {
 
 #[derive(Deserialize)]
 struct SongInfo_V4_Song {
+    #[serde(default)]
     author: String,
+    #[serde(default)]
     title: String,
-    #[serde(rename = "subTitle")]
+    #[serde(rename = "subTitle", default)]
     sub_title: String,
 }
 
@@ -629,9 +676,9 @@ struct SongInfo_V4_BeatmapInfo {
     color_scheme_index_opt: Option<i32>,
     #[serde(rename = "beatmapDataFilename")]
     filename: String,
-    #[serde(rename = "noteJumpMovementSpeed")]
+    #[serde(rename = "noteJumpMovementSpeed", default)]
     notejump_speed: f32,
-    #[serde(rename = "noteJumpStartBeatOffset")]
+    #[serde(rename = "noteJumpStartBeatOffset", default)]
     notejump_bpm_offset: f32,
     #[serde(rename = "environmentNameIdx", default)]
     environment_name_index: i32,
@@ -649,22 +696,26 @@ impl BPMMap {
     fn load<S: AsRef<str>>(asset_mgr: AssetManagerRc, filename: S) -> Result<Self> {
         let asset_file = asset_mgr.open(&format!("/{}", filename.as_ref()))?;
         let buf = asset_file.read_str()?;
-        let value: Value = serde_json::from_str(&buf)?;
+        let value = parse_json(&buf)?;
 
-        match get_version(&value)? {
-            "2.0.0" => {
+        let version = get_version(&value)?;
+
+        match version_major(version) {
+            Some(2) => {
                 let bpmmap: BPMMap_V2 = serde_json::from_value(value)?;
                 Ok(bpmmap.build())
             },
-            "4.0.0" => {
+            Some(4) => {
                 let bpmmap: BPMMap_V4 = serde_json::from_value(value)?;
                 Ok(bpmmap.build())
             },
-            version => Err(Error::Build(format!("Unsupported bpmmap version: {}", version)))
+            _ => Err(Error::Build(format!("Unsupported bpmmap version: {}", version)))
         }
     }
 
     fn new(mut ranges: Vec<BPMRange>) -> Self {
+        // Ranges without duration can't be mapped (division by zero).
+        ranges.retain(|range| range.bpm.end > range.bpm.start && range.ts.end > range.ts.start);
         ranges.sort_unstable_by(|range1, range2| range1.bpm.start.total_cmp(&range2.bpm.start));
 
         Self {
@@ -672,16 +723,39 @@ impl BPMMap {
         }
     }
 
-    fn get_ts(&self, bpm: f32) -> Option<f32> {
-        let index = self.ranges.partition_point(|range| range.bpm.start <= bpm); // First index, where range.bpm.start > bpm
-        if index == 0 {
-            return None;
+    // BPM changes: (beat, bpm), the BPM before the first change is start_bpm (Beat Saber:
+    // BpmTimeProcessor, a change at beat 0 replaces start_bpm).
+    fn from_bpm_events(start_bpm: f32, bpm_events: &[(f32, f32)]) -> Self {
+        let mut events: Vec<_> = bpm_events.iter().copied().filter(|(beat, bpm)| beat.is_finite() && *beat >= 0.0 && bpm.is_finite() && *bpm > 0.0).collect();
+        events.sort_by(|(beat1, _), (beat2, _)| beat1.total_cmp(beat2));
+
+        let mut regions: Vec<(f32, f32, f32)> = vec![(0.0, 0.0, start_bpm)]; // (ts, beat, bpm)
+        for (beat, bpm) in events {
+            let (ts0, beat0, bpm0) = *regions.last().unwrap();
+            if beat == beat0 {
+                regions.pop();
+                regions.push((ts0, beat0, bpm));
+            } else {
+                regions.push((ts0 + (beat - beat0) / bpm0 * 60.0, beat, bpm));
+            }
         }
 
-        let range = &self.ranges[index - 1];
-        if bpm >= range.bpm.end {
-            return None;
-        }
+        // Ranges: each region ends where the next one starts, the last one after one beat (it is
+        // extrapolated, see get_ts()).
+
+        let ranges = Vec::from_iter(regions.iter().enumerate().map(|(index, (ts, beat, bpm))| {
+            let (ts_end, beat_end) = regions.get(index + 1).map_or((ts + 60.0 / bpm, beat + 1.0), |(ts, beat, _)| (*ts, *beat));
+            BPMRange::new(*ts..ts_end, *beat..beat_end)
+        }));
+
+        Self::new(ranges)
+    }
+
+    // Like Beat Saber (BpmTimeProcessor): beats before the first and after the last range are
+    // extrapolated with the BPM of that range.
+    fn get_ts(&self, bpm: f32) -> Option<f32> {
+        let index = self.ranges.partition_point(|range| range.bpm.start <= bpm).max(1) - 1; // Last range, where range.bpm.start <= bpm (or the first)
+        let range = self.ranges.get(index)?;
 
         Some((bpm - range.bpm.start) / (range.bpm.end - range.bpm.start) * (range.ts.end - range.ts.start) + range.ts.start) // Map bpm to timestamp
     }
@@ -765,6 +839,67 @@ pub struct Beatmap {
     events: Box<[LightEvent]>,
     boost_events: Box<[BoostEvent]>,
     event_box_groups: Vec<EventBoxGroup>,
+    bpm_events: Vec<(f32, f32)>, // BPM changes: (beat, bpm), see BPMInfo::with_bpm_events()
+    njs_events: Vec<NjsEvent>,
+}
+
+// Change of the note jump speed (v4.1: njsEvents).
+#[derive(Clone, Copy)]
+pub struct NjsEvent {
+    pub bpm_pos: f32,
+    pub relative_njs: f32, // Added to the note jump speed of the map.
+    pub ease_type: i32, // Beat Saber EaseType (0: none), transition from the previous event
+    pub use_previous: bool, // The value of the previous event is used.
+}
+
+// Note jump speed changes over time (Beat Saber: VariableMovementDataProvider,
+// NoteJumpSpeedEventDataProcessor).
+pub struct NjsTimeline {
+    events: Box<[(f32, f32, i32)]>, // (ts, relative NJS, ease type), sorted
+}
+
+impl NjsTimeline {
+    // beat_to_ts: maps beats to song time.
+    pub fn new(njs_events: &[NjsEvent], beat_to_ts: &dyn Fn(f32) -> Option<f32>) -> Self {
+        let mut events: Vec<_> = njs_events.iter().filter_map(|event| beat_to_ts(event.bpm_pos).map(|ts| (ts, *event))).collect();
+        events.sort_by(|(ts1, _), (ts2, _)| ts1.total_cmp(ts2));
+
+        // Events with use_previous have the value of the previous event.
+
+        let mut prev_opt: Option<f32> = None;
+        let events = Box::from_iter(events.into_iter().map(|(ts, event)| {
+            let value = if event.use_previous && let Some(prev) = prev_opt { prev } else { event.relative_njs };
+            prev_opt = Some(value);
+            (ts, value, event.ease_type)
+        }));
+
+        Self {
+            events,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    // Relative note jump speed at the song time: the value of the last event, eased to the
+    // next event, if it has an ease type.
+    pub fn get(&self, ts: f32) -> f32 {
+        let index = self.events.partition_point(|(event_ts, _, _)| *event_ts <= ts);
+        if index == 0 {
+            return 0.0;
+        }
+
+        let (ts0, value0, _) = self.events[index - 1];
+
+        match self.events.get(index) {
+            Some((ts1, value1, ease_type)) if *ease_type != 0 => {
+                let t = if *ts1 > ts0 { ((ts - ts0) / (ts1 - ts0)).clamp(0.0, 1.0) } else { 1.0 };
+                value0 + (value1 - value0) * crate::environment::ease(t, *ease_type)
+            },
+            _ => value0,
+        }
+    }
 }
 
 // Basic beatmap event (lights, laser speeds, ring rotation, ...).
@@ -787,22 +922,31 @@ impl Beatmap {
     fn load<S: AsRef<str>>(asset_mgr: AssetManagerRc, filename: S) -> Result<Self> {
         let asset_file = asset_mgr.open(&format!("/{}", filename.as_ref()))?;
         let buf = asset_file.read_str()?;
-        let value: Value = serde_json::from_str(&buf)?;
+        let value = parse_json(&buf)?;
 
-        match get_version(&value)? {
-            "2.0.0" | "2.2.0" => {
+        // Like Beat Saber: all minor versions of a major version are loaded, beatmaps without
+        // version (very old maps) are v2.
+
+        let version = match get_version(&value) {
+            Ok(version) => version.to_string(),
+            Err(_) if value.get("_notes").is_some() => "2.0.0".to_string(),
+            Err(e) => return Err(e),
+        };
+
+        match version_major(&version) {
+            Some(1 | 2) => {
                 let beatmap: Beatmap_V2 = serde_json::from_value(value)?;
                 beatmap.build()
             },
-            "3.0.0" | "3.2.0" | "3.3.0" => {
+            Some(3) => {
                 let beatmap: Beatmap_V3 = serde_json::from_value(value)?;
                 beatmap.build()
             },
-            "4.0.0" | "4.1.0" => {
+            Some(4) => {
                 let beatmap: Beatmap_V4 = serde_json::from_value(value)?;
                 beatmap.build()
             },
-            version => Err(Error::Build(format!("Unsupported beatmap version: {}", version)))
+            _ => Err(Error::Build(format!("Unsupported beatmap version: {}", version)))
         }
     }
 
@@ -848,6 +992,8 @@ impl Beatmap {
             events: Box::from([]),
             boost_events: Box::from([]),
             event_box_groups: Vec::new(),
+            bpm_events: Vec::new(),
+            njs_events: Vec::new(),
         })
     }
 
@@ -859,7 +1005,29 @@ impl Beatmap {
             events: Box::from([]),
             boost_events: Box::from([]),
             event_box_groups: Vec::new(),
+            bpm_events: Vec::new(),
+            njs_events: Vec::new(),
         }
+    }
+
+    fn with_bpm_events(mut self, bpm_events: Vec<(f32, f32)>) -> Self {
+        self.bpm_events = bpm_events;
+        self
+    }
+
+    fn with_njs_events(mut self, njs_events: Vec<NjsEvent>) -> Self {
+        self.njs_events = njs_events;
+        self
+    }
+
+    // BPM changes of the beatmap: (beat, bpm), see BPMInfo::with_bpm_events().
+    pub fn get_bpm_events(&self) -> &[(f32, f32)] {
+        &self.bpm_events
+    }
+
+    // Note jump speed changes, see NjsTimeline.
+    pub fn get_njs_events(&self) -> &[NjsEvent] {
+        &self.njs_events
     }
 
     fn with_events(mut self, events: Vec<LightEvent>, boost_events: Vec<BoostEvent>) -> Self {
@@ -905,6 +1073,7 @@ pub struct Note {
     y: f32,
     note_type: NoteType,
     cut_dir: NoteCutDir,
+    angle_offset: f32, // [deg], Beat Saber: cutDirectionAngleOffset (added to the rotation angle of the cut direction)
     color_opt: Option<Color>,
     notejump_speed_opt: Option<f32>,
     notejump_bpm_offset_opt: Option<f32>,
@@ -939,10 +1108,16 @@ impl Note {
             y,
             note_type,
             cut_dir,
+            angle_offset: 0.0,
             color_opt,
             notejump_speed_opt,
             notejump_bpm_offset_opt,
         }
+    }
+
+    fn with_angle_offset(mut self, angle_offset: f32) -> Self {
+        self.angle_offset = if angle_offset.is_finite() { angle_offset } else { 0.0 };
+        self
     }
 
     pub fn get_bpm_pos(&self) -> f32 {
@@ -963,6 +1138,11 @@ impl Note {
 
     pub fn get_cut_dir(&self) -> NoteCutDir {
         self.cut_dir
+    }
+
+    // Counterclockwise rotation of the cut direction [deg] (Beat Saber: cutDirectionAngleOffset).
+    pub fn get_angle_offset(&self) -> f32 {
+        self.angle_offset
     }
 
     pub fn get_color_opt(&self) -> Option<&Color> {
@@ -990,6 +1170,7 @@ pub struct Obstacle {
     color_opt: Option<Color>,
     notejump_speed_opt: Option<f32>,
     notejump_bpm_offset_opt: Option<f32>,
+    custom_geometry: bool, // Position or scale of custom data (noodle).
 }
 
 #[derive(Clone, Copy)]
@@ -1013,7 +1194,13 @@ impl Obstacle {
             color_opt,
             notejump_speed_opt,
             notejump_bpm_offset_opt,
+            custom_geometry: false,
         }
+    }
+
+    fn with_custom_geometry(mut self, custom_geometry: bool) -> Self {
+        self.custom_geometry = custom_geometry;
+        self
     }
 
     pub fn get_bpm_pos(&self) -> f32 {
@@ -1026,6 +1213,12 @@ impl Obstacle {
 
     pub fn get_y(&self) -> f32 {
         self.y
+    }
+
+    // True, if the position or scale is set by custom data (noodle), then Beat Saber's limits of
+    // the wall position and height don't apply.
+    pub fn has_custom_geometry(&self) -> bool {
+        self.custom_geometry
     }
 
     pub fn get_width(&self) -> f32 {
@@ -1091,10 +1284,10 @@ impl Bomb {
 
 #[derive(Deserialize)]
 struct Beatmap_V2 {
-    #[serde(rename = "_notes")]
-    notes: Vec<Beatmap_V2_Note>,
-    #[serde(rename = "_obstacles")]
-    obstacles: Vec<Beatmap_V2_Obstacle>,
+    #[serde(rename = "_notes", default)]
+    notes: Vec<Lenient<Beatmap_V2_Note>>,
+    #[serde(rename = "_obstacles", default)]
+    obstacles: Vec<Lenient<Beatmap_V2_Obstacle>>,
     #[serde(rename = "_events", default)]
     events: Vec<Value>, // Parsed leniently, see parse_events().
 }
@@ -1105,7 +1298,7 @@ impl Beatmap_V2 {
         let mut obstacles = Vec::new();
         let mut bombs = Vec::new();
 
-        for raw_note in self.notes {
+        for raw_note in lenient_vec(self.notes) {
             if raw_note.note_type != 3 {
                 let (x, y, note_type) = match parse_note(raw_note.x, raw_note.y, raw_note.note_type) {
                     Ok(r) => r,
@@ -1139,7 +1332,7 @@ impl Beatmap_V2 {
             }
         }
 
-        for raw_obstacle in self.obstacles {
+        for raw_obstacle in lenient_vec(self.obstacles) {
             let (mut raw_y, mut raw_height) = (raw_obstacle.y_opt, raw_obstacle.height_opt);
 
             if let Some(obstacle_type) = raw_obstacle.obstacle_type_opt {
@@ -1153,8 +1346,9 @@ impl Beatmap_V2 {
                 }
             }
 
-            let raw_y = raw_y.ok_or(Error::Build("Obstacle y is missing".to_string()))?;
-            let raw_height = raw_height.ok_or(Error::Build("Obstacle height is missing".to_string()))?;
+            let (Some(raw_y), Some(raw_height)) = (raw_y, raw_height) else {
+                continue; // Obstacle without type, y or height.
+            };
 
             let (mut x, mut y, mut width, mut height) = match parse_obstacle(raw_obstacle.x, raw_y, raw_obstacle.width, raw_height) {
                 Ok(r) => r,
@@ -1168,17 +1362,21 @@ impl Beatmap_V2 {
             let mut color_opt = None;
             let mut notejump_speed_opt = None;
             let mut notejump_bpm_offset_opt = None;
+            let mut custom_geometry = false;
 
             if let Some(custom_data) = raw_obstacle.custom_data_opt {
                 match parse_noodle_pos(custom_data.pos_opt.as_deref()) {
                     Ok(pos_opt) => if let Some(pos) = pos_opt {
-                        (x, y) = (pos.0, pos.1)
+                        (x, y) = (pos.0, pos.1);
+                        custom_geometry = true;
                     },
                     Err(_) => continue,
                 }
 
                 match parse_noodle_scale(custom_data.scale_opt.as_deref()) {
                     Ok(scale_opt) => if let Some(scale) = scale_opt {
+                        custom_geometry = true;
+
                         let scale_depth_opt;
                         (width, height, scale_depth_opt) = (scale.0, scale.1, scale.2);
                         
@@ -1203,25 +1401,28 @@ impl Beatmap_V2 {
                 notejump_bpm_offset_opt = custom_data.notejump_bpm_offset_opt;
             }
 
-            let obstacle = Obstacle::new(bpm_pos, x, y, width, height, depth, fast, rot_opt, color_opt, notejump_speed_opt, notejump_bpm_offset_opt);
+            let obstacle = Obstacle::new(bpm_pos, x, y, width, height, depth, fast, rot_opt, color_opt, notejump_speed_opt, notejump_bpm_offset_opt).with_custom_geometry(custom_geometry);
             obstacles.push(obstacle);
         }
 
         let (events, boost_events) = parse_events(&self.events, ("_time", "_type", "_value", "_floatValue"));
+        let bpm_events = parse_bpm_events_v2(&self.events);
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events))
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events))
     }
 }
 
-#[derive(Deserialize)]
+// Like Beat Saber, missing fields have their default value.
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V2_Note { 
     #[serde(rename = "_time")]
     bpm_pos: f32,
-    #[serde(rename = "_lineIndex")]
+    #[serde(rename = "_lineIndex", deserialize_with = "de_int")]
     x: i32,
-    #[serde(rename = "_lineLayer")]
+    #[serde(rename = "_lineLayer", deserialize_with = "de_int")]
     y: i32,
-    #[serde(rename = "_type")]
+    #[serde(rename = "_type", deserialize_with = "de_int")]
     note_type: i32,
     #[serde(rename = "_cutDirection")]
     cut_dir: NoteCutDir,
@@ -1239,21 +1440,22 @@ struct Beatmap_V2_Note_CustomData {
     notejump_bpm_offset_opt: Option<f32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V2_Obstacle { 
     #[serde(rename = "_time")]
     bpm_pos: f32,
-    #[serde(rename = "_lineIndex")]
+    #[serde(rename = "_lineIndex", deserialize_with = "de_int")]
     x: i32,
-    #[serde(rename = "_lineLayer")]
+    #[serde(rename = "_lineLayer", deserialize_with = "de_int_opt")]
     y_opt: Option<i32>,
     #[serde(rename = "_duration")]
     duration: f32,
-    #[serde(rename = "_width")]
+    #[serde(rename = "_width", deserialize_with = "de_int")]
     width: i32,
-    #[serde(rename = "_height")]
+    #[serde(rename = "_height", deserialize_with = "de_int_opt")]
     height_opt: Option<i32>,
-    #[serde(rename = "_type")]
+    #[serde(rename = "_type", deserialize_with = "de_int_opt")]
     obstacle_type_opt: Option<i32>,
     #[serde(rename = "_customData")]
     custom_data_opt: Option<Beatmap_V2_Obstacle_CustomData>,
@@ -1277,16 +1479,18 @@ struct Beatmap_V2_Obstacle_CustomData {
 
 #[derive(Deserialize)]
 struct Beatmap_V3 {
-    #[serde(rename = "colorNotes")]
-    notes: Vec<Beatmap_V3_Note>,
-    #[serde(rename = "obstacles")]
-    obstacles: Vec<Beatmap_V3_Obstacle>,
-    #[serde(rename = "bombNotes")]
-    bombs: Vec<Beatmap_V3_Bomb>,
+    #[serde(rename = "colorNotes", default)]
+    notes: Vec<Lenient<Beatmap_V3_Note>>,
+    #[serde(rename = "obstacles", default)]
+    obstacles: Vec<Lenient<Beatmap_V3_Obstacle>>,
+    #[serde(rename = "bombNotes", default)]
+    bombs: Vec<Lenient<Beatmap_V3_Bomb>>,
     #[serde(rename = "basicBeatmapEvents", default)]
     events: Vec<Value>, // Parsed leniently, see parse_events().
     #[serde(rename = "colorBoostBeatmapEvents", default)]
     boost_events: Vec<Value>,
+    #[serde(rename = "bpmEvents", default)]
+    bpm_events: Vec<Value>,
 }
 
 impl Beatmap_V3 {
@@ -1295,7 +1499,7 @@ impl Beatmap_V3 {
         let mut obstacles = Vec::new();
         let mut bombs = Vec::new();
 
-        for raw_note in self.notes {
+        for raw_note in lenient_vec(self.notes) {
             let (x, y, note_type) = match parse_note(raw_note.x, raw_note.y, raw_note.note_type) {
                 Ok(r) => r,
                 Err(_) => continue, 
@@ -1315,11 +1519,11 @@ impl Beatmap_V3 {
                 notejump_bpm_offset_opt = custom_data.notejump_bpm_offset_opt;
             }
 
-            let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note.cut_dir, color_opt, notejump_speed_opt, notejump_bpm_offset_opt);
+            let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note.cut_dir, color_opt, notejump_speed_opt, notejump_bpm_offset_opt).with_angle_offset(raw_note.angle_offset);
             notes.push(note);
         }
 
-        for raw_obstacle in self.obstacles {
+        for raw_obstacle in lenient_vec(self.obstacles) {
             let (mut x, mut y, mut width, mut height) = match parse_obstacle(raw_obstacle.x, raw_obstacle.y, raw_obstacle.width, raw_obstacle.height) {
                 Ok(r) => r,
                 Err(_) => continue, 
@@ -1332,17 +1536,21 @@ impl Beatmap_V3 {
             let mut color_opt = None;
             let mut notejump_speed_opt = None;
             let mut notejump_bpm_offset_opt = None;
+            let mut custom_geometry = false;
 
             if let Some(custom_data) = raw_obstacle.custom_data_opt {
                 match parse_noodle_pos(custom_data.pos_opt.as_deref()) {
                     Ok(pos_opt) => if let Some(pos) = pos_opt {
-                        (x, y) = (pos.0, pos.1)
+                        (x, y) = (pos.0, pos.1);
+                        custom_geometry = true;
                     },
                     Err(_) => continue,
                 }
 
                 match parse_noodle_scale(custom_data.scale_opt.as_deref()) {
                     Ok(scale_opt) => if let Some(scale) = scale_opt {
+                        custom_geometry = true;
+
                         let scale_depth_opt;
                         (width, height, scale_depth_opt) = (scale.0, scale.1, scale.2);
 
@@ -1367,11 +1575,11 @@ impl Beatmap_V3 {
                 notejump_bpm_offset_opt = custom_data.notejump_bpm_offset_opt;
             }
 
-            let obstacle = Obstacle::new(bpm_pos, x, y, width, height, depth, fast, rot_opt, color_opt, notejump_speed_opt, notejump_bpm_offset_opt);
+            let obstacle = Obstacle::new(bpm_pos, x, y, width, height, depth, fast, rot_opt, color_opt, notejump_speed_opt, notejump_bpm_offset_opt).with_custom_geometry(custom_geometry);
             obstacles.push(obstacle);
         }
 
-        for raw_bomb in self.bombs {
+        for raw_bomb in lenient_vec(self.bombs) {
             let (x, y) = match parse_bomb(raw_bomb.x, raw_bomb.y) {
                 Ok(r) => r,
                 Err(_) => continue, 
@@ -1385,20 +1593,27 @@ impl Beatmap_V3 {
         boost_events.extend(parse_boost_events(&self.boost_events, "b", "o"));
         boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events))
+        let bpm_events = self.bpm_events.iter().filter_map(|raw_event| Some((json_f32(raw_event, "b").unwrap_or(0.0), json_f32(raw_event, "m")?))).collect();
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events))
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V3_Note { 
     #[serde(rename = "b")]
     bpm_pos: f32,
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
-    #[serde(rename = "c")]
+    #[serde(rename = "c", deserialize_with = "de_int")]
     note_type: i32,
     #[serde(rename = "d")]
     cut_dir: NoteCutDir,
+    #[serde(rename = "a")]
+    angle_offset: f32,
     #[serde(rename = "customData")]
     custom_data_opt: Option<Beatmap_V3_Note_CustomData>,
 }
@@ -1413,17 +1628,20 @@ struct Beatmap_V3_Note_CustomData {
     notejump_bpm_offset_opt: Option<f32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V3_Obstacle { 
     #[serde(rename = "b")]
     bpm_pos: f32,
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
     #[serde(rename = "d")]
     duration: f32,
-    #[serde(rename = "w")]
+    #[serde(rename = "w", deserialize_with = "de_int")]
     width: i32,
-    #[serde(rename = "h")]
+    #[serde(rename = "h", deserialize_with = "de_int")]
     height: i32,
     #[serde(rename = "customData")]
     custom_data_opt: Option<Beatmap_V3_Obstacle_CustomData>,
@@ -1445,11 +1663,14 @@ struct Beatmap_V3_Obstacle_CustomData {
     pos_opt: Option<Vec<f32>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Beatmap_V3_Bomb {
     #[serde(rename = "b")]
     bpm_pos: f32,
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
 }
 
@@ -1463,17 +1684,26 @@ struct Beatmap_V3_Bomb {
 #[derive(Default)]
 struct Beatmap_V4 {
     #[serde(rename = "colorNotes")]
-    notes: Vec<Beatmap_V4_Note>,
+    notes: Vec<Lenient<Beatmap_V4_Note>>,
     #[serde(rename = "colorNotesData")]
-    note_datas: Vec<Beatmap_V4_NoteData>,
+    note_datas: Vec<Lenient<Beatmap_V4_NoteData>>,
     #[serde(rename = "obstacles")]
-    obstacles: Vec<Beatmap_V4_Obstacle>,
+    obstacles: Vec<Lenient<Beatmap_V4_Obstacle>>,
     #[serde(rename = "obstaclesData")]
-    obstacle_datas: Vec<Beatmap_V4_ObstacleData>,
+    obstacle_datas: Vec<Lenient<Beatmap_V4_ObstacleData>>,
     #[serde(rename = "bombNotes")]
-    bombs: Vec<Beatmap_V4_Bomb>,
+    bombs: Vec<Lenient<Beatmap_V4_Bomb>>,
     #[serde(rename = "bombNotesData")]
-    bomb_datas: Vec<Beatmap_V4_BombData>,
+    bomb_datas: Vec<Lenient<Beatmap_V4_BombData>>,
+    #[serde(rename = "njsEvents")]
+    njs_events: Vec<Lenient<Beatmap_V4_Note>>, // Same fields: beat, index
+    #[serde(rename = "njsEventData")]
+    njs_event_datas: Vec<Lenient<Beatmap_V4_NjsEventData>>,
+}
+
+// Element of a data array of a v4 beatmap (None: missing or invalid).
+fn v4_data<T>(datas: &[Lenient<T>], index: u32) -> Option<&T> {
+    datas.get(index as usize).and_then(|data| data.0.as_ref())
 }
 
 impl Beatmap_V4 {
@@ -1482,20 +1712,20 @@ impl Beatmap_V4 {
         let mut obstacles = Vec::new();
         let mut bombs = Vec::new();
 
-        for raw_note in self.notes {
-            if let Some(raw_note_data) = self.note_datas.get(raw_note.data_index as usize) { 
+        for raw_note in lenient_vec(self.notes) {
+            if let Some(raw_note_data) = v4_data(&self.note_datas, raw_note.data_index) { 
                 let (x, y, note_type) = match parse_note(raw_note_data.x, raw_note_data.y, raw_note_data.note_type) {
                     Ok(r) => r,
                     Err(_) => continue, 
                 };
 
-                let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note_data.cut_dir, None, None, None);
+                let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note_data.cut_dir, None, None, None).with_angle_offset(raw_note_data.angle_offset);
                 notes.push(note);
             }
         }
 
-        for raw_obstacle in self.obstacles {
-            if let Some(raw_obstacle_data) = self.obstacle_datas.get(raw_obstacle.data_index as usize) { 
+        for raw_obstacle in lenient_vec(self.obstacles) {
+            if let Some(raw_obstacle_data) = v4_data(&self.obstacle_datas, raw_obstacle.data_index) { 
                 let (x, y, width, height) = match parse_obstacle(raw_obstacle_data.x, raw_obstacle_data.y, raw_obstacle_data.width, raw_obstacle_data.height) {
                     Ok(r) => r,
                     Err(_) => continue, 
@@ -1506,8 +1736,8 @@ impl Beatmap_V4 {
             }
         }
 
-        for raw_bomb in self.bombs {
-            if let Some(raw_bomb_data) = self.bomb_datas.get(raw_bomb.data_index as usize)  { 
+        for raw_bomb in lenient_vec(self.bombs) {
+            if let Some(raw_bomb_data) = v4_data(&self.bomb_datas, raw_bomb.data_index) { 
                 let (x, y) = match parse_bomb(raw_bomb_data.x, raw_bomb_data.y) {
                     Ok(r) => r,
                     Err(_) => continue, 
@@ -1518,7 +1748,20 @@ impl Beatmap_V4 {
             }
         }
 
-        Ok(Beatmap::new(notes, obstacles, bombs))
+        // Note jump speed changes (v4.1).
+
+        let njs_events = lenient_vec(self.njs_events).filter_map(|raw_event| {
+            let data = v4_data(&self.njs_event_datas, raw_event.data_index)?;
+
+            Some(NjsEvent {
+                bpm_pos: raw_event.bpm_pos,
+                relative_njs: data.relative_njs,
+                ease_type: crate::lightbox::convert_ease_type(data.ease_type),
+                use_previous: data.use_previous == 1,
+            })
+        }).collect();
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_njs_events(njs_events))
     }
 }
 
@@ -1534,12 +1777,27 @@ struct Beatmap_V4_Note {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Beatmap_V4_NoteData { 
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
-    #[serde(rename = "c")]
+    #[serde(rename = "c", deserialize_with = "de_int")]
     note_type: i32,
     #[serde(rename = "d")]
     cut_dir: NoteCutDir,
+    #[serde(rename = "a")]
+    angle_offset: f32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Beatmap_V4_NjsEventData {
+    #[serde(rename = "p", deserialize_with = "de_int")]
+    use_previous: i32,
+    #[serde(rename = "e", deserialize_with = "de_int")]
+    ease_type: i32, // Beatmap file ease type, see lightbox::convert_ease_type()
+    #[serde(rename = "d")]
+    relative_njs: f32,
 }
 
 #[derive(Deserialize, Default)]
@@ -1554,13 +1812,15 @@ struct Beatmap_V4_Obstacle {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Beatmap_V4_ObstacleData { 
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
     #[serde(rename = "d")]
     duration: f32,
-    #[serde(rename = "w")]
+    #[serde(rename = "w", deserialize_with = "de_int")]
     width: i32,
-    #[serde(rename = "h")]
+    #[serde(rename = "h", deserialize_with = "de_int")]
     height: i32,
 }
 
@@ -1576,7 +1836,9 @@ struct Beatmap_V4_Bomb {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Beatmap_V4_BombData {
+    #[serde(deserialize_with = "de_int")]
     x: i32,
+    #[serde(deserialize_with = "de_int")]
     y: i32,
 }
 
@@ -1620,35 +1882,48 @@ impl<'de> Visitor<'de> for ColorVisitor {
 
 // NoteCutDir
 
+// Like Beat Saber, unknown cut directions (e.g. of mods) have no direction: they can be cut in
+// any direction (NoteCutDirectionExtensions.Direction).
 impl<'de> Deserialize<'de> for NoteCutDir {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result_Result<Self, D::Error> {
-        deserializer.deserialize_u64(NoteCutDirVisitor)
+        deserializer.deserialize_any(NoteCutDirVisitor)
     }
 }
 
 struct NoteCutDirVisitor;
 
-impl<'de> Visitor<'de> for NoteCutDirVisitor { // TODO: ignore note if NoteCutDir is not parseable?
+impl<'de> Visitor<'de> for NoteCutDirVisitor {
     type Value = NoteCutDir;
 
     fn expecting(&self, formatter: &mut Formatter) -> fmt_Result {
-        formatter.write_str("valid cut direction")
+        formatter.write_str("cut direction")
     }
 
     fn visit_u64<E: de_Error>(self, v: u64) -> result_Result<Self::Value, E> {
-        match v {
-            0 => Ok(NoteCutDir::Up),
-            1 => Ok(NoteCutDir::Down),
-            2 => Ok(NoteCutDir::Left),
-            3 => Ok(NoteCutDir::Right),
-            4 => Ok(NoteCutDir::UpLeft),
-            5 => Ok(NoteCutDir::UpRight),
-            6 => Ok(NoteCutDir::DownLeft),
-            7 => Ok(NoteCutDir::DownRight),
-            8 => Ok(NoteCutDir::Any),
-            _ => Err(E::custom("invalid cut direction")),
+        Ok(match v {
+            0 => NoteCutDir::Up,
+            1 => NoteCutDir::Down,
+            2 => NoteCutDir::Left,
+            3 => NoteCutDir::Right,
+            4 => NoteCutDir::UpLeft,
+            5 => NoteCutDir::UpRight,
+            6 => NoteCutDir::DownLeft,
+            7 => NoteCutDir::DownRight,
+            _ => NoteCutDir::Any,
+        })
+    }
+
+    fn visit_i64<E: de_Error>(self, v: i64) -> result_Result<Self::Value, E> {
+        self.visit_u64(u64::try_from(v).unwrap_or(u64::MAX))
+    }
+
+    fn visit_f64<E: de_Error>(self, v: f64) -> result_Result<Self::Value, E> {
+        if v.is_finite() && v >= 0.0 && v.fract() == 0.0 {
+            self.visit_u64(v as u64)
+        } else {
+            Ok(NoteCutDir::Any)
         }
-    }    
+    }
 }
 
 // Events (lights). They are parsed leniently, invalid events are skipped, so
@@ -1667,6 +1942,18 @@ fn json_bool(value: &Value, key: &str) -> Option<bool> {
 
 fn json_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+// BPM changes of v2 beatmaps: events with type 100, the BPM is the float value (Beat Saber:
+// BpmTimeProcessor). Returns (beat, bpm).
+fn parse_bpm_events_v2(raw_events: &[Value]) -> Vec<(f32, f32)> {
+    raw_events.iter().filter_map(|raw_event| {
+        if json_f32(raw_event, "_type")? as i32 != 100 {
+            return None;
+        }
+
+        Some((json_f32(raw_event, "_time").unwrap_or(0.0), json_f32(raw_event, "_floatValue")?))
+    }).collect()
 }
 
 // Light events with event type 5 are color boost events.
@@ -1718,7 +2005,7 @@ fn parse_boost_events(raw_events: &[Value], time_key: &str, on_key: &str) -> Vec
 fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>)> {
     let asset_file = asset_mgr.open(&format!("/{}", filename))?;
     let buf = asset_file.read_str()?;
-    let value: Value = serde_json::from_str(&buf)?;
+    let value = parse_json(&buf)?;
 
     let mut events = Vec::new();
     let mut boost_events = Vec::new();
@@ -1787,11 +2074,52 @@ fn get_version(top_value: &Value) -> Result<&str> {
     }
 }
 
-fn parse_note(raw_x: i32, raw_y: i32, raw_note_type: i32) -> Result<(f32, f32, NoteType)> {
-    if !((0..=3).contains(&raw_x) && (0..=2).contains(&raw_y)) {
-        return Err(Error::Build("Either note x or y invalid".to_string()));
-    }
+// Major version of a version string (e.g. 3 for "3.3.0").
+fn version_major(version: &str) -> Option<u32> {
+    version.split('.').next()?.trim().parse().ok()
+}
 
+// Map files can start with a UTF-8 byte order mark, which Beat Saber ignores.
+fn parse_json(buf: &str) -> result_Result<Value, json_Error> {
+    serde_json::from_str(buf.strip_prefix('\u{feff}').unwrap_or(buf))
+}
+
+// Element of an array of a map file, which is skipped if it can't be parsed (None), so a single
+// broken element doesn't prevent loading the map.
+struct Lenient<T>(Option<T>);
+
+impl<T> Default for Lenient<T> {
+    fn default() -> Self {
+        Lenient(None)
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result_Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Lenient(serde_json::from_value(value).ok()))
+    }
+}
+
+fn lenient_vec<T>(elements: Vec<Lenient<T>>) -> impl Iterator<Item = T> {
+    elements.into_iter().filter_map(|element| element.0)
+}
+
+// Integer field, which is sometimes written as float (e.g. 1.0) by map editors.
+fn de_int<'de, D: Deserializer<'de>>(deserializer: D) -> result_Result<i32, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    value.as_f64().filter(|v| v.is_finite()).map(|v| v.round() as i32).ok_or_else(|| D::Error::custom("number expected"))
+}
+
+fn de_int_opt<'de, D: Deserializer<'de>>(deserializer: D) -> result_Result<Option<i32>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_f64().filter(|v| v.is_finite()).map(|v| v.round() as i32))
+}
+
+// Positions outside the 4x3 grid are valid (Beat Saber: the positions of the lines and layers are
+// linear, see BeatmapObjectSpawnMovementData), e.g. walls above the grid (layer 3, 4).
+
+fn parse_note(raw_x: i32, raw_y: i32, raw_note_type: i32) -> Result<(f32, f32, NoteType)> {
     let note_type = match raw_note_type {
         0 => NoteType::Left,
         1 => NoteType::Right,
@@ -1804,10 +2132,6 @@ fn parse_note(raw_x: i32, raw_y: i32, raw_note_type: i32) -> Result<(f32, f32, N
 }
 
 fn parse_obstacle(raw_x: i32, raw_y: i32, raw_width: i32, raw_height: i32) -> Result<(f32, f32, f32, f32)> {
-    if !((0..=3).contains(&raw_x) && (0..=2).contains(&raw_y)) {
-        return Err(Error::Build("Either obstacle x or y invalid".to_string()));
-    }
-
     // Wallmaps usually have width = 0, so skip these check for now. TODO
     //if !(raw_width > 0 && raw_height > 0) {
     //    return Err(Error::Build("Either obstacle width or height invalid".to_string()));
@@ -1823,10 +2147,6 @@ fn parse_obstacle(raw_x: i32, raw_y: i32, raw_width: i32, raw_height: i32) -> Re
 }
 
 fn parse_bomb(raw_x: i32, raw_y: i32) -> Result<(f32, f32)> {
-    if !((0..=3).contains(&raw_x) && (0..=2).contains(&raw_y)) {
-        return Err(Error::Build("Either bomb x or y invalid".to_string()));
-    }
-
     let (x, y) = convert_pos(raw_x, raw_y);
 
     Ok((x, y))
