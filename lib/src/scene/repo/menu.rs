@@ -17,7 +17,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, SearchWindowPack, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -80,6 +80,16 @@ enum SearchMessage {
 struct SearchState {
     active_info_opt: Option<ActiveInfo>,
     preview_serial: usize,
+}
+
+// Music packs in the song selection (like in Beat Saber).
+const PACK_ID_CUSTOM: &str = "rsaber:custom";
+const PACK_ID_BEATSAVER: &str = "rsaber:beatsaver";
+
+struct PackEntry {
+    id: String,
+    name: String,
+    cover_opt: Option<(Url, String)>, // (map, cover filename)
 }
 
 struct ActiveInfo {
@@ -271,6 +281,7 @@ impl Menu {
             move || {
                 let window = SearchWindow::new().unwrap();
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
 
                 let handles_mutex = Arc::new(Mutex::new(Vec::new()));
 
@@ -313,10 +324,43 @@ impl Menu {
                         let mut handles = handles_mutex.lock().unwrap();
                         handles.clear();
 
-                        // Add local songs (see LocalSong): they are listed on top, and they are
-                        // available even if the online search fails (e.g. when offline).
+                        // Music packs like in Beat Saber: own maps, the imported DLC packs and
+                        // the online search (BeatSaver).
 
-                        let local_songs = LocalSong::scan(query.as_str());
+                        let pack_entries = Self::get_pack_entries();
+                        let pack_index = usize::try_from(window.get_pack_index()).unwrap_or(0).min(pack_entries.len() - 1);
+                        window.set_pack_index(pack_index as i32);
+
+                        let selected_pack_id = pack_entries[pack_index].id.clone();
+                        let online = selected_pack_id == PACK_ID_BEATSAVER;
+
+                        for (index, url, cover_filename) in Self::update_packs(&window, &pack_entries) {
+                            let handle = net_manager_exec.submit(LocalCoverRequest::new(url, cover_filename), {
+                                let window_weak = window_weak.clone();
+                                let pack_id = pack_entries[index].id.clone();
+
+                                move |r| {
+                                    if let Ok(img_raw) = r {
+                                        let window = window_weak.unwrap();
+                                        Self::set_pack_img(&window, index, &pack_id, &img_raw);
+                                    }
+                                }
+                            });
+
+                            handles.push(handle);
+                        }
+
+                        // Local songs of the selected pack (see LocalSong).
+
+                        let local_songs: Vec<_> = if online {
+                            Vec::new()
+                        } else {
+                            LocalSong::scan(query.as_str()).into_iter().filter(|local_song| match local_song.get_pack_opt() {
+                                Some(pack) => pack.id == selected_pack_id,
+                                None => selected_pack_id == PACK_ID_CUSTOM,
+                            }).collect()
+                        };
+
                         let local_len = local_songs.len();
 
                         if local_len > 0 {
@@ -347,6 +391,15 @@ impl Menu {
                                     handles.push(handle);
                                 }
                             }
+                        }
+
+                        if !online {
+                            if local_len == 0 {
+                                window.set_mode(SearchWindowMode::Message);
+                                window.set_message("Keine Songs gefunden".into());
+                            }
+
+                            return;
                         }
 
                         // Submit search.
@@ -520,6 +573,20 @@ impl Menu {
 
                     move || {
                         search();
+                    }
+                });
+
+                window.on_select_pack({
+                    let search = Arc::clone(&search);
+                    let window_weak = window.as_weak();
+
+                    move |pack_index| {
+                        let window = window_weak.unwrap();
+
+                        if window.get_pack_index() != pack_index {
+                            window.set_pack_index(pack_index);
+                            search();
+                        }
                     }
                 });
 
@@ -817,6 +884,92 @@ impl Menu {
         })
     }
 
+    // Music packs: own maps (without pack), the packs of the local songs (sorted like in
+    // Beat Saber) and the online search.
+    fn get_pack_entries() -> Vec<PackEntry> {
+        let local_songs = LocalSong::scan("");
+        let mut entries = Vec::new();
+
+        if local_songs.iter().any(|local_song| local_song.get_pack_opt().is_none()) {
+            entries.push(PackEntry {
+                id: PACK_ID_CUSTOM.to_string(),
+                name: "Eigene Maps".to_string(),
+                cover_opt: None,
+            });
+        }
+
+        let mut packs: Vec<(i64, PackEntry)> = Vec::new();
+
+        for local_song in local_songs.iter() {
+            if let Some(pack) = local_song.get_pack_opt() && !packs.iter().any(|(_, entry)| entry.id == pack.id) {
+                packs.push((pack.order, PackEntry {
+                    id: pack.id.clone(),
+                    name: pack.name.clone(),
+                    cover_opt: pack.cover_filename_opt.as_ref().map(|cover_filename| (local_song.get_url().clone(), cover_filename.clone())),
+                }));
+            }
+        }
+
+        packs.sort_by(|(order1, entry1), (order2, entry2)| order1.cmp(order2).then_with(|| entry1.name.cmp(&entry2.name)));
+        entries.extend(packs.into_iter().map(|(_, entry)| entry));
+
+        entries.push(PackEntry {
+            id: PACK_ID_BEATSAVER.to_string(),
+            name: "BeatSaver".to_string(),
+            cover_opt: None,
+        });
+
+        entries
+    }
+
+    // Updates the pack model (the covers of packs which are already shown are kept). Returns
+    // the packs with covers to load: (index, map, cover filename).
+    fn update_packs(window: &SearchWindow, entries: &[PackEntry]) -> Vec<(usize, Url, String)> {
+        let model = window.get_packs();
+        let old: Vec<SearchWindowPack> = (0..model.row_count()).filter_map(|index| model.row_data(index)).collect();
+        let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1)); // slint does not allow (0, 0) for image dimension.
+
+        let mut loads = Vec::new();
+
+        let packs: Vec<_> = entries.iter().enumerate().map(|(index, entry)| {
+            let old_opt = old.iter().find(|pack| pack.id.as_str() == entry.id && pack.has_cover);
+
+            if old_opt.is_none() && let Some((url, cover_filename)) = &entry.cover_opt {
+                loads.push((index, url.clone(), cover_filename.clone()));
+            }
+
+            SearchWindowPack {
+                id: entry.id.clone().into(),
+                name: entry.name.clone().into(),
+                cover_img: old_opt.map_or_else(|| empty_img.clone(), |pack| pack.cover_img.clone()),
+                has_cover: old_opt.is_some(),
+            }
+        }).collect();
+
+        let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowPack>>().expect("Model expected");
+        model.set_vec(packs);
+
+        loads
+    }
+
+    fn set_pack_img(window: &SearchWindow, pack_index: usize, pack_id: &str, img_raw: &ImageResponse) {
+        let width = img_raw.get_width();
+        let height = img_raw.get_height();
+
+        if width > 0 && height > 0 {
+            let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+            buf.make_mut_bytes().copy_from_slice(img_raw.get_data());
+
+            let model = window.get_packs();
+
+            if let Some(mut pack) = model.row_data(pack_index) && pack.id.as_str() == pack_id {
+                pack.cover_img = slintimpl::Image::from_rgba8(buf);
+                pack.has_cover = true;
+                model.set_row_data(pack_index, pack);
+            }
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn create_item(name: &str, uploader_name: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, difficulties: &[SongDifficulty]) -> SearchWindowItem {
         let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
@@ -862,7 +1015,7 @@ impl Menu {
         let bpm = local_song.get_bpm_opt().map_or_else(|| "-".to_string(), |bpm| format!("{:.0}", bpm));
         let url = local_song.get_url().as_str();
 
-        Self::create_item(&format!("[Local] {}", local_song.get_name()), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, local_song.get_difficulties())
+        Self::create_item(local_song.get_name(), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, local_song.get_difficulties())
     }
 
     fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {

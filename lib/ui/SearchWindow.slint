@@ -33,6 +33,76 @@ export struct SearchWindowItem {
     preview-active: bool,
 }
 
+// Music pack (like the pack selection of Beat Saber): own maps, DLC packs, BeatSaver.
+
+export struct SearchWindowPack {
+    id: string,
+    name: string,
+    cover-img: image,
+    has-cover: bool,
+}
+
+component PackTile {
+    in property<SearchWindowPack> pack;
+    in property<bool> active;
+
+    callback clicked();
+
+    width: 124px;
+
+    VerticalLayout {
+        spacing: 6px;
+
+        Rectangle {
+            width: 112px;
+            height: 112px;
+            border-radius: 12px;
+            clip: true;
+            background: touch.has-hover ? #2a3556 : #1b2440;
+
+            if (root.pack.has-cover) : Image {
+                width: 100%;
+                height: 100%;
+                source: root.pack.cover-img;
+                image-fit: cover;
+            }
+
+            if (!root.pack.has-cover) : Text {
+                width: 100%;
+                height: 100%;
+                text: root.pack.name;
+                color: Const.text-color;
+                font-size: 18px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 12px;
+                border-width: root.active ? 4px : (touch.has-hover ? 2px : 0px);
+                border-color: root.active ? Const.accent : #ffffff60;
+            }
+        }
+
+        Text {
+            text: root.pack.name;
+            color: root.active ? Const.text-color : Const.text-dim;
+            font-size: 14px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component PillButton {
     in property<string> text;
 
@@ -250,7 +320,10 @@ export component SearchWindow inherits WindowBase {
     in-out property<int> difficulty-index;
     in property<string> detail-message;
     in property<string> message;
+    in property<[SearchWindowPack]> packs;
+    in-out property<int> pack-index;
 
+    callback select-pack(int);
     callback change-query();
     callback change-other();
     callback refresh();
@@ -346,6 +419,31 @@ export component SearchWindow inherits WindowBase {
 
                 clicked => {
                     root.test();
+                }
+            }
+        }
+
+        // Music packs.
+
+        if (root.packs.length > 0) : Rectangle {
+            vertical-stretch: 0;
+            height: 146px;
+
+            ScrollView {
+                width: parent.width;
+                height: parent.height;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    for pack[index] in root.packs : PackTile {
+                        pack: pack;
+                        active: root.pack-index == index;
+
+                        clicked => {
+                            root.select-pack(index);
+                        }
+                    }
                 }
             }
         }

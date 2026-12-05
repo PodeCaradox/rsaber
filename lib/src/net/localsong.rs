@@ -47,6 +47,16 @@ pub struct LocalSong {
     duration_opt: Option<f32>, // [s]
     cover_filename_opt: Option<String>,
     difficulties: Box<[SongDifficulty]>, // Standard characteristic, sorted.
+    pack_opt: Option<LocalPack>,
+}
+
+// Music pack of a song (e.g. the imported Beat Saber DLC, see tools/bs_env_import).
+#[derive(Clone)]
+pub struct LocalPack {
+    pub id: String,
+    pub name: String,
+    pub order: i64,
+    pub cover_filename_opt: Option<String>,
 }
 
 impl LocalSong {
@@ -136,6 +146,10 @@ impl LocalSong {
         &self.difficulties
     }
 
+    pub fn get_pack_opt(&self) -> Option<&LocalPack> {
+        self.pack_opt.as_ref()
+    }
+
     fn load(path: &Path) -> Result<Self, LocalSongError> {
         let url = Url::from_file_path(path).map_err(|_| LocalSongError::InvalidPath)?;
         let info = MapSource::open(path)?.read(INFO_FILENAME)?;
@@ -173,6 +187,19 @@ impl LocalSong {
             .filter(|cover_filename| !cover_filename.is_empty())
             .map(str::to_string);
 
+        // Music pack (Info.dat customData, written by the DLC import).
+
+        let pack_opt = value.pointer("/customData/rsaber/pack").and_then(|pack| {
+            let id = pack.get("id")?.as_str()?.to_string();
+
+            Some(LocalPack {
+                name: pack.get("name").and_then(Value::as_str).unwrap_or(&id).to_string(),
+                order: pack.get("order").and_then(Value::as_i64).unwrap_or(0),
+                cover_filename_opt: pack.get("coverImageFilename").and_then(Value::as_str).filter(|cover_filename| !cover_filename.is_empty()).map(str::to_string),
+                id,
+            })
+        });
+
         Ok(Self {
             url,
             name,
@@ -181,6 +208,7 @@ impl LocalSong {
             duration_opt,
             cover_filename_opt,
             difficulties: difficulties.into_boxed_slice(),
+            pack_opt,
         })
     }
 

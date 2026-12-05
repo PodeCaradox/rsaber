@@ -17,6 +17,7 @@ Songs which were already imported are skipped (delete the zip file to import it 
 import argparse
 import glob
 import gzip
+import io
 import json
 import os
 import re
@@ -29,6 +30,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from unityreader import Environment  # noqa: E402
 import fsb5ogg  # noqa: E402
 
+try:
+    from PIL import Image  # Optional: covers (BC7 textures).
+except ImportError:
+    Image = None
+
 CLASS_TEXT_ASSET = 49
 CLASS_AUDIO_CLIP = 83
 CLASS_MONOBEHAVIOUR = 114
@@ -40,6 +46,15 @@ DEFAULT_NJS = [10.0, 10.0, 10.0, 12.0, 16.0]
 
 SONG_FILENAME = "song.ogg"
 AUDIO_DATA_FILENAME = "AudioData.dat"
+COVER_FILENAME = "cover.jpg"
+PACK_COVER_FILENAME = "pack.jpg"
+COVER_SIZE = 256
+
+# Written as zip comment, older imports are imported again.
+IMPORT_VERSION = b"rsaber-dlc 2"
+
+# Unity texture formats, decoded with Pillow ("bcn" decoder).
+BCN_FORMATS = {10: 1, 12: 3, 25: 7} # DXT1, DXT5, BC7
 
 
 def script_name(sf, mb):
@@ -62,54 +77,199 @@ def mono_behaviours(env):
             yield sf, mb, script_name(sf, mb)
 
 
+def decode_sprite(env, sf, pptr):
+    """Image of a sprite (also from sprite atlases) as JPEG bytes, None if not possible."""
+
+    if Image is None:
+        return None
+
+    sprite = sf.deref(pptr)
+    if sprite is None:
+        return None
+
+    f = sprite["__file"]
+    rd = sprite.get("m_RD", {})
+    tex_pptr = rd.get("texture", {})
+    rect = rd.get("textureRect")
+    settings = rd.get("settingsRaw", 0)
+
+    if not tex_pptr.get("m_PathID") and sprite.get("m_SpriteAtlas", {}).get("m_PathID"):
+        atlas = f.deref(sprite["m_SpriteAtlas"])
+        key = sprite.get("m_RenderDataKey")
+        for entry in (atlas or {}).get("m_RenderDataMap", []):
+            k, v = (entry[0], entry[1]) if isinstance(entry, (list, tuple)) else (entry.get("first"), entry.get("second"))
+            if k == key:
+                tex_pptr = v.get("texture", {})
+                rect = v.get("textureRect")
+                settings = v.get("settingsRaw", 0)
+                break
+
+    tex = f.deref(tex_pptr)
+    if tex is None or rect is None:
+        return None
+
+    width, height = tex["m_Width"], tex["m_Height"]
+    fmt = tex["m_TextureFormat"]
+    data = tex.get("image data") or b""
+
+    if not data:
+        stream = tex.get("m_StreamData") or {}
+        resource = env.get_resource(stream.get("path", ""))
+        if resource is None:
+            return None
+        data = resource[stream["offset"]:stream["offset"] + stream["size"]]
+
+    # Region of the sprite (Unity textures start at the bottom).
+
+    x0 = int(rect["x"]) // 4 * 4
+    y0 = int(rect["y"]) // 4 * 4
+    x1 = min(width, -(-int(rect["x"] + rect["width"]) // 4) * 4)
+    y1 = min(height, -(-int(rect["y"] + rect["height"]) // 4) * 4)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    if fmt in BCN_FORMATS:
+        block_size = 8 if fmt == 10 else 16
+        blocks_x = (width + 3) // 4
+        rows = []
+        for by in range(y0 // 4, y1 // 4):
+            start = (by * blocks_x + x0 // 4) * block_size
+            rows.append(data[start:start + (x1 - x0) // 4 * block_size])
+        img = Image.frombytes("RGBA", (x1 - x0, y1 - y0), b"".join(rows), "bcn", BCN_FORMATS[fmt])
+    elif fmt in (3, 4):
+        bpp = 3 if fmt == 3 else 4
+        rows = [data[(y * width + x0) * bpp:(y * width + x1) * bpp] for y in range(y0, y1)]
+        img = Image.frombytes("RGB" if bpp == 3 else "RGBA", (x1 - x0, y1 - y0), b"".join(rows))
+    else:
+        return None
+
+    img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+    rotation = (settings >> 2) & 0xF if settings & 1 else 0
+    if rotation == 1:
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    elif rotation == 2:
+        img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    elif rotation == 3:
+        img = img.transpose(Image.Transpose.ROTATE_180)
+    elif rotation == 4:
+        img = img.transpose(Image.Transpose.ROTATE_90)
+
+    img = img.convert("RGB")
+    img.thumbnail((COVER_SIZE, COVER_SIZE))
+
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
+def unload_bundle(env, bundle):
+    for name in bundle.files:
+        env.files.pop(name.lower(), None)
+        env.resources.pop(name.lower(), None)
+
+
 def load_level_metadata(bundle_dir):
-    """Song name, artist, mapper, BPM, environment etc. of all levels (from the pack bundles)."""
+    """Song name, artist, mapper, BPM, environment, cover and music pack of all levels (from the
+    pack bundles of the game, the covers are in the shared assets)."""
 
     levels = {}
+    env = Environment()
+
+    for path in glob.glob(os.path.join(bundle_dir, "sharedassets_assets_all_*.bundle")):
+        print("  Shared assets (covers) ...", flush=True)
+        env.load_bundle(path)
+
     paths = sorted(glob.glob(os.path.join(bundle_dir, "*_pack_assets_all_*.bundle")))
 
     for i, path in enumerate(paths):
         print("  Metadata %d/%d: %s" % (i + 1, len(paths), os.path.basename(path).split("_pack_")[0]), flush=True)
 
-        env = Environment()
         try:
-            env.load_bundle(path)
+            bundle = env.load_bundle(path)
         except Exception as e:
             print("    skipped (%s)" % e)
             continue
 
+        pack_files = {name.lower() for name in bundle.files}
+        level_by_path = {}
+        packs = []
+        pack_orders = {}
+
         for sf, mb, name in mono_behaviours(env):
-            if name != "BeatmapLevelSO":
+            if sf.name.lower() not in pack_files:
                 continue
 
-            def env_name(value):
-                return value.get("_environmentName", "") if isinstance(value, dict) else ""
+            if name == "BeatmapLevelPackSO":
+                packs.append((sf, mb))
+            elif name == "PackDefinitionSO":
+                pack_pptr = mb.get("_beatmapLevelPack", {})
+                pack_orders[pack_pptr.get("m_PathID")] = mb.get("_order", 0)
+            elif name == "BeatmapLevelSO":
+                def env_name(value):
+                    return value.get("_environmentName", "") if isinstance(value, dict) else ""
 
-            sets = []
-            for preview_set in mb.get("_previewDifficultyBeatmapSets", []):
-                sets.append([{
-                    "difficulty": d.get("_difficulty", 0),
-                    "env_idx": d.get("_environmentNameIdx", 0),
-                    "color_scheme_idx": d.get("_beatmapColorSchemeIdx", 0),
-                    "njs": d.get("_noteJumpMovementSpeed", 0.0),
-                    "offset": d.get("_noteJumpStartBeatOffset", 0.0),
-                } for d in preview_set.get("_previewDifficultyBeatmaps", [])])
+                sets = []
+                for preview_set in mb.get("_previewDifficultyBeatmapSets", []):
+                    sets.append([{
+                        "difficulty": d.get("_difficulty", 0),
+                        "env_idx": d.get("_environmentNameIdx", 0),
+                        "color_scheme_idx": d.get("_beatmapColorSchemeIdx", 0),
+                        "njs": d.get("_noteJumpMovementSpeed", 0.0),
+                        "offset": d.get("_noteJumpStartBeatOffset", 0.0),
+                    } for d in preview_set.get("_previewDifficultyBeatmaps", [])])
 
-            levels[mb.get("_levelID", "")] = {
-                "song_name": mb.get("_songName", ""),
-                "song_sub_name": mb.get("_songSubName", ""),
-                "song_author": mb.get("_songAuthorName", ""),
-                "level_author": mb.get("_levelAuthorName", ""),
-                "bpm": mb.get("_beatsPerMinute", 0.0),
-                "lufs": mb.get("_integratedLufs", 0.0),
-                "preview_start": mb.get("_previewStartTime", 0.0),
-                "preview_duration": mb.get("_previewDuration", 10.0),
-                "duration": mb.get("_songDuration", 0.0),
-                "environment": env_name(mb.get("_environmentName")),
-                "environment_all_directions": env_name(mb.get("_allDirectionsEnvironmentName")),
-                "environments": [env_name(e) for e in mb.get("_environmentNames", [])],
-                "sets": sets,
+                try:
+                    cover = decode_sprite(env, sf, mb.get("_coverImage"))
+                except Exception:
+                    cover = None
+
+                level = {
+                    "song_name": mb.get("_songName", ""),
+                    "song_sub_name": mb.get("_songSubName", ""),
+                    "song_author": mb.get("_songAuthorName", ""),
+                    "level_author": mb.get("_levelAuthorName", ""),
+                    "bpm": mb.get("_beatsPerMinute", 0.0),
+                    "lufs": mb.get("_integratedLufs", 0.0),
+                    "preview_start": mb.get("_previewStartTime", 0.0),
+                    "preview_duration": mb.get("_previewDuration", 10.0),
+                    "duration": mb.get("_songDuration", 0.0),
+                    "environment": env_name(mb.get("_environmentName")),
+                    "environment_all_directions": env_name(mb.get("_allDirectionsEnvironmentName")),
+                    "environments": [env_name(e) for e in mb.get("_environmentNames", [])],
+                    "sets": sets,
+                    "cover": cover,
+                    "pack": None,
+                }
+
+                levels[mb.get("_levelID", "")] = level
+                level_by_path[mb["__path_id"]] = level
+
+        # Music packs (like the pack selection of Beat Saber).
+
+        for sf, mb in packs:
+            collection = sf.deref(mb.get("_beatmapLevelCollection"))
+            if collection is None:
+                continue
+
+            try:
+                cover = decode_sprite(env, sf, mb.get("_coverImage"))
+            except Exception:
+                cover = None
+
+            pack = {
+                "id": mb.get("_packID", ""),
+                "name": mb.get("_packName", ""),
+                "order": pack_orders.get(mb["__path_id"], 0),
+                "cover": cover,
             }
+
+            for level_pptr in collection.get("_beatmapLevels", []):
+                level = level_by_path.get(level_pptr.get("m_PathID"))
+                if level is not None and level["pack"] is None:
+                    level["pack"] = pack
+
+        unload_bundle(env, bundle)
 
     return levels
 
@@ -167,7 +327,12 @@ def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
     title = meta["song_name"] + (" " + meta["song_sub_name"] if meta["song_sub_name"] else "")
     out_path = os.path.join(out_dir, safe_filename("%s - %s" % (meta["song_author"], title)) + ".zip")
     if os.path.exists(out_path) and os.path.getmtime(out_path) >= os.path.getmtime(bundle_path):
-        return out_path, False
+        try:
+            with zipfile.ZipFile(out_path) as zf:
+                if zf.comment == IMPORT_VERSION:
+                    return out_path, False
+        except Exception:
+            pass
 
     files = {}
 
@@ -268,17 +433,40 @@ def import_level(bundle_path, meta_by_id, setup_headers, out_dir):
             "previewDuration": meta["preview_duration"],
         },
         "songPreviewFilename": SONG_FILENAME,
-        "coverImageFilename": "",
+        "coverImageFilename": COVER_FILENAME if meta["cover"] else "",
         "environmentNames": environments,
         "colorSchemes": [],
         "difficultyBeatmaps": difficulty_beatmaps,
     }
+
+    if meta["cover"]:
+        files[COVER_FILENAME] = meta["cover"]
+
+    pack = meta["pack"]
+    if pack is not None:
+        # Music pack (rsaber shows the packs like the pack selection of Beat Saber).
+
+        info_dat["customData"] = {
+            "rsaber": {
+                "pack": {
+                    "id": pack["id"],
+                    "name": pack["name"],
+                    "order": pack["order"],
+                    "coverImageFilename": PACK_COVER_FILENAME if pack["cover"] else "",
+                },
+            },
+        }
+
+        if pack["cover"]:
+            files[PACK_COVER_FILENAME] = pack["cover"]
+
     files["Info.dat"] = json.dumps(info_dat, indent=2).encode("utf-8")
 
     tmp_path = out_path + ".tmp"
     with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.comment = IMPORT_VERSION
         for filename, data in files.items():
-            compress = zipfile.ZIP_STORED if filename == SONG_FILENAME else zipfile.ZIP_DEFLATED
+            compress = zipfile.ZIP_STORED if filename in (SONG_FILENAME, COVER_FILENAME, PACK_COVER_FILENAME) else zipfile.ZIP_DEFLATED
             zf.writestr(zipfile.ZipInfo(filename, date_time=(2020, 1, 1, 0, 0, 0)), data, compress_type=compress)
     os.replace(tmp_path, out_path)
 
@@ -313,6 +501,9 @@ def main():
     t0 = time.time()
     meta_by_id = load_level_metadata(bundle_dir)
     print("  %d songs known (%.0fs)" % (len(meta_by_id), time.time() - t0))
+
+    if Image is None:
+        print("  Hinweis: ohne Pillow (pip install pillow) werden keine Covers importiert.")
 
     setup_headers = fsb5ogg.SetupHeaders(player_dll)
 
