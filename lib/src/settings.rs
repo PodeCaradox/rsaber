@@ -1,0 +1,120 @@
+// Persistent player settings (comparable to the "Player Options" in Beat Saber).
+//
+// The settings are stored as JSON:
+// - RSABER_SETTINGS (if set),
+// - Windows: %APPDATA%\rsaber\settings.json,
+// - Linux/macOS: $XDG_CONFIG_HOME/rsaber/settings.json or ~/.config/rsaber/settings.json,
+// - Android: not persisted (yet).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvEffects {
+    All,
+    StrobeFilter,
+    None,
+}
+
+impl EnvEffects {
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::StrobeFilter => 1,
+            Self::None => 2,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::StrobeFilter,
+            2 => Self::None,
+            _ => Self::All,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub reduce_debris: bool, // Like Beat Saber "Reduce Debris": sliced notes vanish without halves.
+    pub env_effects: EnvEffects, // Like Beat Saber "Environment Effects".
+    pub bs_environment: bool, // Use imported Beat Saber environment (if available).
+    pub env_colors_from_environment: bool, // Use the default color scheme of the environment, if the map doesn't have its own.
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            reduce_debris: true,
+            env_effects: EnvEffects::All,
+            bs_environment: true,
+            env_colors_from_environment: true,
+        }
+    }
+}
+
+static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Settings::load()));
+
+impl Settings {
+    pub fn get() -> Settings {
+        SETTINGS.lock().unwrap().clone()
+    }
+
+    pub fn update<F: FnOnce(&mut Settings)>(func: F) {
+        let mut settings = SETTINGS.lock().unwrap();
+        func(&mut settings);
+        settings.save();
+    }
+
+    fn load() -> Settings {
+        get_path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|buf| serde_json::from_str(&buf).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = get_path() else {
+            return;
+        };
+
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+
+        if let Ok(buf) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, buf);
+        }
+    }
+}
+
+fn get_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RSABER_SETTINGS") {
+        return Some(PathBuf::from(path));
+    }
+
+    get_platform_path()
+}
+
+#[cfg(target_os = "windows")]
+fn get_platform_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("rsaber").join("settings.json"))
+}
+
+#[cfg(target_os = "android")]
+fn get_platform_path() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+fn get_platform_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") && !dir.is_empty() {
+        return Some(PathBuf::from(dir).join("rsaber").join("settings.json"));
+    }
+
+    std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".config").join("rsaber").join("settings.json"))
+}

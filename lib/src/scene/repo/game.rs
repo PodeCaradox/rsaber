@@ -13,6 +13,7 @@ use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
 use crate::songinfo::{NoteCutDir, NoteType, ObstacleDepth, SongInfo};
+use crate::settings::Settings;
 use crate::ui::{GameStatsWindow, UILoop, UIManagerRc};
 use crate::ui::slintimpl;
 use crate::util::StatsRc;
@@ -195,6 +196,7 @@ struct CubeInfo {
     note_type: NoteType,
     angle: f32,
     any: bool,
+    reduce_debris: bool,
     cube: Rc<Cube>,
 }
 
@@ -215,6 +217,7 @@ struct BombInfo {
     zone_info: ZoneInfo,
     x: f32,
     z: f32,
+    reduce_debris: bool,
     bomb: Rc<Bomb>,
 }
 
@@ -262,6 +265,7 @@ impl Game {
         // Determine color scheme.
 
         let song_info = param.song_info;
+        let settings = Settings::get();
 
         let beatmap_info = &song_info.get_beatmap_infos()[param.beatmap_info_index];
 
@@ -371,6 +375,7 @@ impl Game {
                 note_type,
                 angle,
                 any,
+                reduce_debris: settings.reduce_debris,
                 cube,
             });
 
@@ -521,6 +526,7 @@ impl Game {
                 zone_info,
                 x,
                 z,
+                reduce_debris: settings.reduce_debris,
                 bomb,
             });
 
@@ -1093,15 +1099,22 @@ impl Obj for CubeObj {
             }
 
             if sliced {
+                game_stats.inc_note_count();
+                pose.apply_haptic();
+
+                if cube_info.reduce_debris {
+                    // Like "Reduce Debris" in Beat Saber: the sliced note vanishes without halves.
+
+                    cube_info.cube.set_visible(false);
+                    return UpdateResult::Remove;
+                }
+
                 cube_info.cube.sliced();
 
                 let new_alive_objs: AliveObjs = vec![
                     Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, false)),
                     Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, true)),
                 ];
-
-                game_stats.inc_note_count();
-                pose.apply_haptic();
 
                 return UpdateResult::Replace(new_alive_objs);
             }
@@ -1357,6 +1370,14 @@ impl Obj for BombObj {
 
         for pose_opt in [scene_input.pose_l_opt, scene_input.pose_r_opt] {
             if let Some(pose) = pose_opt && pose.get_render() && self.test(&pos, pose) {
+                if bomb_info.reduce_debris {
+                    bomb_info.bomb.set_visible(false);
+                    game_stats.inc_bomb_count();
+                    pose.apply_haptic();
+
+                    return UpdateResult::Remove;
+                }
+
                 let new_alive_objs: AliveObjs = vec![
                     Box::new(BombSlicedObj::new(Rc::clone(bomb_info), &pos)),
                 ];

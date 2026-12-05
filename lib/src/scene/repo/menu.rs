@@ -16,7 +16,8 @@ use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_floor, create_saber, create_stats_window};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
-use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::settings::{EnvEffects, Settings};
+use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -53,6 +54,7 @@ pub struct Menu {
     search_window_state_mutex: Arc<Mutex<SearchState>>,
     search_window: Rc<Window>,
     poweredby_window: Rc<Window>,
+    settings_window: Rc<Window>,
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     pointer: Rc<Pointer>,
@@ -207,9 +209,47 @@ impl Menu {
 
         let about_window = model_reg.create(window_param);
         about_window.set_visible(true);
-        about_window.set_scale(2.0, 2.0);
-        about_window.set_pos(&Vector3::new(-5.0, 3.5, 2.0));
-        about_window.set_rot(&Quaternion::from_angle_z(Deg(45.0)));
+        about_window.set_scale(1.6, 1.6);
+        about_window.set_pos(&Vector3::new(5.0, 3.5, 4.1));
+        about_window.set_rot(&Quaternion::from_angle_z(Deg(-45.0)));
+
+        // Setup settings window (player options, like in Beat Saber).
+
+        let env_info = crate::environment::get_env_info();
+
+        let window_param = WindowParam::new(600, 720, move || {
+            let window = SettingsWindow::new().unwrap();
+
+            let settings = Settings::get();
+            window.set_reduce_debris(settings.reduce_debris);
+            window.set_env_effects(settings.env_effects.to_index());
+            window.set_bs_environment(settings.bs_environment);
+            window.set_env_colors(settings.env_colors_from_environment);
+            window.set_env_info(env_info.into());
+
+            window.on_changed({
+                let window_weak = window.as_weak();
+
+                move || {
+                    let window = window_weak.unwrap();
+
+                    Settings::update(|settings| {
+                        settings.reduce_debris = window.get_reduce_debris();
+                        settings.env_effects = EnvEffects::from_index(window.get_env_effects());
+                        settings.bs_environment = window.get_bs_environment();
+                        settings.env_colors_from_environment = window.get_env_colors();
+                    });
+                }
+            });
+
+            window
+        });
+
+        let settings_window = model_reg.create(window_param);
+        settings_window.set_visible(true);
+        settings_window.set_scale(2.0, 2.4);
+        settings_window.set_pos(&Vector3::new(-5.0, 3.5, 2.2));
+        settings_window.set_rot(&Quaternion::from_angle_z(Deg(45.0)));
 
         // Setup search window.
 
@@ -753,6 +793,7 @@ impl Menu {
             search_window_state_mutex,
             search_window,
             poweredby_window,
+            settings_window,
             saber_l,
             saber_r,
             pointer,
@@ -920,7 +961,7 @@ impl Scene for Menu {
 
         // Handle UI events.
 
-        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.poweredby_window];
+        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.poweredby_window, &self.settings_window];
         scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, windows, scene_input);
 
         // Handle virtual keyboard.

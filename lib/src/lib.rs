@@ -18,6 +18,8 @@ use audio::{AudioEngine, AudioEngineRc};
 
 mod circbuf;
 
+mod environment;
+
 mod macros {
     pub use rsaber_macros::*;
 }
@@ -34,6 +36,8 @@ use render::Render;
 
 pub mod scene;
 use scene::SceneInput;
+
+mod settings;
 
 mod simd;
 

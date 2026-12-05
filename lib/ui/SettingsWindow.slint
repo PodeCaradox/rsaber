@@ -1,0 +1,220 @@
+import { Const } from "Const.slint";
+import { WindowBase } from "WindowBase.slint";
+
+global LocalConst {
+    out property<color> background: #0b1020;
+    out property<color> row-background: #ffffff0c;
+    out property<color> row-hover-background: #ffffff1c;
+    out property<color> accent: #1f8fff;
+    out property<color> off: #3a4358;
+    out property<color> text: #ffffff;
+    out property<color> text-dim: #9aa6bf;
+    out property<length> row-height: 64px;
+    out property<length> radius: 10px;
+}
+
+component ToggleRow {
+    in property<string> label;
+    in property<string> hint;
+    in-out property<bool> checked;
+
+    callback toggled();
+
+    min-height: LocalConst.row-height;
+
+    Rectangle {
+        background: touch.has-hover ? LocalConst.row-hover-background : LocalConst.row-background;
+        border-radius: LocalConst.radius;
+
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+
+                Text {
+                    text: root.label;
+                    color: LocalConst.text;
+                    font-size: 24px;
+                }
+
+                if (root.hint != "") : Text {
+                    text: root.hint;
+                    color: LocalConst.text-dim;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle {
+                width: 76px;
+
+                pill := Rectangle {
+                    width: 76px;
+                    height: 36px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 18px;
+                    background: root.checked ? LocalConst.accent : LocalConst.off;
+
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        y: 3px;
+                        x: root.checked ? pill.width - self.width - 3px : 3px;
+                        border-radius: 15px;
+                        background: #ffffff;
+
+                        animate x { duration: 120ms; }
+                    }
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+component Segment {
+    in property<string> text;
+    in property<bool> active;
+
+    callback clicked();
+
+    min-height: 52px;
+
+    Rectangle {
+        border-radius: LocalConst.radius;
+        background: root.active ? LocalConst.accent : (touch.has-hover ? LocalConst.row-hover-background : LocalConst.row-background);
+
+        Text {
+            text: root.text;
+            color: LocalConst.text;
+            font-size: 20px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SettingsWindow inherits WindowBase {
+    default-font-family: Const.default-font-family;
+    default-font-size: 22px;
+    background: LocalConst.background;
+
+    in-out property<bool> reduce-debris: true;
+    in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
+    in-out property<bool> bs-environment: true;
+    in-out property<bool> env-colors: true;
+    in property<string> env-info;
+
+    callback changed();
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 12px;
+        alignment: start;
+
+        Text {
+            text: "SPIELER-OPTIONEN";
+            color: LocalConst.text;
+            font-size: 32px;
+            horizontal-alignment: center;
+        }
+
+        Rectangle {
+            height: 2px;
+            background: #ffffff26;
+        }
+
+        ToggleRow {
+            label: "Debris reduzieren";
+            hint: "Geschnittene Blöcke verschwinden sofort";
+            checked <=> root.reduce-debris;
+
+            toggled => {
+                root.changed();
+            }
+        }
+
+        Text {
+            text: "Umgebungseffekte";
+            color: LocalConst.text-dim;
+            font-size: 20px;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Segment {
+                text: "Alle";
+                active: root.env-effects == 0;
+
+                clicked => {
+                    root.env-effects = 0;
+                    root.changed();
+                }
+            }
+
+            Segment {
+                text: "Strobe-Filter";
+                active: root.env-effects == 1;
+
+                clicked => {
+                    root.env-effects = 1;
+                    root.changed();
+                }
+            }
+
+            Segment {
+                text: "Keine";
+                active: root.env-effects == 2;
+
+                clicked => {
+                    root.env-effects = 2;
+                    root.changed();
+                }
+            }
+        }
+
+        ToggleRow {
+            label: "Beat-Saber-Umgebung";
+            hint: "Importierte Umgebung der Map verwenden";
+            checked <=> root.bs-environment;
+
+            toggled => {
+                root.changed();
+            }
+        }
+
+        ToggleRow {
+            label: "Farben der Umgebung";
+            hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
+            checked <=> root.env-colors;
+
+            toggled => {
+                root.changed();
+            }
+        }
+
+        Text {
+            text: root.env-info;
+            color: LocalConst.text-dim;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+    }
+}
