@@ -1169,7 +1169,7 @@ impl Menu {
                 window.set_max_combo(results.max_combo.to_string().into());
 
                 if let Some(cover) = LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone()) {
-                    window.set_cover(slintimpl::Image::from_rgba8(cover));
+                    window.set_cover_img(slintimpl::Image::from_rgba8(cover));
                     window.set_has_cover(true);
                 }
             }

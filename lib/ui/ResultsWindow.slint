@@ -20,7 +20,7 @@ export component ResultsWindow inherits WindowBase {
     in property<string> level-artist;
     in property<string> difficulty; // e.g. "EXPERT+"
     in property<bool> practice;
-    in property<image> cover;
+    in property<image> cover-img;
     in property<bool> has-cover;
     in property<string> rank: "SS";
     in property<string> score: "0";
@@ -72,7 +72,7 @@ export component ResultsWindow inherits WindowBase {
                 if (root.has-cover) : Image {
                     width: parent.width;
                     height: parent.height;
-                    source: root.cover;
+                    source: root.cover-img;
                     image-fit: cover;
                 }
             }
