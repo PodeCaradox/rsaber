@@ -14,10 +14,10 @@ use std::rc::Rc;
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::render::burnmark::BurnMarkSharedRc;
-use crate::render::model::{BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
+use crate::render::model::{BURNMARK_MODE_BILLBOARD, BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
 
 use super::bombfx::BombFx;
-use super::burnfx::BurnFx;
+use super::burnfx::{BurnFx, GlowEmitter, clash_color};
 use super::debrisfx::DebrisFx;
 
 type V3 = Vector3<f32>;
@@ -61,12 +61,15 @@ const BOMB_LENGTH_SCALE: f32 = 0.5;
 const BOMB_ALPHA_PEAK: f32 = 0.041; // Alpha over the lifetime: 0 -> 1 (at this time) -> 0
 const BOMB_ALPHA_MULTIPLIER: f32 = 3.0; // Squared alpha (SQUARE_ALPHA)
 
-// Saber clash.
-const CLASH_RATE: f32 = 70.0; // [particles/s]
-const CLASH_SPEED: (f32, f32) = (1.0, 4.0); // [m/s]
-const CLASH_LIFETIME: (f32, f32) = (0.1, 0.35); // [s]
-const CLASH_COLOR: [f32; 3] = [1.0, 0.92, 0.75];
-const CLASH_GLOW_RADIUS: f32 = 0.09; // [m]
+// Saber clash (Beat Saber: SaberClashEffect, sparkles with the material SaberBurnMarkSparkle and
+// the glow SaberClashBurn, see GlowEmitter): in the mixed effects colors of both sabers.
+const CLASH_RATE: f32 = 150.0; // [particles/s]
+const CLASH_SPEED: (f32, f32) = (1.5, 3.0); // [m/s]
+const CLASH_LIFETIME: (f32, f32) = (0.1, 0.3); // [s]
+const CLASH_SIZE: (f32, f32) = (0.007, 0.008); // [m]
+const CLASH_RADIUS: f32 = 0.01; // [m] (sphere, moving outwards)
+const CLASH_VELOCITY_SCALE: f32 = 0.06;
+const CLASH_GRAVITY: f32 = 9.81; // [m/s^2]
 
 // Saber in a wall.
 const WALL_RATE: f32 = 60.0; // [particles/s]
@@ -100,6 +103,18 @@ enum Kind {
     Cut, // Moves straight, fades out linearly.
     Bomb, // Moves straight, fades in and out (squared alpha).
     BurnSparkle, // Falls, stretched along the velocity, fades out squared.
+    ClashSparkle, // Like BurnSparkle.
+}
+
+impl Kind {
+    // Falling particles: gravity [m/s^2], velocity scale of the length.
+    fn falling(self) -> Option<(f32, f32)> {
+        match self {
+            Kind::BurnSparkle => Some((BURN_SPARKLE_GRAVITY, BURN_SPARKLE_VELOCITY_SCALE)),
+            Kind::ClashSparkle => Some((CLASH_GRAVITY, CLASH_VELOCITY_SCALE)),
+            Kind::Cut | Kind::Bomb => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +136,8 @@ pub struct CutFx {
     particles: Vec<Option<Particle>>,
     next: usize,
     random: u32,
-    clash_glow: Rc<TubeLight>,
+    clash_glow: GlowEmitter,
+    clash_color: [f32; 3],
     clash_acc: f32,
     wall_acc: [f32; 2],
     debris_opt: Option<DebrisFx>, // With the imported note models.
@@ -139,9 +155,8 @@ impl CutFx {
             light
         }));
 
-        let clash_glow = model_reg.create(TubeLightParam::new());
-        clash_glow.set_glow_param([0.25, 1.0, 0.8, 0.5]);
-        clash_glow.set_visible(false);
+        let burn = BurnFx::new(model_reg, burn_marks, saber_colors);
+        let clash_glow = GlowEmitter::new(model_reg, burn_marks.get_view(), BURNMARK_MODE_BILLBOARD, 0x3C6E_F372);
 
         Self {
             lights,
@@ -149,11 +164,12 @@ impl CutFx {
             next: 0,
             random: 0x9E37_79B9,
             clash_glow,
+            clash_color: clash_color(saber_colors[0], saber_colors[1]),
             clash_acc: 0.0,
             wall_acc: [0.0; 2],
             debris_opt: models_opt.and_then(|models| DebrisFx::new(model_reg, models)),
             bomb_opt: models_opt.and_then(|models| BombFx::new(model_reg, models)),
-            burn: BurnFx::new(model_reg, burn_marks, saber_colors),
+            burn,
             burn_colors: saber_colors.map(|color| color.0.map(|c| c.clamp(0.0, 1.0))),
             burn_sparkles: 0,
         }
@@ -307,15 +323,16 @@ impl CutFx {
     // Saber clash: sparkles and glow at the clash point (None: no clash).
     pub fn update_clash(&mut self, point_opt: Option<V3>, dt: f32) {
         let Some(point) = point_opt else {
-            self.clash_glow.set_visible(false);
+            self.clash_glow.stop();
             self.clash_acc = 0.0;
             return;
         };
 
-        let flicker = 0.8 + 0.4 * self.rand();
-        self.clash_glow.set_color(&Color([CLASH_COLOR[0] * flicker, CLASH_COLOR[1] * flicker, CLASH_COLOR[2] * flicker]));
-        self.clash_glow.set_transform(&V3::new(CLASH_GLOW_RADIUS, CLASH_GLOW_RADIUS, CLASH_GLOW_RADIUS * 2.0), &Quaternion::new(1.0, 0.0, 0.0, 0.0), &(point - V3::unit_z() * CLASH_GLOW_RADIUS));
-        self.clash_glow.set_visible(true);
+        let color = self.clash_color;
+
+        self.clash_glow.set_pos(&point);
+        self.clash_glow.start();
+        self.clash_glow.update(&color, dt);
 
         self.clash_acc += dt * CLASH_RATE;
 
@@ -323,10 +340,23 @@ impl CutFx {
             self.clash_acc -= 1.0;
 
             let dir = self.rand_dir();
+            let pos = point + dir * (CLASH_RADIUS * self.rand().cbrt());
             let speed = self.rand_range(CLASH_SPEED);
             let lifetime = self.rand_range(CLASH_LIFETIME);
+            let size = self.rand_range(CLASH_SIZE);
 
-            self.spawn_streak(point, dir * speed, lifetime, SPARKLE_SIZE, 1.0, CLASH_COLOR);
+            self.spawn(Particle {
+                kind: Kind::ClashSparkle,
+                shape: Shape::Streak,
+                pos,
+                vel: dir * speed,
+                dir,
+                age: 0.0,
+                lifetime,
+                width: size,
+                length: speed * CLASH_VELOCITY_SCALE,
+                color,
+            });
         }
     }
 
@@ -427,15 +457,15 @@ impl CutFx {
                 continue;
             }
 
-            if particle.kind == Kind::BurnSparkle {
-                particle.vel.z -= BURN_SPARKLE_GRAVITY * dt;
+            if let Some((gravity, velocity_scale)) = particle.kind.falling() {
+                particle.vel.z -= gravity * dt;
 
                 let speed = particle.vel.magnitude();
                 if speed > 1.0e-6 {
                     particle.dir = particle.vel / speed;
                 }
 
-                particle.length = speed * BURN_SPARKLE_VELOCITY_SCALE;
+                particle.length = speed * velocity_scale;
             }
 
             particle.pos += particle.vel * dt;
@@ -452,6 +482,7 @@ impl CutFx {
                     let a = BURN_SPARKLE_ALPHA * (1.0 - t);
                     a * a
                 },
+                Kind::ClashSparkle => (1.0 - t) * (1.0 - t),
             };
             let c = particle.color;
             light.set_color(&Color([c[0] * fade, c[1] * fade, c[2] * fade]));

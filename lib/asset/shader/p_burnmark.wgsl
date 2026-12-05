@@ -6,6 +6,8 @@
 // - Glow where a saber touches the floor (particles of SaberBurnMarkSparkles with the material
 //   SaberBurnMarkCenter, Custom/CustomParticles with the keywords MAIN_TEXTURE, SQUARE_ALPHA and
 //   VERTEX_COLOR): a soft disk in the color of the saber, added to the frame.
+// - Glow where the sabers clash (SaberClashEffect, material SaberClashBurn): the same, facing the
+//   eye and moved 4 cm towards it.
 
 #COMMON#
 
@@ -29,6 +31,8 @@ struct VertexIn {
 // Implementation
 
 const MODE_AREA: f32 = 0.0; // See BURNMARK_MODE_*.
+const MODE_BILLBOARD: f32 = 2.0;
+const BILLBOARD_OFFSET: f32 = 0.04; // [m]
 
 // Beat Saber: extents of the area (PlayersPlaceCore) and _AlphaMultiplier of SaberBurnMarks.
 const AREA_EXTENT: vec2<f32> = vec2<f32>(1.5, 1.0);
@@ -43,7 +47,24 @@ struct VertexOut {
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
-    let world = vec3<f32>(in.pos_mode.xy + in.pos.xy * in.size.xy, in.pos_mode.z);
+    var world: vec3<f32>;
+
+    if in.pos_mode.w == MODE_BILLBOARD {
+        let to_eye = view_cam_pos(#VIEW_INDEX_VAL#) - in.pos_mode.xyz;
+        let n = to_eye * inverseSqrt(max(dot(to_eye, to_eye), 1e-8));
+
+        var right = cross(vec3<f32>(0.0, 0.0, 1.0), n);
+        if dot(right, right) < 1e-6 {
+            right = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        right = normalize(right);
+        let up = cross(n, right);
+
+        let center = in.pos_mode.xyz + n * BILLBOARD_OFFSET;
+        world = center + right * (in.pos.x * in.size.x) + up * (in.pos.y * in.size.y);
+    } else {
+        world = vec3<f32>(in.pos_mode.xy + in.pos.xy * in.size.xy, in.pos_mode.z);
+    }
 
     var out: VertexOut;
     out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4<f32>(world, 1.0);

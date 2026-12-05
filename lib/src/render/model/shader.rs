@@ -971,7 +971,8 @@ impl InstNoteDebrisBuf {
 }
 
 // Burn marks of the sabers on the floor like in Beat Saber (see p_burnmark.wgsl): a quad on the
-// floor, either the area with the burn mark texture or the glow where a saber touches the floor.
+// floor, either the area with the burn mark texture or the glow where a saber touches the floor,
+// or the glow where the sabers clash (facing the eye).
 const INST_BURNMARK_ATTRS: [VertexAttribute; 3] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x4, // center, mode (BURNMARK_MODE_*)
     9 => Float32x4, // size (x, y)
@@ -979,7 +980,8 @@ const INST_BURNMARK_ATTRS: [VertexAttribute; 3] = vertex_attr_array![ // See ver
 ];
 
 pub const BURNMARK_MODE_AREA: f32 = 0.0;
-pub const BURNMARK_MODE_GLOW: f32 = 1.0;
+pub const BURNMARK_MODE_GLOW: f32 = 1.0; // Lying on the floor.
+pub const BURNMARK_MODE_BILLBOARD: f32 = 2.0; // Glow facing the eye, moved towards it by 4 cm.
 
 pub struct InstBurnMark {
     texture_opt: Option<(Sampler, TextureView)>,

@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use cgmath::Vector3;
+use wgpu::TextureView;
 
 use crate::render::burnmark::{BURN_AREA_EXTENT, BURN_AREA_Z, BURN_SEG_RADIUS, BurnMarkSharedRc, BurnSeg};
 use crate::render::model::{BURNMARK_MODE_AREA, BURNMARK_MODE_GLOW, BurnMarkQuad, BurnMarkQuadParam, Color, ModelRegistry};
@@ -19,15 +20,17 @@ type V3 = Vector3<f32>;
 // Beat Saber: SaberBurnMarkArea.
 const FADE_OUT_DURATION: f32 = 1.0; // [s]
 
-// Beat Saber: SaberBurnMarkSparkles (plane) and its particle system of the glow
-// (SaberBurnMarkCenter).
+// Beat Saber: SaberBurnMarkSparkles (plane).
 const SPARKLE_Z: f32 = 0.005; // [m]
+
+// Beat Saber: particle systems of the glows (SaberBurnMarkSparkles: SaberBurnMarkCenter,
+// SaberClashEffect: SaberClashBurn, both the same).
 const GLOW_RATE: f32 = 20.0; // [1/s]
 const GLOW_LIFETIME: f32 = 0.4; // [s]
 const GLOW_SIZE: (f32, f32) = (0.12, 0.18); // [m]
 const GLOW_SIZE_START: f32 = 0.511; // Size over the lifetime: 0.511 -> 1
 const GLOW_ALPHA_PEAK: f32 = 0.326; // Alpha over the lifetime: 0 -> 1 (at this time) -> 0
-const GLOW_MAX: usize = 10; // Per saber (8 at a time)
+const GLOW_MAX: usize = 10; // Per emitter (8 at a time)
 
 #[derive(Clone, Copy)]
 struct Glow {
@@ -35,45 +38,34 @@ struct Glow {
     size: f32,
 }
 
-pub struct BurnFx {
-    shared: BurnMarkSharedRc,
-    area: Rc<BurnMarkQuad>,
-    glow_quads: [Box<[Rc<BurnMarkQuad>]>; 2],
-    glows: [[Option<Glow>; GLOW_MAX]; 2],
-    glow_emit: [bool; 2],
-    glow_acc: [f32; 2],
-    glow_pos: [V3; 2],
-    colors: [[f32; 3]; 2], // Beat Saber: EffectsColorForSaberType
-    prev_mark: [Option<[f32; 2]>; 2], // Last point on the area (coordinates of the area)
-    prev_sparkle: [Option<V3>; 2], // Last point on the plane of the sparkles
+// Glows (soft disks, see BurnMarkQuad) emitted at a point: 20 per second, growing, fading in and
+// out over 0.4 s, following the point.
+pub struct GlowEmitter {
+    quads: Box<[Rc<BurnMarkQuad>]>,
+    glows: [Option<Glow>; GLOW_MAX],
+    mode: f32, // BURNMARK_MODE_*
+    emit: bool,
+    acc: f32,
+    pos: V3,
     random: u32,
 }
 
-impl BurnFx {
-    pub fn new(model_reg: &mut ModelRegistry, shared: &BurnMarkSharedRc, saber_colors: [&Color; 2]) -> Self {
-        // The area first, so the glows are added after it.
-
-        let area = model_reg.create(BurnMarkQuadParam::new(shared.get_view()));
-        area.set_visible(false);
-
-        let glow_quads: [Box<[Rc<BurnMarkQuad>]>; 2] = [(); 2].map(|_| Box::from_iter((0..GLOW_MAX).map(|_| {
-            let quad = model_reg.create(BurnMarkQuadParam::new(shared.get_view()));
+impl GlowEmitter {
+    pub fn new(model_reg: &mut ModelRegistry, texture: &TextureView, mode: f32, seed: u32) -> Self {
+        let quads = Box::from_iter((0..GLOW_MAX).map(|_| {
+            let quad = model_reg.create(BurnMarkQuadParam::new(texture));
             quad.set_visible(false);
             quad
-        })));
+        }));
 
         Self {
-            shared: Rc::clone(shared),
-            area,
-            glow_quads,
-            glows: [[None; GLOW_MAX]; 2],
-            glow_emit: [false; 2],
-            glow_acc: [0.0; 2],
-            glow_pos: [V3::new(0.0, 0.0, 0.0); 2],
-            colors: saber_colors.map(effects_color),
-            prev_mark: [None; 2],
-            prev_sparkle: [None; 2],
-            random: 0x6C8E_9CF5,
+            quads,
+            glows: [None; GLOW_MAX],
+            mode,
+            emit: false,
+            acc: 0.0,
+            pos: V3::new(0.0, 0.0, 0.0),
+            random: seed,
         }
     }
 
@@ -85,6 +77,98 @@ impl BurnFx {
         self.random = x;
 
         (x >> 8) as f32 / (1 << 24) as f32
+    }
+
+    pub fn set_pos(&mut self, pos: &V3) {
+        self.pos = *pos;
+    }
+
+    // Starts the emission (if not started yet).
+    pub fn start(&mut self) {
+        self.emit = true;
+    }
+
+    // Stops the emission and removes the glows.
+    pub fn stop(&mut self) {
+        self.emit = false;
+        self.acc = 0.0;
+        self.glows = [None; GLOW_MAX];
+
+        for quad in self.quads.iter() {
+            quad.set_visible(false);
+        }
+    }
+
+    pub fn update(&mut self, color: &[f32; 3], dt: f32) {
+        for slot in self.glows.iter_mut() {
+            if let Some(glow) = slot {
+                glow.age += dt;
+
+                if glow.age >= GLOW_LIFETIME {
+                    *slot = None;
+                }
+            }
+        }
+
+        if self.emit {
+            self.acc += dt * GLOW_RATE;
+
+            while self.acc >= 1.0 {
+                self.acc -= 1.0;
+
+                let size = GLOW_SIZE.0 + (GLOW_SIZE.1 - GLOW_SIZE.0) * self.rand();
+
+                if let Some(slot) = self.glows.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(Glow {
+                        age: 0.0,
+                        size,
+                    });
+                }
+            }
+        }
+
+        for (slot, quad) in self.glows.iter().zip(self.quads.iter()) {
+            match slot {
+                Some(glow) => {
+                    let t = glow.age / GLOW_LIFETIME;
+                    let alpha = if t < GLOW_ALPHA_PEAK { t / GLOW_ALPHA_PEAK } else { (1.0 - t) / (1.0 - GLOW_ALPHA_PEAK) };
+                    let size = glow.size * (GLOW_SIZE_START + (1.0 - GLOW_SIZE_START) * t);
+
+                    quad.set(&self.pos, self.mode, &[size, size], &[color[0], color[1], color[2], alpha]);
+                    quad.set_visible(true);
+                },
+                None => quad.set_visible(false),
+            }
+        }
+    }
+}
+
+pub struct BurnFx {
+    shared: BurnMarkSharedRc,
+    area: Rc<BurnMarkQuad>,
+    glows: [GlowEmitter; 2],
+    colors: [[f32; 3]; 2], // Beat Saber: EffectsColorForSaberType
+    prev_mark: [Option<[f32; 2]>; 2], // Last point on the area (coordinates of the area)
+    prev_sparkle: [Option<V3>; 2], // Last point on the plane of the sparkles
+}
+
+impl BurnFx {
+    pub fn new(model_reg: &mut ModelRegistry, shared: &BurnMarkSharedRc, saber_colors: [&Color; 2]) -> Self {
+        // The area first, so the glows are added after it.
+
+        let area = model_reg.create(BurnMarkQuadParam::new(shared.get_view()));
+        area.set_visible(false);
+
+        let glows = [0x6C8E_9CF5, 0x2F69_3A41].map(|seed| GlowEmitter::new(model_reg, shared.get_view(), BURNMARK_MODE_GLOW, seed));
+
+        Self {
+            shared: Rc::clone(shared),
+            area,
+            glows,
+            colors: saber_colors.map(effects_color),
+            prev_mark: [None; 2],
+            prev_sparkle: [None; 2],
+        }
     }
 
     // blades: (bottom, top) of the sabers (None: not shown). Returns the segments for the
@@ -102,15 +186,13 @@ impl BurnFx {
             // a frame after the contact, the glow is cleared.
 
             if let Some(pos) = cur {
-                self.glow_pos[saber] = pos;
+                self.glows[saber].set_pos(&pos);
             }
 
             if cur.is_some() && prev.is_none() {
-                self.glow_emit[saber] = true;
+                self.glows[saber].start();
             } else if cur.is_none() && prev.is_none() {
-                self.glow_emit[saber] = false;
-                self.glow_acc[saber] = 0.0;
-                self.glows[saber] = [None; GLOW_MAX];
+                self.glows[saber].stop();
             }
 
             if let (Some(cur), Some(prev)) = (cur, prev) {
@@ -119,7 +201,8 @@ impl BurnFx {
 
             self.prev_sparkle[saber] = cur;
 
-            self.update_glows(saber, dt);
+            let color = self.colors[saber];
+            self.glows[saber].update(&color, dt);
         }
 
         sparkle_segs
@@ -192,62 +275,13 @@ impl BurnFx {
         self.area.set_visible(true);
     }
 
-    fn update_glows(&mut self, saber: usize, dt: f32) {
-        for slot in self.glows[saber].iter_mut() {
-            if let Some(glow) = slot {
-                glow.age += dt;
-
-                if glow.age >= GLOW_LIFETIME {
-                    *slot = None;
-                }
-            }
-        }
-
-        if self.glow_emit[saber] {
-            self.glow_acc[saber] += dt * GLOW_RATE;
-
-            while self.glow_acc[saber] >= 1.0 {
-                self.glow_acc[saber] -= 1.0;
-
-                let size = GLOW_SIZE.0 + (GLOW_SIZE.1 - GLOW_SIZE.0) * self.rand();
-
-                if let Some(slot) = self.glows[saber].iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some(Glow {
-                        age: 0.0,
-                        size,
-                    });
-                }
-            }
-        }
-
-        let c = self.colors[saber];
-        let pos = V3::new(self.glow_pos[saber].x, self.glow_pos[saber].y, SPARKLE_Z);
-
-        for (slot, quad) in self.glows[saber].iter().zip(self.glow_quads[saber].iter()) {
-            match slot {
-                Some(glow) => {
-                    let t = glow.age / GLOW_LIFETIME;
-                    let alpha = if t < GLOW_ALPHA_PEAK { t / GLOW_ALPHA_PEAK } else { (1.0 - t) / (1.0 - GLOW_ALPHA_PEAK) };
-                    let size = glow.size * (GLOW_SIZE_START + (1.0 - GLOW_SIZE_START) * t);
-
-                    quad.set(&pos, BURNMARK_MODE_GLOW, &[size, size], &[c[0], c[1], c[2], alpha]);
-                    quad.set_visible(true);
-                },
-                None => quad.set_visible(false),
-            }
-        }
-    }
-
     // Pause: the sabers leave the floor (the burn marks stay).
     pub fn stop(&mut self) {
         self.prev_mark = [None; 2];
         self.prev_sparkle = [None; 2];
-        self.glow_emit = [false; 2];
-        self.glow_acc = [0.0; 2];
-        self.glows = [[None; GLOW_MAX]; 2];
 
-        for quad in self.glow_quads.iter().flat_map(|quads| quads.iter()) {
-            quad.set_visible(false);
+        for glow in self.glows.iter_mut() {
+            glow.stop();
         }
     }
 }
@@ -278,7 +312,19 @@ fn burn_pos(bottom: &V3, top: &V3, z: f32) -> Option<V3> {
 
 // Beat Saber: ColorManager.EffectsColorForSaberType, the color with the full value (HSV) of
 // its sRGB values.
-fn effects_color(color: &Color) -> [f32; 3] {
+pub fn effects_color(color: &Color) -> [f32; 3] {
+    effects_srgb(color).map(srgb_to_linear)
+}
+
+// Beat Saber: SaberClashEffect, the effects colors of both sabers mixed (sRGB values).
+pub fn clash_color(color_a: &Color, color_b: &Color) -> [f32; 3] {
+    let a = effects_srgb(color_a);
+    let b = effects_srgb(color_b);
+
+    [0, 1, 2].map(|i| srgb_to_linear((a[i] + b[i]) * 0.5))
+}
+
+fn effects_srgb(color: &Color) -> [f32; 3] {
     let srgb = color.0.map(linear_to_srgb);
     let max = srgb[0].max(srgb[1]).max(srgb[2]);
 
@@ -286,7 +332,7 @@ fn effects_color(color: &Color) -> [f32; 3] {
         return [0.0; 3];
     }
 
-    srgb.map(|c| srgb_to_linear(c / max))
+    srgb.map(|c| c / max)
 }
 
 fn linear_to_srgb(c: f32) -> f32 {
