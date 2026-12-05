@@ -33,6 +33,15 @@ export struct SearchWindowStats {
     bombs: string,
 }
 
+// Characteristic of a level (like Beat Saber: Standard, OneSaber, Legacy, NoArrows,
+// 360Degree, 90Degree, ...) with its difficulties.
+export struct SearchWindowCharacteristic {
+    name: string, // Serialized name, e.g. "Standard"
+    difficulty-ints: [int],
+    difficulty-strs: [string],
+    stats: [SearchWindowStats], // Per difficulty, empty strings if unknown.
+}
+
 export struct SearchWindowItem {
     name: string,
     title: string,
@@ -44,9 +53,7 @@ export struct SearchWindowItem {
     score: string,
     preview-url: string,
     download-url: string,
-    difficulty-ints: [int],
-    difficulty-strs: [string],
-    stats: [SearchWindowStats], // Per difficulty, empty strings if unknown.
+    characteristics: [SearchWindowCharacteristic], // In the order of Beat Saber.
     can-favorite: bool,
     favorite: bool,
     active: bool,
@@ -302,6 +309,36 @@ component Stat {
     }
 }
 
+component CharacteristicButton {
+    in property<string> name;
+    in property<bool> active;
+
+    callback clicked();
+
+    horizontal-stretch: 1;
+
+    Image {
+        width: 40px;
+        height: 40px;
+        source: root.name == "OneSaber" ? @image-url("image/bs-char-onesaber.svg")
+            : root.name == "NoArrows" ? @image-url("image/bs-char-noarrows.svg")
+            : root.name == "360Degree" ? @image-url("image/bs-char-360.svg")
+            : root.name == "90Degree" ? @image-url("image/bs-char-90.svg")
+            : root.name == "Legacy" ? @image-url("image/bs-char-legacy.svg")
+            : root.name == "Lightshow" ? @image-url("image/bs-char-lightshow.svg")
+            : root.name == "Lawless" ? @image-url("image/bs-char-lawless.svg")
+            : @image-url("image/bs-char-standard.svg");
+        colorize: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffa0);
+        image-fit: contain;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component DifficultyButton {
     in property<string> text;
     in property<bool> active;
@@ -414,6 +451,7 @@ export component SearchWindow inherits WindowBase {
     in-out property<bool> show-detail: false;
     in property<[SearchWindowItem]> items;
     in property<SearchWindowItem> detail-item;
+    in-out property<int> characteristic-index;
     in-out property<int> difficulty-index;
     in property<string> detail-message;
     in property<string> message;
@@ -429,7 +467,8 @@ export component SearchWindow inherits WindowBase {
     property<int> grid-rows: root.show-detail ? 1 : 3;
     property<int> grid-cols: Math.ceil(root.pack-count / root.grid-rows);
     property<SearchWindowPack> selected-pack: root.packs[root.pack-index];
-    property<SearchWindowStats> detail-stats: root.detail-item.stats[root.difficulty-index];
+    property<SearchWindowCharacteristic> characteristic: root.detail-item.characteristics[root.characteristic-index];
+    property<SearchWindowStats> detail-stats: root.characteristic.stats[root.difficulty-index];
 
     callback select-pack(int);
     callback select-tab(int);
@@ -438,6 +477,7 @@ export component SearchWindow inherits WindowBase {
     callback refresh();
     callback test();
     callback select(int);
+    callback select-characteristic(int);
     callback play();
     callback practice();
     callback toggle-favorite();
@@ -868,22 +908,29 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
 
-                if (root.detail-item.difficulty-strs.length > 0) : VerticalLayout {
+                if (root.characteristic.difficulty-strs.length > 0) : VerticalLayout {
                     spacing: 6px;
 
-                    // Characteristic (only "Standard" is supported).
+                    // Characteristics (only Standard can be played for now) and the difficulties
+                    // of the selected characteristic.
 
                     Rectangle {
                         height: 58px;
                         border-radius: 6px;
                         background: Const.bs-panel-light;
 
-                        Image {
-                            width: 40px;
-                            height: 40px;
-                            source: @image-url("image/bs-standard.svg");
-                            colorize: Const.bs-cyan-light;
-                            image-fit: contain;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+
+                            for ch[index] in root.detail-item.characteristics : CharacteristicButton {
+                                name: ch.name;
+                                active: root.characteristic-index == index;
+
+                                clicked => {
+                                    root.select-characteristic(index);
+                                }
+                            }
                         }
                     }
 
@@ -896,7 +943,7 @@ export component SearchWindow inherits WindowBase {
                             padding-left: 10px;
                             padding-right: 10px;
 
-                            for difficulty-str[index] in root.detail-item.difficulty-strs : DifficultyButton {
+                            for difficulty-str[index] in root.characteristic.difficulty-strs : DifficultyButton {
                                 text: difficulty-str;
                                 active: root.difficulty-index == index;
 
@@ -908,7 +955,7 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
 
-                if (root.detail-item.difficulty-strs.length > 0) : HorizontalLayout {
+                if (root.characteristic.difficulty-strs.length > 0) : HorizontalLayout {
                     padding-top: 12px;
                     spacing: 22px;
                     alignment: center;
@@ -931,8 +978,8 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
 
-                if (root.detail-item.difficulty-strs.length == 0) : BsText {
-                    text: "Dieses Level hat keine Standard-Charakteristik.";
+                if (root.characteristic.difficulty-strs.length == 0) : BsText {
+                    text: "Dieses Level hat keine spielbare Charakteristik.";
                     color: Const.bs-text-dim;
                     font-size: 30px;
                     wrap: word-wrap;

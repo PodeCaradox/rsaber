@@ -17,7 +17,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -479,15 +479,23 @@ impl Menu {
                                             for (item_index, (song, version)) in songs.iter().filter_map(|song| song.get_published_version().map(|version| (song, version))).enumerate() {
                                                 let item_index = local_len + item_index; // Local songs are on top.
 
-                                                // Map difficulties (with the stats of the level details).
+                                                // Characteristics and difficulties (with the stats of the level details).
 
-                                                let mut variants: Vec<_> = version.get_variants().iter().filter(|variant| variant.get_characteristic() == CHAR_STANDARD).collect();
-                                                variants.sort_unstable_by_key(|variant| variant.get_difficulty());
+                                                let mut characteristic_names: Vec<&str> = version.get_variants().iter().map(|variant| variant.get_characteristic()).filter(|name| Self::is_playable_characteristic(name)).collect();
+                                                characteristic_names.sort_by_key(|name| Self::get_characteristic_order(name));
+                                                characteristic_names.dedup();
 
-                                                let difficulties: Box<_> = variants.iter().map(|variant| variant.get_difficulty()).collect();
-                                                let stats: Vec<_> = variants.iter().map(|variant| {
-                                                    let (notes, obstacles, bombs, nps) = variant.get_stats();
-                                                    Self::create_stats(notes as usize, obstacles as usize, bombs as usize, Some(nps))
+                                                let characteristics: Vec<_> = characteristic_names.iter().map(|name| {
+                                                    let mut variants: Vec<_> = version.get_variants().iter().filter(|variant| variant.get_characteristic() == *name).collect();
+                                                    variants.sort_unstable_by_key(|variant| variant.get_difficulty());
+
+                                                    let difficulties: Vec<_> = variants.iter().map(|variant| variant.get_difficulty()).collect();
+                                                    let stats: Vec<_> = variants.iter().map(|variant| {
+                                                        let (notes, obstacles, bombs, nps) = variant.get_stats();
+                                                        Self::create_stats(notes as usize, obstacles as usize, bombs as usize, Some(nps))
+                                                    }).collect();
+
+                                                    Self::create_characteristic(name, &difficulties, stats)
                                                 }).collect();
 
                                                 // Create item.
@@ -515,8 +523,7 @@ impl Menu {
                                                     &format!("{:.2}%", song.get_stats().get_score() * 100.0),
                                                     version.get_preview_url().as_str(),
                                                     version.get_download_url().as_str(),
-                                                    &difficulties,
-                                                    stats,
+                                                    characteristics,
                                                     false,
                                                     false,
                                                 );
@@ -689,20 +696,12 @@ impl Menu {
                         // TODO: use window->detail_item instead of active_info.item_index?
 
                         let model = window.get_items();
-                        let mut difficulty_int_active_opt = None;
+
+                        // Characteristic and difficulty of the previous level (kept, if available).
+
+                        let selection_opt = Self::get_selection(&window);
 
                         if let Some(active_info) = &search_window_state.active_info_opt {
-                            let difficulty_index = window.get_difficulty_index();
-                            let item = model.row_data(active_info.item_index).expect("Item expected");
-                            let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
-
-                            // If the active item doesn't have any difficulty (difficulty_ints), then
-                            // difficulty_index is still set. Check if we have at least one difficulty.
-
-                            if !difficulty_ints.is_empty() {
-                                difficulty_int_active_opt = Some(difficulty_ints[difficulty_index as usize]);
-                            }
-
                             if item_index_selected == active_info.item_index {
                                 if active_info.preview_active {
                                     Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
@@ -719,17 +718,17 @@ impl Menu {
 
                         let item = model.row_data(item_index_selected).expect("Item expected");
                         let preview_url: String = item.preview_url.clone().into();
-                        let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
+
+                        let (characteristic_index, difficulty_index) = match &selection_opt {
+                            Some((characteristic_name, difficulty_int)) => Self::find_selection(&item, characteristic_name, *difficulty_int),
+                            None => (0, Self::find_difficulty(&item.characteristics.row_data(0).unwrap_or_default(), i32::MAX)),
+                        };
 
                         window.set_show_detail(true);
                         window.set_detail_item(item);
                         window.set_detail_message("".into());
-
-                        let difficulty_index = difficulty_int_active_opt.map_or(0, |difficulty_int_active| {
-                            difficulty_ints.iter().position(|difficulty_int| *difficulty_int == difficulty_int_active).unwrap_or(0)
-                        });
-
-                        window.set_difficulty_index(difficulty_index.try_into().unwrap());
+                        window.set_characteristic_index(characteristic_index as i32);
+                        window.set_difficulty_index(difficulty_index as i32);
 
                         // Submit audio preview fetch. For local songs, the whole song is played.
 
@@ -782,15 +781,23 @@ impl Menu {
                                     };
 
                                     let duration_opt = Self::parse_duration(item.duration.as_str());
-                                    let stats_vec: Vec<_> = item.difficulty_ints.iter().map(|difficulty_int| {
-                                        stats.iter().find(|(difficulty, ..)| i32::from(*difficulty) == difficulty_int).map_or_else(SearchWindowStats::default, |(_, notes, walls, bombs)| {
-                                            Self::create_stats(*notes, *walls, *bombs, duration_opt.map(|duration| *notes as f32 / duration))
-                                        })
+
+                                    let characteristics: Vec<_> = item.characteristics.iter().map(|mut characteristic| {
+                                        let stats_vec: Vec<_> = characteristic.difficulty_ints.iter().map(|difficulty_int| {
+                                            stats.iter().find(|(name, difficulty, ..)| name.as_str() == characteristic.name.as_str() && i32::from(*difficulty) == difficulty_int).map_or_else(SearchWindowStats::default, |(_, _, notes, walls, bombs)| {
+                                                Self::create_stats(*notes, *walls, *bombs, duration_opt.map(|duration| *notes as f32 / duration))
+                                            })
+                                        }).collect();
+
+                                        let stats_model = slintimpl::VecModel::default();
+                                        stats_model.set_vec(stats_vec);
+                                        characteristic.stats = slintimpl::ModelRc::new(stats_model);
+                                        characteristic
                                     }).collect();
 
-                                    let stats_model = slintimpl::VecModel::default();
-                                    stats_model.set_vec(stats_vec);
-                                    item.stats = slintimpl::ModelRc::new(stats_model);
+                                    let characteristics_model = slintimpl::VecModel::default();
+                                    characteristics_model.set_vec(characteristics);
+                                    item.characteristics = slintimpl::ModelRc::new(characteristics_model);
 
                                     model.set_row_data(item_index_selected, item.clone());
                                     window.set_detail_item(item);
@@ -831,9 +838,9 @@ impl Menu {
                         let model = window.get_items();
                         let item = model.row_data(item_index).expect("Item expected");
 
-                        let difficulty_index = window.get_difficulty_index();
-                        let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
-                        let difficulty_int = difficulty_ints[difficulty_index as usize];
+                        let Some((characteristic_name, difficulty_int)) = Self::get_selection(&window) else {
+                            return;
+                        };
                         let difficulty: SongDifficulty = difficulty_int.try_into().unwrap();
 
                         window.set_mode(SearchWindowMode::Message);
@@ -861,7 +868,7 @@ impl Menu {
                                             Ok(song_info) => {
                                                 let beatmap_infos = song_info.get_beatmap_infos();
                                                 
-                                                if let Some(beatmap_info_index) = beatmap_infos.iter().position(|beatmap_info| beatmap_info.get_characteristic() == CHAR_STANDARD && beatmap_info.get_difficulty() == difficulty) {
+                                                if let Some(beatmap_info_index) = beatmap_infos.iter().position(|beatmap_info| beatmap_info.get_characteristic() == characteristic_name && beatmap_info.get_difficulty() == difficulty) {
                                                     search_window_tx.send(SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice)).unwrap();
                                                 } else {
                                                     e_opt = Some("No such characteristic/difficulty".to_string());
@@ -904,6 +911,21 @@ impl Menu {
 
                     move || {
                         start(true);
+                    }
+                });
+
+                window.on_select_characteristic({
+                    let window_weak = window.as_weak();
+
+                    move |characteristic_index| {
+                        // Same difficulty (or the next lower one) like in Beat Saber.
+
+                        let window = window_weak.unwrap();
+                        let difficulty_int = Self::get_selection(&window).map_or(i32::MAX, |(_, difficulty_int)| difficulty_int);
+                        let characteristic = window.get_detail_item().characteristics.row_data(characteristic_index as usize).unwrap_or_default();
+
+                        window.set_characteristic_index(characteristic_index);
+                        window.set_difficulty_index(Self::find_difficulty(&characteristic, difficulty_int) as i32);
                     }
                 });
 
@@ -1171,7 +1193,30 @@ impl Menu {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn create_item(name: &str, title: &str, artist: &str, mapper: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, difficulties: &[SongDifficulty], stats: Vec<SearchWindowStats>, can_favorite: bool, favorite: bool) -> SearchWindowItem {
+    fn create_item(name: &str, title: &str, artist: &str, mapper: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, characteristics: Vec<SearchWindowCharacteristic>, can_favorite: bool, favorite: bool) -> SearchWindowItem {
+        let characteristics_model = slintimpl::VecModel::default();
+        characteristics_model.set_vec(characteristics);
+
+        SearchWindowItem {
+            name: name.into(),
+            title: if title.is_empty() { name.into() } else { title.into() },
+            artist: artist.into(),
+            uploader_name: mapper.into(),
+            cover_img: empty_img.clone(),
+            duration: duration.into(),
+            bpm: bpm.into(),
+            score: score.into(),
+            preview_url: preview_url.into(),
+            download_url: download_url.into(),
+            characteristics: slintimpl::ModelRc::new(characteristics_model),
+            can_favorite,
+            favorite,
+            active: false,
+            preview_active: false,
+        }
+    }
+
+    fn create_characteristic(name: &str, difficulties: &[SongDifficulty], stats: Vec<SearchWindowStats>) -> SearchWindowCharacteristic {
         let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
         let difficulty_ints_model = slintimpl::VecModel::default();
         difficulty_ints_model.set_vec(difficulty_ints);
@@ -1193,25 +1238,48 @@ impl Menu {
         let stats_model = slintimpl::VecModel::default();
         stats_model.set_vec(stats);
 
-        SearchWindowItem {
+        SearchWindowCharacteristic {
             name: name.into(),
-            title: if title.is_empty() { name.into() } else { title.into() },
-            artist: artist.into(),
-            uploader_name: mapper.into(),
-            cover_img: empty_img.clone(),
-            duration: duration.into(),
-            bpm: bpm.into(),
-            score: score.into(),
-            preview_url: preview_url.into(),
-            download_url: download_url.into(),
             difficulty_ints: slintimpl::ModelRc::new(difficulty_ints_model),
             difficulty_strs: slintimpl::ModelRc::new(difficulty_strs_model),
             stats: slintimpl::ModelRc::new(stats_model),
-            can_favorite,
-            favorite,
-            active: false,
-            preview_active: false,
         }
+    }
+
+    // Characteristics which can be played (TODO: all characteristics, once the game supports
+    // them).
+    fn is_playable_characteristic(name: &str) -> bool {
+        name == CHAR_STANDARD
+    }
+
+    // Order of the characteristics in Beat Saber (BeatmapCharacteristicSO sorting order).
+    fn get_characteristic_order(name: &str) -> usize {
+        ["Standard", "OneSaber", "Legacy", "NoArrows", "360Degree", "90Degree", "Lightshow", "Lawless"].iter().position(|other| *other == name).unwrap_or(usize::MAX)
+    }
+
+    // Selected (characteristic name, difficulty) of the level details.
+    fn get_selection(window: &SearchWindow) -> Option<(String, i32)> {
+        let characteristic = window.get_detail_item().characteristics.row_data(usize::try_from(window.get_characteristic_index()).ok()?)?;
+        let difficulty_int = characteristic.difficulty_ints.row_data(usize::try_from(window.get_difficulty_index()).ok()?)?;
+
+        Some((characteristic.name.to_string(), difficulty_int))
+    }
+
+    // (characteristic index, difficulty index) of a level for the previous selection.
+    fn find_selection(item: &SearchWindowItem, characteristic_name: &str, difficulty_int: i32) -> (usize, usize) {
+        let characteristic_index = item.characteristics.iter().position(|characteristic| characteristic.name.as_str() == characteristic_name).unwrap_or(0);
+        let characteristic = item.characteristics.row_data(characteristic_index).unwrap_or_default();
+
+        (characteristic_index, Self::find_difficulty(&characteristic, difficulty_int))
+    }
+
+    // Index of the difficulty, or of the next lower one (the lowest, if there is no lower one).
+    fn find_difficulty(characteristic: &SearchWindowCharacteristic, difficulty_int: i32) -> usize {
+        let difficulty_ints: Vec<_> = characteristic.difficulty_ints.iter().collect();
+
+        difficulty_ints.iter().position(|other| *other == difficulty_int)
+            .or_else(|| difficulty_ints.iter().rposition(|other| *other < difficulty_int))
+            .unwrap_or(0)
     }
 
     // Stats of a difficulty like in the level details of Beat Saber (German number format).
@@ -1243,7 +1311,11 @@ impl Menu {
         let url = local_song.get_url().as_str();
         let favorite = favorites.iter().any(|favorite_url| favorite_url == url);
 
-        Self::create_item(local_song.get_name(), local_song.get_title(), local_song.get_author(), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, local_song.get_difficulties(), Vec::new(), true, favorite)
+        // TODO: all characteristics of the song, once LocalSong provides them.
+        let difficulties = local_song.get_difficulties();
+        let characteristics = if difficulties.is_empty() { Vec::new() } else { vec![Self::create_characteristic(CHAR_STANDARD, difficulties, Vec::new())] };
+
+        Self::create_item(local_song.get_name(), local_song.get_title(), local_song.get_author(), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, characteristics, true, favorite)
     }
 
     fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {

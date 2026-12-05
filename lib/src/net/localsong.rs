@@ -263,8 +263,8 @@ impl Request for LocalSongAudioRequest {
     }
 }
 
-// Stats of the Standard difficulties of a local song (like the level details of Beat Saber):
-// (difficulty, notes, obstacles, bombs).
+// Stats of the difficulties of a local song (like the level details of Beat Saber):
+// (characteristic, difficulty, notes, obstacles, bombs).
 pub struct LocalSongStatsRequest {
     url: Url,
 }
@@ -278,7 +278,7 @@ impl LocalSongStatsRequest {
 }
 
 impl Request for LocalSongStatsRequest {
-    type Response = Vec<(SongDifficulty, usize, usize, usize)>;
+    type Response = Vec<(String, SongDifficulty, usize, usize, usize)>;
     type Error = LocalSongError;
 
     async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
@@ -286,8 +286,7 @@ impl Request for LocalSongStatsRequest {
         let song_info = SongInfo::load(asset_mgr)?;
 
         Ok(song_info.get_beatmap_infos().iter()
-            .filter(|beatmap_info| beatmap_info.get_characteristic() == CHAR_STANDARD)
-            .filter_map(|beatmap_info| beatmap_info.load().ok().map(|beatmap| (beatmap_info.get_difficulty(), beatmap.get_notes().len(), beatmap.get_obstacles().len(), beatmap.get_bombs().len())))
+            .filter_map(|beatmap_info| beatmap_info.load().ok().map(|beatmap| (beatmap_info.get_characteristic().to_string(), beatmap_info.get_difficulty(), beatmap.get_notes().len(), beatmap.get_obstacles().len(), beatmap.get_bombs().len())))
             .collect())
     }
 }
