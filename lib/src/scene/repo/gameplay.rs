@@ -1,27 +1,49 @@
-// Gameplay rules like in Beat Saber (values taken from the original game data):
-// - Cut detection with the swept saber blade against the note box (BigCuttable).
-// - Good cut: correct saber, cut direction within 60 degrees, saber fast enough.
-// - Score: pre-swing (70), post-swing (30), accuracy (15), multiplied by the
-//   multiplier (x1, x2, x4, x8), combo and energy.
+// Gameplay rules like in Beat Saber. The rules and constants were read from the original
+// game (NoteCutter, GeometryTools.ThreePointsToBox, NoteBasicCutInfoHelper, GameNoteController,
+// SaberMovementData, SaberSwingRating(Counter), CutScoreBuffer, ScoreMultiplierCounter,
+// GameEnergyCounter, SaberClashChecker), this is an own implementation:
+//
+// - The blade is sampled every frame (500 samples): blade speed (fast rise, slow decay),
+//   normal of the swept plane and rotation angle per frame.
+// - Cut test: the area swept by the blade since the previous frame (a flat box from the
+//   current blade to the previous blade center) against the note boxes. Good cuts count in
+//   the big box (0.8 x 0.5 x 1.0), bad cuts only in the small box (0.35^3) in the center.
+// - Good cut: correct saber, blade speed > 2 m/s, cut direction within 60 degrees of the
+//   arrow and no stab (movement along the note axis). Dot notes: any direction, also stabs.
+// - Score: pre-swing 70 (100 degrees), post-swing 30 (60 degrees), accuracy 15 (distance of
+//   the note center to the cut plane, 0.3 m), multiplier x1/x2/x4/x8, energy.
 
-use std::collections::VecDeque;
+use cgmath::{InnerSpace, Quaternion, Vector3, Zero};
 
-use cgmath::{InnerSpace, Quaternion, Vector3, VectorSpace};
+pub type V3 = Vector3<f32>;
 
-use crate::render::model::SABER_DIR;
-use crate::scene::ScenePose;
+// Note boxes in note space: x lateral, y depth (towards the player is -y), z along the
+// arrow (the arrow points to -z). Beat Saber: NormalGameNote/NoteCube/BigCuttable and
+// SmallCuttable.
+pub struct NoteBoxDef {
+    center: [f32; 3],
+    half: [f32; 3],
+}
 
-// Beat Saber: NormalGameNote/NoteCube/BigCuttable (box 0.8 x 0.5 x 1.0, center z -0.25,
-// extending towards the player). Cube local coordinates: x lateral, y depth (towards the
-// player is -y), z along the cut direction.
-pub const NOTE_BOX_MIN: Vector3<f32> = Vector3::new(-0.4, -0.75, -0.25);
-pub const NOTE_BOX_MAX: Vector3<f32> = Vector3::new(0.4, 0.25, 0.25);
+pub const NOTE_BIG_BOX: NoteBoxDef = NoteBoxDef {
+    center: [0.0, -0.25, 0.0],
+    half: [0.4, 0.5, 0.25],
+};
+
+pub const NOTE_SMALL_BOX: NoteBoxDef = NoteBoxDef {
+    center: [0.0, 0.0, 0.0],
+    half: [0.175, 0.175, 0.175],
+};
 
 // Beat Saber: BombNote/Mesh (sphere collider).
 pub const BOMB_RADIUS: f32 = 0.18; // [m]
 
-pub const CUT_ANGLE_TOLERANCE: f32 = 60.0; // [deg]
-pub const MIN_CUT_SPEED: f32 = 2.0; // [m/s]
+pub const SABER_LEN: f32 = 1.0; // [m] (Beat Saber: blade bottom at the saber origin, top at 1 m)
+
+const CUT_ANGLE_TOLERANCE: f32 = 60.0; // [deg]
+const MIN_BLADE_SPEED: f32 = 2.0; // [m/s]
+const SABER_CLASH_DIST: f32 = 0.08; // [m]
+const SABER_CLASH_DELAY: f32 = 0.1; // [s]
 
 // Beat Saber: HapticPresetSO (duration [s], strength).
 pub const HAPTIC_CUT: (f32, f32) = (0.13, 1.0);
@@ -30,223 +52,400 @@ pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
 // Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
 pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
 
-const BLADE_LEN: f32 = 1.0; // [m]
-const SWEEP_STEPS: usize = 6;
+const MOVEMENT_SAMPLES: usize = 500;
+const SWING_RATING_TIME: f32 = 0.4; // [s]
 
-const MAX_PRE_SWING: f32 = 100.0; // [deg]
-const MAX_POST_SWING: f32 = 60.0; // [deg]
-const MAX_ACC_DIST: f32 = 0.3; // [m]
-const POST_SWING_TIME: f32 = 0.3; // [s]
-const SWING_HISTORY: f32 = 0.4; // [s]
+const MAX_CENTER_DIST: f32 = 0.3; // [m]
+const MAX_BEFORE_CUT_SCORE: f32 = 70.0;
+const MAX_AFTER_CUT_SCORE: f32 = 30.0;
+const MAX_CENTER_DIST_SCORE: f32 = 15.0;
+pub const MAX_CUT_SCORE: u32 = 115;
 
-#[derive(Clone, Copy)]
-pub struct SaberMotion {
-    has_blade: bool,
-    valid: bool, // Previous and current blade are known.
-    prev_bottom: Vector3<f32>,
-    prev_top: Vector3<f32>,
-    bottom: Vector3<f32>,
-    top: Vector3<f32>,
-    dt: f32,
-    tip_speed: f32,
+// Beat Saber: GameEnergyCounter.
+const ENERGY_START: f32 = 0.5;
+const ENERGY_GOOD_CUT: f32 = 0.01;
+const ENERGY_BAD_CUT: f32 = -0.1;
+const ENERGY_MISS: f32 = -0.15;
+const ENERGY_BOMB: f32 = -0.15;
+const ENERGY_OBSTACLE: f32 = -1.3; // [1/s]
+
+// Unity: Vector3.Angle [deg].
+fn angle_deg(a: &V3, b: &V3) -> f32 {
+    let denom = (a.magnitude2() * b.magnitude2()).sqrt();
+    if denom < 1.0e-15 {
+        return 0.0;
+    }
+
+    (a.dot(*b) / denom).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
-impl SaberMotion {
-    pub fn new() -> Self {
-        let zero = Vector3::new(0.0, 0.0, 0.0);
+// Unity: Vector3.normalized (zero for very short vectors).
+fn normalize_or_zero(v: V3) -> V3 {
+    let len = v.magnitude();
 
+    if len > 1.0e-5 {
+        v / len
+    } else {
+        V3::zero()
+    }
+}
+
+// Unity: Mathf.RoundToInt (round half to even).
+fn round_to_int(value: f32) -> u32 {
+    value.round_ties_even().max(0.0) as u32
+}
+
+// Beat Saber: SaberSwingRating.
+fn normal_rating(normal_diff: f32) -> f32 {
+    1.0 - ((normal_diff - 75.0) / 15.0).clamp(0.0, 1.0)
+}
+
+fn before_cut_step_rating(angle: f32, normal_diff: f32) -> f32 {
+    angle * normal_rating(normal_diff) / 100.0
+}
+
+fn after_cut_step_rating(angle: f32, normal_diff: f32) -> f32 {
+    angle * normal_rating(normal_diff) / 60.0
+}
+
+#[derive(Clone, Copy)]
+pub struct BladeSample {
+    pub time: f32,
+    pub top: V3,
+    pub bottom: V3,
+    pub normal: V3, // Normal of the plane swept since the previous sample.
+    pub angle: f32, // Rotation of the blade since the previous sample [deg].
+}
+
+impl BladeSample {
+    const ZERO: Self = Self {
+        time: 0.0,
+        top: V3::new(0.0, 0.0, 0.0),
+        bottom: V3::new(0.0, 0.0, 0.0),
+        normal: V3::new(0.0, 0.0, 0.0),
+        angle: 0.0,
+    };
+}
+
+// Movement history of a saber blade (Beat Saber: SaberMovementData).
+pub struct SaberMovement {
+    data: Box<[BladeSample]>,
+    next: usize,
+    valid: usize,
+    blade_speed: f32,
+}
+
+impl SaberMovement {
+    pub fn new() -> Self {
         Self {
-            has_blade: false,
-            valid: false,
-            prev_bottom: zero,
-            prev_top: zero,
-            bottom: zero,
-            top: zero,
-            dt: 1.0,
-            tip_speed: 0.0,
+            data: vec![BladeSample::ZERO; MOVEMENT_SAMPLES].into_boxed_slice(),
+            next: 0,
+            valid: 0,
+            blade_speed: 0.0,
         }
     }
 
-    pub fn update(&mut self, pose_opt: Option<&dyn ScenePose>, dt: f32) {
-        match pose_opt {
-            Some(pose) if pose.get_render() && dt > 0.0 => {
-                let dir = pose.get_rot() * SABER_DIR.normalize();
-                let bottom = *pose.get_pos();
-                let top = bottom + dir * BLADE_LEN;
+    pub fn reset(&mut self) {
+        self.valid = 0;
+        self.blade_speed = 0.0;
+    }
 
-                if self.has_blade {
-                    self.prev_bottom = self.bottom;
-                    self.prev_top = self.top;
-                    self.valid = true;
-                } else {
-                    self.prev_bottom = bottom;
-                    self.prev_top = top;
-                    self.valid = false;
+    fn index_back(&self, n: usize) -> usize {
+        let len = self.data.len();
+        (self.next + len - 1 - n) % len
+    }
+
+    pub fn last(&self) -> Option<&BladeSample> {
+        (self.valid >= 1).then(|| &self.data[self.index_back(0)])
+    }
+
+    pub fn prev(&self) -> Option<&BladeSample> {
+        (self.valid >= 2).then(|| &self.data[self.index_back(1)])
+    }
+
+    // Smoothed speed of the blade top [m/s].
+    pub fn get_blade_speed(&self) -> f32 {
+        self.blade_speed
+    }
+
+    pub fn add(&mut self, top: V3, bottom: V3, time: f32) {
+        let (normal, angle) = match self.last().copied() {
+            Some(prev) => {
+                let dt = time - prev.time;
+
+                if dt > 1.0e-4 {
+                    let speed = ((top - prev.top) / dt).magnitude().min(100.0);
+                    let rate = if speed < self.blade_speed { 2.0 } else { 24.0 };
+
+                    self.blade_speed += (speed - self.blade_speed) * (dt * rate).min(1.0);
                 }
 
-                self.bottom = bottom;
-                self.top = top;
-                self.has_blade = true;
-                self.dt = dt;
-                self.tip_speed = if self.valid { (self.top - self.prev_top).magnitude() / dt } else { 0.0 };
+                let normal = normalize_or_zero((top - bottom).cross((prev.top + prev.bottom) * 0.5 - bottom));
+                let angle = angle_deg(&(prev.top - prev.bottom), &(top - bottom));
+
+                (normal, angle)
             },
-            _ => {
-                self.has_blade = false;
-                self.valid = false;
-                self.tip_speed = 0.0;
-            },
-        }
+            None => (V3::zero(), 0.0),
+        };
+
+        let next = self.next;
+        self.data[next] = BladeSample {
+            time,
+            top,
+            bottom,
+            normal,
+            angle,
+        };
+
+        self.next = (next + 1) % self.data.len();
+        self.valid = (self.valid + 1).min(self.data.len());
     }
 
-    pub fn is_valid(&self) -> bool {
-        self.valid
-    }
-
-    pub fn get_tip_speed(&self) -> f32 {
-        self.tip_speed
-    }
-
-    pub fn get_blade(&self) -> Option<(Vector3<f32>, Vector3<f32>)> {
-        self.has_blade.then_some((self.bottom, self.top))
-    }
-
-    pub fn get_dir(&self) -> Vector3<f32> {
-        (self.top - self.bottom).normalize()
-    }
-
-    // Swept blade (between the previous and the current frame) against an oriented box.
-    // Returns the fraction along the blade and the hit point.
-    pub fn sweep_box(&self, pos: &Vector3<f32>, rot: &Quaternion<f32>, min: &Vector3<f32>, max: &Vector3<f32>) -> Option<(f32, Vector3<f32>)> {
-        if !self.valid {
-            return None;
+    // Swing angle before the cut (up to 0.4 s, while the swing plane deviates at most
+    // 90 degrees), rated 0..1 (1 = 100 degrees).
+    pub fn compute_swing_rating(&self, last_angle_opt: Option<f32>) -> f32 {
+        if self.valid < 2 {
+            return 0.0;
         }
 
-        let inv_rot = rot.conjugate();
+        let last = &self.data[self.index_back(0)];
+        let time0 = last.time;
+        let normal0 = last.normal;
 
-        for k in 0..=SWEEP_STEPS {
-            let f = k as f32 / SWEEP_STEPS as f32;
-            let a = self.prev_bottom.lerp(self.bottom, f);
-            let b = self.prev_top.lerp(self.top, f);
+        let mut rating = before_cut_step_rating(last_angle_opt.unwrap_or(last.angle), 0.0);
+        let mut time = time0;
+        let mut count = 2;
+        let mut n = 0;
 
-            if let Some(t) = segment_box(&(inv_rot * (a - pos)), &(inv_rot * (b - pos)), min, max) {
-                return Some((t, a + (b - a) * t));
+        while time0 - time < SWING_RATING_TIME && count < self.valid {
+            n += 1;
+
+            let sample = &self.data[self.index_back(n)];
+            let normal_diff = angle_deg(&sample.normal, &normal0);
+
+            if normal_diff > 90.0 {
+                break;
             }
+
+            rating += before_cut_step_rating(sample.angle, normal_diff);
+            time = sample.time;
+            count += 1;
         }
 
-        None
+        rating.min(1.0)
     }
+}
 
-    // Swept blade against a sphere.
-    pub fn sweep_sphere(&self, center: &Vector3<f32>, radius: f32) -> bool {
-        if !self.valid {
-            return false;
+// Area swept by the blade since the previous frame (Beat Saber: NoteCutter.Cut).
+#[derive(Clone, Copy)]
+pub struct CutRect {
+    center: V3,
+    axes: [V3; 3], // Side, plane normal, blade direction.
+    half: [f32; 3],
+    normal: V3,
+    cut_dir: V3, // Movement of the blade top since the previous frame.
+    blade_speed: f32,
+}
+
+impl CutRect {
+    pub fn new(movement: &SaberMovement) -> Option<Self> {
+        let last = movement.last()?;
+        let prev = movement.prev()?;
+
+        let p0 = last.top;
+        let p1 = last.bottom;
+        let p2 = (prev.top + prev.bottom) * 0.5;
+
+        let normal = normalize_or_zero((p1 - p2).cross(p0 - p2));
+        if normal.magnitude2() <= 1.0e-5 {
+            return None; // The blade didn't move.
         }
 
-        (0..=SWEEP_STEPS).any(|k| {
-            let f = k as f32 / SWEEP_STEPS as f32;
-            segment_point_dist(&self.prev_bottom.lerp(self.bottom, f), &self.prev_top.lerp(self.top, f), center) <= radius
+        let dir = normalize_or_zero(p0 - p1);
+        let side = dir.cross(normal);
+        let depth = side.dot(p2 - p0).abs();
+        let length = (p0 - p1).magnitude();
+        let center = (p0 + p1) * 0.5 - side * (depth * 0.5);
+
+        Some(Self {
+            center,
+            axes: [side, normal, dir],
+            half: [depth * 0.5, 0.0, length * 0.5],
+            normal,
+            cut_dir: last.top - prev.top,
+            blade_speed: movement.get_blade_speed(),
         })
     }
 
-    // Velocity of the blade at the given fraction along the blade [m/s].
-    pub fn velocity_at(&self, s: f32) -> Vector3<f32> {
-        (self.bottom.lerp(self.top, s) - self.prev_bottom.lerp(self.prev_top, s)) / self.dt
+    pub fn overlaps_box(&self, pos: &V3, rot: &Quaternion<f32>, def: &NoteBoxDef) -> bool {
+        let axes = [*rot * V3::unit_x(), *rot * V3::unit_y(), *rot * V3::unit_z()];
+        let center = pos + *rot * V3::from(def.center);
+
+        obb_overlap(&self.center, &self.axes, &self.half, &center, &axes, &def.half)
     }
 
-    // Distance between the blades of two sabers (for saber clash).
-    pub fn distance_to(&self, other: &SaberMotion) -> Option<f32> {
-        if !self.has_blade || !other.has_blade {
-            return None;
+    pub fn overlaps_sphere(&self, center: &V3, radius: f32) -> bool {
+        let d = center - self.center;
+        let mut closest = self.center;
+
+        for i in 0..3 {
+            closest += self.axes[i] * d.dot(self.axes[i]).clamp(-self.half[i], self.half[i]);
         }
 
-        Some(segment_segment_dist(&self.bottom, &self.top, &other.bottom, &other.top))
+        (center - closest).magnitude2() <= radius * radius
+    }
+
+    // Cut info for a note (Beat Saber: NoteBasicCutInfoHelper.GetBasicCutInfo).
+    pub fn calc_cut_info(&self, note_pos: &V3, note_rot: &Quaternion<f32>, any: bool, saber_type_ok: bool) -> CutInfo {
+        // Note space: x lateral, y depth, z along the arrow (the arrow points to -z).
+
+        let v = note_rot.conjugate() * self.cut_dir;
+
+        let stab = v.y.abs() > v.x.abs() * 10.0 && v.y.abs() > v.z.abs() * 10.0;
+        let angle = v.z.atan2(v.x).to_degrees(); // -90: in the direction of the arrow.
+        let direction_ok = any || !stab && angle > -90.0 - CUT_ANGLE_TOLERANCE && angle < -90.0 + CUT_ANGLE_TOLERANCE;
+        let speed_ok = self.blade_speed > MIN_BLADE_SPEED;
+
+        let dist = self.normal.dot(note_pos - self.center);
+
+        CutInfo {
+            direction_ok,
+            speed_ok,
+            saber_type_ok,
+            center_dist: dist.abs(),
+            point: note_pos - self.normal * dist,
+            normal: self.normal,
+            saber_dir: normalize_or_zero(self.cut_dir),
+            saber_speed: self.blade_speed,
+        }
     }
 }
 
-// Segment a..b against axis aligned box, returns the entry fraction.
-fn segment_box(a: &Vector3<f32>, b: &Vector3<f32>, min: &Vector3<f32>, max: &Vector3<f32>) -> Option<f32> {
-    let d = b - a;
-    let mut t0: f32 = 0.0;
-    let mut t1: f32 = 1.0;
+pub struct CutInfo {
+    pub direction_ok: bool,
+    pub speed_ok: bool,
+    pub saber_type_ok: bool,
+    pub center_dist: f32, // Distance of the note center to the cut plane [m].
+    pub point: V3, // Point on the cut plane, closest to the note center.
+    pub normal: V3, // Normal of the cut plane.
+    pub saber_dir: V3,
+    pub saber_speed: f32,
+}
 
-    for axis in 0..3 {
-        if d[axis].abs() < 1.0e-9 {
-            if a[axis] < min[axis] || a[axis] > max[axis] {
-                return None;
+impl CutInfo {
+    pub fn is_good(&self) -> bool {
+        self.direction_ok && self.speed_ok && self.saber_type_ok
+    }
+}
+
+// Separating axis test of two oriented boxes (half sizes may be 0).
+fn obb_overlap(c_a: &V3, axes_a: &[V3; 3], h_a: &[f32; 3], c_b: &V3, axes_b: &[V3; 3], h_b: &[f32; 3]) -> bool {
+    const EPS: f32 = 1.0e-6;
+
+    let mut r = [[0.0_f32; 3]; 3];
+    let mut abs_r = [[0.0_f32; 3]; 3];
+
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = axes_a[i].dot(axes_b[j]);
+            abs_r[i][j] = r[i][j].abs() + EPS;
+        }
+    }
+
+    let d = c_b - c_a;
+    let t = [d.dot(axes_a[0]), d.dot(axes_a[1]), d.dot(axes_a[2])];
+
+    for i in 0..3 {
+        let rb = h_b[0] * abs_r[i][0] + h_b[1] * abs_r[i][1] + h_b[2] * abs_r[i][2];
+        if t[i].abs() > h_a[i] + rb {
+            return false;
+        }
+    }
+
+    for j in 0..3 {
+        let ra = h_a[0] * abs_r[0][j] + h_a[1] * abs_r[1][j] + h_a[2] * abs_r[2][j];
+        let tj = t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j];
+        if tj.abs() > ra + h_b[j] {
+            return false;
+        }
+    }
+
+    for i in 0..3 {
+        let i1 = (i + 1) % 3;
+        let i2 = (i + 2) % 3;
+
+        for j in 0..3 {
+            let j1 = (j + 1) % 3;
+            let j2 = (j + 2) % 3;
+
+            let ra = h_a[i1] * abs_r[i2][j] + h_a[i2] * abs_r[i1][j];
+            let rb = h_b[j1] * abs_r[i][j2] + h_b[j2] * abs_r[i][j1];
+            let tt = t[i2] * r[i1][j] - t[i1] * r[i2][j];
+
+            if tt.abs() > ra + rb {
+                return false;
             }
+        }
+    }
+
+    true
+}
+
+// Closest points of two segments (p1..q1, p2..q2), returns (distance, midpoint).
+pub fn segment_segment_closest(p1: &V3, q1: &V3, p2: &V3, q2: &V3) -> (f32, V3) {
+    const EPS: f32 = 1.0e-6;
+
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
         } else {
-            let inv = 1.0 / d[axis];
-            let mut ta = (min[axis] - a[axis]) * inv;
-            let mut tb = (max[axis] - a[axis]) * inv;
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > EPS { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let mut t = (b * s + f) / e;
 
-            if ta > tb {
-                std::mem::swap(&mut ta, &mut tb);
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
             }
 
-            t0 = t0.max(ta);
-            t1 = t1.min(tb);
-
-            if t0 > t1 {
-                return None;
-            }
+            (s, t)
         }
-    }
+    };
 
-    Some(t0)
+    let c1 = p1 + d1 * s;
+    let c2 = p2 + d2 * t;
+
+    ((c1 - c2).magnitude(), (c1 + c2) * 0.5)
 }
 
-fn segment_point_dist(a: &Vector3<f32>, b: &Vector3<f32>, p: &Vector3<f32>) -> f32 {
-    let ab = b - a;
-    let t = ((p - a).dot(ab) / ab.magnitude2().max(1.0e-9)).clamp(0.0, 1.0);
-    (p - (a + ab * t)).magnitude()
-}
-
-fn segment_segment_dist(p1: &Vector3<f32>, q1: &Vector3<f32>, p2: &Vector3<f32>, q2: &Vector3<f32>) -> f32 {
-    // Sampling is good enough for the clash effect.
-
-    (0..=8).map(|i| {
-        let f = i as f32 / 8.0;
-        segment_point_dist(p2, q2, &p1.lerp(*q1, f))
-    }).fold(f32::INFINITY, f32::min)
-}
-
-// Cut direction check like in Beat Saber (NoteBasicCutInfoHelper):
-// - The movement is transformed into the note space.
-// - Stabbing straight into the note (movement mostly along the depth axis, more than
-//   10 times the other components) is never a good cut, not even for dot notes.
-// - Otherwise the movement has to be within 60 degrees of the arrow direction, dot
-//   notes can be cut in any direction.
-pub fn is_cut_dir_ok(velocity: &Vector3<f32>, note_rot: &Quaternion<f32>, any: bool) -> bool {
-    // Note space: x lateral, y depth, z along the arrow (the arrow points to -z).
-
-    let v = note_rot.conjugate() * *velocity;
-
-    let stab = v.y.abs() > v.x.abs() * 10.0 && v.y.abs() > v.z.abs() * 10.0;
-    if stab {
-        return false;
+// Saber clash (Beat Saber: SaberClashChecker): the blades are closer than 8 cm.
+pub fn check_saber_clash(movements: &[SaberMovement; 2], play_time: f32) -> Option<V3> {
+    if play_time < SABER_CLASH_DELAY {
+        return None;
     }
 
-    if any {
-        return true;
-    }
+    let l = movements[0].last()?;
+    let r = movements[1].last()?;
+    let (dist, point) = segment_segment_closest(&l.bottom, &l.top, &r.bottom, &r.top);
 
-    let lateral = Vector3::new(v.x, 0.0, v.z);
-    if lateral.magnitude2() < 1.0e-12 {
-        return false;
-    }
-
-    let cos = lateral.normalize().dot(Vector3::new(0.0, 0.0, -1.0)).clamp(-1.0, 1.0);
-    cos.acos().to_degrees() < CUT_ANGLE_TOLERANCE
-}
-
-// Accuracy: distance of the note center from the cut plane.
-pub fn calc_cut_dist(center: &Vector3<f32>, hit: &Vector3<f32>, blade_dir: &Vector3<f32>, velocity: &Vector3<f32>) -> f32 {
-    let normal = blade_dir.cross(*velocity);
-    if normal.magnitude2() < 1.0e-9 {
-        return MAX_ACC_DIST;
-    }
-
-    (center - hit).dot(normal.normalize()).abs()
+    (dist < SABER_CLASH_DIST).then_some(point)
 }
 
 // Beat Saber: NoteCutSoundEffect._speedToVolumeCurve (0 below 1.5 m/s, 1 above 4 m/s).
@@ -255,93 +454,136 @@ pub fn speed_to_volume(speed: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-// Swing angle history of a saber.
-pub struct SwingTracker {
-    samples: VecDeque<(f32, Vector3<f32>)>, // (ts, blade direction), newest at the back
+// Swing rating of a cut (Beat Saber: SaberSwingRatingCounter). The rating is finished,
+// when the blade top crossed the plane through the note center and the post-swing is
+// complete, or after 0.4 s.
+pub struct SwingRatingCounter {
+    cut_plane_normal: V3,
+    cut_time: f32,
+    before_rating: f32,
+    after_rating: f32,
+    plane_center: V3,
+    note_forward: V3,
+    plane_was_cut: bool,
+    finished: bool,
 }
 
-impl SwingTracker {
-    pub fn new() -> Self {
-        Self {
-            samples: VecDeque::new(),
+impl SwingRatingCounter {
+    fn new(movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>) -> Self {
+        let last = *movement.last().expect("Blade sample missing");
+
+        let mut counter = Self {
+            cut_plane_normal: last.normal,
+            cut_time: last.time,
+            before_rating: movement.compute_swing_rating(None),
+            after_rating: 0.0,
+            plane_center: *note_pos,
+            note_forward: *note_rot * V3::unit_y(),
+            plane_was_cut: false,
+            finished: false,
+        };
+
+        if let Some(prev) = movement.prev().copied() {
+            counter.process(&last, &prev, true, movement);
         }
+
+        counter
     }
 
-    pub fn add(&mut self, ts: f32, dir: Vector3<f32>) {
-        if let Some((last_ts, _)) = self.samples.back() && ts <= *last_ts {
+    // Called after a new blade sample was added (new = last sample of the movement).
+    fn process(&mut self, new: &BladeSample, prev: &BladeSample, prev_valid: bool, movement: &SaberMovement) {
+        if self.finished {
             return;
         }
 
-        self.samples.push_back((ts, dir));
-
-        while let Some((first_ts, _)) = self.samples.front() && ts - *first_ts > 1.0 {
-            self.samples.pop_front();
+        if new.time - self.cut_time > SWING_RATING_TIME || self.plane_was_cut && self.after_rating >= 1.0 {
+            self.finished = true;
+            return;
         }
-    }
 
-    pub fn clear(&mut self) {
-        self.samples.clear();
-    }
+        if !prev_valid {
+            return;
+        }
 
-    // Angle [deg] of the current swing before ts (until the swing changes direction).
-    pub fn get_pre_swing(&self, ts: f32) -> f32 {
-        let samples: Vec<_> = self.samples.iter().filter(|(sample_ts, _)| *sample_ts <= ts && ts - *sample_ts <= SWING_HISTORY).copied().collect();
-        Self::accumulate(samples.iter().rev())
-    }
+        let crossed = if !self.plane_was_cut {
+            let plane_normal = self.cut_plane_normal.cross(self.note_forward);
+            let dist_new = plane_normal.dot(new.top - self.plane_center);
+            let dist_prev = plane_normal.dot(prev.top - self.plane_center);
 
-    // Angle [deg] swept between t0 and t1 (until the swing changes direction).
-    pub fn get_post_swing(&self, t0: f32, t1: f32) -> f32 {
-        let samples: Vec<_> = self.samples.iter().filter(|(sample_ts, _)| *sample_ts >= t0 && *sample_ts <= t1).copied().collect();
-        Self::accumulate(samples.iter())
-    }
+            ((dist_new > 0.0) != (dist_prev > 0.0)).then_some((dist_prev, dist_new))
+        } else {
+            None
+        };
 
-    fn accumulate<'a, I: Iterator<Item = &'a (f32, Vector3<f32>)>>(it: I) -> f32 {
-        let mut total = 0.0;
-        let mut prev_opt: Option<Vector3<f32>> = None;
-        let mut axis_opt: Option<Vector3<f32>> = None;
+        if let Some((dist_prev, dist_new)) = crossed {
+            // The blade top crossed the plane through the note center: rate the swing
+            // before and after this point.
 
-        for (_, dir) in it {
-            if let Some(prev) = prev_opt {
-                let axis = prev.cross(*dir);
-                let len = axis.magnitude();
+            let f = dist_prev / (dist_prev - dist_new);
+            let cut_top = prev.top + (new.top - prev.top) * f;
+            let cut_bottom = (prev.bottom + new.bottom) * 0.5;
+            let cut_blade = cut_top - cut_bottom;
 
-                if len > 1.0e-6 {
-                    if let Some(prev_axis) = axis_opt && prev_axis.dot(axis / len) < 0.0 {
-                        break; // Swing direction changed.
-                    }
+            let angle_before = angle_deg(&cut_blade, &(prev.top - prev.bottom));
+            let angle_after = angle_deg(&cut_blade, &(new.top - new.bottom));
 
-                    axis_opt = Some(axis / len);
-                    total += prev.dot(*dir).clamp(-1.0, 1.0).acos().to_degrees();
-                }
+            self.cut_time = new.time;
+            self.before_rating = movement.compute_swing_rating(Some(angle_before));
+            self.after_rating = after_cut_step_rating(angle_after, 0.0).min(1.0);
+            self.plane_was_cut = true;
+        } else {
+            let normal_diff = angle_deg(&new.normal, &self.cut_plane_normal);
+
+            if normal_diff > 90.0 {
+                self.finished = true;
+                return;
             }
 
-            prev_opt = Some(*dir);
+            self.after_rating = (self.after_rating + after_cut_step_rating(new.angle, normal_diff)).min(1.0);
         }
-
-        total
     }
 }
 
+// Beat Saber: CutScoreBuffer.
+fn calc_cut_score(before_rating: f32, after_rating: f32, center_dist: f32) -> (u32, u32, u32) {
+    let before = round_to_int(MAX_BEFORE_CUT_SCORE * before_rating);
+    let after = round_to_int(MAX_AFTER_CUT_SCORE * after_rating);
+    let acc = round_to_int(MAX_CENTER_DIST_SCORE * (1.0 - (center_dist / MAX_CENTER_DIST).clamp(0.0, 1.0)));
+
+    (before, after, acc)
+}
+
 struct PendingCut {
+    id: u32,
     saber: usize,
-    ts: f32,
-    base: u32, // Pre-swing + accuracy score.
+    counter: SwingRatingCounter,
+    center_dist: f32,
     multiplier: u32,
+    time: f32,
+}
+
+pub struct FinishedCut {
+    pub id: u32,
+    pub score: u32,
+    pub acc_max: bool,
 }
 
 // Score, combo, multiplier and energy like in Beat Saber.
 pub struct Scoring {
-    pub score: u32,
+    pub score: u32, // Multiplied score.
     pub max_score: u32,
     pub combo: u32,
     pub max_combo: u32,
     pub multiplier: u32,
     pub multiplier_progress: u32,
+    multiplier_max_progress: u32,
     pub energy: f32,
+    pub reached_zero_energy: bool,
     pub good_cuts: u32,
     pub bad_cuts: u32,
     pub misses: u32,
     notes_seen: u32,
+    next_id: u32,
     pending: Vec<PendingCut>,
 }
 
@@ -354,18 +596,25 @@ impl Scoring {
             max_combo: 0,
             multiplier: 1,
             multiplier_progress: 0,
-            energy: 0.5,
+            multiplier_max_progress: 2,
+            energy: ENERGY_START,
+            reached_zero_energy: false,
             good_cuts: 0,
             bad_cuts: 0,
             misses: 0,
             notes_seen: 0,
+            next_id: 0,
             pending: Vec::new(),
         }
     }
 
-    // Multiplier progress needed for the next multiplier.
-    pub fn get_multiplier_needed(&self) -> u32 {
-        self.multiplier * 2
+    // Multiplier progress 0..1 (for the HUD).
+    pub fn get_multiplier_fraction(&self) -> f32 {
+        if self.multiplier >= 8 {
+            1.0
+        } else {
+            self.multiplier_progress as f32 / self.multiplier_max_progress as f32
+        }
     }
 
     fn add_max_score(&mut self) {
@@ -378,47 +627,70 @@ impl Scoring {
             _ => 8,
         };
 
-        self.max_score += 115 * multiplier;
+        self.max_score += MAX_CUT_SCORE * multiplier;
         self.notes_seen += 1;
     }
 
+    // Beat Saber: ScoreMultiplierCounter.ProcessMultiplierEvent.
     fn inc_multiplier(&mut self) {
         if self.multiplier < 8 {
-            self.multiplier_progress += 1;
+            if self.multiplier_progress < self.multiplier_max_progress {
+                self.multiplier_progress += 1;
+            }
 
-            if self.multiplier_progress >= self.get_multiplier_needed() {
+            if self.multiplier_progress >= self.multiplier_max_progress {
                 self.multiplier *= 2;
                 self.multiplier_progress = 0;
+                self.multiplier_max_progress = self.multiplier * 2;
             }
         }
     }
 
     fn dec_multiplier(&mut self) {
+        self.multiplier_progress = 0;
+
         if self.multiplier > 1 {
             self.multiplier /= 2;
+            self.multiplier_max_progress = self.multiplier * 2;
         }
-
-        self.multiplier_progress = 0;
     }
 
-    pub fn good_cut(&mut self, saber: usize, ts: f32, pre_swing: f32, cut_dist: f32) {
+    fn change_energy(&mut self, delta: f32) {
+        self.energy = (self.energy + delta).clamp(0.0, 1.0);
+
+        if self.energy <= 1.0e-5 {
+            self.energy = 0.0;
+            self.reached_zero_energy = true;
+        }
+    }
+
+    // Good cut: the swing rating continues with the next blade samples. Returns the id of
+    // the cut and the current (not yet final) score.
+    pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32) -> (u32, u32) {
         self.add_max_score();
         self.inc_multiplier();
 
         self.good_cuts += 1;
         self.combo += 1;
         self.max_combo = self.max_combo.max(self.combo);
-        self.energy = (self.energy + 0.01).min(1.0);
+        self.change_energy(ENERGY_GOOD_CUT);
 
-        let pre_score = (70.0 * (pre_swing / MAX_PRE_SWING).clamp(0.0, 1.0)).round() as u32;
-        let acc_score = (15.0 * (1.0 - (cut_dist / MAX_ACC_DIST).clamp(0.0, 1.0))).round() as u32;
+        let counter = SwingRatingCounter::new(movement, note_pos, note_rot);
+        let (before, after, acc) = calc_cut_score(counter.before_rating, counter.after_rating, center_dist);
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
 
         self.pending.push(PendingCut {
+            id,
             saber,
-            ts,
-            base: pre_score + acc_score,
+            counter,
+            center_dist,
             multiplier: self.multiplier,
+            time,
         });
+
+        (id, before + after + acc)
     }
 
     pub fn bad_cut(&mut self) {
@@ -427,7 +699,7 @@ impl Scoring {
 
         self.bad_cuts += 1;
         self.combo = 0;
-        self.energy = (self.energy - 0.1).max(0.0);
+        self.change_energy(ENERGY_BAD_CUT);
     }
 
     pub fn miss(&mut self) {
@@ -436,46 +708,79 @@ impl Scoring {
 
         self.misses += 1;
         self.combo = 0;
-        self.energy = (self.energy - 0.15).max(0.0);
+        self.change_energy(ENERGY_MISS);
     }
 
     pub fn bomb(&mut self) {
         self.dec_multiplier();
 
         self.combo = 0;
-        self.energy = (self.energy - 0.15).max(0.0);
+        self.change_energy(ENERGY_BOMB);
     }
 
-    // Finishes the post-swing rating of the cuts. Returns true, if the score changed.
-    pub fn update(&mut self, ts: f32, swings: &[SwingTracker; 2]) -> bool {
-        let mut changed = false;
+    // Head inside an obstacle.
+    pub fn obstacle(&mut self, dt: f32) {
+        self.change_energy(ENERGY_OBSTACLE * dt);
+    }
+
+    // A new blade sample of the saber was added.
+    pub fn process_blade_sample(&mut self, saber: usize, movement: &SaberMovement) {
+        let (Some(new), Some(prev)) = (movement.last().copied(), movement.prev().copied()) else {
+            return;
+        };
+
+        for cut in self.pending.iter_mut().filter(|cut| cut.saber == saber) {
+            cut.counter.process(&new, &prev, true, movement);
+        }
+    }
+
+    // Adds the score of the finished cuts.
+    pub fn update(&mut self, time: f32) -> Vec<FinishedCut> {
+        let mut finished = Vec::new();
         let mut i = 0;
 
         while i < self.pending.len() {
             let cut = &self.pending[i];
 
-            if ts - cut.ts >= POST_SWING_TIME || ts < cut.ts {
-                let post_swing = swings[cut.saber].get_post_swing(cut.ts, cut.ts + POST_SWING_TIME);
-                let post_score = (30.0 * (post_swing / MAX_POST_SWING).clamp(0.0, 1.0)).round() as u32;
+            // No blade samples (saber not tracked): finish after the rating time.
 
-                self.score += (cut.base + post_score) * cut.multiplier;
+            if cut.counter.finished || time - cut.time > SWING_RATING_TIME + 0.1 {
+                let (before, after, acc) = calc_cut_score(cut.counter.before_rating, cut.counter.after_rating, cut.center_dist);
+                let score = before + after + acc;
+
+                self.score += score * cut.multiplier;
+
+                finished.push(FinishedCut {
+                    id: cut.id,
+                    score,
+                    acc_max: acc as f32 >= MAX_CENTER_DIST_SCORE,
+                });
+
                 self.pending.swap_remove(i);
-                changed = true;
             } else {
                 i += 1;
             }
         }
 
-        changed
+        finished
+    }
+
+    // Score with the modifiers (No Fail: half score after the energy reached zero).
+    pub fn get_modified_score(&self, no_fail: bool) -> u32 {
+        if no_fail && self.reached_zero_energy {
+            self.score / 2
+        } else {
+            self.score
+        }
     }
 
     // Relative score [0..1] and rank like in Beat Saber.
-    pub fn get_rank(&self) -> (f32, &'static str) {
+    pub fn get_rank(&self, no_fail: bool) -> (f32, &'static str) {
         if self.max_score == 0 {
             return (1.0, "SS");
         }
 
-        let relative = self.score as f32 / self.max_score as f32;
+        let relative = self.get_modified_score(no_fail) as f32 / self.max_score as f32;
 
         let rank = if relative >= 0.9 {
             "SS"

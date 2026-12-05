@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
-use cgmath::{Angle, Deg, InnerSpace, Matrix4, One, Quaternion, Rotation3, Vector3};
+use cgmath::{Angle, Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::asset::AssetManagerRc;
 use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioTimestamp, HitSoundBank, HitSoundsHandle};
@@ -14,10 +15,12 @@ use crate::render::model::*;
 use crate::scene::{MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window};
 use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
-use super::gameplay::{BOMB_RADIUS, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, MIN_CUT_SPEED, NOTE_BOX_MAX, NOTE_BOX_MIN, SaberMotion, Scoring, SwingTracker, calc_cut_dist, is_cut_dir_ok, speed_to_volume};
+use super::cutfx::CutFx;
+use super::flyingtext::FlyingTexts;
+use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
-use crate::ui::{ComboHud, EnergyHud, ScoreHud, UILoop, UIManagerRc};
+use crate::ui::{ComboHud, EnergyHud, PauseWindow, ScoreHud, UILoop, UIManagerRc};
 use crate::ui::slintimpl;
 use crate::util::StatsRc;
 
@@ -43,7 +46,21 @@ const OBSTACLE_SCALE_MIN: f32 = 0.025;
 const BOMB_COLOR: Color = Color([0.1, 0.1, 0.1]);
 const BOMB_PHONG_PARAM: PhongParam = PhongParam::new(0.1, 0.2, 0.3, 64.0);
 
-const G: f32 = 9.8; // [m/s2]
+const G: f32 = 9.81; // [m/s2]
+
+// Beat Saber: NoteDebrisSpawner.
+const DEBRIS_FROM_CENTER_SPEED: f32 = 4.0; // [m/s]
+const DEBRIS_CUT_DIR_MULTIPLIER: f32 = 0.12;
+const DEBRIS_MOVE_SPEED_MULTIPLIER: f32 = 0.5;
+const DEBRIS_ROTATION: f32 = 4.0; // [rad/s]
+const DEBRIS_UP_DOWN_HEIGHT: f32 = 1.3; // [m] Debris of notes cut below fall down, above fly up.
+
+// Pause menu (like in Beat Saber).
+const PAUSE_ACTION_NONE: u8 = 0;
+const PAUSE_ACTION_CONTINUE: u8 = 1;
+const PAUSE_ACTION_RESTART: u8 = 2;
+const PAUSE_ACTION_MENU: u8 = 3;
+const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 
 pub struct GameParam {
     asset_mgr: AssetManagerRc,
@@ -76,6 +93,15 @@ impl SceneFactory for GameParam {
 
 pub struct Game {
     ui_loop: UILoop,
+    song_asset_mgr: AssetManagerRc,
+    beatmap_info_index: usize,
+    no_fail: bool,
+    pause_window: Rc<Window>,
+    pause_window_weak: slintimpl::Weak<PauseWindow>,
+    pause_action: Arc<AtomicU8>,
+    pointer: Rc<Pointer>,
+    laser: Rc<TubeLight>,
+    cursor: Rc<TubeLight>,
     cube_infos: Box<[Rc<CubeInfo>]>,
     obstacle_infos: Box<[Rc<ObstacleInfo>]>,
     bomb_infos: Box<[Rc<BombInfo>]>,
@@ -204,6 +230,8 @@ struct CubeInfo {
     any: bool,
     reduce_debris: bool,
     long_sound: Cell<bool>, // Beat Saber uses the long hit sound, if the next note of the same color is far away.
+    time_to_next: Cell<f32>, // Time to the next note [s] (lifetime of the cut effects).
+    color: Color,
     cube: Rc<Cube>,
 }
 
@@ -215,6 +243,7 @@ struct ObstacleInfo {
     x: f32,
     z: f32,
     offset_y: f32,
+    color: Color,
     obstacle: Rc<Obstacle>,
 }
 
@@ -242,7 +271,9 @@ struct Inner {
     obstacle_range_end: usize,
     bomb_range_end: usize,
     prev_audio_ts: f32,
-    prev_click: bool,
+    prev_firm_click: bool,
+    paused: bool,
+    failed: bool,
     env_opt: Option<EnvRuntime>,
     saber_fxs: [SaberFx; 2],
     game_stats: GameStats,
@@ -418,6 +449,8 @@ impl Game {
                 any,
                 reduce_debris: settings.reduce_debris,
                 long_sound: Cell::new(false),
+                time_to_next: Cell::new(2.0),
+                color: *color,
                 cube,
             });
 
@@ -435,6 +468,18 @@ impl Game {
             for i in 0..tss.len() {
                 let gap = tss.get(i + 1).map_or(f32::INFINITY, |(next_ts, _)| next_ts - tss[i].0);
                 tss[i].1.long_sound.set(gap > 0.6);
+            }
+        }
+
+        // Time to the next note (Beat Saber: timeToNextColorNote).
+
+        {
+            let mut tss: Vec<_> = cube_infos.iter().map(|cube_info| (cube_info.ts, Rc::clone(cube_info))).collect();
+            tss.sort_by(|(ts1, _), (ts2, _)| ts1.total_cmp(ts2));
+
+            for i in 0..tss.len() {
+                let next_ts_opt = tss[i + 1..].iter().map(|(ts, _)| *ts).find(|ts| *ts > tss[i].0);
+                tss[i].1.time_to_next.set(next_ts_opt.map_or(2.0, |next_ts| next_ts - tss[i].0));
             }
         }
 
@@ -542,6 +587,7 @@ impl Game {
                 x,
                 z,
                 offset_y,
+                color: *color,
                 obstacle,
             });
 
@@ -653,6 +699,56 @@ impl Game {
         let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt.clone());
         let saber_fxs = [SaberFx::new(&mut model_reg, color_l), SaberFx::new(&mut model_reg, color_r)];
 
+        // Cut effects and flying texts (like in Beat Saber).
+
+        let cut_fx = CutFx::new(&mut model_reg);
+        let flying_texts = FlyingTexts::new(&mut model_reg, &ui_loop);
+
+        // Pause menu with pointer (like in Beat Saber).
+
+        let pause_action = Arc::new(AtomicU8::new(PAUSE_ACTION_NONE));
+        let pause_subtitle = format!("{} - {}", song_info.get_author(), song_info.get_title());
+
+        let pause_window = model_reg.create(WindowParam::new(800, 400, {
+            let pause_action = Arc::clone(&pause_action);
+
+            move || {
+                let window = PauseWindow::new().unwrap();
+                window.set_subtitle(pause_subtitle.into());
+
+                window.on_continue_clicked({
+                    let pause_action = Arc::clone(&pause_action);
+                    move || pause_action.store(PAUSE_ACTION_CONTINUE, Ordering::Relaxed)
+                });
+
+                window.on_restart_clicked({
+                    let pause_action = Arc::clone(&pause_action);
+                    move || pause_action.store(PAUSE_ACTION_RESTART, Ordering::Relaxed)
+                });
+
+                window.on_menu_clicked({
+                    let pause_action = Arc::clone(&pause_action);
+                    move || pause_action.store(PAUSE_ACTION_MENU, Ordering::Relaxed)
+                });
+
+                window
+            }
+        }));
+
+        pause_window.set_visible(false);
+        pause_window.set_scale(1.6, 0.8);
+        pause_window.set_pos(&Vector3::new(0.0, 2.2, 1.45));
+        let pause_window_weak = pause_window.as_weak::<PauseWindow>();
+
+        let pointer = model_reg.create(PointerParam::new(&POINTER_COLOR));
+        pointer.set_visible(false);
+
+        let laser = model_reg.create(TubeLightParam::new());
+        laser.set_visible(false);
+
+        let cursor = model_reg.create(TubeLightParam::new());
+        cursor.set_visible(false);
+
         // Hit sounds (imported from the own Beat Saber installation, see tools/bs_env_import).
 
         let hit_sounds_opt = crate::environment::find_sounds_dir().and_then(|dir| HitSoundBank::load(&dir)).map(|bank| {
@@ -707,14 +803,25 @@ impl Game {
             obstacle_range_end: 0,
             bomb_range_end: 0,
             prev_audio_ts: 0.0, // TODO: is this correct to default it to 0?
-            prev_click: true,
+            prev_firm_click: true,
+            paused: false,
+            failed: false,
             env_opt,
             saber_fxs,
-            game_stats: GameStats::new(cube_infos.len().try_into().unwrap(), bomb_infos.len().try_into().unwrap(), hit_sounds_opt),
+            game_stats: GameStats::new(hit_sounds_opt, cut_fx, flying_texts),
         };
         
         Ok(Self {
             ui_loop: ui_loop.clone(),
+            song_asset_mgr: Arc::clone(&param.asset_mgr),
+            beatmap_info_index: param.beatmap_info_index,
+            no_fail: settings.no_fail,
+            pause_window,
+            pause_window_weak,
+            pause_action,
+            pointer,
+            laser,
+            cursor,
             cube_infos,
             obstacle_infos,
             bomb_infos,
@@ -848,7 +955,7 @@ impl Game {
 
         let ts_diff = audio_ts - *prev_audio_ts;
 
-        game_stats.update_sabers(scene_input, audio_ts, ts_diff);
+        game_stats.update_sabers(scene_input);
         let mut i = 0;
 
         while i < alive_objs.len() {
@@ -868,17 +975,17 @@ impl Game {
             }
         }
 
-        // Score (post swing rating) and HUD.
+        // Score (post swing rating), effects and HUD.
 
-        game_stats.update_scoring(audio_ts);
+        game_stats.update_effects();
 
         if game_stats.is_changed() {
             let scoring = game_stats.get_scoring();
-            let (relative, rank) = scoring.get_rank();
+            let (relative, rank) = scoring.get_rank(self.no_fail);
             let combo = scoring.combo;
-            let score = scoring.score;
+            let score = scoring.get_modified_score(self.no_fail);
             let multiplier = scoring.multiplier;
-            let multiplier_progress = if multiplier >= 8 { 1.0 } else { scoring.multiplier_progress as f32 / scoring.get_multiplier_needed() as f32 };
+            let multiplier_progress = scoring.get_multiplier_fraction();
             let energy = scoring.energy;
 
             self.ui_loop.add_callback({
@@ -959,6 +1066,54 @@ impl Game {
         (x, z)
     }
 
+    fn pause(&self, scene_mgr: &SceneManager, inner: &mut Inner, failed: bool) {
+        inner.paused = true;
+        inner.failed = failed;
+
+        if let Some(audio_info) = &self.audio_info_opt {
+            audio_info.handle.pause();
+        }
+
+        inner.game_stats.pause();
+
+        for saber_fx in inner.saber_fxs.iter_mut() {
+            saber_fx.update(None);
+        }
+
+        self.ui_loop.add_callback({
+            let window_weak = self.pause_window_weak.clone();
+
+            move || {
+                if let Some(window) = window_weak.upgrade() {
+                    window.set_title(if failed { "LEVEL GESCHEITERT" } else { "PAUSE" }.into());
+                    window.set_can_continue(!failed);
+                }
+            }
+        });
+
+        // The trigger is still pressed: the pointer clicks only after it was released.
+
+        scene_mgr.get_ui_subr().reset();
+        self.pause_window.set_visible(true);
+    }
+
+    fn resume(&self, scene_mgr: &SceneManager, inner: &mut Inner) {
+        inner.paused = false;
+        inner.prev_firm_click = true; // The trigger may still be pressed.
+
+        self.pause_window.set_visible(false);
+        self.pointer.set_visible(false);
+        self.laser.set_visible(false);
+        self.cursor.set_visible(false);
+        scene_mgr.get_ui_subr().reset();
+
+        inner.game_stats.resume();
+
+        if let Some(audio_info) = &self.audio_info_opt && !inner.start {
+            audio_info.handle.play();
+        }
+    }
+
     fn update_saber(saber: &Saber, pose_opt: &Option<&dyn ScenePose>) {
         if let Some(pose) = pose_opt && pose.get_render() {
             saber.set_visible(SaberVisibility::HandleRay);
@@ -975,86 +1130,117 @@ impl Scene for Game {
         let inner = &mut *self.inner.borrow_mut();
         let mut done = false;
 
-        if let Some(audio_info) = &self.audio_info_opt {
-            // Start audio on first update.
-            // TODO: implement lifecycle methods?
+        // Pause menu (Beat Saber: menu button, here the firm click of the trigger).
 
-            if inner.start {
-                audio_info.handle.play();
-                inner.start = false;
-            }
-
-            // Update cubes.
-
-            if audio_info.handle.at_eof() {
-                done = true;
-            } else if let Some(ts) = audio_info.ts.get_timestamp() {
-                // Advance the audio timestamp to the moment when the frame becomes visible:
-                // - Objects are drawn where they are when the user sees them, in sync with the
-                //   audio and with the (predicted) saber poses used for hit detection.
-                // - It removes the scheduling jitter of this call, which would otherwise show up
-                //   as judder of fast moving objects at high refresh rates.
-
-                let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
-                let audio_ts = (ts + lead) as f32; // TODO: or use 64 bit ts?
-
-                self.update_objs(inner, audio_ts, scene_input);
-
-                if let Some(env) = inner.env_opt.as_mut() {
-                    env.update(audio_ts);
+        match self.pause_action.swap(PAUSE_ACTION_NONE, Ordering::Relaxed) {
+            PAUSE_ACTION_CONTINUE if inner.paused && !inner.failed => {
+                self.resume(scene_mgr, inner);
+            },
+            PAUSE_ACTION_RESTART => {
+                if let Some(audio_info) = &self.audio_info_opt {
+                    audio_info.handle.pause();
                 }
-            }
-        } else {
-            #[cfg(feature = "test")]
-            {
+
+                match SongInfo::load(Arc::clone(&self.song_asset_mgr)) {
+                    Ok(song_info) => {
+                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false)).expect("Unable to load scene");
+                        return;
+                    },
+                    Err(_) => done = true,
+                }
+            },
+            PAUSE_ACTION_MENU => {
+                done = true;
+            },
+            _ => (),
+        }
+
+        let firm_click = [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_firm_click());
+
+        if firm_click && !inner.prev_firm_click && !inner.paused {
+            self.pause(scene_mgr, inner, false);
+        }
+
+        inner.prev_firm_click = firm_click;
+
+        // Level failed (energy reached zero), unless No Fail is enabled.
+
+        if !inner.paused && !self.no_fail && inner.game_stats.get_scoring().reached_zero_energy {
+            self.pause(scene_mgr, inner, true);
+        }
+
+        if !inner.paused {
+            if let Some(audio_info) = &self.audio_info_opt {
+                // Start audio on first update.
+                // TODO: implement lifecycle methods?
+
                 if inner.start {
-                    inner.start_time = Instant::now();
+                    audio_info.handle.play();
                     inner.start = false;
                 }
 
-                let ts = inner.start_time.elapsed().as_secs_f32();
-                self.update_objs(inner, ts, scene_input);
+                // Update cubes.
+
+                if audio_info.handle.at_eof() {
+                    done = true;
+                } else if let Some(ts) = audio_info.ts.get_timestamp() {
+                    // Advance the audio timestamp to the moment when the frame becomes visible:
+                    // - Objects are drawn where they are when the user sees them, in sync with the
+                    //   audio and with the (predicted) saber poses used for hit detection.
+                    // - It removes the scheduling jitter of this call, which would otherwise show up
+                    //   as judder of fast moving objects at high refresh rates.
+
+                    let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
+                    let audio_ts = (ts + lead) as f32; // TODO: or use 64 bit ts?
+
+                    self.update_objs(inner, audio_ts, scene_input);
+
+                    if let Some(env) = inner.env_opt.as_mut() {
+                        env.update(audio_ts);
+                    }
+                }
+            } else {
+                #[cfg(feature = "test")]
+                {
+                    if inner.start {
+                        inner.start_time = Instant::now();
+                        inner.start = false;
+                    }
+
+                    let ts = inner.start_time.elapsed().as_secs_f32();
+                    self.update_objs(inner, ts, scene_input);
+                }
             }
-        }
 
-        // Update sabers.
+            // Update sabers.
 
-        Self::update_saber(&self.saber_l, &scene_input.pose_l_opt);
-        Self::update_saber(&self.saber_r, &scene_input.pose_r_opt);
+            Self::update_saber(&self.saber_l, &scene_input.pose_l_opt);
+            Self::update_saber(&self.saber_r, &scene_input.pose_r_opt);
 
-        for (saber_fx, pose_opt) in inner.saber_fxs.iter_mut().zip([scene_input.pose_l_opt, scene_input.pose_r_opt]) {
-            saber_fx.update(pose_opt.filter(|pose| pose.get_render()).map(|pose| (pose.get_pos(), pose.get_rot())));
-        }
-
-        // Saber clash: rumble like in Beat Saber.
-
-        if inner.game_stats.is_saber_clash() {
-            for pose in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten() {
-                pose.apply_haptic_preset(HAPTIC_RUMBLE.0, HAPTIC_RUMBLE.1);
+            for (saber_fx, pose_opt) in inner.saber_fxs.iter_mut().zip([scene_input.pose_l_opt, scene_input.pose_r_opt]) {
+                saber_fx.update(pose_opt.filter(|pose| pose.get_render()).map(|pose| (pose.get_pos(), pose.get_rot())));
             }
+
+            // Saber clash: rumble like in Beat Saber.
+
+            if inner.game_stats.get_clash().is_some() {
+                for pose in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten() {
+                    pose.apply_haptic_preset(HAPTIC_RUMBLE.0, HAPTIC_RUMBLE.1);
+                }
+            }
+        } else {
+            // Pause menu: pointer like in the main menu.
+
+            scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, &[&self.pause_window], scene_input);
         }
-
-        // TODO: Implement pause menu.
-
-        let mut click = false;
-
-        if let Some(pose_l) = &scene_input.pose_l_opt {
-            click |= pose_l.get_click();
-        }
-
-        if let Some(pose_r) = &scene_input.pose_r_opt {
-            click |= pose_r.get_click();
-        }
-
-        if !inner.prev_click && click {
-            done = true;
-        }
-
-        inner.prev_click = click;
 
         // If we are finished, then go to menu.
 
         if done {
+            if let Some(audio_info) = &self.audio_info_opt {
+                audio_info.handle.pause();
+            }
+
             scene_mgr.load(MenuParam::new()).expect("Unable to load scene");
         }
     }
@@ -1066,8 +1252,8 @@ impl Scene for Game {
 
 struct CubeObj {
     cube_info: Rc<CubeInfo>,
-    sliced_status: SlicedStatus,
     voice: HitVoice,
+    last_pos: Vector3<f32>,
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -1080,116 +1266,17 @@ enum HitVoice {
     Done,
 }
 
-#[derive(Clone, Copy)]
-enum SlicedStatus {
-    WaitForAbove,
-    WaitForBelow(f32, f32),
-    AtBelow,
-}
-
 impl CubeObj {
     fn new(cube_info: Rc<CubeInfo>, #[cfg(feature = "test")] test: bool) -> Self {
         cube_info.cube.set_visible(true);
 
         Self {
             cube_info,
-            sliced_status: SlicedStatus::WaitForAbove,
             voice: HitVoice::NotStarted,
+            last_pos: Vector3::new(0.0, 0.0, 0.0),
             #[cfg(feature = "test")]
             test,
         }
-    }
-
-    fn test_touch(&self, cube_pos: &Vector3<f32>, cube_rot: &Quaternion<f32>, pose: &dyn ScenePose) -> Option<f32> {
-        // Short circuit calculation, if the cube and the saber are too far from each other.
-
-        let saber_len = SABER_DIR.magnitude();
-
-        let d = cube_pos - pose.get_pos();
-        if d.magnitude() > saber_len + 3.0_f32.sqrt() * (OBJ_SIZE / 2.0) { // TODO: precalculate sqrt(3)?
-            return None;
-        }
-
-        // Define hitbox. If changed, then short circuit (see above) needs to be adjusted as well.
-
-        let x_range = -(OBJ_SIZE / 2.0)..=(OBJ_SIZE / 2.0);
-        let y_range = -(OBJ_SIZE / 2.0)..=(OBJ_SIZE / 2.0);
-        let z_range = -(OBJ_SIZE / 2.0)..=(OBJ_SIZE / 2.0);
-
-        // Calculate the shortest length of saber which just intersects the cube.
-        // TODO: faster implementation?
-
-        let center_m = self.calc_center_m(cube_pos, cube_rot);
-        let saber_pos = center_m * pose.get_pos().extend(1.0);
-        let saber_dir = center_m * Matrix4::from(*pose.get_rot()) * SABER_DIR.normalize().extend(0.0);
-
-        // p = saber_pos + saber_dir * len
-
-        let calc_len = |p, pos, dir, compare_x: bool, compare_y: bool, compare_z: bool| {
-            if dir != 0.0 {
-                let len = (p - pos) / dir;
-                if (0.0..=saber_len).contains(&len) && (
-                    (!compare_x || x_range.contains(&(saber_pos.x + saber_dir.x * len))) &&
-                    (!compare_y || y_range.contains(&(saber_pos.y + saber_dir.y * len))) &&
-                    (!compare_z || z_range.contains(&(saber_pos.z + saber_dir.z * len)))
-                ) {
-                    Some(len)
-                } else {
-                    None
-                }
-            } else {
-                None // TODO: Handle edge case: saber is on the plane defined by p.
-            }
-        };
-
-        [
-            calc_len(x_range.start(), saber_pos.x, saber_dir.x, false, true, true),
-            calc_len(x_range.end(), saber_pos.x, saber_dir.x, false, true, true),
-            calc_len(y_range.start(), saber_pos.y, saber_dir.y, true, false, true),
-            calc_len(y_range.end(), saber_pos.y, saber_dir.y, true, false, true),
-            calc_len(z_range.start(), saber_pos.z, saber_dir.z, true, true, false),
-            calc_len(z_range.end(), saber_pos.z, saber_dir.z, true, true, false)
-        ].into_iter().flatten().reduce(f32::min)
-    }
-
-    fn test_slice(&self, cube_pos: &Vector3<f32>, cube_rot: &Quaternion<f32>, pose: &dyn ScenePose, len: f32, sliced_status: SlicedStatus) -> SlicedStatus {
-        // Check whether the [saber handle..len] passes through the center plane.
-
-        let calc_z = |len| {
-            let center_m = self.calc_center_m(cube_pos, cube_rot);
-            let saber_pos = pose.get_pos() + pose.get_rot() * SABER_DIR.normalize() * len;
-            let pos = center_m * saber_pos.extend(1.0);
-            pos.z
-        };
-
-        let mut new_sliced_status = sliced_status;
-
-        match new_sliced_status {
-            SlicedStatus::WaitForAbove => {
-                let z = calc_z(len);
-                if z > 0.0 {
-                    // Remember the shortest length of saber which intersects the cube. This point on
-                    // the saber has to move into the direction of the cube center.
-
-                    new_sliced_status = SlicedStatus::WaitForBelow(len, z); 
-                }
-            },
-            SlicedStatus::WaitForBelow(len, z) => {
-                if z - calc_z(len) >= OBJ_SIZE / 4.0 {
-                    new_sliced_status = SlicedStatus::AtBelow;
-                }
-            },
-            _ => panic!("Invalid status"),
-        }
-
-        new_sliced_status
-    }
-
-    fn calc_center_m(&self, cube_pos: &Vector3<f32>, cube_rot: &Quaternion<f32>) -> Matrix4<f32> {
-        // The matrix (see below) is used to transform cube center to
-        // the XY plane, depending on the angle.
-
-        Matrix4::from(cube_rot.conjugate()) * Matrix4::from_translation(-*cube_pos)
     }
 }
 
@@ -1214,7 +1301,7 @@ impl Obj for CubeObj {
 
             if cube_info.ts < ts_out {
                 cube_info.cube.set_visible(false);
-                game_stats.miss(self.voice);
+                game_stats.miss(self.voice, &self.last_pos);
                 return UpdateResult::Remove;
             }
         }
@@ -1236,6 +1323,7 @@ impl Obj for CubeObj {
 
         let pos = Vector3::new(cube_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, cube_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
         cube_info.cube.set_pos(&pos);
+        self.last_pos = pos;
 
         let rot = Quaternion::from_angle_y(Deg(angle));
         cube_info.cube.set_rot(&rot);
@@ -1253,33 +1341,36 @@ impl Obj for CubeObj {
             self.voice = game_stats.update_hit_sound(self.voice, cube_info, saber_index, audio_ts);
         }
 
-        // Cut detection like in Beat Saber: the swept blade of any saber against the note box.
-        // Good cut: correct saber, fast enough and in the direction of the arrow (+-60 degrees).
+        // Cut detection like in Beat Saber: the area swept by the blade since the previous
+        // frame against the note boxes. Good cuts count in the big box, bad cuts (wrong
+        // saber, wrong direction or too slow) only in the small box in the center.
 
         for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
             let Some(pose) = pose_opt else {
                 continue;
             };
 
-            if !pose.get_render() {
-                continue;
-            }
-
-            let motion = *game_stats.get_saber_motion(index);
-            let Some((s, hit)) = motion.sweep_box(&pos, &rot, &NOTE_BOX_MIN, &NOTE_BOX_MAX) else {
+            let Some(rect) = game_stats.get_cut_rect(index) else {
                 continue;
             };
 
-            let velocity = motion.velocity_at(s);
-            let good = index == saber_index && motion.get_tip_speed() > MIN_CUT_SPEED && is_cut_dir_ok(&velocity, &rot, cube_info.any);
+            if !rect.overlaps_box(&pos, &rot, &NOTE_BIG_BOX) {
+                continue;
+            }
+
+            let cut_info = rect.calc_cut_info(&pos, &rot, cube_info.any, index == saber_index);
+            let good = cut_info.is_good();
+
+            if !good && !rect.overlaps_box(&pos, &rot, &NOTE_SMALL_BOX) {
+                continue;
+            }
 
             pose.apply_haptic_preset(HAPTIC_CUT.0, HAPTIC_CUT.1);
 
             if good {
-                let cut_dist = calc_cut_dist(&pos, &hit, &motion.get_dir(), &velocity);
-                game_stats.good_cut(index, audio_ts, cut_dist, motion.get_tip_speed(), self.voice, cube_info, saber_index);
+                game_stats.good_cut(index, &cut_info, &pos, &rot, self.voice, cube_info, saber_index);
             } else {
-                game_stats.bad_cut(self.voice);
+                game_stats.bad_cut(&cut_info, self.voice);
             }
 
             self.voice = HitVoice::Done;
@@ -1293,9 +1384,29 @@ impl Obj for CubeObj {
 
             cube_info.cube.sliced();
 
+            // Debris like in Beat Saber (NoteDebrisSpawner): the halves fly apart along the
+            // cut normal, with a part of the saber movement and of the note movement.
+
+            let move_vec = Vector3::new(0.0, -zone_info.get_out_v(), 0.0);
+            let lifetime = (cube_info.time_to_next.get() + 0.05).clamp(0.2, 2.0);
+
+            let move_dir = Vector3::new(0.0, -1.0, 0.0);
+            let projected = cut_info.saber_dir - move_dir * cut_info.saber_dir.dot(move_dir);
+
+            let mut v = projected * (cut_info.saber_speed * DEBRIS_CUT_DIR_MULTIPLIER) + move_vec * DEBRIS_MOVE_SPEED_MULTIPLIER;
+
+            if cut_info.point.z < DEBRIS_UP_DOWN_HEIGHT {
+                v.z = v.z.min(0.0);
+            } else {
+                v.z = v.z.max(0.0);
+            }
+
+            let normal = rot * Vector3::unit_x(); // Halves of the note model: split along x.
+            let angular = normal.cross(projected) * (DEBRIS_ROTATION / (cube_info.time_to_next.get() * 2.0).max(1.0));
+
             let new_alive_objs: AliveObjs = vec![
-                Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, false)),
-                Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, true)),
+                Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, &rot, false, &(v - normal * DEBRIS_FROM_CENTER_SPEED), &angular, lifetime)),
+                Box::new(CubeSlicedObj::new(Rc::clone(cube_info), &pos, &rot, true, &(v + normal * DEBRIS_FROM_CENTER_SPEED), &angular, lifetime)),
             ];
 
             return UpdateResult::Replace(new_alive_objs);
@@ -1313,31 +1424,25 @@ impl Obj for CubeObj {
 struct CubeSlicedObj {
     cube_info: Rc<CubeInfo>,
     pos: Vector3<f32>,
+    rot: Quaternion<f32>,
     right: bool,
     v: Vector3<f32>, // [m/s]
-    rot_axis: Vector3<f32>,
-    rot_angle: f32, // [deg/s]
-    ts_diff_acc: f32,
+    angular: Vector3<f32>, // [rad/s]
+    lifetime: f32, // [s]
+    age: f32, // [s]
 }
 
 impl CubeSlicedObj {
-    fn new(cube_info: Rc<CubeInfo>, pos: &Vector3<f32>, right: bool) -> Self {
-        let factor = if !right {
-            -1.0
-        } else {
-            1.0
-        };
-
-        let angle = cube_info.angle;
-
+    fn new(cube_info: Rc<CubeInfo>, pos: &Vector3<f32>, rot: &Quaternion<f32>, right: bool, v: &Vector3<f32>, angular: &Vector3<f32>, lifetime: f32) -> Self {
         Self {
             cube_info,
             pos: *pos,
+            rot: *rot,
             right,
-            v: Quaternion::from_angle_y(Deg(angle)) * Vector3::new(factor * 3.0 + rand::random_range(-1.0..1.0), rand::random_range(-1.0..0.0), rand::random_range(-1.0..1.0)),
-            rot_axis: Vector3::new(rand::random_range(-1.0..1.0), rand::random_range(-1.0..1.0), rand::random_range(-1.0..1.0)).normalize(),
-            rot_angle: 4.0 * rand::random_range(30.0..100.0),
-            ts_diff_acc: 0.0,
+            v: *v,
+            angular: *angular,
+            lifetime,
+            age: 0.0,
         }
     }
 }
@@ -1346,27 +1451,33 @@ impl Obj for CubeSlicedObj {
     fn update(&mut self, _audio_ts: f32, ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
         let cube_info = &self.cube_info;
 
-        self.ts_diff_acc += ts_diff;
+        self.age += ts_diff;
 
-        // Handle gravity and position.
+        // Handle gravity, position and rotation.
 
         self.v.z -= G * ts_diff;
         self.pos += self.v * ts_diff;
 
-        let visible = self.pos.z > -OBJ_SIZE; // Should be enough.
-        let rot = Quaternion::from_angle_y(Deg(cube_info.angle)) * Quaternion::from_axis_angle(self.rot_axis, Deg(self.rot_angle) * self.ts_diff_acc); // TODO: Calculate rot from previous rot + delta (like self.pos)?
+        let angle = self.angular.magnitude() * ts_diff;
+        if angle > 1.0e-6 {
+            self.rot = Quaternion::from_axis_angle(self.angular.normalize(), Rad(angle)) * self.rot;
+        }
+
+        // Like in Beat Saber, the debris vanishes after its lifetime.
+
+        let visible = self.age < self.lifetime && self.pos.z > -OBJ_SIZE;
 
         if !self.right {
             if visible {
                 cube_info.cube.set_pos_l(&self.pos);
-                cube_info.cube.set_rot_l(&rot);
+                cube_info.cube.set_rot_l(&self.rot);
             } else {
                 cube_info.cube.set_visible_l(false);
             }
         } else {
             if visible {
                 cube_info.cube.set_pos_r(&self.pos);
-                cube_info.cube.set_rot_r(&rot);
+                cube_info.cube.set_rot_r(&self.rot);
             } else {
                 cube_info.cube.set_visible_r(false);
             }
@@ -1404,7 +1515,7 @@ impl ObstacleObj {
 }
 
 impl Obj for ObstacleObj {
-    fn update(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
+    fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
         cfg_select! {
             feature = "test" => {
                 let test = self.test;
@@ -1435,6 +1546,23 @@ impl Obj for ObstacleObj {
 
         let pos = Vector3::new(obstacle_info.x, y + OFFSET_Y + obstacle_info.offset_y, obstacle_info.z);
         obstacle_info.obstacle.set_pos(&pos);
+
+        // Saber in the wall like in Beat Saber (ObstacleSaberSparkleEffectManager): rumble,
+        // and sparkles where the blade enters the wall.
+
+        for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
+            let (Some(pose), Some((bottom, top))) = (pose_opt, game_stats.get_blade(index)) else {
+                continue;
+            };
+
+            if let Some(point_opt) = obstacle_info.obstacle.intersect_segment(&bottom, &top) {
+                pose.apply_haptic_preset(HAPTIC_RUMBLE.0, HAPTIC_RUMBLE.1);
+
+                if let Some(point) = point_opt {
+                    game_stats.wall_sparkles(index, &point, &obstacle_info.color);
+                }
+            }
+        }
         
         UpdateResult::Keep
     }
@@ -1460,44 +1588,6 @@ impl BombObj {
             #[cfg(feature = "test")]
             test,
         }
-    }
-
-    fn test(&self, bomb_pos: &Vector3<f32>, pose: &dyn ScenePose) -> bool {
-        // Short circuit calculation, if the bomb and the saber are too far from each other.
-
-        let saber_len = SABER_DIR.magnitude();
-
-        let d = bomb_pos - pose.get_pos();
-        if d.magnitude() > saber_len + OBJ_SIZE / 2.0 {
-            return false;
-        }
-
-        // Determine if saber intersects bomb bounding sphere:
-        // - Saber: p(t) = saber_pos + saber_dir * t, t should be in [0, saber_len]
-        // - Intersection: |p - bomb_pos|^2 = r^2
-
-        let saber_pos = pose.get_pos();
-        let saber_dir = pose.get_rot() * SABER_DIR.normalize();
-
-        let e = saber_pos - *bomb_pos;
-        let a = saber_dir.dot(saber_dir);
-        let b = 2.0 * e.dot(saber_dir);
-        let c = e.dot(e) - (OBJ_SIZE / 2.0).powi(2);
-
-        let d = b.powi(2) - 4.0 * a * c;
-        if d < 0.0 {
-            return false;
-        }
-
-        let d = d.sqrt();
-
-        for t in [-1.0, 1.0].iter().map(|sign| (-b + sign * d) / (2.0 * a)) {
-            if (0.0..=saber_len).contains(&t) {
-                return true;
-            }
-        }
-
-        false
     }
 }
 
@@ -1542,24 +1632,20 @@ impl Obj for BombObj {
         let pos = Vector3::new(bomb_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, bomb_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
         bomb_info.bomb.set_pos(&pos);
 
-        // Do hit detection.
-        // TODO: implement procedural obj fracturing.
+        // Hit detection like in Beat Saber: the area swept by any blade against the bomb
+        // sphere. The bomb explodes.
 
         for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
-            if let Some(pose) = pose_opt && pose.get_render() && game_stats.get_saber_motion(index).sweep_sphere(&pos, BOMB_RADIUS) {
-                game_stats.bomb_hit();
+            let Some(pose) = pose_opt else {
+                continue;
+            };
+
+            if game_stats.get_cut_rect(index).is_some_and(|rect| rect.overlaps_sphere(&pos, BOMB_RADIUS)) {
                 pose.apply_haptic_preset(HAPTIC_CUT.0, HAPTIC_CUT.1);
+                game_stats.bomb_hit(&pos);
 
-                if bomb_info.reduce_debris {
-                    bomb_info.bomb.set_visible(false);
-                    return UpdateResult::Remove;
-                }
-
-                let new_alive_objs: AliveObjs = vec![
-                    Box::new(BombSlicedObj::new(Rc::clone(bomb_info), &pos)),
-                ];
-
-                return UpdateResult::Replace(new_alive_objs);
+                bomb_info.bomb.set_visible(false);
+                return UpdateResult::Remove;
             }
         }
         
@@ -1572,66 +1658,36 @@ impl Obj for BombObj {
     }
 }
 
-struct BombSlicedObj {
-    bomb_info: Rc<BombInfo>,
-    pos: Vector3<f32>,
-    v: Vector3<f32>, // [m/s]
-}
-
-impl BombSlicedObj {
-    fn new(bomb_info: Rc<BombInfo>, pos: &Vector3<f32>) -> Self {
-        Self {
-            bomb_info,
-            pos: *pos,
-            v: Vector3::new(rand::random_range(-1.0..1.0), rand::random_range(-1.0..0.0), rand::random_range(-2.0..0.0)),
-        }
-    }
-}
-
-impl Obj for BombSlicedObj {
-    fn update(&mut self, _audio_ts: f32, ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
-        let bomb_info = &self.bomb_info;
-
-        // Handle gravity and position.
-
-        self.v.z -= G * ts_diff;
-        self.pos += self.v * ts_diff;
-
-        let visible = self.pos.z > -OBJ_SIZE; // Should be enough.
-
-        if visible {
-            bomb_info.bomb.set_pos(&self.pos);
-            UpdateResult::Keep
-        } else {
-            bomb_info.bomb.set_visible(false);
-            UpdateResult::Remove
-        }
-    }
-
-    #[cfg(feature = "test")]
-    fn get_type(&self) -> ObjType {
-        ObjType::Bomb
-    }
-}
-
 struct GameStats {
     changed: bool,
     scoring: Scoring,
-    motions: [SaberMotion; 2],
-    swings: [SwingTracker; 2],
+    movements: [SaberMovement; 2],
+    cut_rects: [Option<CutRect>; 2],
+    clash_opt: Option<Vector3<f32>>,
+    time: f32, // Play time (without pauses) [s].
+    dt: f32, // [s]
+    last_instant_opt: Option<Instant>,
     hit_sounds_opt: Option<(HitSoundBank, HitSoundsHandle)>,
     random: Cell<u32>,
+    cut_fx: CutFx,
+    flying_texts: FlyingTexts,
 }
 
 impl GameStats {
-    fn new(_note_total: u32, _bomb_total: u32, hit_sounds_opt: Option<(HitSoundBank, HitSoundsHandle)>) -> Self {
+    fn new(hit_sounds_opt: Option<(HitSoundBank, HitSoundsHandle)>, cut_fx: CutFx, flying_texts: FlyingTexts) -> Self {
         Self {
             changed: true, // Force change on first update.
             scoring: Scoring::new(),
-            motions: [SaberMotion::new(), SaberMotion::new()],
-            swings: [SwingTracker::new(), SwingTracker::new()],
+            movements: [SaberMovement::new(), SaberMovement::new()],
+            cut_rects: [None, None],
+            clash_opt: None,
+            time: 0.0,
+            dt: 0.0,
+            last_instant_opt: None,
             hit_sounds_opt,
             random: Cell::new(0x2545_F491),
+            cut_fx,
+            flying_texts,
         }
     }
 
@@ -1639,24 +1695,71 @@ impl GameStats {
         &self.scoring
     }
 
-    fn get_saber_motion(&self, index: usize) -> &SaberMotion {
-        &self.motions[index]
+    fn get_cut_rect(&self, index: usize) -> Option<CutRect> {
+        self.cut_rects[index]
     }
 
-    fn update_sabers(&mut self, scene_input: &SceneInput, ts: f32, dt: f32) {
-        for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
-            self.motions[index].update(pose_opt, dt);
+    fn get_clash(&self) -> Option<Vector3<f32>> {
+        self.clash_opt
+    }
 
-            if let Some((bottom, top)) = self.motions[index].get_blade() {
-                self.swings[index].add(ts, (top - bottom).normalize());
-            } else {
-                self.swings[index].clear();
+    // Current blade (bottom, top) of a saber.
+    fn get_blade(&self, index: usize) -> Option<(Vector3<f32>, Vector3<f32>)> {
+        self.movements[index].last().map(|sample| (sample.bottom, sample.top))
+    }
+
+    fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, color: &Color) {
+        self.cut_fx.spawn_wall_sparkles(saber, point, color, self.dt);
+    }
+
+    // Adds a sample of the saber blades (every frame, like in Beat Saber).
+    fn update_sabers(&mut self, scene_input: &SceneInput) {
+        let now = Instant::now();
+        let dt = self.last_instant_opt.map_or(0.0, |last_instant| now.saturating_duration_since(last_instant).as_secs_f32()).min(0.1);
+
+        self.last_instant_opt = Some(now);
+        self.dt = dt;
+        self.time += dt;
+
+        for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
+            match pose_opt {
+                Some(pose) if pose.get_render() => {
+                    let dir = pose.get_rot() * SABER_DIR.normalize();
+                    let bottom = *pose.get_pos();
+                    let top = bottom + dir * SABER_LEN;
+
+                    self.movements[index].add(top, bottom, self.time);
+                    self.cut_rects[index] = CutRect::new(&self.movements[index]);
+                    self.scoring.process_blade_sample(index, &self.movements[index]);
+                },
+                _ => {
+                    self.movements[index].reset();
+                    self.cut_rects[index] = None;
+                },
             }
+        }
+
+        self.clash_opt = check_saber_clash(&self.movements, self.time);
+    }
+
+    fn pause(&mut self) {
+        self.cut_fx.update_clash(None, 0.0);
+
+        if let Some((_, handle)) = &self.hit_sounds_opt {
+            handle.stop_all();
         }
     }
 
-    fn is_saber_clash(&self) -> bool {
-        self.motions[0].distance_to(&self.motions[1]).is_some_and(|d| d < 0.04)
+    fn resume(&mut self) {
+        // Avoid cuts from the blade positions before the pause.
+
+        self.last_instant_opt = None;
+        self.clash_opt = None;
+
+        for (movement, cut_rect) in self.movements.iter_mut().zip(self.cut_rects.iter_mut()) {
+            movement.reset();
+            *cut_rect = None;
+        }
     }
 
     fn next_random(&self) -> u32 {
@@ -1673,7 +1776,7 @@ impl GameStats {
             return voice;
         };
 
-        let volume = speed_to_volume(self.motions[saber_index].get_tip_speed());
+        let volume = speed_to_volume(self.movements[saber_index].get_blade_speed());
 
         match voice {
             HitVoice::NotStarted if audio_ts >= cube_info.ts - HIT_SOUND_BEAT_OFFSET => {
@@ -1689,12 +1792,11 @@ impl GameStats {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn good_cut(&mut self, saber: usize, ts: f32, cut_dist: f32, speed: f32, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
-        let pre_swing = self.swings[saber].get_pre_swing(ts);
-        self.scoring.good_cut(saber, ts, pre_swing, cut_dist);
+    fn good_cut(&mut self, saber: usize, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
+        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
-            let volume = speed_to_volume(speed).max(0.2);
+            let volume = speed_to_volume(cut_info.saber_speed).max(0.2);
 
             match voice {
                 HitVoice::Playing(id) => handle.set_volume(id, volume),
@@ -1706,10 +1808,17 @@ impl GameStats {
             }
         }
 
+        // Effects like in Beat Saber: sparkles, explosion and core streak in the color of
+        // the note, the score flies away.
+
+        let lifetime_mul = (cube_info.time_to_next.get() + 0.1).clamp(0.5, 2.0);
+        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &cube_info.color, lifetime_mul);
+        self.flying_texts.spawn_score(id, score, &cut_info.point);
+
         self.changed();
     }
 
-    fn bad_cut(&mut self, voice: HitVoice) {
+    fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice) {
         self.scoring.bad_cut();
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
@@ -1722,28 +1831,37 @@ impl GameStats {
             }
         }
 
+        self.flying_texts.spawn_bad_cut(&cut_info.point);
         self.changed();
     }
 
-    fn miss(&mut self, voice: HitVoice) {
+    fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>) {
         self.scoring.miss();
 
         if let Some((_, handle)) = &self.hit_sounds_opt && let HitVoice::Playing(id) = voice {
             handle.stop(id);
         }
 
+        self.flying_texts.spawn_miss(pos);
         self.changed();
     }
 
-    fn bomb_hit(&mut self) {
+    fn bomb_hit(&mut self, pos: &Vector3<f32>) {
         self.scoring.bomb();
+        self.cut_fx.spawn_bomb_explosion(pos);
         self.changed();
     }
 
-    fn update_scoring(&mut self, ts: f32) {
-        if self.scoring.update(ts, &self.swings) {
+    // Finishes the swing rating of the cuts and updates the effects.
+    fn update_effects(&mut self) {
+        for finished in self.scoring.update(self.time) {
+            self.flying_texts.update_score(finished.id, finished.score);
             self.changed();
         }
+
+        self.cut_fx.update_clash(self.clash_opt, self.dt);
+        self.cut_fx.update(self.dt);
+        self.flying_texts.update(self.dt);
     }
 
     fn changed(&mut self) {

@@ -153,6 +153,58 @@ impl Obstacle {
         self.inner.borrow_mut().rot = *rot;
     }
 
+    // Segment a..b (e.g. a saber blade) against the box. None: no intersection, otherwise the
+    // point where the segment crosses the surface (None, if the segment is completely inside).
+    pub fn intersect_segment(&self, a: &Vector3<f32>, b: &Vector3<f32>) -> Option<Option<Vector3<f32>>> {
+        let inner = self.inner.borrow();
+
+        if !self.handle.get_visible(0) {
+            return None;
+        }
+
+        let inv_rot = inner.rot.conjugate();
+        let half = [inner.scale.0 * POS, inner.scale.1 * POS, inner.scale.2 * POS];
+        let la = inv_rot * (a - inner.pos);
+        let lb = inv_rot * (b - inner.pos);
+        let d = lb - la;
+
+        let mut t0: f32 = 0.0;
+        let mut t1: f32 = 1.0;
+
+        for axis in 0..3 {
+            if d[axis].abs() < 1.0e-9 {
+                if la[axis].abs() > half[axis] {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d[axis];
+                let mut ta = (-half[axis] - la[axis]) * inv;
+                let mut tb = (half[axis] - la[axis]) * inv;
+
+                if ta > tb {
+                    std::mem::swap(&mut ta, &mut tb);
+                }
+
+                t0 = t0.max(ta);
+                t1 = t1.min(tb);
+
+                if t0 > t1 {
+                    return None;
+                }
+            }
+        }
+
+        let inside = |p: &Vector3<f32>| (0..3).all(|axis| p[axis].abs() <= half[axis]);
+
+        let t_opt = match (inside(&la), inside(&lb)) {
+            (true, true) => None,
+            (false, _) => Some(t0),
+            (true, false) => Some(t1),
+        };
+
+        Some(t_opt.map(|t| a + (b - a) * t))
+    }
+
     pub fn calc_box(&self) -> (Vector3<f32>, Vector3<f32>) {
         // Calculate bounding box, left-front-bottom and right-back-top.
 

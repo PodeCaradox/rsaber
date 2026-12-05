@@ -951,14 +951,19 @@ impl XROutput {
         let pressed_r = if pressed_r { trigger_r > TRIGGER_RELEASE } else { trigger_r > TRIGGER_PRESS };
         self.xr_trigger_pressed.set((pressed_l, pressed_r));
 
+        // Firm click: the click of the trigger (or button), without the half press.
+
+        let firm_l = click_l;
+        let firm_r = click_r;
+
         let click_l = click_l || pressed_l;
         let click_r = click_r || pressed_r;
 
         let scroll_l = self.calc_scroll(&self.xr_left_scroll, ts_diff);
         let scroll_r = self.calc_scroll(&self.xr_right_scroll, ts_diff);
 
-        let pose_l_opt = self.calc_pose(focused, origin, &left_location, click_l, scroll_l, &self.xr_left_haptic);
-        let pose_r_opt = self.calc_pose(focused, origin, &right_location, click_r, scroll_r, &self.xr_right_haptic);
+        let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), scroll_l, &self.xr_left_haptic);
+        let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), scroll_r, &self.xr_right_haptic);
         
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos);
         Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt))
@@ -997,7 +1002,7 @@ impl XROutput {
         )
     }
 
-    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: bool, scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>) -> Option<XRPose> {
+    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: (bool, bool), scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>) -> Option<XRPose> {
         if focused && location.location_flags.contains(openxr::SpaceLocationFlags::POSITION_VALID | openxr::SpaceLocationFlags::ORIENTATION_VALID) {
             let offset = Quaternion::from_angle_x(Deg(-45.0));
 
@@ -1160,17 +1165,19 @@ struct XRPose {
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
     click: bool,
+    firm_click: bool,
     scroll: ScenePoseScroll,
     xr_session: openxr::Session<openxr::Vulkan>,
     haptic: openxr::Action<openxr::Haptic>,
 }
 
 impl XRPose {
-    fn new(pos: &Vector3<f32>, rot: &Quaternion<f32>, click: bool, scroll: ScenePoseScroll, xr_session: openxr::Session<openxr::Vulkan>, haptic: openxr::Action<openxr::Haptic>) -> Self {
+    fn new(pos: &Vector3<f32>, rot: &Quaternion<f32>, (click, firm_click): (bool, bool), scroll: ScenePoseScroll, xr_session: openxr::Session<openxr::Vulkan>, haptic: openxr::Action<openxr::Haptic>) -> Self {
         Self {
             pos: *pos,
             rot: *rot,
             click,
+            firm_click,
             scroll,
             xr_session,
             haptic,
@@ -1189,6 +1196,10 @@ impl ScenePose for XRPose {
 
     fn get_click(&self) -> bool {
         self.click
+    }
+
+    fn get_firm_click(&self) -> bool {
+        self.firm_click
     }
 
     fn get_scroll(&self) -> ScenePoseScroll {

@@ -119,6 +119,7 @@ export component SettingsWindow inherits WindowBase {
     in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
+    in-out property<bool> no-fail: false;
     in property<string> env-info;
 
     callback changed();
@@ -138,6 +139,16 @@ export component SettingsWindow inherits WindowBase {
         Rectangle {
             height: 2px;
             background: #ffffff26;
+        }
+
+        ToggleRow {
+            label: "Kein Scheitern (No Fail)";
+            hint: "Song läuft bei leerer Energie weiter, halbe Punkte";
+            checked <=> root.no-fail;
+
+            toggled => {
+                root.changed();
+            }
         }
 
         ToggleRow {

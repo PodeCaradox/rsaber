@@ -89,6 +89,7 @@ pub struct Window {
 
 struct Inner {
     scale: (f32, f32),
+    opacity: f32,
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
 }
@@ -123,6 +124,7 @@ impl Window {
             ui_window,
             inner: RefCell::new(Inner {
                 scale: (1.0, 1.0),
+                opacity: 1.0,
                 pos: Vector3::zero(),
                 rot: Quaternion::one(),
             }),
@@ -135,6 +137,11 @@ impl Window {
 
     pub fn set_scale(&self, scale_x: f32, scale_z: f32) {
         self.inner.borrow_mut().scale = (scale_x, scale_z);
+    }
+
+    // Opacity 0..1 (e.g. for fading flying texts).
+    pub fn set_opacity(&self, opacity: f32) {
+        self.inner.borrow_mut().opacity = opacity.clamp(0.0, 1.0);
     }
 
     pub fn set_pos(&self, pos: &Vector3<f32>) {
@@ -213,6 +220,8 @@ impl Model for Window {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
-        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, 1.0, inner.scale.1), &inner.rot, &inner.pos)
+        // The window is flat (y = 0), so the y scale carries the opacity to the shader.
+
+        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, inner.opacity, inner.scale.1), &inner.rot, &inner.pos)
     }
 }

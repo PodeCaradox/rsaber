@@ -227,6 +227,7 @@ impl Menu {
             window.set_env_effects(settings.env_effects.to_index());
             window.set_bs_environment(settings.bs_environment);
             window.set_env_colors(settings.env_colors_from_environment);
+            window.set_no_fail(settings.no_fail);
             window.set_env_info(env_info.into());
 
             window.on_changed({
@@ -240,6 +241,7 @@ impl Menu {
                         settings.env_effects = EnvEffects::from_index(window.get_env_effects());
                         settings.bs_environment = window.get_bs_environment();
                         settings.env_colors_from_environment = window.get_env_colors();
+                        settings.no_fail = window.get_no_fail();
                     });
                 }
             });

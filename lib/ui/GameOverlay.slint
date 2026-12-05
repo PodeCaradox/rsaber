@@ -1,0 +1,132 @@
+import { Const } from "Const.slint";
+import { WindowBase } from "WindowBase.slint";
+
+// Flying text like in Beat Saber: cut score, miss and bad cut.
+
+export component FlyingText inherits WindowBase {
+    default-font-family: Const.default-font-family;
+    background: #00000000;
+
+    in property<string> text;
+    in property<color> color: #ffffff;
+    in property<length> text-size: 84px;
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-size: root.text-size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component PauseButton {
+    in property<string> text;
+    in property<bool> primary;
+
+    callback clicked();
+
+    min-width: 220px;
+    min-height: 76px;
+
+    Rectangle {
+        border-radius: 38px;
+        background: root.primary ? (touch.has-hover ? #49a8ff : #1f8fff) : (touch.has-hover ? #ffffff30 : #ffffff18);
+        border-width: root.primary ? 0px : 2px;
+        border-color: #ffffff40;
+
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-size: 28px;
+            font-weight: 600;
+            letter-spacing: 2px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Pause menu and "level failed" like in Beat Saber.
+
+export component PauseWindow inherits WindowBase {
+    default-font-family: Const.default-font-family;
+    background: #00000000;
+
+    in property<string> title: "PAUSE";
+    in property<string> subtitle;
+    in property<bool> can-continue: true;
+
+    callback continue-clicked();
+    callback restart-clicked();
+    callback menu-clicked();
+
+    Rectangle {
+        border-radius: 24px;
+        background: #0b1020e8;
+        border-width: 2px;
+        border-color: #ffffff26;
+
+        VerticalLayout {
+            padding: 30px;
+            spacing: 18px;
+            alignment: center;
+
+            Text {
+                text: root.title;
+                color: root.can-continue ? #ffffff : #ff5a5a;
+                font-size: 60px;
+                font-weight: 700;
+                letter-spacing: 4px;
+                horizontal-alignment: center;
+            }
+
+            if (root.subtitle != "") : Text {
+                text: root.subtitle;
+                color: #9aa6bf;
+                font-size: 24px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 20px;
+                alignment: center;
+
+                PauseButton {
+                    text: "MENÜ";
+
+                    clicked => {
+                        root.menu-clicked();
+                    }
+                }
+
+                PauseButton {
+                    text: "NEUSTART";
+
+                    clicked => {
+                        root.restart-clicked();
+                    }
+                }
+
+                if (root.can-continue) : PauseButton {
+                    text: "WEITER";
+                    primary: true;
+
+                    clicked => {
+                        root.continue-clicked();
+                    }
+                }
+            }
+        }
+    }
+}

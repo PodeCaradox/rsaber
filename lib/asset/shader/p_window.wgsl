@@ -30,6 +30,7 @@ struct VertexOut {
     @location(1) @interpolate(flat) texture_id: u32,
     @location(2) orig_pos: vec2<f32>,
     @location(3) tex_coord: vec2<f32>,
+    @location(4) @interpolate(flat) opacity: f32,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
@@ -41,6 +42,7 @@ struct VertexOut {
     out.texture_id = in.bind_id[1];
     out.orig_pos = pos.xz;
     out.tex_coord = vec2(pos.x + 0.5, 1 - (pos.z + 0.5));
+    out.opacity = in.model_scale.y; // The window is flat, the y scale is the opacity.
 
     return out;
 }
@@ -49,8 +51,8 @@ struct VertexOut {
     let sampl = bind_samplers[in.sampler_id];
     let texture = bind_textures[in.texture_id];
     let texel = textureSample(texture, sampl, in.tex_coord);
-    var color = texel.rgb; // Premultiplied alpha.
-    var alpha = texel.a;
+    var color = texel.rgb * in.opacity; // Premultiplied alpha.
+    var alpha = texel.a * in.opacity;
 
     // Do antialias at the edges.
 

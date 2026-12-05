@@ -111,6 +111,7 @@ enum Command {
     Stop {
         id: u64,
     },
+    StopAll,
 }
 
 pub struct HitSoundsHandle {
@@ -143,6 +144,10 @@ impl HitSoundsHandle {
         let _ = self.tx.send(Command::Stop {
             id,
         });
+    }
+
+    pub fn stop_all(&self) {
+        let _ = self.tx.send(Command::StopAll);
     }
 }
 
@@ -226,6 +231,12 @@ impl AudioSource for HitSoundsSource {
                 },
                 Ok(Command::Stop { id }) => {
                     if let Some(voice) = self.voices.iter_mut().find(|voice| voice.id == id) {
+                        voice.target_volume = 0.0;
+                        voice.stopping = true;
+                    }
+                },
+                Ok(Command::StopAll) => {
+                    for voice in self.voices.iter_mut() {
                         voice.target_volume = 0.0;
                         voice.stopping = true;
                     }

@@ -59,9 +59,21 @@ struct VertexOut {
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Like the walls of Beat Saber: a glowing frame (edge size) in the color of the wall and
+    // a translucent core, which is the color lerped 75% to white, plus 20% of the color.
+
     let d = in.scale - abs(in.frag_pos); // Distance to edge.
     let m = min(d.x, d.y); // Distance to closest edge.
-    let alpha = max(1.0 - smoothstep(0, in.outline_width, m), 0.01);
+    let edge = in.outline_width;
 
-    return vec4(in.color, alpha);
+    let frame = 1.0 - smoothstep(edge * 0.6, edge, m);
+    let glow = (1.0 - smoothstep(edge, edge * 3.0, m)) * 0.35;
+
+    let core_rgb = mix(in.color, vec3<f32>(1.0), 0.75) * 0.5 + in.color * 0.2;
+    let frame_rgb = in.color + vec3<f32>(0.3 * frame);
+
+    let alpha = max(frame, max(glow, 0.14));
+    let rgb = mix(core_rgb, frame_rgb, clamp(frame + glow, 0.0, 1.0));
+
+    return vec4(rgb, alpha);
 }

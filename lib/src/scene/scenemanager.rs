@@ -43,6 +43,12 @@ pub trait ScenePose {
     fn get_pos(&self) -> &Vector3<f32>;
     fn get_rot(&self) -> &Quaternion<f32>;
     fn get_click(&self) -> bool;
+
+    // Firm click (e.g. the full click of the trigger, not only the half press).
+    fn get_firm_click(&self) -> bool {
+        self.get_click()
+    }
+
     fn get_scroll(&self) -> ScenePoseScroll;
     fn get_render(&self) -> bool;
     fn apply_haptic(&self);
