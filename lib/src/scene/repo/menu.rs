@@ -762,7 +762,13 @@ impl Menu {
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
 
-        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r);
+        let models_opt = if Settings::get().bs_environment {
+            crate::environment::load_models()
+        } else {
+            None
+        };
+
+        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt);
 
         // Setup pointer.
 

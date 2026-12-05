@@ -1,6 +1,9 @@
 mod bomb;
 pub use bomb::*;
 
+mod bsmodels;
+pub use bsmodels::*;
+
 mod cube;
 pub use cube::*;
 

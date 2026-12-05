@@ -1,10 +1,11 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub const SABER_DIR: Vector3<f32> = Vector3::new(0.0, 0.0, 1.0); // Saber direction in case of neutral/identity rotation, including saber length.
@@ -20,6 +21,7 @@ pub struct SaberParam {
     handle_phong_param: PhongParam,
     ray_color: Color,
     ray_phong_param: PhongParam,
+    models_opt: Option<Rc<BsModels>>,
 }
 
 impl SaberParam {
@@ -29,7 +31,14 @@ impl SaberParam {
             handle_phong_param: *handle_phong_param,
             ray_color: *ray_color,
             ray_phong_param: *ray_phong_param,
+            models_opt: None,
         }
+    }
+
+    // Use the imported Beat Saber saber model, if available.
+    pub fn with_models(mut self, models_opt: Option<Rc<BsModels>>) -> Self {
+        self.models_opt = models_opt;
+        self
     }
 }
 
@@ -41,6 +50,17 @@ impl ModelFactory for SaberParam {
             ("handle", &InstShaderType::PhongColor), // 0
             ("ray", &InstShaderType::PhongColor), // 1
         ])
+    }
+
+    fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        if let Some(models) = &self.models_opt && let Some(mesh) = models.create_mesh(output_device.clone(), &[
+            ("saber_handle", InstShaderType::PhongColor), // 0
+            ("saber_ray", InstShaderType::PhongColor), // 1
+        ]) {
+            return mesh;
+        }
+
+        Self::get_mesh(asset_mgr, output_device)
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {

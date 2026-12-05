@@ -280,6 +280,12 @@ impl Game {
 
         // Imported Beat Saber environment (if available, see tools/bs_env_import).
 
+        let models_opt = if settings.bs_environment {
+            crate::environment::load_models()
+        } else {
+            None
+        };
+
         let pack_data_opt = if settings.bs_environment {
             crate::environment::load(beatmap_info.get_environment_name())
         } else {
@@ -338,7 +344,13 @@ impl Game {
         // TODO: instead of creating model object for each note/obstacle/bomb, calculate the upper
         // limit of visible objects, so we can pool and reuse them -> smaller GPU buffers are needed.
 
-        let body_phong_param = PhongParam::new(0.1, 0.3, 0.6, 16.0);
+        // The Beat Saber note model is brighter (glossy, saturated colors).
+
+        let body_phong_param = if models_opt.as_ref().is_some_and(|models| models.has("note_body_l")) {
+            PhongParam::new(0.35, 0.5, 0.6, 24.0)
+        } else {
+            PhongParam::new(0.1, 0.3, 0.6, 16.0)
+        };
         let symbol_phong_param = PhongParam::new(0.5, 0.3, 0.6, 16.0);
 
         let mut cube_infos = Box::from_iter(beatmap.get_notes().iter().filter_map(|note_data| {
@@ -389,7 +401,7 @@ impl Game {
                 },
             };
 
-            let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param);
+            let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
             let cube = model_reg.create(cube_param);
             cube.set_scale(OBJ_SIZE);
 
@@ -556,7 +568,7 @@ impl Game {
             let zone_info = Self::calc_zone_info(&base_zone_info, notejump_speed, ts_notejump - ts);
             let ts_spawn = ts - zone_info.get_in123_t();
 
-            let bomb_param = BombParam::new(&BOMB_COLOR, &BOMB_PHONG_PARAM);
+            let bomb_param = BombParam::new(&BOMB_COLOR, &BOMB_PHONG_PARAM).with_models(models_opt.clone());
             let bomb = model_reg.create(bomb_param);
             bomb.set_scale(OBJ_SIZE);
 
@@ -638,7 +650,7 @@ impl Game {
 
         // Setup sabers.
 
-        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r);
+        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt.clone());
         let saber_fxs = [SaberFx::new(&mut model_reg, color_l), SaberFx::new(&mut model_reg, color_r)];
 
         // Hit sounds (imported from the own Beat Saber installation, see tools/bs_env_import).

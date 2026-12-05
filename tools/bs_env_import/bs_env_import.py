@@ -740,6 +740,201 @@ def export_sounds(shared_bundles, out_dir):
     print("  Hit sounds: {} exported".format(count))
 
 
+# --- Models (notes, bombs, sabers) -------------------------------------------
+
+def _node_of(env, go_name):
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_GAMEOBJECT:
+                continue
+            try:
+                go = sf.read(path_id)
+            except Exception:
+                continue
+            if go.get("m_Name") == go_name:
+                return go
+    return None
+
+
+def _transform_of(go):
+    for c in go["m_Component"]:
+        comp = go["__file"].deref(c["component"])
+        if comp is not None and comp["__class_id"] in (CLASS_TRANSFORM, CLASS_RECTTRANSFORM):
+            return comp
+    return None
+
+
+def _mesh_of(go):
+    for c in go["m_Component"]:
+        comp = go["__file"].deref(c["component"])
+        if comp is not None and comp["__class_id"] == CLASS_MESHFILTER:
+            return comp["__file"].deref(comp.get("m_Mesh"))
+    return None
+
+
+def _child(go, name):
+    tr = _transform_of(go)
+    for ch in tr["m_Children"]:
+        ctr = tr["__file"].deref(ch)
+        if ctr is None:
+            continue
+        cgo = ctr["__file"].deref(ctr["m_GameObject"])
+        if cgo is not None and cgo["m_Name"] == name:
+            return cgo
+    return None
+
+
+def _mesh_tris(go, extra_transforms):
+    """Vertices (Unity space, transformed by the local transform of go and extra_transforms) and triangles."""
+    mesh = _mesh_of(go)
+    if mesh is None:
+        return None
+    m = decode_mesh(mesh, mesh["__file"])
+    transforms = [_transform_of(go)] + extra_transforms
+    pos = []
+    nrm = []
+    for i, p in enumerate(m["positions"]):
+        v = p[:3]
+        n = m["normals"][i][:3] if m["normals"] else (0.0, 1.0, 0.0)
+        for tr in transforms:
+            rot = quat(tr["m_LocalRotation"])
+            v = vadd(qrot(rot, vmul(vec3(tr["m_LocalScale"]), v)), vec3(tr["m_LocalPosition"]))
+            n = qrot(rot, n)
+        pos.append(v)
+        nrm.append(n)
+    tris = []
+    for sub in m["submeshes"]:
+        tris += [tuple(sub[i:i + 3]) for i in range(0, len(sub) - 2, 3)]
+    return pos, nrm, tris
+
+
+class ModelStore:
+    def __init__(self):
+        self.vertices = bytearray()
+        self.indices = bytearray()
+        self.vertex_count = 0
+        self.index_count = 0
+        self.meshes = {}
+
+    def add(self, name, pos, nrm, tris):
+        if not tris or len(pos) > 65535:
+            return
+        used = sorted({i for t in tris for i in t})
+        remap = {old: new for new, old in enumerate(used)}
+        for old in used:
+            p = pos[old]
+            n = nrm[old]
+            ln = math.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2) or 1.0
+            self.vertices += struct.pack("<6f", p[0], p[1], p[2], n[0] / ln, n[1] / ln, n[2] / ln)
+        idx = [remap[i] for t in tris for i in t]
+        self.indices += struct.pack("<{}H".format(len(idx)), *idx)
+        if len(idx) % 2:
+            self.indices += struct.pack("<H", 0)
+        self.meshes[name] = {"vertex_start": self.vertex_count, "vertex_count": len(used), "index_start": self.index_count, "index_count": len(idx)}
+        self.vertex_count += len(used)
+        self.index_count += len(idx) + len(idx) % 2
+
+
+def export_models(shared_bundles, bundle_dir, out_dir):
+    """Note, bomb and saber models: out_dir/models/models.json + models.bin (rsaber coordinates)."""
+    env = Environment()
+    for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "core_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))):
+        env.load_bundle(path)
+
+    store = ModelStore()
+
+    # Notes: unit size like the rsaber cube (Beat Saber: 0.5 m), x right, y depth
+    # (the front is -y), z up.
+
+    def to_note(v, scale):
+        return (v[0] * scale, v[2] * scale, v[1] * scale)
+
+    note = _node_of(env, "NormalGameNote")
+    if note is not None:
+        cube = _child(note, "NoteCube")
+        body = _mesh_tris(cube, []) if cube is not None else None
+        if body is not None:
+            pos, nrm, tris = body
+            # Mesh space of the cube without its own transform.
+            pos = [to_note(p, 2.0) for p in decode_mesh(_mesh_of(cube), _mesh_of(cube)["__file"])["positions"]]
+            nrm = [to_note(n, 1.0) for n in (decode_mesh(_mesh_of(cube), _mesh_of(cube)["__file"])["normals"] or [(0, 1, 0)] * len(pos))]
+            left = [t for t in tris if sum(pos[i][0] for i in t) < 0]
+            right = [t for t in tris if sum(pos[i][0] for i in t) >= 0]
+            store.add("note_body_l", pos, nrm, left)
+            store.add("note_body_r", pos, nrm, right)
+
+            arrow = _child(cube, "NoteArrow")
+            if arrow is not None:
+                a = _mesh_tris(arrow, [])
+                if a is not None:
+                    apos = [to_note(p, 2.0) for p in a[0]]
+                    anrm = [to_note(n, 1.0) for n in a[1]]
+                    # Slightly in front of the cube surface.
+                    apos = [(p[0], min(p[1], -0.505), p[2]) for p in apos]
+                    store.add("note_arrow", apos, anrm, a[2])
+
+        # Dot: disc on the front face (the original is a glow sprite).
+        seg = 32
+        dpos = [(0.0, -0.505, 0.0)] + [(0.15 * math.cos(2 * math.pi * k / seg), -0.505, 0.15 * math.sin(2 * math.pi * k / seg)) for k in range(seg)]
+        dnrm = [(0.0, -1.0, 0.0)] * len(dpos)
+        dtris = [(0, 1 + (k + 1) % seg, 1 + k) for k in range(seg)]
+        store.add("note_dot", dpos, dnrm, dtris)
+
+    bomb = _node_of(env, "BombNote")
+    if bomb is not None:
+        b = _mesh_tris(bomb, [])
+        if b is not None:
+            mesh = decode_mesh(_mesh_of(bomb), _mesh_of(bomb)["__file"])
+            ext = max(max(abs(c) for c in p[:3]) for p in mesh["positions"]) or 1.0
+            scale = 0.48 / ext  # Unit size like the rsaber bomb.
+            bpos = [to_note(p, scale) for p in mesh["positions"]]
+            bnrm = [to_note(n, 1.0) for n in (mesh["normals"] or [(0, 1, 0)] * len(bpos))]
+            store.add("bomb", bpos, bnrm, b[2])
+
+    # Saber: along +z (0..1 m), mirrored from the left-handed Unity space.
+
+    saber = _node_of(env, "BasicSaberModel")
+    if saber is not None:
+        basic = _child(saber, "BasicSaber")
+        if basic is not None:
+            parts = {}
+            for name in ("SaberHandle", "SaberBlade", "SaberGlowingEdges"):
+                go = _child(basic, name)
+                parts[name] = _mesh_tris(go, []) if go is not None else None
+
+            def to_saber(v):
+                return (v[0], -v[1], v[2])
+
+            if parts["SaberHandle"] is not None:
+                p, n, t = parts["SaberHandle"]
+                store.add("saber_handle", [to_saber(x) for x in p], [to_saber(x) for x in n], t)
+
+            ray_pos, ray_nrm, ray_tris = [], [], []
+            for name in ("SaberBlade", "SaberGlowingEdges"):
+                if parts[name] is not None:
+                    p, n, t = parts[name]
+                    base = len(ray_pos)
+                    ray_pos += [to_saber(x) for x in p]
+                    ray_nrm += [to_saber(x) for x in n]
+                    ray_tris += [(a + base, b + base, c + base) for a, b, c in t]
+            store.add("saber_ray", ray_pos, ray_nrm, ray_tris)
+
+    if not store.meshes:
+        print("  Models: not found")
+        return
+
+    model_dir = os.path.join(out_dir, "models")
+    os.makedirs(model_dir, exist_ok=True)
+    with open(os.path.join(model_dir, "models.bin"), "wb") as f:
+        f.write(store.vertices)
+        f.write(store.indices)
+    with open(os.path.join(model_dir, "models.json"), "w") as f:
+        json.dump({"format": FORMAT, "vertex_count": store.vertex_count, "index_count": store.index_count, "meshes": store.meshes,
+                   "note": "Imported from a local Beat Saber installation for personal use. Do not redistribute."}, f, indent=1)
+
+    print("  Models: {}".format(", ".join(sorted(store.meshes))))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -766,6 +961,11 @@ def main():
                 ok += 1
         except Exception as e:
             print("  {} failed: {}".format(name, e))
+    try:
+        export_models(shared, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  Models failed: {}".format(e))
+
     try:
         export_sounds(shared, args.out_dir)
     except Exception as e:

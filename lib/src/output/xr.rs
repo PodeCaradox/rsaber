@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::CString;
@@ -25,6 +25,10 @@ const XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME: &[u8] = b"XR_VALVE_f
 const VALVE_VENDOR_ID: u32 = 10462; // 0x28de
 const STEAM_FRAME_PANEL_SIZE: (u32, u32) = (2160, 2160); // Native LCD resolution per eye.
 const MAX_DISPLAY_LEAD_NS: i64 = 100_000_000; // Upper bound for (predicted display time - now), to reject bogus values.
+
+// Analog trigger thresholds: selecting works with a half pressed trigger.
+const TRIGGER_PRESS: f32 = 0.35;
+const TRIGGER_RELEASE: f32 = 0.2;
 
 // Environment variables to tune the output without recompiling:
 // - RSABER_RESOLUTION: render size per eye, e.g. "2160x2160".
@@ -55,6 +59,9 @@ pub struct XROutput {
     xr_right_space: openxr::Space,
     xr_left_click: openxr::Action<bool>,
     xr_right_click: openxr::Action<bool>,
+    xr_left_trigger: openxr::Action<f32>,
+    xr_right_trigger: openxr::Action<f32>,
+    xr_trigger_pressed: Cell<(bool, bool)>, // Trigger state with hysteresis (left, right).
     xr_left_scroll: XRScroll,
     xr_right_scroll: XRScroll,
     xr_left_haptic: openxr::Action<openxr::Haptic>,
@@ -539,6 +546,12 @@ impl XROutput {
         let xr_left_click = xr_action_set.create_action::<bool>("left_click", "Left Click", &[]).expect("OpenXR create_action() failed");
         let xr_right_click = xr_action_set.create_action::<bool>("right_click", "Right Click", &[]).expect("OpenXR create_action() failed");
 
+        // Analog trigger: selects already when the trigger is pressed halfway (like in Beat
+        // Saber), the full press (click) of the Steam Frame trigger is not needed.
+
+        let xr_left_trigger = xr_action_set.create_action::<f32>("left_trigger", "Left Trigger", &[]).expect("OpenXR create_action() failed");
+        let xr_right_trigger = xr_action_set.create_action::<f32>("right_trigger", "Right Trigger", &[]).expect("OpenXR create_action() failed");
+
         let xr_left_scroll_x = xr_action_set.create_action::<f32>("left_scroll_x", "Left Scroll X", &[]).expect("OpenXR create_action() failed");
         let xr_left_scroll_y = xr_action_set.create_action::<f32>("left_scroll_y", "Left Scroll Y", &[]).expect("OpenXR create_action() failed");
         let xr_right_scroll_x = xr_action_set.create_action::<f32>("right_scroll_x", "Right Scroll X", &[]).expect("OpenXR create_action() failed");
@@ -554,7 +567,7 @@ impl XROutput {
 
         let mut xr_ok = false;
 
-        for (interaction_profile, aim, click, scroll_opt, haptic) in [ // TODO: use const structs here
+        for (interaction_profile, aim, click, scroll_opt, haptic, trigger_opt) in [ // TODO: use const structs here
             // Generic
             (
                 "/khr/simple_controller",
@@ -562,6 +575,7 @@ impl XROutput {
                 "/input/select/click",
                 None,
                 "/output/haptic",
+                None,
             ),
 
             // Oculus_Quest2
@@ -572,6 +586,7 @@ impl XROutput {
                 "/input/trigger/value",
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
+                Some("/input/trigger/value"),
             ),
 
             // Valve_SteamFrame
@@ -581,6 +596,7 @@ impl XROutput {
                 "/input/trigger/click",
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
+                Some("/input/trigger/value"),
             ),
         ] {
             let mut interaction_bindings = vec![
@@ -633,10 +649,32 @@ impl XROutput {
                 interaction_bindings.append(&mut scroll_interaction_bindings);
             }
 
-            xr_ok |= xr_inst.suggest_interaction_profile_bindings(
-                xr_inst.string_to_path(&format!("/interaction_profiles{}", interaction_profile)).expect("OpenXR string_to_path() failed"),
-                &interaction_bindings
-            ).is_ok();
+            let profile_path = xr_inst.string_to_path(&format!("/interaction_profiles{}", interaction_profile)).expect("OpenXR string_to_path() failed");
+
+            // Try with the analog trigger first, if the runtime doesn't accept it, then
+            // without it.
+
+            let mut ok = false;
+
+            if let Some(trigger) = trigger_opt {
+                let mut trigger_bindings = interaction_bindings.clone();
+                trigger_bindings.push(openxr::Binding::new(
+                    &xr_left_trigger,
+                    xr_inst.string_to_path(&format!("{}{}", xr_left_hand, trigger)).expect("OpenXR string_to_path() failed"),
+                ));
+                trigger_bindings.push(openxr::Binding::new(
+                    &xr_right_trigger,
+                    xr_inst.string_to_path(&format!("{}{}", xr_right_hand, trigger)).expect("OpenXR string_to_path() failed"),
+                ));
+
+                ok = xr_inst.suggest_interaction_profile_bindings(profile_path, &trigger_bindings).is_ok();
+            }
+
+            if !ok {
+                ok = xr_inst.suggest_interaction_profile_bindings(profile_path, &interaction_bindings).is_ok();
+            }
+
+            xr_ok |= ok;
         }
 
         if !xr_ok {
@@ -690,6 +728,9 @@ impl XROutput {
             xr_right_space,
             xr_left_click,
             xr_right_click,
+            xr_left_trigger,
+            xr_right_trigger,
+            xr_trigger_pressed: Cell::new((false, false)),
             xr_left_scroll,
             xr_right_scroll,
             xr_left_haptic,
@@ -899,6 +940,19 @@ impl XROutput {
 
         let click_l = self.xr_left_click.state(&self.xr_session, openxr::Path::NULL).expect("OpenXR state() failed").current_state;
         let click_r = self.xr_right_click.state(&self.xr_session, openxr::Path::NULL).expect("OpenXR state() failed").current_state;
+
+        // Trigger pressed halfway counts as click (with hysteresis).
+
+        let trigger_l = self.xr_left_trigger.state(&self.xr_session, openxr::Path::NULL).map_or(0.0, |state| state.current_state);
+        let trigger_r = self.xr_right_trigger.state(&self.xr_session, openxr::Path::NULL).map_or(0.0, |state| state.current_state);
+
+        let (pressed_l, pressed_r) = self.xr_trigger_pressed.get();
+        let pressed_l = if pressed_l { trigger_l > TRIGGER_RELEASE } else { trigger_l > TRIGGER_PRESS };
+        let pressed_r = if pressed_r { trigger_r > TRIGGER_RELEASE } else { trigger_r > TRIGGER_PRESS };
+        self.xr_trigger_pressed.set((pressed_l, pressed_r));
+
+        let click_l = click_l || pressed_l;
+        let click_r = click_r || pressed_r;
 
         let scroll_l = self.calc_scroll(&self.xr_left_scroll, ts_diff);
         let scroll_r = self.calc_scroll(&self.xr_right_scroll, ts_diff);

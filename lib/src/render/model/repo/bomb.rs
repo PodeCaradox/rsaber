@@ -1,15 +1,17 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub struct BombParam {
     color: Color,
     phong_param: PhongParam,
+    models_opt: Option<Rc<BsModels>>,
 }
 
 impl BombParam {
@@ -17,7 +19,14 @@ impl BombParam {
         Self {
             color: *color,
             phong_param: *phong_param,
+            models_opt: None,
         }
+    }
+
+    // Use the imported Beat Saber bomb model, if available.
+    pub fn with_models(mut self, models_opt: Option<Rc<BsModels>>) -> Self {
+        self.models_opt = models_opt;
+        self
     }
 }
 
@@ -30,6 +39,16 @@ impl ModelFactory for BombParam {
         Obj::open(asset_mgr, output_device, "bomb", &[
             ("bomb", &InstShaderType::PhongColor), // 0
         ])
+    }
+
+    fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        if let Some(models) = &self.models_opt && let Some(mesh) = models.create_mesh(output_device.clone(), &[
+            ("bomb", InstShaderType::PhongColor), // 0
+        ]) {
+            return mesh;
+        }
+
+        Self::get_mesh(asset_mgr, output_device)
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {

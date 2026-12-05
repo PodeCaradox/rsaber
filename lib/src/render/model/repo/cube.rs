@@ -1,11 +1,12 @@
 // TODO: rename to Note, to be consistent with songinfo?
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub enum CubeSymbol {
@@ -19,6 +20,7 @@ pub struct CubeParam {
     body_phong_param: PhongParam,
     symbol_color: Color,
     symbol_phong_param: PhongParam,
+    models_opt: Option<Rc<BsModels>>,
 }
 
 impl CubeParam {
@@ -29,7 +31,14 @@ impl CubeParam {
             body_phong_param: *body_phong_param,
             symbol_color: *symbol_color,
             symbol_phong_param: *symbol_phong_param,
+            models_opt: None,
         }
+    }
+
+    // Use the imported Beat Saber note model, if available.
+    pub fn with_models(mut self, models_opt: Option<Rc<BsModels>>) -> Self {
+        self.models_opt = models_opt;
+        self
     }
 }
 
@@ -46,6 +55,19 @@ impl ModelFactory for CubeParam {
             ("arrow", &InstShaderType::PhongColor), // 2
             ("dot", &InstShaderType::PhongColor), // 3
         ])
+    }
+
+    fn get_mesh_dyn(&self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
+        if let Some(models) = &self.models_opt && let Some(mesh) = models.create_mesh(output_device.clone(), &[
+            ("note_body_l", InstShaderType::PhongColor), // 0
+            ("note_body_r", InstShaderType::PhongColor), // 1
+            ("note_arrow", InstShaderType::PhongColor), // 2
+            ("note_dot", InstShaderType::PhongColor), // 3
+        ]) {
+            return mesh;
+        }
+
+        Self::get_mesh(asset_mgr, output_device)
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {

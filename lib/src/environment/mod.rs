@@ -105,3 +105,59 @@ pub fn load(name: &str) -> Option<PackData> {
 pub fn find_sounds_dir() -> Option<PathBuf> {
     get_dirs().into_iter().map(|dir| dir.join("sounds")).find(|dir| dir.join("HitShortLeft1.wav").is_file())
 }
+
+// Note, bomb and saber models imported from Beat Saber (see tools/bs_env_import).
+pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
+    #[derive(serde::Deserialize)]
+    struct ModelsFile {
+        format: u32,
+        vertex_count: u32,
+        index_count: u32,
+        meshes: hashbrown::HashMap<String, ModelMesh>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ModelMesh {
+        vertex_start: u32,
+        vertex_count: u32,
+        index_start: u32,
+        index_count: u32,
+    }
+
+    let dir = get_dirs().into_iter().map(|dir| dir.join("models")).find(|dir| dir.join("models.json").is_file())?;
+    let file: ModelsFile = serde_json::from_str(&fs::read_to_string(dir.join("models.json")).ok()?).ok()?;
+    if file.format != pack::PACK_FORMAT {
+        return None;
+    }
+
+    let bin = fs::read(dir.join("models.bin")).ok()?;
+    let vertex_size = file.vertex_count as usize * 24;
+    let index_size = file.index_count as usize * 2;
+    if bin.len() < vertex_size + index_size {
+        return None;
+    }
+
+    let vertex_data = bin[..vertex_size].to_vec();
+    let index_data = bin[vertex_size..vertex_size + index_size].to_vec();
+
+    let mut meshes = hashbrown::HashMap::new();
+    for (name, mesh) in file.meshes {
+        let vertex_end = mesh.vertex_start as u64 + mesh.vertex_count as u64;
+        let index_end = mesh.index_start as u64 + mesh.index_count as u64;
+
+        if mesh.index_count == 0 || vertex_end > file.vertex_count as u64 || index_end > file.index_count as u64 {
+            return None;
+        }
+
+        // Validate indexes, so invalid data can't reach the GPU.
+
+        let indexes = &index_data[mesh.index_start as usize * 2..index_end as usize * 2];
+        if indexes.chunks_exact(2).any(|index| u16::from_le_bytes([index[0], index[1]]) as u32 >= mesh.vertex_count) {
+            return None;
+        }
+
+        meshes.insert(name, (mesh.index_start, mesh.index_count, mesh.vertex_start as i32));
+    }
+
+    Some(std::rc::Rc::new(crate::render::model::BsModels::new(vertex_data, index_data, meshes)))
+}
