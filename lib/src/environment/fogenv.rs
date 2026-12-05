@@ -6,7 +6,7 @@
 use cgmath::Vector3;
 
 use crate::environment::lightshow::{EnvPalette, Rgba};
-use crate::environment::pack::{Pack, PackBakeLight, PackLightMix, PackMat, PackTube};
+use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
 use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam};
 
@@ -317,7 +317,48 @@ pub struct FogEnv {
     sky_opt: Option<SkyInst>,
     sky_boost_opt: Option<bool>, // Boost state of the current gradient
     bake_lights: Box<[BakeLight]>,
+    bake_light_sets: Box<[BakeLightSet]>,
     probe: [[f32; 4]; 3],
+}
+
+// Lights of all bake ids (Beat Saber: LightmapLightsWithIds).
+struct BakeLightSet {
+    max_total: f32,
+    lights: Box<[(usize, usize, f32, f32)]>, // (slot, bake index, intensity, weight)
+}
+
+impl BakeLightSet {
+    fn new(pack: &PackBakeLightSet, get_slot: &dyn Fn(i32) -> Option<usize>) -> Self {
+        Self {
+            max_total: pack.max_total,
+            lights: Box::from_iter(pack.lights.iter().filter_map(|(light_id, bake_id, intensity, weight)| {
+                let index = usize::try_from(bake_id - 1).ok().filter(|index| *index < BAKE_IDS)?;
+                get_slot(*light_id).map(|slot| (slot, index, *intensity, *weight))
+            })),
+        }
+    }
+
+    // Linear colors for the lightmaps and the reflection probes (w: highlights) of the bake ids,
+    // Beat Saber: LightmapLightsWithIds.ProcessNewColorData.
+    fn eval(&self, states: &[Rgba], lightmap: &mut [[f32; 4]; BAKE_IDS], probe: &mut [[f32; 4]; BAKE_IDS]) {
+        // Unity: Color.grayscale
+        let total: f32 = self.lights.iter().map(|(slot, _, _, weight)| {
+            let c = state_to_gamma(&states[*slot]);
+            (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) * weight
+        }).sum();
+
+        let norm = linear_to_gamma(if total > self.max_total { self.max_total / total } else { 1.0 });
+
+        for (slot, index, intensity, _) in self.lights.iter() {
+            let c = state_to_gamma(&states[*slot]);
+
+            let f = intensity * norm * c[3];
+            lightmap[*index] = [gamma_to_linear(c[0] * f), gamma_to_linear(c[1] * f), gamma_to_linear(c[2] * f), c[3]];
+
+            let g = linear_to_gamma(c[3]) * norm;
+            probe[*index] = [gamma_to_linear(c[0] * g), gamma_to_linear(c[1] * g), gamma_to_linear(c[2] * g), c[3] * 2.0 * norm];
+        }
+    }
 }
 
 // Light of a bake id (Beat Saber: LightmapLightWithIds).
@@ -385,6 +426,7 @@ impl FogEnv {
         let param = pack.fog.map(|fog| [fog.attenuation, fog.offset, fog.height_start, fog.height_height]).unwrap_or([0.002, 0.0, -300.0, 10.0]);
 
         let bake_lights: Box<[BakeLight]> = pack.baked.as_ref().map_or_else(|| Box::from([]), |baked| Box::from_iter(baked.bake_lights.iter().filter_map(|bake_light| BakeLight::new(bake_light, get_slot))));
+        let bake_light_sets: Box<[BakeLightSet]> = pack.baked.as_ref().map_or_else(|| Box::from([]), |baked| Box::from_iter(baked.bake_light_sets.iter().map(|set| BakeLightSet::new(set, get_slot))));
 
         let probe = pack.baked.as_ref().and_then(|baked| baked.probe.as_ref()).map_or([[0.0; 4]; 3], |probe| [
             [probe.pos[0], probe.pos[1], probe.pos[2], probe_lod_offset],
@@ -416,6 +458,7 @@ impl FogEnv {
             sky_opt,
             sky_boost_opt: None,
             bake_lights,
+            bake_light_sets,
             probe,
         }
     }
@@ -434,6 +477,10 @@ impl FogEnv {
             let (lightmap, probe) = bake_light.eval(states);
             frame.bake_lightmap[bake_light.index] = lightmap;
             frame.bake_probe[bake_light.index] = probe;
+        }
+        for set in self.bake_light_sets.iter() {
+            let frame = &mut *frame;
+            set.eval(states, &mut frame.bake_lightmap, &mut frame.bake_probe);
         }
         frame.probe = self.probe;
 

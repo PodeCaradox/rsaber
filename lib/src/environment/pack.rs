@@ -56,12 +56,16 @@ pub struct Pack {
     pub baked: Option<PackBaked>,
 }
 
-// Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe, LightmapLightWithIds):
-// the color channels of 2 lightmaps and 2 reflection probe cube maps are the light of up to 6
-// bake ids, whose colors come from the lights of the light show.
+// Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe): the color channels of
+// 2 lightmaps and 2 reflection probe cube maps are the light of up to 6 bake ids, whose colors
+// come from the lights of the light show (LightmapLightWithIds per bake id or
+// LightmapLightsWithIds for all bake ids).
 #[derive(Deserialize)]
 pub struct PackBaked {
+    #[serde(default)]
     pub bake_lights: Vec<PackBakeLight>,
+    #[serde(default)]
+    pub bake_light_sets: Vec<PackBakeLightSet>,
     #[serde(default)]
     pub lightmaps: Vec<String>, // Texture files (empty: none).
     #[serde(default)]
@@ -79,6 +83,16 @@ pub struct PackBakeLight {
     pub probe_intensity: f32,
     #[serde(default)]
     pub lights: Vec<(i32, f32, f32)>, // (light id, intensity, probe highlights intensity)
+}
+
+// Lights of all bake ids (Beat Saber: LightmapLightsWithIds), the intensity is limited by the
+// total of the weighted lights.
+#[derive(Deserialize, Clone)]
+pub struct PackBakeLightSet {
+    #[serde(default = "one")]
+    pub max_total: f32,
+    #[serde(default)]
+    pub lights: Vec<(i32, i32, f32, f32)>, // (light id, bake id, intensity, weight)
 }
 
 #[derive(Deserialize, Clone)]

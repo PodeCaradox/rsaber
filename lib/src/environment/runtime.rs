@@ -595,7 +595,7 @@ impl EnvRuntime {
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
 
-        let baked = if fog_opt.is_some() && pack.baked.as_ref().is_some_and(|baked| !baked.bake_lights.is_empty()) {
+        let baked = if fog_opt.is_some() && pack.baked.as_ref().is_some_and(|baked| !baked.bake_lights.is_empty() || !baked.bake_light_sets.is_empty()) {
             BakedAvail {
                 lightmaps: pack_data.lightmaps.iter().any(Option::is_some),
                 probes: pack_data.probes.iter().any(Option::is_some),

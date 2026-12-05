@@ -809,14 +809,27 @@ def _write_rgb_texture(path, tex_rgb, max_size=None):
         f.write(out)
 
 
+def _light_intensity_data(comp):
+    """Entries of _lightIntensityData with a plain light id (composite ids of light groups are
+    not used by the environments)."""
+    out = []
+    for ref in comp.get("_lightIntensityData", []):
+        d = comp["__file"].deref(ref) if isinstance(ref, dict) and "m_PathID" in ref else ref
+        if isinstance(d, dict) and d.get("_lightId", -1) >= 0 and not d.get("_usesCompositeId", 0):
+            out.append(d)
+    return out
+
+
 def export_baked(scene, pack_dir):
-    """Baked lighting of the environment (Beat Saber: BakedLightDataLoader, BakedReflectionProbe,
-    LightmapLightWithIds): 2 lightmaps and 2 reflection probe cube maps whose color channels
-    are the light of up to 6 bake ids (lightmap1.tex, lightmap2.tex, probe1.tex, probe2.tex) and
-    the lights of the bake ids (colored by the light show)."""
+    """Baked lighting of the environment (Beat Saber: BakedLightDataLoader, BakedReflectionProbe):
+    2 lightmaps and 2 reflection probe cube maps whose color channels are the light of up to 6
+    bake ids (lightmap1.tex, lightmap2.tex, probe1.tex, probe2.tex) and the lights of the bake
+    ids (colored by the light show): one LightmapLightWithIds per bake id (newer environments)
+    or one LightmapLightsWithIds for all bake ids (older environments)."""
     env = scene.env
     loader = probe = None
     bake_lights = []
+    bake_light_sets = []
     for node in scene.nodes:
         for cls, comp in node.comps:
             if cls == "BakedLightDataLoader":
@@ -824,23 +837,25 @@ def export_baked(scene, pack_dir):
             elif cls == "BakedReflectionProbe":
                 probe = (node, comp)
             elif cls == "LightmapLightWithIds" and node.active:
-                lights = []
-                for ref in comp.get("_lightIntensityData", []):
-                    d = comp["__file"].deref(ref) if isinstance(ref, dict) and "m_PathID" in ref else ref
-                    if isinstance(d, dict) and d.get("_lightId", -1) >= 0:
-                        lights.append([d["_lightId"], round(d.get("_intensity", 1.0), 5), round(d.get("_probeHighlightsIntensityMultiplier", 1.0), 5)])
                 bake_lights.append({
                     "bake_id": comp.get("_bakeId", 0),
                     "mix": comp.get("_mixType", 0),
                     "intensity": round(comp.get("_intensity", 1.0), 5),
                     "probe_intensity": round(comp.get("_probeIntensity", 1.0), 5),
-                    "lights": lights,
+                    "lights": [[d["_lightId"], round(d.get("_intensity", 1.0), 5), round(d.get("_probeHighlightsIntensityMultiplier", 1.0), 5)] for d in _light_intensity_data(comp)],
+                })
+            elif cls == "LightmapLightsWithIds" and node.active:
+                bake_light_sets.append({
+                    "max_total": round(comp.get("_maxTotalIntensity", 1.0), 5),
+                    "lights": [[d["_lightId"], d.get("_bakeId", 0), round(d.get("_intensity", 1.0), 5), round(d.get("_weight", 0.0), 5)] for d in _light_intensity_data(comp)],
                 })
 
-    if not bake_lights:
+    if not bake_lights and not bake_light_sets:
         return None  # Without bake ids the baked light is black.
 
     out = {"bake_lights": sorted(bake_lights, key=lambda b: b["bake_id"])}
+    if bake_light_sets:
+        out["bake_light_sets"] = bake_light_sets
 
     if loader is not None:
         so = loader[1]["__file"].deref(loader[1].get("_lightmapData"))
@@ -912,7 +927,9 @@ def material_entry(scene, mat):
             # Baked lighting (see export_baked): lightmap colored by the lights, reflection probe
             # (box projection), metallic and smoothness scaled by the vertex color (r, a).
             "lightmap": "LIGHTMAP" in kws,
-            "probe": "REFLECTION_PROBE" in kws,
+            # Without MULTIPLY_REFLECTIONS the reflection is not colored by the bake ids (only
+            # approximated, see rsaber's SurfaceMat).
+            "probe": "REFLECTION_PROBE" in kws and "MULTIPLY_REFLECTIONS" in kws,
             "box": "REFLECTION_PROBE_BOX_PROJECTION" in kws,
             "box_size_offset": to_rs_s(vec4_xyz(col.get("_ReflectionProbeBoxProjectionSizeOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
