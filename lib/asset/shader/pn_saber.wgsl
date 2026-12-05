@@ -3,7 +3,7 @@
 //   to the rim color (saber color) towards the silhouette, bloom fog.
 // - Blade (Custom/SaberBlade): saturate(noise + saber color) lerped to white by noise + rim,
 //   the rim is 0 only where the blade faces the eye. Beat Saber's noise is a scrolling
-//   texture, here its mean (0.5).
+//   texture (GrayscalePixelatedNoise), here its mean.
 // - Glowing edges (Custom/GlowingInstancedLW): the saber color plus the white boost
 //   (alpha^2 * _BaseColorBoost), i.e. white.
 
@@ -37,7 +37,7 @@ const HANDLE_FOG: vec4<f32> = vec4<f32>(0.0, 1.0, 0.0, 0.0); // start offset, sc
 // Beat Saber: material SaberBlade (_LightRimOffset, _LightRimScale, _Brightness).
 const BLADE_RIM_OFFSET: f32 = -0.01;
 const BLADE_RIM_SCALE: f32 = 40.0;
-const BLADE_NOISE: f32 = 0.5;
+const BLADE_NOISE: f32 = 0.25; // Mean of GrayscalePixelatedNoise (sRGB texture, linear value)
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
