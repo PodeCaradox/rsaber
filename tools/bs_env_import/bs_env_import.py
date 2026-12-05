@@ -431,6 +431,187 @@ class MeshStore:
         return self.index[key]
 
 
+def tube_entry(node, comp, pos, rot, scale):
+    """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
+    tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
+    if tube is None:
+        return None
+    length = tube["_length"] * scale[1]
+    center = tube["_center"]
+    start = vadd(pos, qrot(rot, (0, -center * length, 0)))
+    return {
+        "light_id": comp["_ID"],
+        "pos": to_rs_v(start),
+        "rot": to_rs_q(rot),
+        "length": round(length, 4),
+        "width": round(tube["_width"] * max(scale[0], scale[2]), 4),
+        "intensity": round(tube.get("_colorAlphaMultiplier", 1.0), 4),
+        "bloom": round(tube.get("_bloomFogIntensityMultiplier", 1.0), 4),
+        "thin": bool(tube.get("_forceUseBakedGlow", 0)),
+        "white": round(tube.get("_boostToWhite", 0.0), 4),
+        "group": -1,
+        "_seg": (start, vadd(pos, qrot(rot, (0, (1 - center) * length, 0)))),
+    }
+
+
+def walk_prefab(scene, root_tr):
+    """Nodes of a prefab, relative to its root (the root transform itself is replaced at runtime)."""
+    sub = Scene.__new__(Scene)
+    sub.env = scene.env
+    sub.sf = root_tr["__file"]
+    sub.nodes = []
+    sub.by_transform = {}
+    sub.by_go = {}
+    sub.shader_names = scene.shader_names
+    for ch in root_tr["m_Children"]:
+        ctr = root_tr["__file"].deref(ch)
+        if ctr is not None:
+            sub._walk(ctr, None, (0, 0, 0), (0, 0, 0, 1), (1, 1, 1), True, 1)
+    return sub.nodes
+
+
+def export_rings(scene, store):
+    """Track lane rings (TrackLaneRingsManager): ring prefab, spacing and the rotation (spin)
+    and position (zoom) effects."""
+
+    comps_by_name = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            comps_by_name.setdefault(name, []).append((node, comp))
+
+    def refers(comp, key, target):
+        ptr = comp.get(key) or {}
+        return ptr.get("m_PathID") == target["__path_id"]
+
+    rings = []
+    for node, manager in comps_by_name.get("TrackLaneRingsManager", []):
+        if not node.active:
+            continue
+
+        prefab = manager["__file"].deref(manager.get("_trackLaneRingPrefab"))
+        if prefab is None:
+            continue
+        go = prefab["__file"].deref(prefab.get("m_GameObject"))
+        root_tr = None
+        for c in (go or {}).get("m_Component", []):
+            comp = go["__file"].deref(c["component"])
+            if comp is not None and comp["__class_id"] in (CLASS_TRANSFORM, CLASS_RECTTRANSFORM):
+                root_tr = comp
+        if root_tr is None:
+            continue
+
+        nodes = walk_prefab(scene, root_tr)
+
+        ring_tubes = []
+        for pn in nodes:
+            if not pn.active:
+                continue
+            for name, comp in pn.comps:
+                if name == "TubeBloomPrePassLightWithId":
+                    t = tube_entry(pn, comp, pn.pos, pn.rot, pn.scale)
+                    if t is not None:
+                        ring_tubes.append(t)
+
+        ring_meshes = []
+        for pn in nodes:
+            if not pn.active or has_comp(pn, SKIP_OBJECT_COMPONENTS):
+                continue
+            mr = next((c for name, c in pn.comps if name == CLASS_MESHRENDERER), None)
+            mf = next((c for name, c in pn.comps if name == CLASS_MESHFILTER), None)
+            if mr is None or mf is None or not mr.get("m_Enabled", 1):
+                continue
+            mats = [m for m in (mr["__file"].deref(m) for m in mr.get("m_Materials", [])) if m is not None]
+            if not mats or any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
+                continue
+            mesh = mf["__file"].deref(mf.get("m_Mesh"))
+            if mesh is None:
+                continue
+            try:
+                mesh_index = store.add(mesh)
+            except Exception:
+                continue
+            if mesh_index is None:
+                continue
+
+            col = mat_props(mats[0], "m_Colors")
+            base = col.get("_Color", {"r": 0.5, "g": 0.5, "b": 0.5})
+            emis = col.get("_EmissionColor", {"r": 0, "g": 0, "b": 0})
+            color = [max(0.02, min(1.0, base[k] * 0.22 + emis[k] * 0.08)) for k in ("r", "g", "b")]
+
+            me = store.meshes[mesh_index]
+            center = vadd(pn.pos, qrot(pn.rot, vmul(pn.scale, me["center"])))
+            weights = {}
+            for t in ring_tubes:
+                d = seg_dist(center, *t["_seg"])
+                w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / 6.0) ** 2)
+                weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
+
+            ring_meshes.append({
+                "mesh": mesh_index,
+                "pos": to_rs_v(pn.pos),
+                "rot": to_rs_q(pn.rot),
+                "scale": to_rs_s(pn.scale),
+                "color": [round(c, 4) for c in color],
+                "lights": [[lid, round(min(1.5, w), 4)] for lid, w in sorted(weights.items()) if w > 0.02],
+            })
+
+        for t in ring_tubes:
+            del t["_seg"]
+
+        # Beat Saber places ring i at offset + forward * i * step and then animates the local
+        # z position (the rings are children of the manager or in the scene root).
+        step = manager.get("_ringPositionStep", 1.0)
+        if manager.get("_spawnAsChildren", 0):
+            base_pos, base_rot, offset_z, init_step = node.pos, node.rot, 0.0, step
+        else:
+            forward = qrot(node.rot, (0, 0, 1))
+            base_pos, base_rot, offset_z, init_step = (node.pos[0], node.pos[1], 0.0), (0, 0, 0, 1), node.pos[2], step * forward[2]
+
+        entry = {
+            "count": manager.get("_ringCount", 0),
+            "base_pos": to_rs_v(base_pos),
+            "base_rot": to_rs_q(base_rot),
+            "offset_z": round(offset_z, 4),
+            "init_step": round(init_step, 4),
+            "meshes": ring_meshes,
+            "tubes": ring_tubes,
+        }
+
+        for _, effect in comps_by_name.get("TrackLaneRingsRotationEffect", []):
+            if not refers(effect, "_trackLaneRingsManager", manager):
+                continue
+            entry["startup"] = {
+                "angle": effect.get("_startupRotationAngle", 0.0),
+                "step": effect.get("_startupRotationStep", 0.0),
+                "propagation": effect.get("_startupRotationPropagationSpeed", 1),
+                "flexy": effect.get("_startupRotationFlexySpeed", 1.0),
+            }
+            for _, spawner in comps_by_name.get("TrackLaneRingsRotationEffectSpawner", []):
+                if refers(spawner, "_trackLaneRingsRotationEffect", effect):
+                    entry["spin"] = {
+                        "event": spawner.get("_beatmapEventType", 8),
+                        "rotation": spawner.get("_rotation", 0.0),
+                        "step": spawner.get("_rotationStep", 0.0),
+                        "step_type": spawner.get("_rotationStepType", 0),
+                        "propagation": spawner.get("_rotationPropagationSpeed", 1),
+                        "flexy": spawner.get("_rotationFlexySpeed", 1.0),
+                    }
+
+        for _, spawner in comps_by_name.get("TrackLaneRingsPositionStepEffectSpawner", []):
+            if refers(spawner, "_trackLaneRingsManager", manager):
+                entry["zoom"] = {
+                    "event": spawner.get("_beatmapEventType", 9),
+                    "min_step": spawner.get("_minPositionStep", 1.0),
+                    "max_step": spawner.get("_maxPositionStep", 1.0),
+                    "speed": spawner.get("_moveSpeed", 1.0),
+                }
+
+        if entry["count"] > 0 and (ring_meshes or ring_tubes):
+            rings.append(entry)
+
+    return rings
+
+
 def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
     scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
@@ -466,6 +647,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     groups = []
     light_switch = []
     node_group = {}  # id(node) -> group index (applies to the subtree)
+    rotate_pairs = [0]
 
     def group_of(node):
         while node is not None:
@@ -529,12 +711,18 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     node_group[id(tn)] = len(groups) - 1
 
             elif name in ("LightPairRotationEventEffect", "LightRotationEventEffect"):
-                pairs = [("l", "_eventL", "_transformL"), ("r", "_eventR", "_transformR")] if name == "LightPairRotationEventEffect" else [("", "_event", "_transform")]
+                pair = name == "LightPairRotationEventEffect"
+                pairs = [("l", "_eventL", "_transformL"), ("r", "_eventR", "_transformR")] if pair else [("", "_event", "_transform")]
+                pair_id = rotate_pairs[0] if pair else -1
+                if pair:
+                    rotate_pairs[0] += 1
                 for side, ev_key, tr_key in pairs:
                     tn = scene.node_of_pptr(comp, comp.get(tr_key)) if tr_key in comp else node
                     if tn is None or ev_key not in comp:
                         continue
                     axis = qrot(tn.rot, vec3(comp.get("_rotationVector", {"x": 0, "y": 1, "z": 0})))
+                    start_angle = comp.get("_startRotation", 0.0) if pair else 0.0
+                    z_offset = node.pos[2] * comp.get("_zPositionAngleOffsetScale", 1.0) if pair and comp.get("_useZPositionForAngleOffset", 0) else 0.0
                     groups.append({
                         "kind": "rotate",
                         "side": side,
@@ -542,6 +730,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                         "switch_event": comp.get("_switchOverrideRandomValuesEvent", -1),
                         "pivot": to_rs_v(tn.pos),
                         "axis": to_rs_v(axis),
+                        "pair": pair_id,
+                        "start_angle": round(-start_angle if side == "r" else start_angle, 4),
+                        "speed_mul": round(comp.get("_rotationSpeedMultiplier", 1.0), 4),
+                        "z_offset": round(z_offset, 4),
                     })
                     node_group[id(tn)] = len(groups) - 1
 
@@ -553,25 +745,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         for name, comp in node.comps:
             if name != "TubeBloomPrePassLightWithId":
                 continue
-            tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
-            if tube is None:
+            t = tube_entry(node, comp, node.pos, node.rot, node.scale)
+            if t is None:
                 continue
-            length = tube["_length"] * node.scale[1]
-            center = tube["_center"]
-            start = vadd(node.pos, qrot(node.rot, (0, -center * length, 0)))
-            tubes.append({
-                "light_id": comp["_ID"],
-                "pos": to_rs_v(start),
-                "rot": to_rs_q(node.rot),
-                "length": round(length, 4),
-                "width": round(tube["_width"] * max(node.scale[0], node.scale[2]), 4),
-                "intensity": round(tube.get("_colorAlphaMultiplier", 1.0), 4),
-                "bloom": round(tube.get("_bloomFogIntensityMultiplier", 1.0), 4),
-                "thin": bool(tube.get("_forceUseBakedGlow", 0)),
-                "white": round(tube.get("_boostToWhite", 0.0), 4),
-                "group": group_of(node),
-                "_seg": (start, vadd(node.pos, qrot(node.rot, (0, (1 - center) * length, 0)))),
-            })
+            t["group"] = group_of(node)
+            tubes.append(t)
 
     # Static geometry.
 
@@ -637,6 +815,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             "group": group_of(node),
         })
 
+    rings = export_rings(scene, store)
+
     for t in tubes:
         del t["_seg"]
     for m in store.meshes:
@@ -662,6 +842,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "tubes": tubes,
         "light_switch": light_switch,
         "groups": groups,
+        "rings": rings,
     }
 
     pack_dir = os.path.join(out_dir, scene_name)
@@ -672,8 +853,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     with open(os.path.join(pack_dir, "env.json"), "w") as f:
         json.dump(pack, f, indent=1)
 
-    print("  {}: {} meshes, {} renderers, {} lights, {} light groups, {} effects ({:.1f}s)".format(
-        scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), time.time() - t0))
+    print("  {}: {} meshes, {} renderers, {} lights, {} light groups, {} effects, {} ring sets ({:.1f}s)".format(
+        scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), len(rings), time.time() - t0))
     return True
 
 

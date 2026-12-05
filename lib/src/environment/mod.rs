@@ -91,13 +91,17 @@ pub fn get_env_info() -> String {
     }
 }
 
+// Environment used by Beat Saber for unknown environment names.
+pub const DEFAULT_ENV_NAME: &str = "DefaultEnvironment";
+
 // Loads the imported environment with the given name (e.g. "InterscopeEnvironment").
+// Like Beat Saber, falls back to the default environment if it is not available.
 pub fn load(name: &str) -> Option<PackData> {
-    if name.is_empty() {
-        return None;
+    if !name.is_empty() && let Some(dir) = find_pack(name) && let Ok(pack_data) = load_pack(&dir) {
+        return Some(pack_data);
     }
 
-    let dir = find_pack(name)?;
+    let dir = find_pack(DEFAULT_ENV_NAME)?;
     load_pack(&dir).ok()
 }
 

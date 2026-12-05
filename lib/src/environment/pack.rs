@@ -30,6 +30,65 @@ pub struct Pack {
     pub light_switch: Vec<PackLightSwitch>,
     #[serde(default)]
     pub groups: Vec<PackGroup>,
+    #[serde(default)]
+    pub rings: Vec<PackRingSet>,
+}
+
+// Track lane rings (Beat Saber: TrackLaneRingsManager): ring prefab, spacing and the
+// rotation (spin) and position (zoom) effects. Ring elements are relative to the ring.
+// Ring i: base_pos + base_rot * (0, z, 0), rotated around the local y axis (Unity z),
+// z starts at offset_z + i * init_step.
+#[derive(Deserialize)]
+pub struct PackRingSet {
+    pub count: u32,
+    pub base_pos: [f32; 3],
+    pub base_rot: [f32; 4], // x, y, z, w
+    pub offset_z: f32,
+    pub init_step: f32,
+    #[serde(default)]
+    pub meshes: Vec<PackRingMesh>,
+    #[serde(default)]
+    pub tubes: Vec<PackTube>,
+    pub startup: Option<PackRingRotation>,
+    pub spin: Option<PackRingSpin>,
+    pub zoom: Option<PackRingZoom>,
+}
+
+#[derive(Deserialize)]
+pub struct PackRingMesh {
+    pub mesh: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub scale: [f32; 3],
+    pub color: [f32; 3], // sRGB
+    #[serde(default)]
+    pub lights: Vec<(i32, f32)>,
+}
+
+#[derive(Deserialize)]
+pub struct PackRingRotation {
+    pub angle: f32,
+    pub step: f32,
+    pub propagation: i32,
+    pub flexy: f32,
+}
+
+#[derive(Deserialize)]
+pub struct PackRingSpin {
+    pub event: i32,
+    pub rotation: f32,
+    pub step: f32,
+    pub step_type: i32,
+    pub propagation: i32,
+    pub flexy: f32,
+}
+
+#[derive(Deserialize)]
+pub struct PackRingZoom {
+    pub event: i32,
+    pub min_step: f32,
+    pub max_step: f32,
+    pub speed: f32,
 }
 
 // sRGB colors of the default color scheme of the environment.
@@ -138,6 +197,25 @@ pub enum PackGroup {
         #[serde(default)]
         start_value_offset: f32,
     },
+    // Rotating lasers (Beat Saber: LightPairRotationEventEffect, LightRotationEventEffect).
+    #[serde(rename = "rotate")]
+    Rotate {
+        event: i32,
+        #[serde(default)]
+        side: String, // "l", "r" (pair) or "" (single)
+        #[serde(default = "no_group")]
+        pair: i32,
+        pivot: [f32; 3],
+        axis: [f32; 3],
+        #[serde(default)]
+        start_angle: f32, // [deg]
+        #[serde(default = "one")]
+        speed_mul: f32,
+        #[serde(default = "no_group")]
+        switch_event: i32,
+        #[serde(default)]
+        z_offset: f32, // [deg]
+    },
     #[serde(other)]
     Other,
 }
@@ -198,6 +276,12 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     for renderer in &pack.renderers {
         if renderer.mesh as usize >= pack.meshes.len() {
             return Err("Environment renderer refers to unknown mesh".to_string());
+        }
+    }
+
+    for ring_set in &pack.rings {
+        if ring_set.count > 256 || ring_set.meshes.iter().any(|mesh| mesh.mesh as usize >= pack.meshes.len()) {
+            return Err("Environment rings are invalid".to_string());
         }
     }
 

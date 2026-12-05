@@ -1,12 +1,15 @@
 // Creates the models of an imported environment and animates them according
-// to the events of the map.
+// to the events of the map: light switches, rotating lasers and track lane rings.
+// The moving effects follow Beat Saber (LightPairRotationEventEffect, LightRotationEventEffect,
+// TrackLaneRingsManager, TrackLaneRingsRotationEffect(Spawner), TrackLaneRingsPositionStepEffectSpawner)
+// and are simulated frame by frame like there.
 
 use std::rc::Rc;
 
-use cgmath::{InnerSpace, Quaternion, Vector3, Zero};
+use cgmath::{Deg, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{PackData, PackGroup};
+use crate::environment::pack::{PackData, PackGroup, PackRingSet, PackTube};
 use crate::render::model::{Color, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
@@ -20,10 +23,18 @@ const MIN_VISIBLE: f32 = 0.004;
 const CAR_JUMP_VELOCITY: f32 = 2.0; // [m/s]
 const G: f32 = 9.81; // [m/s2]
 
+// Beat Saber simulates the rings in FixedUpdate (fixed timestep of the project: 1/30 s) and
+// interpolates the ring transforms in LateUpdate.
+const FIXED_DT: f32 = 1.0 / 30.0; // [s]
+const MAX_FRAME_DT: f32 = 0.3; // [s] Unity: maximum allowed timestep
+const ROTATION_SPEED_SCALE: f32 = 20.0; // [deg/s] per event value
+
 struct RendererInst {
     model: Rc<EnvMesh>,
     base: [f32; 3],
     lights: Box<[(usize, f32)]>, // (slot index, weight)
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
     pos: Vector3<f32>,
     group_opt: Option<usize>,
 }
@@ -32,8 +43,19 @@ struct TubeInst {
     model: Rc<TubeLight>,
     slot_opt: Option<usize>,
     gain: f32,
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
     pos: Vector3<f32>,
     group_opt: Option<usize>,
+}
+
+struct RotateParam {
+    event: i32,
+    pair_opt: Option<usize>,
+    pivot: Vector3<f32>,
+    axis: Vector3<f32>, // Normalized.
+    start_angle: f32, // [deg]
+    speed_mul: f32,
 }
 
 enum GroupAnim {
@@ -46,7 +68,270 @@ enum GroupAnim {
         events: Box<[(f32, i32)]>, // (ts, speed)
         start_value_offset: f32,
     },
+    Rotate(RotateParam),
     Static,
+}
+
+// Transform of an animated group: rotation around pivot, then translation.
+#[derive(Clone, Copy)]
+struct GroupPose {
+    rot: Quaternion<f32>,
+    pivot: Vector3<f32>,
+    offset: Vector3<f32>,
+}
+
+impl GroupPose {
+    fn translation(offset: Vector3<f32>) -> Self {
+        Self {
+            rot: Quaternion::one(),
+            pivot: Vector3::zero(),
+            offset,
+        }
+    }
+
+    fn apply(&self, rot: &Quaternion<f32>, pos: &Vector3<f32>) -> (Quaternion<f32>, Vector3<f32>) {
+        (self.rot * *rot, self.pivot + self.rot * (*pos - self.pivot) + self.offset)
+    }
+}
+
+// Rotating laser pair (LightPairRotationEventEffect): left and right share the random values.
+struct PairParam {
+    left_opt: Option<usize>, // Group index.
+    right_opt: Option<usize>,
+    event_l: i32,
+    event_r: i32,
+    switch_event: i32,
+    z_offset: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PairState {
+    frame: u64,
+    override_random: bool,
+    direction: f32,
+    start: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RotateState {
+    enabled: bool,
+    angle: f32, // [deg]
+    speed: f32, // [deg/s]
+}
+
+#[derive(Clone, Copy)]
+struct EnvEvent {
+    ts: f32,
+    event_type: i32,
+    value: i32,
+    same_type_index: u32, // Beat Saber: 1 for the first event of a type.
+}
+
+struct RingMeshElem {
+    base: [f32; 3],
+    lights: Box<[(usize, f32)]>,
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>,
+}
+
+struct RingTubeElem {
+    slot_opt: Option<usize>,
+    gain: f32,
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>,
+}
+
+struct RingRotationParam {
+    angle: f32,
+    step: f32,
+    propagation: i32,
+    flexy: f32,
+}
+
+struct RingSpinParam {
+    event: i32,
+    rotation: f32,
+    step: f32,
+    step_type: i32,
+    propagation: i32,
+    flexy: f32,
+}
+
+struct RingZoomParam {
+    event: i32,
+    min_step: f32,
+    max_step: f32,
+    speed: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RingState {
+    rot_z: f32,
+    prev_rot_z: f32,
+    dest_rot_z: f32,
+    rot_speed: f32,
+    pos_z: f32,
+    prev_pos_z: f32,
+    dest_pos_z: f32,
+    move_speed: f32,
+}
+
+struct RingRotationEffect {
+    progress: i32,
+    angle: f32,
+    step: f32,
+    propagation: i32,
+    flexy: f32,
+}
+
+struct RingSet {
+    base_pos: Vector3<f32>,
+    base_rot: Quaternion<f32>,
+    offset_z: f32,
+    init_step: f32,
+    startup_opt: Option<RingRotationParam>,
+    spin_opt: Option<RingSpinParam>,
+    zoom_opt: Option<RingZoomParam>,
+    mesh_elems: Box<[RingMeshElem]>,
+    tube_elems: Box<[RingTubeElem]>,
+    mesh_models: Box<[Rc<EnvMesh>]>, // [ring * mesh_elems.len() + elem]
+    tube_models: Box<[Rc<TubeLight>]>, // [ring * tube_elems.len() + elem]
+    rings: Vec<RingState>,
+    effects: Vec<RingRotationEffect>,
+}
+
+impl RingSet {
+    fn reset(&mut self) {
+        for (index, ring) in self.rings.iter_mut().enumerate() {
+            let pos_z = self.offset_z + index as f32 * self.init_step;
+
+            *ring = RingState {
+                pos_z,
+                prev_pos_z: pos_z,
+                ..RingState::default()
+            };
+        }
+
+        self.effects.clear();
+
+        // TrackLaneRingsRotationEffect.Start
+        if let Some(startup) = &self.startup_opt {
+            add_ring_effect(&mut self.effects, startup.angle, startup.step, startup.propagation, startup.flexy);
+        }
+    }
+
+    fn handle_event(&mut self, event: &EnvEvent, rng: &mut Rng) {
+        // TrackLaneRingsRotationEffectSpawner
+        if let Some(spin) = &self.spin_opt {
+            if spin.event == event.event_type {
+                let step = match spin.step_type {
+                    0 => rng.range(0.0, spin.step),
+                    1 => rng.range(-spin.step, spin.step),
+                    2 => {
+                        if rng.bool() {
+                            spin.step
+                        } else {
+                            0.0
+                        }
+                    },
+                    _ => 0.0,
+                };
+
+                let direction = if rng.bool() { -1.0 } else { 1.0 };
+                let first = self.rings.first().map_or(0.0, |ring| ring.dest_rot_z);
+
+                add_ring_effect(&mut self.effects, first + spin.rotation * direction, step, spin.propagation, spin.flexy);
+            }
+        }
+
+        // TrackLaneRingsPositionStepEffectSpawner
+        if let Some(zoom) = &self.zoom_opt {
+            if zoom.event == event.event_type {
+                let step = if event.same_type_index % 2 != 0 { zoom.min_step } else { zoom.max_step };
+
+                for (index, ring) in self.rings.iter_mut().enumerate() {
+                    ring.dest_pos_z = index as f32 * step;
+                    ring.move_speed = zoom.speed;
+                }
+            }
+        }
+    }
+
+    fn fixed_update(&mut self, dt: f32) {
+        // TrackLaneRingsRotationEffect.FixedUpdate: the effects propagate from ring to ring.
+        let count = self.rings.len() as i32;
+        let mut index = self.effects.len();
+
+        while index > 0 {
+            index -= 1;
+
+            let effect = &mut self.effects[index];
+            let mut ring_index = effect.progress;
+
+            while ring_index < effect.progress + effect.propagation && ring_index < count {
+                let ring = &mut self.rings[ring_index as usize];
+                ring.dest_rot_z = effect.angle + ring_index as f32 * effect.step;
+                ring.rot_speed = effect.flexy;
+                ring_index += 1;
+            }
+
+            effect.progress += effect.propagation;
+
+            if effect.progress >= count {
+                self.effects.remove(index);
+            }
+        }
+
+        // TrackLaneRing.FixedUpdateRing
+        for ring in self.rings.iter_mut() {
+            ring.prev_rot_z = ring.rot_z;
+            ring.rot_z = lerp(ring.rot_z, ring.dest_rot_z, dt * ring.rot_speed);
+            ring.prev_pos_z = ring.pos_z;
+            ring.pos_z = lerp(ring.pos_z, self.offset_z + ring.dest_pos_z, dt * ring.move_speed);
+        }
+    }
+
+    // TrackLaneRing.LateUpdateRing
+    fn update_models(&self, factor: f32, states: &[Rgba]) {
+        let mesh_colors: Vec<Color> = self.mesh_elems.iter().map(|elem| Color(lit_color(&elem.base, &elem.lights, states))).collect();
+        let tube_colors: Vec<Option<Color>> = self
+            .tube_elems
+            .iter()
+            .map(|elem| {
+                let state = elem.slot_opt.map_or([0.0; 4], |slot| states[slot]);
+                let intensity = state[3] * elem.gain;
+                (intensity > MIN_VISIBLE).then(|| Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]))
+            })
+            .collect();
+
+        for (ring_index, ring) in self.rings.iter().enumerate() {
+            let rot_z = ring.prev_rot_z + (ring.rot_z - ring.prev_rot_z) * factor;
+            let pos_z = ring.prev_pos_z + (ring.pos_z - ring.prev_pos_z) * factor;
+
+            // Rotation around the Unity z axis (rsaber: y axis, other handedness).
+            let ring_rot = self.base_rot * Quaternion::from_axis_angle(Vector3::unit_y(), Deg(-rot_z));
+            let ring_pos = self.base_pos + self.base_rot * Vector3::new(0.0, pos_z, 0.0);
+
+            let mesh_models = &self.mesh_models[ring_index * self.mesh_elems.len()..(ring_index + 1) * self.mesh_elems.len()];
+            for ((model, elem), color) in mesh_models.iter().zip(self.mesh_elems.iter()).zip(mesh_colors.iter()) {
+                model.set_transform(&elem.scale, &(ring_rot * elem.rot), &(ring_pos + ring_rot * elem.pos));
+                model.set_color(color);
+            }
+
+            let tube_models = &self.tube_models[ring_index * self.tube_elems.len()..(ring_index + 1) * self.tube_elems.len()];
+            for ((model, elem), color_opt) in tube_models.iter().zip(self.tube_elems.iter()).zip(tube_colors.iter()) {
+                if let Some(color) = color_opt {
+                    model.set_transform(&elem.scale, &(ring_rot * elem.rot), &(ring_pos + ring_rot * elem.pos));
+                    model.set_color(color);
+                    model.set_visible(true);
+                } else {
+                    model.set_visible(false);
+                }
+            }
+        }
+    }
 }
 
 pub struct EnvRuntime {
@@ -56,7 +341,19 @@ pub struct EnvRuntime {
     renderers: Box<[RendererInst]>,
     tubes: Box<[TubeInst]>,
     groups: Box<[GroupAnim]>,
-    offsets: Vec<Vector3<f32>>, // [group index]
+    poses: Vec<GroupPose>, // [group index]
+    pairs: Box<[PairParam]>,
+    ring_sets: Box<[RingSet]>,
+    events: Box<[EnvEvent]>, // Events of the moving effects.
+
+    // Simulation state.
+    rotate_states: Vec<RotateState>, // [group index]
+    pair_states: Vec<PairState>, // [pair index]
+    event_index: usize,
+    last_ts_opt: Option<f32>,
+    frame: u64,
+    fixed_time: f32, // Time since the last fixed step.
+    rng: Rng,
 }
 
 impl EnvRuntime {
@@ -72,6 +369,7 @@ impl EnvRuntime {
 
         let get_slot = |light_id: i32| slots.binary_search(&light_id).ok();
         let get_group = |group: i32| usize::try_from(group).ok().filter(|group| *group < pack.groups.len());
+        let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
 
         // Meshes.
 
@@ -83,11 +381,12 @@ impl EnvRuntime {
 
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().map(|renderer| {
-                let model = model_reg.create(EnvMeshParam::new(Rc::clone(&mesh_data), renderer.mesh as u16, &ENV_PHONG_PARAM));
+                let model = create_env_mesh(model_reg, &mesh_data, renderer.mesh);
 
+                let scale = to_vec(&renderer.scale);
+                let rot = to_quat(&renderer.rot);
                 let pos = to_vec(&renderer.pos);
-                model.set_transform(&to_vec(&renderer.scale), &to_quat(&renderer.rot), &pos);
-                model.set_visible(true);
+                model.set_transform(&scale, &rot, &pos);
 
                 let base = Color::from_srgb_float(renderer.color[0], renderer.color[1], renderer.color[2]).0;
                 model.set_color(&Color(base));
@@ -95,7 +394,9 @@ impl EnvRuntime {
                 RendererInst {
                     model,
                     base,
-                    lights: Box::from_iter(renderer.lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))),
+                    lights: get_lights(&renderer.lights[..]),
+                    scale,
+                    rot,
                     pos,
                     group_opt: get_group(renderer.group),
                 }
@@ -107,38 +408,25 @@ impl EnvRuntime {
         // Light tubes.
 
         let tubes = Box::from_iter(pack.tubes.iter().map(|tube| {
-            let model = model_reg.create(TubeLightParam::new());
-
-            // Radius of the glow around the tube, thin lasers get a wider glow (like the
-            // baked glow in Beat Saber).
-
-            let radius = tube.width * 0.5;
-            let glow_radius = if tube.thin {
-                radius * 3.0 + 0.12
-            } else {
-                radius * 3.0 + 0.06
-            };
-
-            let length = tube.length.max(0.01);
-            let core = (radius / glow_radius).clamp(0.02, 0.9);
-            let end_fade = (glow_radius / length).min(0.5);
-            let glow = TUBE_GLOW * (0.5 + 0.5 * tube.bloom.clamp(0.0, 3.0) / 3.0);
-
+            let (model, scale) = create_tube(model_reg, tube);
+            let rot = to_quat(&tube.rot);
             let pos = to_vec(&tube.pos);
-            model.set_transform(&Vector3::new(glow_radius, glow_radius, length), &to_quat(&tube.rot), &pos);
-            model.set_glow_param([core, glow, 0.35 + tube.white, end_fade]);
-            model.set_visible(false);
+            model.set_transform(&scale, &rot, &pos);
 
             TubeInst {
                 model,
                 slot_opt: get_slot(tube.light_id),
                 gain: TUBE_GAIN * tube.intensity,
+                scale,
+                rot,
                 pos,
                 group_opt: get_group(tube.group),
             }
         }));
 
         // Animated groups.
+
+        let mut pairs: Vec<PairParam> = Vec::new();
 
         let groups = Box::from_iter(pack.groups.iter().enumerate().map(|(group_index, group)| {
             match group {
@@ -164,22 +452,144 @@ impl EnvRuntime {
                     events: Box::from_iter(events.iter().filter(|(_, event_type, _, _)| event_type == event).map(|(ts, _, value, _)| (*ts, *value))),
                     start_value_offset: *start_value_offset,
                 },
+                PackGroup::Rotate { event, side, pair, pivot, axis, start_angle, speed_mul, switch_event, z_offset } => {
+                    let axis = to_vec(axis);
+                    if axis.magnitude2() < 1e-6 {
+                        return GroupAnim::Static;
+                    }
+
+                    let pair_opt = usize::try_from(*pair).ok().filter(|pair| *pair < 4096 && (side == "l" || side == "r"));
+
+                    if let Some(pair) = pair_opt {
+                        if pairs.len() <= pair {
+                            pairs.resize_with(pair + 1, || PairParam {
+                                left_opt: None,
+                                right_opt: None,
+                                event_l: i32::MIN,
+                                event_r: i32::MIN,
+                                switch_event: -1,
+                                z_offset: 0.0,
+                            });
+                        }
+
+                        let pair_param = &mut pairs[pair];
+                        if side == "l" {
+                            pair_param.left_opt = Some(group_index);
+                            pair_param.event_l = *event;
+                        } else {
+                            pair_param.right_opt = Some(group_index);
+                            pair_param.event_r = *event;
+                        }
+                        pair_param.switch_event = *switch_event;
+                        pair_param.z_offset = *z_offset;
+                    }
+
+                    GroupAnim::Rotate(RotateParam {
+                        event: *event,
+                        pair_opt,
+                        pivot: to_vec(pivot),
+                        axis: axis.normalize(),
+                        start_angle: *start_angle,
+                        speed_mul: *speed_mul,
+                    })
+                },
                 PackGroup::Other => GroupAnim::Static,
             }
         }));
 
+        // Track lane rings.
+
+        let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights)));
+
+        // Events of the moving effects (Beat Saber removes all of them without effects).
+
+        let mut event_types: Vec<i32> = Vec::new();
+        for group in groups.iter() {
+            if let GroupAnim::Rotate(param) = group {
+                event_types.push(param.event);
+            }
+        }
+        for pair in pairs.iter() {
+            event_types.push(pair.switch_event);
+        }
+        for ring_set in ring_sets.iter() {
+            event_types.extend(ring_set.spin_opt.as_ref().map(|spin| spin.event));
+            event_types.extend(ring_set.zoom_opt.as_ref().map(|zoom| zoom.event));
+        }
+        event_types.retain(|event_type| *event_type >= 0);
+        event_types.sort_unstable();
+        event_types.dedup();
+
+        let move_events = if matches!(effects, EnvEffects::None) {
+            Box::from([])
+        } else {
+            let mut counts = vec![0u32; event_types.len()];
+
+            Box::from_iter(events.iter().filter_map(|(ts, event_type, value, _)| {
+                let index = event_types.binary_search(event_type).ok()?;
+                counts[index] += 1;
+
+                Some(EnvEvent {
+                    ts: *ts,
+                    event_type: *event_type,
+                    value: *value,
+                    same_type_index: counts[index],
+                })
+            }))
+        };
+
         let slots_len = slots.len();
         let groups_len = groups.len();
+        let pairs_len = pairs.len();
 
-        Self {
+        let mut runtime = Self {
             show,
             slots: slots.into_boxed_slice(),
             states: vec![[0.0; 4]; slots_len],
             renderers,
             tubes,
             groups,
-            offsets: vec![Vector3::zero(); groups_len],
+            poses: vec![GroupPose::translation(Vector3::zero()); groups_len],
+            pairs: pairs.into_boxed_slice(),
+            ring_sets,
+            events: move_events,
+            rotate_states: vec![RotateState::default(); groups_len],
+            pair_states: vec![PairState::default(); pairs_len],
+            event_index: 0,
+            last_ts_opt: None,
+            frame: 0,
+            fixed_time: 0.0,
+            rng: Rng::new(0x5EED_1234),
+        };
+
+        runtime.reset_simulation();
+        runtime
+    }
+
+    fn reset_simulation(&mut self) {
+        for (state, group) in self.rotate_states.iter_mut().zip(self.groups.iter()) {
+            *state = RotateState::default();
+
+            // LightPairRotationEventEffect.Start applies the start angle.
+            if let GroupAnim::Rotate(param) = group {
+                if param.pair_opt.is_some() {
+                    state.angle = param.start_angle;
+                }
+            }
         }
+
+        for state in self.pair_states.iter_mut() {
+            *state = PairState::default();
+        }
+
+        for ring_set in self.ring_sets.iter_mut() {
+            ring_set.reset();
+        }
+
+        self.event_index = 0;
+        self.last_ts_opt = None;
+        self.fixed_time = 0.0;
+        self.rng = Rng::new(0x5EED_1234);
     }
 
     pub fn update(&mut self, ts: f32) {
@@ -189,18 +599,55 @@ impl EnvRuntime {
             *state = self.show.get_state(*light_id, ts);
         }
 
-        // Animations.
+        // Moving effects, simulated frame by frame (restart when the time jumps back).
 
-        for (offset, group) in self.offsets.iter_mut().zip(self.groups.iter()) {
-            *offset = match group {
+        if self.last_ts_opt.is_some_and(|last_ts| ts < last_ts - 0.1) {
+            self.reset_simulation();
+        }
+
+        let dt = self.last_ts_opt.map_or(0.0, |last_ts| (ts - last_ts).clamp(0.0, MAX_FRAME_DT));
+        self.last_ts_opt = Some(ts);
+        self.frame += 1;
+
+        // FixedUpdate: rings.
+        self.fixed_time += dt;
+        while self.fixed_time >= FIXED_DT {
+            self.fixed_time -= FIXED_DT;
+
+            for ring_set in self.ring_sets.iter_mut() {
+                ring_set.fixed_update(FIXED_DT);
+            }
+        }
+
+        // Update: rotating lights.
+        for state in self.rotate_states.iter_mut() {
+            if state.enabled {
+                state.angle += dt * state.speed;
+            }
+        }
+
+        // Events.
+        while let Some(event) = self.events.get(self.event_index).copied() {
+            if event.ts > ts {
+                break;
+            }
+
+            self.event_index += 1;
+            self.handle_event(&event);
+        }
+
+        // Group transforms.
+
+        for (group_index, (pose, group)) in self.poses.iter_mut().zip(self.groups.iter()).enumerate() {
+            *pose = match group {
                 GroupAnim::CarJump { jumps } => {
                     let index = jumps.partition_point(|(jump_ts, _)| *jump_ts <= ts);
                     if index > 0 {
                         let (jump_ts, velocity) = jumps[index - 1];
                         let dt = ts - jump_ts;
-                        Vector3::new(0.0, 0.0, (velocity * dt - 0.5 * G * dt * dt).max(0.0))
+                        GroupPose::translation(Vector3::new(0.0, 0.0, (velocity * dt - 0.5 * G * dt * dt).max(0.0)))
                     } else {
-                        Vector3::zero()
+                        GroupPose::translation(Vector3::zero())
                     }
                 },
                 GroupAnim::SinMove { start, end, events, start_value_offset } => {
@@ -218,9 +665,15 @@ impl EnvRuntime {
                         *start_value_offset
                     };
 
-                    *start + (*end - *start) * (0.5 + 0.5 * phase.sin())
+                    GroupPose::translation(*start + (*end - *start) * (0.5 + 0.5 * phase.sin()))
                 },
-                GroupAnim::Static => Vector3::zero(),
+                GroupAnim::Rotate(param) => GroupPose {
+                    // Unity rotation sense (left-handed) -> rsaber (right-handed).
+                    rot: Quaternion::from_axis_angle(param.axis, Deg(-self.rotate_states[group_index].angle)),
+                    pivot: param.pivot,
+                    offset: Vector3::zero(),
+                },
+                GroupAnim::Static => GroupPose::translation(Vector3::zero()),
             };
         }
 
@@ -234,7 +687,8 @@ impl EnvRuntime {
                 tube.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
                 if let Some(group) = tube.group_opt {
-                    tube.model.set_pos(&(tube.pos + self.offsets[group]));
+                    let (rot, pos) = self.poses[group].apply(&tube.rot, &tube.pos);
+                    tube.model.set_transform(&tube.scale, &rot, &pos);
                 }
 
                 tube.model.set_visible(true);
@@ -246,24 +700,252 @@ impl EnvRuntime {
         // Surfaces: base color + light of the nearby tubes.
 
         for renderer in self.renderers.iter() {
-            let mut color = renderer.base;
-
-            for (slot, weight) in renderer.lights.iter() {
-                let state = &self.states[*slot];
-                let f = state[3] * weight * SURFACE_GAIN;
-
-                color[0] += state[0] * f;
-                color[1] += state[1] * f;
-                color[2] += state[2] * f;
-            }
-
-            renderer.model.set_color(&Color(color));
+            renderer.model.set_color(&Color(lit_color(&renderer.base, &renderer.lights, &self.states)));
 
             if let Some(group) = renderer.group_opt {
-                renderer.model.set_pos(&(renderer.pos + self.offsets[group]));
+                let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
+                renderer.model.set_transform(&renderer.scale, &rot, &pos);
             }
         }
+
+        // Rings (interpolated between the fixed steps).
+
+        let factor = (self.fixed_time / FIXED_DT).clamp(0.0, 1.0);
+        for ring_set in self.ring_sets.iter() {
+            ring_set.update_models(factor, &self.states);
+        }
     }
+
+    fn handle_event(&mut self, event: &EnvEvent) {
+        // Rotating laser pairs (LightPairRotationEventEffect.HandleBeatmapEvent).
+        for (pair, pair_state) in self.pairs.iter().zip(self.pair_states.iter_mut()) {
+            if event.event_type != pair.event_l && event.event_type != pair.event_r && event.event_type != pair.switch_event {
+                continue;
+            }
+
+            if event.event_type == pair.switch_event {
+                pair_state.override_random = event.same_type_index % 2 == 1;
+            }
+
+            // Left and right get the same random values in one frame.
+            if pair_state.frame != self.frame {
+                pair_state.frame = self.frame;
+
+                if pair_state.override_random {
+                    pair_state.direction = 1.0;
+                    pair_state.start = (self.frame % 360) as f32 + pair.z_offset;
+                } else {
+                    pair_state.direction = if self.rng.bool() { 1.0 } else { -1.0 };
+                    pair_state.start = self.rng.range(0.0, 360.0);
+                }
+            }
+
+            let (start, direction) = (pair_state.start, pair_state.direction);
+            let start_angle = |group: usize| match &self.groups[group] {
+                GroupAnim::Rotate(param) => param.start_angle,
+                _ => 0.0,
+            };
+
+            if event.event_type == pair.event_l {
+                if let Some(group) = pair.left_opt {
+                    update_rotation_data(&mut self.rotate_states[group], event.value, start, direction, start_angle(group));
+                }
+            } else if event.event_type == pair.event_r {
+                if let Some(group) = pair.right_opt {
+                    update_rotation_data(&mut self.rotate_states[group], event.value, -start, -direction, start_angle(group));
+                }
+            } else {
+                if let Some(group) = pair.left_opt {
+                    let state = &mut self.rotate_states[group];
+                    state.angle = start + start_angle(group);
+                    state.speed = state.speed.abs();
+                }
+                if let Some(group) = pair.right_opt {
+                    let state = &mut self.rotate_states[group];
+                    state.angle = -start + start_angle(group);
+                    state.speed = -state.speed.abs();
+                }
+            }
+        }
+
+        // Single rotating lights (LightRotationEventEffect.HandleBeatmapEvent).
+        for (group, state) in self.groups.iter().zip(self.rotate_states.iter_mut()) {
+            let GroupAnim::Rotate(param) = group else {
+                continue;
+            };
+
+            if param.pair_opt.is_some() || param.event != event.event_type {
+                continue;
+            }
+
+            if event.value == 0 {
+                state.enabled = false;
+                state.angle = 0.0;
+            } else if event.value > 0 {
+                state.angle = self.rng.range(0.0, 180.0);
+                state.enabled = true;
+                state.speed = event.value as f32 * param.speed_mul * ROTATION_SPEED_SCALE * if self.rng.bool() { 1.0 } else { -1.0 };
+            }
+        }
+
+        // Rings.
+        for ring_set in self.ring_sets.iter_mut() {
+            ring_set.handle_event(event, &mut self.rng);
+        }
+    }
+}
+
+// TrackLaneRingsRotationEffect.AddRingRotationEffect
+fn add_ring_effect(effects: &mut Vec<RingRotationEffect>, angle: f32, step: f32, propagation: i32, flexy: f32) {
+    // An effect without propagation never reaches a ring.
+    if propagation > 0 {
+        effects.push(RingRotationEffect {
+            progress: 0,
+            angle,
+            step,
+            propagation,
+            flexy,
+        });
+    }
+}
+
+// LightPairRotationEventEffect.UpdateRotationData
+fn update_rotation_data(state: &mut RotateState, value: i32, start_offset: f32, direction: f32, start_angle: f32) {
+    if value == 0 {
+        state.enabled = false;
+        state.angle = start_angle;
+    } else if value > 0 {
+        state.enabled = true;
+        state.angle = start_offset + start_angle;
+        state.speed = value as f32 * ROTATION_SPEED_SCALE * direction;
+    }
+}
+
+fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>, Vector3<f32>) {
+    let model = model_reg.create(TubeLightParam::new());
+
+    // Radius of the glow around the tube, thin lasers get a wider glow (like the
+    // baked glow in Beat Saber).
+
+    let radius = tube.width * 0.5;
+    let glow_radius = if tube.thin {
+        radius * 3.0 + 0.12
+    } else {
+        radius * 3.0 + 0.06
+    };
+
+    let length = tube.length.max(0.01);
+    let core = (radius / glow_radius).clamp(0.02, 0.9);
+    let end_fade = (glow_radius / length).min(0.5);
+    let glow = TUBE_GLOW * (0.5 + 0.5 * tube.bloom.clamp(0.0, 3.0) / 3.0);
+
+    model.set_glow_param([core, glow, 0.35 + tube.white, end_fade]);
+    model.set_visible(false);
+
+    (model, Vector3::new(glow_radius, glow_radius, length))
+}
+
+fn create_env_mesh(model_reg: &mut ModelRegistry, mesh_data: &Rc<EnvMeshData>, mesh: u32) -> Rc<EnvMesh> {
+    let model = model_reg.create(EnvMeshParam::new(Rc::clone(mesh_data), mesh as u16, &ENV_PHONG_PARAM));
+    model.set_visible(true);
+    model
+}
+
+fn create_ring_set(
+    ring_set: &PackRingSet,
+    model_reg: &mut ModelRegistry,
+    mesh_data: &Rc<EnvMeshData>,
+    get_slot: &dyn Fn(i32) -> Option<usize>,
+    get_lights: &dyn Fn(&[(i32, f32)]) -> Box<[(usize, f32)]>,
+) -> RingSet {
+    let count = ring_set.count as usize;
+
+    let mesh_elems = Box::from_iter(ring_set.meshes.iter().map(|mesh| RingMeshElem {
+        base: Color::from_srgb_float(mesh.color[0], mesh.color[1], mesh.color[2]).0,
+        lights: get_lights(&mesh.lights[..]),
+        scale: to_vec(&mesh.scale),
+        rot: to_quat(&mesh.rot),
+        pos: to_vec(&mesh.pos),
+    }));
+
+    let mut mesh_models = Vec::with_capacity(count * ring_set.meshes.len());
+    let mut tube_models = Vec::with_capacity(count * ring_set.tubes.len());
+    let mut tube_scales = Vec::with_capacity(ring_set.tubes.len());
+
+    for _ in 0..count {
+        for mesh in ring_set.meshes.iter() {
+            mesh_models.push(create_env_mesh(model_reg, mesh_data, mesh.mesh));
+        }
+
+        tube_scales.clear();
+        for tube in ring_set.tubes.iter() {
+            let (model, scale) = create_tube(model_reg, tube);
+            tube_models.push(model);
+            tube_scales.push(scale);
+        }
+    }
+
+    let tube_elems = Box::from_iter(ring_set.tubes.iter().zip(tube_scales.iter()).map(|(tube, scale)| RingTubeElem {
+        slot_opt: get_slot(tube.light_id),
+        gain: TUBE_GAIN * tube.intensity,
+        scale: *scale,
+        rot: to_quat(&tube.rot),
+        pos: to_vec(&tube.pos),
+    }));
+
+    RingSet {
+        base_pos: to_vec(&ring_set.base_pos),
+        base_rot: to_quat(&ring_set.base_rot),
+        offset_z: ring_set.offset_z,
+        init_step: ring_set.init_step,
+        startup_opt: ring_set.startup.as_ref().map(|startup| RingRotationParam {
+            angle: startup.angle,
+            step: startup.step,
+            propagation: startup.propagation,
+            flexy: startup.flexy,
+        }),
+        spin_opt: ring_set.spin.as_ref().map(|spin| RingSpinParam {
+            event: spin.event,
+            rotation: spin.rotation,
+            step: spin.step,
+            step_type: spin.step_type,
+            propagation: spin.propagation,
+            flexy: spin.flexy,
+        }),
+        zoom_opt: ring_set.zoom.as_ref().map(|zoom| RingZoomParam {
+            event: zoom.event,
+            min_step: zoom.min_step,
+            max_step: zoom.max_step,
+            speed: zoom.speed,
+        }),
+        mesh_elems,
+        tube_elems,
+        mesh_models: mesh_models.into_boxed_slice(),
+        tube_models: tube_models.into_boxed_slice(),
+        rings: vec![RingState::default(); count],
+        effects: Vec::new(),
+    }
+}
+
+// Base color + light of the nearby tubes.
+fn lit_color(base: &[f32; 3], lights: &[(usize, f32)], states: &[Rgba]) -> [f32; 3] {
+    let mut color = *base;
+
+    for (slot, weight) in lights.iter() {
+        let state = &states[*slot];
+        let f = state[3] * weight * SURFACE_GAIN;
+
+        color[0] += state[0] * f;
+        color[1] += state[1] * f;
+        color[2] += state[2] * f;
+    }
+
+    color
+}
+
+// Mathf.Lerp (t is clamped).
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 fn to_vec(v: &[f32; 3]) -> Vector3<f32> {
@@ -291,4 +973,35 @@ fn pseudo_random(a: u32, b: u32) -> f32 {
     x ^= x >> 15;
 
     (x >> 8) as f32 / (1 << 24) as f32
+}
+
+// Small deterministic random generator (xorshift32) for the event effects.
+struct Rng(u32);
+
+impl Rng {
+    fn new(seed: u32) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+
+    // [0, 1)
+    fn value(&mut self) -> f32 {
+        (self.next_u32() >> 8) as f32 / (1 << 24) as f32
+    }
+
+    fn range(&mut self, min: f32, max: f32) -> f32 {
+        min + (max - min) * self.value()
+    }
+
+    fn bool(&mut self) -> bool {
+        self.value() < 0.5
+    }
 }
