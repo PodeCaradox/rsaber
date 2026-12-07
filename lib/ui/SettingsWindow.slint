@@ -147,6 +147,36 @@ component Segment {
 }
 
 
+component StepButton {
+    in property<string> text;
+
+    callback clicked();
+
+    width: 54px;
+
+    Rectangle {
+        y: (parent.height - 46px) / 2;
+        height: 46px;
+        border-radius: 6px;
+        background: touch.has-hover ? #ffffff30 : #ffffff14;
+
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 32px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 // Value with "<" and ">" like the stepper settings of Beat Saber.
 component StepperRow {
     in property<string> label;
@@ -199,36 +229,6 @@ component StepperRow {
             clicked => {
                 root.step(1);
             }
-        }
-    }
-}
-
-component StepButton {
-    in property<string> text;
-
-    callback clicked();
-
-    width: 54px;
-
-    Rectangle {
-        y: (parent.height - 46px) / 2;
-        height: 46px;
-        border-radius: 6px;
-        background: touch.has-hover ? #ffffff30 : #ffffff14;
-
-        Text {
-            text: root.text;
-            color: #ffffff;
-            font-family: Const.bs-font-slanted;
-            font-size: 32px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-
-    touch := TouchArea {
-        clicked => {
-            root.clicked();
         }
     }
 }
