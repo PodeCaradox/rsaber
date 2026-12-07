@@ -1,0 +1,248 @@
+import { Const } from "Const.slint";
+import { WindowBase } from "WindowBase.slint";
+
+// Results of a level like in Beat Saber, in place of the level selection: the banner (level
+// cleared or failed), the level, and for a cleared level rank, score, good cuts and combo.
+// The restart button plays the level again, "FORTFAHREN" returns to the level selection.
+
+component ResultLabel inherits Text {
+    color: Const.bs-text-dim;
+    font-size: 34px;
+    horizontal-alignment: center;
+}
+
+export component ResultsWindow inherits WindowBase {
+    default-font-family: Const.bs-font-slanted;
+    background: #00000000;
+
+    in property<bool> cleared: true; // Otherwise failed (energy reached zero).
+    in property<string> level-title; // ("title" is a property of Window)
+    in property<string> level-artist;
+    in property<string> difficulty; // e.g. "EXPERT+"
+    in property<bool> practice;
+    in property<image> cover-img;
+    in property<bool> has-cover;
+    in property<string> rank: "SS";
+    in property<string> score: "0";
+    in property<string> good-cuts: "0";
+    in property<string> notes: "0"; // Good cuts, bad cuts and misses.
+    in property<bool> full-combo;
+    in property<string> max-combo: "0";
+
+    callback restart-clicked();
+    callback continue-clicked();
+
+    Rectangle {
+        border-radius: 10px;
+        background: Const.bs-panel;
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 18px;
+
+        // Banner: "ABGESCHLOSSENES LEVEL" or "LEVEL FEHLGESCHLAGEN" (texts of the German Beat Saber).
+
+        Rectangle {
+            height: 84px;
+            border-radius: 6px;
+            background: root.cleared ? @linear-gradient(90deg, #1597e000 0%, Const.bs-cyan 22%, Const.bs-blue 78%, #1767e800 100%) : @linear-gradient(90deg, #c8102e00 0%, #e0203c 22%, #b0102a 78%, #b0102a00 100%);
+
+            Text {
+                text: root.cleared ? "ABGESCHLOSSENES LEVEL" : "LEVEL FEHLGESCHLAGEN";
+                color: #ffffff;
+                font-size: 56px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // Level: cover, title, artist and difficulty.
+
+        HorizontalLayout {
+            height: 132px;
+            spacing: 20px;
+
+            Rectangle {
+                width: 132px;
+                border-radius: 8px;
+                clip: true;
+                background: #ffffff14;
+
+                if (root.has-cover) : Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.cover-img;
+                    image-fit: cover;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                Text {
+                    text: root.level-title;
+                    color: #ffffff;
+                    font-size: 54px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.level-artist;
+                    color: Const.bs-text-dim;
+                    font-size: 34px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.practice ? root.difficulty + "  ·  ÜBUNGSMODUS" : root.difficulty;
+                    color: Const.bs-cyan-light;
+                    font-size: 34px;
+                }
+            }
+        }
+
+        // Rank, score and good cuts (only for a cleared level, like in Beat Saber).
+
+        if (root.cleared) : VerticalLayout {
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 20px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    ResultLabel {
+                        text: "RANG";
+                    }
+
+                    Text {
+                        text: root.rank;
+                        color: #ffffff;
+                        font-size: 120px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    ResultLabel {
+                        text: "PUNKTE";
+                    }
+
+                    Text {
+                        text: root.score;
+                        color: #ffffff;
+                        font-size: 56px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    ResultLabel {
+                        text: "GUTE SCHLÄGE";
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Text {
+                            text: root.good-cuts;
+                            color: #ffffff;
+                            font-size: 56px;
+                            vertical-alignment: bottom;
+                        }
+
+                        // Half size like in Beat Saber, on the same baseline (descent of Teko: 0.475 em).
+
+                        VerticalLayout {
+                            padding-bottom: 13px;
+
+                            Text {
+                                text: " / " + root.notes;
+                                color: Const.bs-text-dim;
+                                font-size: 28px;
+                                vertical-alignment: bottom;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.full-combo ? "VOLLE COMBO" : "MAX. COMBO " + root.max-combo;
+                color: root.full-combo ? Const.bs-cyan-light : #ffffff;
+                font-size: 40px;
+                horizontal-alignment: center;
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+        }
+
+        // Restart (icon) and "FORTFAHREN".
+
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: center;
+
+            Rectangle {
+                width: 84px;
+                height: 84px;
+                border-radius: 6px;
+                background: restart-touch.has-hover ? #ffffff26 : #ffffff12;
+
+                Rectangle {
+                    y: parent.height - 4px;
+                    height: 3px;
+                    background: #ffffff60;
+                }
+
+                Image {
+                    width: 44px;
+                    height: 44px;
+                    source: @image-url("image/bs-restart.svg");
+                    colorize: #ffffff;
+                    image-fit: contain;
+                }
+
+                restart-touch := TouchArea {
+                    clicked => {
+                        root.restart-clicked();
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 320px;
+                height: 84px;
+                border-radius: 6px;
+                border-width: 2px;
+                border-color: #9fdcff;
+                background: continue-touch.has-hover ? @linear-gradient(90deg, #2f86ff 0%, #34b8ff 100%) : @linear-gradient(90deg, Const.bs-blue 0%, #1f8fef 100%);
+
+                Text {
+                    text: "FORTFAHREN";
+                    color: #ffffff;
+                    font-size: 40px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                continue-touch := TouchArea {
+                    clicked => {
+                        root.continue-clicked();
+                    }
+                }
+            }
+        }
+    }
+}

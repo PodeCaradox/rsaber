@@ -4,7 +4,7 @@ import { WindowBase } from "WindowBase.slint";
 // Flying text like in Beat Saber: cut score, miss and bad cut.
 
 export component FlyingText inherits WindowBase {
-    default-font-family: Const.default-font-family;
+    default-font-family: Const.bs-font-slanted;
     background: #00000000;
 
     in property<string> text;
@@ -17,7 +17,6 @@ export component FlyingText inherits WindowBase {
         text: root.text;
         color: root.text-color;
         font-size: root.text-size;
-        font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -59,7 +58,7 @@ component PauseButton {
 // Pause menu and "level failed" like in Beat Saber.
 
 export component PauseWindow inherits WindowBase {
-    default-font-family: Const.default-font-family;
+    default-font-family: Const.bs-font-slanted;
     background: #00000000;
 
     in property<string> heading: "PAUSE";
@@ -111,7 +110,7 @@ export component PauseWindow inherits WindowBase {
                 }
 
                 PauseButton {
-                    text: "NEUSTART";
+                    text: "NEU STARTEN";
 
                     clicked => {
                         root.restart-clicked();
@@ -119,7 +118,7 @@ export component PauseWindow inherits WindowBase {
                 }
 
                 if (root.can-continue) : PauseButton {
-                    text: "WEITER";
+                    text: "FORTFAHREN";
                     primary: true;
 
                     clicked => {

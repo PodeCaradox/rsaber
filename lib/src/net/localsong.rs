@@ -42,6 +42,8 @@ static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheEntry>>> = LazyLock::new(|| M
 pub struct LocalSong {
     url: Url,
     name: String,
+    title: String, // With sub title.
+    author: String,
     level_author: String,
     bpm_opt: Option<f32>,
     duration_opt: Option<f32>, // [s]
@@ -129,6 +131,14 @@ impl LocalSong {
         &self.level_author
     }
 
+    pub fn get_title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn get_author(&self) -> &str {
+        &self.author
+    }
+
     pub fn get_bpm_opt(&self) -> Option<f32> {
         self.bpm_opt
     }
@@ -206,6 +216,8 @@ impl LocalSong {
         Ok(Self {
             url,
             name,
+            title: title.to_string(),
+            author: author.to_string(),
             level_author,
             bpm_opt,
             duration_opt,
@@ -249,6 +261,34 @@ impl Request for LocalSongAudioRequest {
         let song_info = SongInfo::load(Arc::clone(&asset_mgr))?;
 
         Ok(asset_mgr.open(song_info.get_song_filename())?)
+    }
+}
+
+// Stats of the difficulties of a local song (like the level details of Beat Saber):
+// (characteristic, difficulty, notes, obstacles, bombs).
+pub struct LocalSongStatsRequest {
+    url: Url,
+}
+
+impl LocalSongStatsRequest {
+    pub fn new(url: Url) -> Self {
+        Self {
+            url,
+        }
+    }
+}
+
+impl Request for LocalSongStatsRequest {
+    type Response = Vec<(String, SongDifficulty, usize, usize, usize)>;
+    type Error = LocalSongError;
+
+    async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
+        let asset_mgr = load_map(&get_path(&self.url)?)?;
+        let song_info = SongInfo::load(asset_mgr)?;
+
+        Ok(song_info.get_beatmap_infos().iter()
+            .filter_map(|beatmap_info| beatmap_info.load().ok().map(|beatmap| (beatmap_info.get_characteristic().to_string(), beatmap_info.get_difficulty(), beatmap.get_notes().len(), beatmap.get_obstacles().len(), beatmap.get_bombs().len())))
+            .collect())
     }
 }
 

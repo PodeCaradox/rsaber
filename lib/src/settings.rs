@@ -45,6 +45,7 @@ pub struct Settings {
     pub bs_environment: bool, // Use imported Beat Saber environment (if available).
     pub env_colors_from_environment: bool, // Use the default color scheme of the environment, if the map doesn't have its own.
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
+    pub favorites: Vec<String>, // Favorite levels (URLs of the local songs), like the favorites of Beat Saber.
 }
 
 impl Default for Settings {
@@ -55,6 +56,7 @@ impl Default for Settings {
             bs_environment: true,
             env_colors_from_environment: true,
             no_fail: false,
+            favorites: Vec::new(),
         }
     }
 }

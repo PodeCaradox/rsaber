@@ -9,7 +9,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc};
 use crate::audio::{AudioEngineRc, AudioFader, AudioFaderHandle, AudioFile, AudioFileHandle};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, NetManager, SongZipRequest};
+use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, SongZipRequest};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -17,22 +17,78 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, SearchWindow, SearchWindowItem, SearchWindowMode, SearchWindowPack, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{AboutWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 const FADE_RATE: u8 = 80; // [dB/s]
 
-pub struct MenuParam;
+pub struct MenuParam {
+    results_opt: Option<LevelResults>,
+}
 
 impl MenuParam {
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
+            results_opt: None,
         }
     }
+
+    // Menu with the results of the level played before (like in Beat Saber).
+    pub fn with_results(mut self, results: LevelResults) -> Self {
+        self.results_opt = Some(results);
+        self
+    }
 }
+
+// Results of a level like in Beat Saber: shown in the menu after the level, in place of the
+// level selection.
+pub struct LevelResults {
+    pub cleared: bool, // Otherwise failed (energy reached zero).
+    pub title: String,
+    pub artist: String,
+    pub difficulty: SongDifficulty,
+    pub practice: bool,
+    pub score: u32,
+    pub rank: &'static str,
+    pub good_cuts: u32,
+    pub notes: u32, // Good cuts, bad cuts and misses.
+    pub max_combo: u32,
+    pub full_combo: bool,
+    pub asset_mgr: AssetManagerRc, // For the restart of the level.
+    pub beatmap_info_index: usize,
+}
+
+// Score with groups of thousands like in Beat Saber (e.g. "1 018 393").
+pub fn format_score(score: u32) -> String {
+    let digits = score.to_string();
+    let mut s = String::with_capacity(digits.len() + digits.len() / 3);
+
+    for (index, c) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            s.push(' ');
+        }
+
+        s.push(c);
+    }
+
+    s
+}
+
+// The level started last: the level selection shows it again after the level (like in
+// Beat Saber), with its pack, characteristic and difficulty.
+struct LastLevel {
+    tab: i32,
+    pack_id_opt: Option<String>,
+    download_url: String,
+    characteristic: String,
+    difficulty_int: i32,
+    cover_opt: Option<slintimpl::SharedPixelBuffer<slintimpl::Rgba8Pixel>>, // For the results.
+}
+
+static LAST_LEVEL: Mutex<Option<LastLevel>> = Mutex::new(None);
 
 impl SceneFactory for MenuParam {
     type Scene = Menu;
@@ -53,6 +109,9 @@ pub struct Menu {
     search_window_rx: Receiver<SearchMessage>,
     search_window_state_mutex: Arc<Mutex<SearchState>>,
     search_window: Rc<Window>,
+    results_window: Rc<Window>,
+    results_window_rx: Receiver<ResultsMessage>,
+    restart_opt: Option<RestartInfo>,
     poweredby_window: Rc<Window>,
     settings_window: Rc<Window>,
     saber_l: Rc<Saber>,
@@ -72,7 +131,7 @@ struct Inner {
 enum SearchMessage {
     PreviewStart(AssetFileBox, usize),
     PreviewStop,
-    GameStart(AssetManagerRc, SongInfo, usize),
+    GameStart(AssetManagerRc, SongInfo, usize, bool), // (.., practice)
     #[cfg(feature = "test")]
     TestStart,
 }
@@ -82,14 +141,33 @@ struct SearchState {
     preview_serial: usize,
 }
 
-// Music packs in the song selection (like in Beat Saber).
+enum ResultsMessage {
+    Continue,
+    Restart,
+}
+
+// The level of the results (for the restart button).
+struct RestartInfo {
+    asset_mgr: AssetManagerRc,
+    beatmap_info_index: usize,
+    practice: bool,
+}
+
+// Level selection like in Beat Saber: tabs with the music packs (imported from Beat Saber),
+// the own maps, the favorites and the search (local songs and BeatSaver).
 const PACK_ID_CUSTOM: &str = "rsaber:custom";
-const PACK_ID_BEATSAVER: &str = "rsaber:beatsaver";
+const MENU_BACKGROUND: [f64; 3] = [0.006, 0.010, 0.022]; // Linear, dark blue like Beat Saber's menu.
+const MENU_STARS: usize = 300;
+const TAB_PACKS: i32 = 0;
+const TAB_CUSTOM: i32 = 1;
+const TAB_FAVORITES: i32 = 2;
+const TAB_SEARCH: i32 = 3;
 
 struct PackEntry {
     id: String,
     name: String,
     cover_opt: Option<(Url, String)>, // (map, cover filename)
+    tab: i32,
 }
 
 struct ActiveInfo {
@@ -121,7 +199,7 @@ enum UpdateItemOp {
 }
 
 impl Menu {
-    fn new(_param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
+    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
         // Prepare.
 
         let mut model_reg = ModelRegistry::new(Arc::clone(&asset_mgr), Rc::clone(&output_device), Rc::clone(&ui_manager));
@@ -273,7 +351,7 @@ impl Menu {
             preview_serial: 0,
         }));
 
-        let window_param = WindowParam::new(1200, 750, {
+        let window_param = WindowParam::new(1500, 850, {
             let net_manager_exec = net_manager.create_executor(ui_loop.clone());
             let vkbd_window_weak = vkbd_window.as_weak::<VirtualKeyboardWindow>();
             let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
@@ -281,6 +359,7 @@ impl Menu {
             move || {
                 let window = SearchWindow::new().unwrap();
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
 
                 let handles_mutex = Arc::new(Mutex::new(Vec::new()));
@@ -306,7 +385,7 @@ impl Menu {
 
                         window.set_mode(SearchWindowMode::Message);
                         window.set_show_detail(false);
-                        window.set_message("Searching...".into());
+                        window.set_message("Suche ...".into());
 
                         // Clear active item. Since UI- and main-thread are running parallel, preview_serial is used
                         // to match the actual audio file.
@@ -324,15 +403,11 @@ impl Menu {
                         let mut handles = handles_mutex.lock().unwrap();
                         handles.clear();
 
-                        // Music packs like in Beat Saber: own maps, the imported DLC packs and
-                        // the online search (BeatSaver).
+                        // Level selection like in Beat Saber: the music packs (imported DLC
+                        // packs), the own maps, the favorites and the search.
 
+                        let tab = window.get_tab();
                         let pack_entries = Self::get_pack_entries();
-                        let pack_index = usize::try_from(window.get_pack_index()).unwrap_or(0).min(pack_entries.len() - 1);
-                        window.set_pack_index(pack_index as i32);
-
-                        let selected_pack_id = pack_entries[pack_index].id.clone();
-                        let online = selected_pack_id == PACK_ID_BEATSAVER;
 
                         for (index, url, cover_filename) in Self::update_packs(&window, &pack_entries) {
                             let handle = net_manager_exec.submit(LocalCoverRequest::new(url, cover_filename), {
@@ -350,27 +425,72 @@ impl Menu {
                             handles.push(handle);
                         }
 
-                        // Local songs of the selected pack (see LocalSong).
+                        let tab_packs: Vec<usize> = (0..pack_entries.len()).filter(|index| pack_entries[*index].tab == tab).collect();
+                        window.set_pack_count(tab_packs.len() as i32);
 
-                        let mut local_songs: Vec<_> = if online {
-                            Vec::new()
-                        } else {
-                            LocalSong::scan(query.as_str()).into_iter().filter(|local_song| match local_song.get_pack_opt() {
-                                Some(pack) => pack.id == selected_pack_id,
-                                None => selected_pack_id == PACK_ID_CUSTOM,
-                            }).collect()
+                        let favorites = Settings::get().favorites;
+
+                        let (local_songs, online, list_title, empty_message): (Vec<LocalSong>, bool, String, &str) = match tab {
+                            TAB_PACKS | TAB_CUSTOM => {
+                                // Selected pack of the tab (the last one, if the tab is selected again).
+
+                                let last_pack_index = if tab == TAB_PACKS { window.get_tab0_pack() } else { window.get_tab1_pack() };
+                                let pack_index_opt = [window.get_pack_index(), last_pack_index].into_iter()
+                                    .filter_map(|pack_index| usize::try_from(pack_index).ok())
+                                    .find(|pack_index| tab_packs.contains(pack_index))
+                                    .or_else(|| tab_packs.first().copied());
+
+                                match pack_index_opt {
+                                    Some(pack_index) => {
+                                        window.set_pack_index(pack_index as i32);
+                                        if tab == TAB_PACKS {
+                                            window.set_tab0_pack(pack_index as i32);
+                                        } else {
+                                            window.set_tab1_pack(pack_index as i32);
+                                        }
+
+                                        let entry = &pack_entries[pack_index];
+
+                                        let mut local_songs: Vec<_> = LocalSong::scan("").into_iter().filter(|local_song| match local_song.get_pack_opt() {
+                                            Some(pack) => pack.id == entry.id,
+                                            None => entry.id == PACK_ID_CUSTOM,
+                                        }).collect();
+
+                                        // Songs of a music pack in the order of Beat Saber (the scan sorts by name).
+                                        local_songs.sort_by_key(|local_song| local_song.get_pack_opt().map_or(i64::MAX, |pack| pack.index));
+
+                                        (local_songs, false, entry.name.clone(), "Keine Level gefunden")
+                                    },
+                                    None if tab == TAB_PACKS => (Vec::new(), false, "Musikpakete".to_string(), "Keine Musikpakete: die Songs von Beat Saber lassen sich mit tools/bs_env_import/bs_dlc_import.py importieren."),
+                                    None => (Vec::new(), false, "Benutzerdefinierte Level".to_string(), "Du hast keine benutzerdefinierten Songs (Ordner maps)."),
+                                }
+                            },
+                            TAB_FAVORITES => {
+                                let local_songs = LocalSong::scan("").into_iter().filter(|local_song| favorites.iter().any(|favorite| favorite == local_song.get_url().as_str())).collect();
+                                (local_songs, false, "Favoriten".to_string(), "Keine Songs wurden zu den Favoriten hinzugefügt. Drücke auf das Herzsymbol neben dem Titel eines Songs, um ihn zu den Favoriten hinzuzufügen.")
+                            },
+                            _ => {
+                                // Search: local songs (all packs) and BeatSaver.
+
+                                let local_songs = if query.trim().is_empty() { Vec::new() } else { LocalSong::scan(query.as_str()) };
+                                let list_title = if query.trim().is_empty() { "BeatSaver".to_string() } else { format!("Suche: {}", query) };
+                                (local_songs, true, list_title, "Keine Level gefunden")
+                            },
                         };
 
-                        // Songs of a music pack in the order of Beat Saber (the scan sorts by name).
-                        local_songs.sort_by_key(|local_song| local_song.get_pack_opt().map_or(i64::MAX, |pack| pack.index));
+                        window.set_list_title(list_title.into());
 
                         let local_len = local_songs.len();
 
                         if local_len > 0 {
                             let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1)); // slint does not allow (0, 0) for image dimension.
-                            let items: Vec<_> = local_songs.iter().map(|local_song| Self::create_local_item(local_song, &empty_img)).collect();
+                            let items: Vec<_> = local_songs.iter().map(|local_song| Self::create_local_item(local_song, &empty_img, &favorites)).collect();
 
                             window.set_mode(SearchWindowMode::Item);
+
+                            // Letter index of the list (like in Beat Saber: custom levels and favorites).
+                            let letters = if tab == TAB_CUSTOM || tab == TAB_FAVORITES { Self::get_letters(&items) } else { Vec::new() };
+                            window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::from(letters)));
 
                             let model = window.get_items();
                             let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
@@ -394,12 +514,18 @@ impl Menu {
                                     handles.push(handle);
                                 }
                             }
+                        } else {
+                            window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+
+                            let model = window.get_items();
+                            let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
+                            model.set_vec(Vec::new());
                         }
 
                         if !online {
                             if local_len == 0 {
                                 window.set_mode(SearchWindowMode::Message);
-                                window.set_message("Keine Songs gefunden".into());
+                                window.set_message(empty_message.into());
                             }
 
                             return;
@@ -434,32 +560,53 @@ impl Menu {
                                             for (item_index, (song, version)) in songs.iter().filter_map(|song| song.get_published_version().map(|version| (song, version))).enumerate() {
                                                 let item_index = local_len + item_index; // Local songs are on top.
 
-                                                // Map difficulties.
+                                                // Characteristics and difficulties (with the stats of the level details).
 
-                                                let mut difficulties: Box<_> = version.get_variants().iter().filter_map(|variant| {
-                                                    if variant.get_characteristic() == CHAR_STANDARD {
-                                                        Some(variant.get_difficulty())
-                                                    } else {
-                                                        None
-                                                    }
+                                                let mut characteristic_names: Vec<&str> = version.get_variants().iter().map(|variant| variant.get_characteristic()).filter(|name| Self::is_playable_characteristic(name)).collect();
+                                                characteristic_names.sort_by_key(|name| Self::get_characteristic_order(name));
+                                                characteristic_names.dedup();
+
+                                                let characteristics: Vec<_> = characteristic_names.iter().map(|name| {
+                                                    let mut variants: Vec<_> = version.get_variants().iter().filter(|variant| variant.get_characteristic() == *name).collect();
+                                                    variants.sort_unstable_by_key(|variant| variant.get_difficulty());
+
+                                                    let difficulties: Vec<_> = variants.iter().map(|variant| variant.get_difficulty()).collect();
+                                                    let stats: Vec<_> = variants.iter().map(|variant| {
+                                                        let (notes, obstacles, bombs, nps) = variant.get_stats();
+                                                        Self::create_stats(notes as usize, obstacles as usize, bombs as usize, Some(nps))
+                                                    }).collect();
+
+                                                    Self::create_characteristic(name, &difficulties, stats)
                                                 }).collect();
-                                                difficulties.sort_unstable();
 
                                                 // Create item.
 
                                                 let metadata = song.get_metadata();
                                                 let duration = metadata.get_duration();
 
+                                                let title = if metadata.get_song_name().is_empty() {
+                                                    song.get_name().to_string()
+                                                } else if metadata.get_song_sub_name().is_empty() {
+                                                    metadata.get_song_name().to_string()
+                                                } else {
+                                                    format!("{} {}", metadata.get_song_name(), metadata.get_song_sub_name())
+                                                };
+                                                let mapper = if metadata.get_level_author_name().is_empty() { song.get_uploader().get_name() } else { metadata.get_level_author_name() };
+
                                                 let item = Self::create_item(
                                                     song.get_name(),
-                                                    song.get_uploader().get_name(),
+                                                    &title,
+                                                    metadata.get_song_author_name(),
+                                                    mapper,
                                                     &empty_img,
                                                     &format!("{}:{:02}", duration / 60, duration % 60),
                                                     &format!("{:.0}", metadata.get_bpm()),
                                                     &format!("{:.2}%", song.get_stats().get_score() * 100.0),
                                                     version.get_preview_url().as_str(),
                                                     version.get_download_url().as_str(),
-                                                    &difficulties,
+                                                    characteristics,
+                                                    false,
+                                                    false,
                                                 );
 
                                                 items.push(item);
@@ -481,13 +628,13 @@ impl Menu {
                                             }
                                         } else if local_len == 0 {
                                             window.set_mode(SearchWindowMode::Message);
-                                            window.set_message("No results".into());
+                                            window.set_message("Keine Level gefunden".into());
                                         }
                                     },
                                     Err(e) => {
                                         if local_len == 0 { // Otherwise the local songs are still shown.
                                             window.set_mode(SearchWindowMode::Message);
-                                            window.set_message(format!("Network error: {}", e).into());
+                                            window.set_message(format!("Netzwerkfehler: {}", e).into());
                                         }
                                     },
                                 }
@@ -607,6 +754,7 @@ impl Menu {
                     let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                     let window_weak = window.as_weak();
                     let mut handle_opt = None;
+                    let mut stats_handle_opt = None;
 
                     move |item_index_selected| {
                         let window = window_weak.unwrap();
@@ -629,20 +777,12 @@ impl Menu {
                         // TODO: use window->detail_item instead of active_info.item_index?
 
                         let model = window.get_items();
-                        let mut difficulty_int_active_opt = None;
+
+                        // Characteristic and difficulty of the previous level (kept, if available).
+
+                        let selection_opt = Self::get_selection(&window);
 
                         if let Some(active_info) = &search_window_state.active_info_opt {
-                            let difficulty_index = window.get_difficulty_index();
-                            let item = model.row_data(active_info.item_index).expect("Item expected");
-                            let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
-
-                            // If the active item doesn't have any difficulty (difficulty_ints), then
-                            // difficulty_index is still set. Check if we have at least one difficulty.
-
-                            if !difficulty_ints.is_empty() {
-                                difficulty_int_active_opt = Some(difficulty_ints[difficulty_index as usize]);
-                            }
-
                             if item_index_selected == active_info.item_index {
                                 if active_info.preview_active {
                                     Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
@@ -659,17 +799,17 @@ impl Menu {
 
                         let item = model.row_data(item_index_selected).expect("Item expected");
                         let preview_url: String = item.preview_url.clone().into();
-                        let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
+
+                        let (characteristic_index, difficulty_index) = match &selection_opt {
+                            Some((characteristic_name, difficulty_int)) => Self::find_selection(&item, characteristic_name, *difficulty_int),
+                            None => (0, Self::find_difficulty(&item.characteristics.row_data(0).unwrap_or_default(), i32::MAX)),
+                        };
 
                         window.set_show_detail(true);
                         window.set_detail_item(item);
                         window.set_detail_message("".into());
-
-                        let difficulty_index = difficulty_int_active_opt.map_or(0, |difficulty_int_active| {
-                            difficulty_ints.iter().position(|difficulty_int| *difficulty_int == difficulty_int_active).unwrap_or(0)
-                        });
-
-                        window.set_difficulty_index(difficulty_index.try_into().unwrap());
+                        window.set_characteristic_index(characteristic_index as i32);
+                        window.set_difficulty_index(difficulty_index as i32);
 
                         // Submit audio preview fetch. For local songs, the whole song is played.
 
@@ -694,6 +834,60 @@ impl Menu {
                             }
                         };
 
+                        // Stats of the difficulties (local songs, BeatSaver songs have them already).
+
+                        let stats_handle_opt_ref = &mut stats_handle_opt; // Suppress "value captured by ... is never read" warnings.
+                        *stats_handle_opt_ref = None;
+
+                        if url.scheme() == "file" {
+                            let handle = net_manager_exec.submit(LocalSongStatsRequest::new(url.clone()), {
+                                let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
+                                let window_weak = window_weak.clone();
+
+                                move |r| {
+                                    let Ok(stats) = r else {
+                                        return;
+                                    };
+
+                                    let window = window_weak.unwrap();
+                                    let search_window_state = search_window_state_mutex.lock().unwrap();
+
+                                    if search_window_state.active_info_opt.as_ref().map(|active_info| active_info.item_index) != Some(item_index_selected) {
+                                        return;
+                                    }
+
+                                    let model = window.get_items();
+                                    let Some(mut item) = model.row_data(item_index_selected) else {
+                                        return;
+                                    };
+
+                                    let duration_opt = Self::parse_duration(item.duration.as_str());
+
+                                    let characteristics: Vec<_> = item.characteristics.iter().map(|mut characteristic| {
+                                        let stats_vec: Vec<_> = characteristic.difficulty_ints.iter().map(|difficulty_int| {
+                                            stats.iter().find(|(name, difficulty, ..)| name.as_str() == characteristic.name.as_str() && i32::from(*difficulty) == difficulty_int).map_or_else(SearchWindowStats::default, |(_, _, notes, walls, bombs)| {
+                                                Self::create_stats(*notes, *walls, *bombs, duration_opt.map(|duration| *notes as f32 / duration))
+                                            })
+                                        }).collect();
+
+                                        let stats_model = slintimpl::VecModel::default();
+                                        stats_model.set_vec(stats_vec);
+                                        characteristic.stats = slintimpl::ModelRc::new(stats_model);
+                                        characteristic
+                                    }).collect();
+
+                                    let characteristics_model = slintimpl::VecModel::default();
+                                    characteristics_model.set_vec(characteristics);
+                                    item.characteristics = slintimpl::ModelRc::new(characteristics_model);
+
+                                    model.set_row_data(item_index_selected, item.clone());
+                                    window.set_detail_item(item);
+                                }
+                            });
+
+                            *stats_handle_opt_ref = Some(handle);
+                        }
+
                         let handle = if url.scheme() == "file" {
                             net_manager_exec.submit(LocalSongAudioRequest::new(url), move |r| preview_done(r.ok()))
                         } else {
@@ -704,15 +898,17 @@ impl Menu {
                     }
                 });
 
-                window.on_play({
+                // Start of the level: "SPIELEN", or "ÜBEN" (practice, never fails).
+
+                let start = Rc::new({
                     let search_window_tx = search_window_tx.clone();
                     let net_manager_exec = net_manager_exec.clone();
                     let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                     let window_weak = window.as_weak();
                     let set_input_enabled = Arc::clone(&set_input_enabled);
-                    let mut handle_opt = None;
+                    let handle_cell = RefCell::new(None);
 
-                    move || { // TODO: use window->detail_item instead of active_info.item_index?
+                    move |practice: bool| { // TODO: use window->detail_item instead of active_info.item_index?
                         let window = window_weak.unwrap();
                         let item_index = {
                             let search_window_state = search_window_state_mutex.lock().unwrap();
@@ -723,13 +919,31 @@ impl Menu {
                         let model = window.get_items();
                         let item = model.row_data(item_index).expect("Item expected");
 
-                        let difficulty_index = window.get_difficulty_index();
-                        let difficulty_ints: Box<_> = item.difficulty_ints.iter().collect();
-                        let difficulty_int = difficulty_ints[difficulty_index as usize];
+                        let Some((characteristic_name, difficulty_int)) = Self::get_selection(&window) else {
+                            return;
+                        };
                         let difficulty: SongDifficulty = difficulty_int.try_into().unwrap();
 
+                        // Remember the level: the level selection shows it again after the level.
+
+                        let tab = window.get_tab();
+                        let pack_id_opt = if tab == TAB_PACKS || tab == TAB_CUSTOM {
+                            usize::try_from(window.get_pack_index()).ok().and_then(|pack_index| window.get_packs().row_data(pack_index)).map(|pack| pack.id.to_string())
+                        } else {
+                            None
+                        };
+
+                        *LAST_LEVEL.lock().unwrap() = Some(LastLevel {
+                            tab,
+                            pack_id_opt,
+                            download_url: item.download_url.to_string(),
+                            characteristic: characteristic_name.clone(),
+                            difficulty_int,
+                            cover_opt: item.cover_img.to_rgba8().filter(|cover| cover.width() > 1), // Not the empty image.
+                        });
+
                         window.set_mode(SearchWindowMode::Message);
-                        window.set_message("Downloading...".into());
+                        window.set_message("Download läuft".into());
 
                         set_input_enabled(false);
 
@@ -753,8 +967,8 @@ impl Menu {
                                             Ok(song_info) => {
                                                 let beatmap_infos = song_info.get_beatmap_infos();
                                                 
-                                                if let Some(beatmap_info_index) = beatmap_infos.iter().position(|beatmap_info| beatmap_info.get_characteristic() == CHAR_STANDARD && beatmap_info.get_difficulty() == difficulty) {
-                                                    search_window_tx.send(SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index)).unwrap();
+                                                if let Some(beatmap_info_index) = beatmap_infos.iter().position(|beatmap_info| beatmap_info.get_characteristic() == characteristic_name && beatmap_info.get_difficulty() == difficulty) {
+                                                    search_window_tx.send(SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice)).unwrap();
                                                 } else {
                                                     e_opt = Some("No such characteristic/difficulty".to_string());
                                                 }
@@ -779,8 +993,108 @@ impl Menu {
                             }
                         });
 
-                        let handle_opt_ref = &mut handle_opt; // Suppress "value captured by ... is never read" warnings.
-                        *handle_opt_ref = Some(handle);
+                        *handle_cell.borrow_mut() = Some(handle);
+                    }
+                });
+
+                window.on_play({
+                    let start = Rc::clone(&start);
+
+                    move || {
+                        start(false);
+                    }
+                });
+
+                window.on_practice({
+                    let start = Rc::clone(&start);
+
+                    move || {
+                        start(true);
+                    }
+                });
+
+                window.on_select_characteristic({
+                    let window_weak = window.as_weak();
+
+                    move |characteristic_index| {
+                        // Same difficulty (or the next lower one) like in Beat Saber.
+
+                        let window = window_weak.unwrap();
+                        let difficulty_int = Self::get_selection(&window).map_or(i32::MAX, |(_, difficulty_int)| difficulty_int);
+                        let characteristic = window.get_detail_item().characteristics.row_data(characteristic_index as usize).unwrap_or_default();
+
+                        window.set_characteristic_index(characteristic_index);
+                        window.set_difficulty_index(Self::find_difficulty(&characteristic, difficulty_int) as i32);
+                    }
+                });
+
+                window.on_select_tab({
+                    let search = Arc::clone(&search);
+                    let window_weak = window.as_weak();
+
+                    move |tab| {
+                        let window = window_weak.unwrap();
+                        window.set_tab(tab);
+                        search();
+                    }
+                });
+
+                window.on_back({
+                    let search_window_tx = search_window_tx.clone();
+                    let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
+                    let window_weak = window.as_weak();
+
+                    move || {
+                        // Deselect the level (stops the preview).
+
+                        let window = window_weak.unwrap();
+                        let mut search_window_state = search_window_state_mutex.lock().unwrap();
+
+                        search_window_state.preview_serial += 1;
+                        search_window_tx.send(SearchMessage::PreviewStop).unwrap();
+
+                        Self::update_item(&window, &mut search_window_state, UpdateItemOp::Clear);
+                        window.set_show_detail(false);
+                    }
+                });
+
+                window.on_toggle_favorite({
+                    let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
+                    let window_weak = window.as_weak();
+
+                    move || {
+                        let window = window_weak.unwrap();
+                        let search_window_state = search_window_state_mutex.lock().unwrap();
+
+                        let Some(active_info) = &search_window_state.active_info_opt else {
+                            return;
+                        };
+
+                        let model = window.get_items();
+                        let Some(mut item) = model.row_data(active_info.item_index) else {
+                            return;
+                        };
+
+                        if !item.can_favorite {
+                            return;
+                        }
+
+                        let url = item.download_url.to_string();
+                        let favorite = !item.favorite;
+
+                        Settings::update(|settings| {
+                            settings.favorites.retain(|favorite_url| favorite_url != &url);
+                            if favorite {
+                                settings.favorites.push(url.clone());
+                            }
+                        });
+
+                        item.favorite = favorite;
+                        model.set_row_data(active_info.item_index, item);
+
+                        let mut detail_item = window.get_detail_item();
+                        detail_item.favorite = favorite;
+                        window.set_detail_item(detail_item);
                     }
                 });
 
@@ -798,18 +1112,105 @@ impl Menu {
                     });
                 }
 
-                // Execute initial query.
+                // Execute initial query: the music packs (if there are any), or the level
+                // played before with its pack (like in Beat Saber).
+
+                let pack_entries = Self::get_pack_entries();
+                let last_level_opt = LAST_LEVEL.lock().unwrap().as_ref().filter(|last_level| last_level.tab != TAB_SEARCH).map(|last_level| {
+                    (last_level.tab, last_level.pack_id_opt.clone(), last_level.download_url.clone(), last_level.characteristic.clone(), last_level.difficulty_int)
+                });
+
+                if !pack_entries.iter().any(|entry| entry.tab == TAB_PACKS) {
+                    window.set_tab(TAB_CUSTOM);
+                }
+
+                if let Some((tab, pack_id_opt, ..)) = &last_level_opt {
+                    window.set_tab(*tab);
+
+                    if let Some(pack_index) = pack_id_opt.as_ref().and_then(|pack_id| pack_entries.iter().position(|entry| &entry.id == pack_id)) {
+                        window.set_pack_index(pack_index as i32);
+                    }
+                }
 
                 search();
+
+                if let Some((_, _, download_url, characteristic_name, difficulty_int)) = last_level_opt {
+                    Self::select_level(&window, &download_url, &characteristic_name, difficulty_int);
+                }
 
                 window
             }
         });
 
+        let results_opt = param.results_opt;
+        let has_results = results_opt.is_some();
+
         let search_window = model_reg.create(window_param);
-        search_window.set_visible(true);
-        search_window.set_scale(3.2, 2.0);
+        search_window.set_visible(!has_results); // Results first (see below).
+        search_window.set_scale(3.6, 2.04);
         search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+
+        // Setup results window: after a level like in Beat Saber, in place of the level
+        // selection ("FORTFAHREN" shows the level selection, the restart button plays the
+        // level again).
+
+        let (results_window_tx, results_window_rx) = mailbox::mailbox();
+        let restart_opt = results_opt.as_ref().map(|results| RestartInfo {
+            asset_mgr: Arc::clone(&results.asset_mgr),
+            beatmap_info_index: results.beatmap_info_index,
+            practice: results.practice,
+        });
+
+        let window_param = WindowParam::new(1000, 760, move || {
+            let window = ResultsWindow::new().unwrap();
+
+            if let Some(results) = results_opt {
+                window.set_cleared(results.cleared);
+                window.set_level_title(results.title.into());
+                window.set_level_artist(results.artist.into());
+                window.set_difficulty(Self::get_difficulty_str(results.difficulty).into());
+                window.set_practice(results.practice);
+                window.set_rank(results.rank.into());
+                window.set_score(format_score(results.score).into());
+                window.set_good_cuts(results.good_cuts.to_string().into());
+                window.set_notes(results.notes.to_string().into());
+                window.set_full_combo(results.full_combo);
+                window.set_max_combo(results.max_combo.to_string().into());
+
+                if let Some(cover) = LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone()) {
+                    window.set_cover_img(slintimpl::Image::from_rgba8(cover));
+                    window.set_has_cover(true);
+                }
+            }
+
+            window.on_continue_clicked({
+                let results_window_tx = results_window_tx.clone();
+
+                move || {
+                    results_window_tx.send(ResultsMessage::Continue).unwrap();
+                }
+            });
+
+            window.on_restart_clicked({
+                let window_weak = window.as_weak();
+
+                move || {
+                    // The scene is going to be switched: no further input.
+
+                    let window = window_weak.unwrap();
+                    window.set_input_enabled(false);
+
+                    results_window_tx.send(ResultsMessage::Restart).unwrap();
+                }
+            });
+
+            window
+        });
+
+        let results_window = model_reg.create(window_param);
+        results_window.set_visible(has_results);
+        results_window.set_scale(2.4, 1.824); // 2.4 mm per px like the level selection.
+        results_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
 
         // Setup powered by window.
 
@@ -827,6 +1228,11 @@ impl Menu {
 
         create_floor(&mut model_reg, 30, 30);
         create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
+
+        // Background like the menu of Beat Saber: dark blue with stars.
+
+        model_reg.set_clear_color(MENU_BACKGROUND);
+        Self::create_stars(&mut model_reg);
 
         // Setup sabers.
 
@@ -875,6 +1281,9 @@ impl Menu {
             search_window_rx,
             search_window_state_mutex,
             search_window,
+            results_window,
+            results_window_rx,
+            restart_opt,
             poweredby_window,
             settings_window,
             saber_l,
@@ -887,8 +1296,32 @@ impl Menu {
         })
     }
 
-    // Music packs: own maps (without pack), the packs of the local songs (sorted like in
-    // Beat Saber) and the online search.
+    // Stars around the player (like the background of Beat Saber's menu), fixed positions.
+    fn create_stars(model_reg: &mut ModelRegistry) {
+        let mut seed: u32 = 0x2545_f491;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+
+        for _ in 0..MENU_STARS {
+            let azimuth = rand() * std::f32::consts::TAU;
+            let z = 0.05 + 0.95 * rand(); // Above the horizon.
+            let r = (1.0 - z * z).sqrt();
+            let dist = 40.0 + 30.0 * rand();
+            let pos = Vector3::new(r * azimuth.cos(), r * azimuth.sin(), z) * dist;
+
+            let size = dist * (0.003 + 0.004 * rand());
+            let intensity = 0.4 + 0.6 * rand();
+
+            let star = model_reg.create(BillboardParam::new());
+            star.set(&pos, size, &[intensity * 0.85, intensity * 0.92, intensity, 1.0]);
+            star.set_visible(true);
+        }
+    }
+
+    // Music packs: the packs of the local songs (sorted like in Beat Saber) and the own maps
+    // (without pack).
     fn get_pack_entries() -> Vec<PackEntry> {
         let local_songs = LocalSong::scan("");
         let mut entries = Vec::new();
@@ -896,8 +1329,9 @@ impl Menu {
         if local_songs.iter().any(|local_song| local_song.get_pack_opt().is_none()) {
             entries.push(PackEntry {
                 id: PACK_ID_CUSTOM.to_string(),
-                name: "Eigene Maps".to_string(),
+                name: "Benutzerdefinierte Level".to_string(),
                 cover_opt: None,
+                tab: TAB_CUSTOM,
             });
         }
 
@@ -909,18 +1343,13 @@ impl Menu {
                     id: pack.id.clone(),
                     name: pack.name.clone(),
                     cover_opt: pack.cover_filename_opt.as_ref().map(|cover_filename| (local_song.get_url().clone(), cover_filename.clone())),
+                    tab: TAB_PACKS,
                 }));
             }
         }
 
         packs.sort_by(|(order1, entry1), (order2, entry2)| order1.cmp(order2).then_with(|| entry1.name.cmp(&entry2.name)));
         entries.extend(packs.into_iter().map(|(_, entry)| entry));
-
-        entries.push(PackEntry {
-            id: PACK_ID_BEATSAVER.to_string(),
-            name: "BeatSaver".to_string(),
-            cover_opt: None,
-        });
 
         entries
     }
@@ -941,11 +1370,15 @@ impl Menu {
                 loads.push((index, url.clone(), cover_filename.clone()));
             }
 
+            let pos = entries[..index].iter().filter(|other| other.tab == entry.tab).count();
+
             SearchWindowPack {
                 id: entry.id.clone().into(),
                 name: entry.name.clone().into(),
                 cover_img: old_opt.map_or_else(|| empty_img.clone(), |pack| pack.cover_img.clone()),
                 has_cover: old_opt.is_some(),
+                tab: entry.tab,
+                pos: pos as i32,
             }
         }).collect();
 
@@ -974,40 +1407,156 @@ impl Menu {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn create_item(name: &str, uploader_name: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, difficulties: &[SongDifficulty]) -> SearchWindowItem {
-        let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
-        let difficulty_ints_model = slintimpl::VecModel::default();
-        difficulty_ints_model.set_vec(difficulty_ints);
-
-        let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| {
-            match difficulty {
-                SongDifficulty::Easy => "Easy",
-                SongDifficulty::Normal => "Normal",
-                SongDifficulty::Hard => "Hard",
-                SongDifficulty::Expert => "Expert",
-                SongDifficulty::ExpertPlus => "Expert Plus",
-            }.into()
-        }).collect();
-        let difficulty_strs_model = slintimpl::VecModel::default();
-        difficulty_strs_model.set_vec(difficulty_strs);
+    fn create_item(name: &str, title: &str, artist: &str, mapper: &str, empty_img: &slintimpl::Image, duration: &str, bpm: &str, score: &str, preview_url: &str, download_url: &str, characteristics: Vec<SearchWindowCharacteristic>, can_favorite: bool, favorite: bool) -> SearchWindowItem {
+        let characteristics_model = slintimpl::VecModel::default();
+        characteristics_model.set_vec(characteristics);
 
         SearchWindowItem {
             name: name.into(),
-            uploader_name: uploader_name.into(),
+            title: if title.is_empty() { name.into() } else { title.into() },
+            artist: artist.into(),
+            uploader_name: mapper.into(),
             cover_img: empty_img.clone(),
             duration: duration.into(),
             bpm: bpm.into(),
             score: score.into(),
             preview_url: preview_url.into(),
             download_url: download_url.into(),
-            difficulty_ints: slintimpl::ModelRc::new(difficulty_ints_model),
-            difficulty_strs: slintimpl::ModelRc::new(difficulty_strs_model),
+            characteristics: slintimpl::ModelRc::new(characteristics_model),
+            can_favorite,
+            favorite,
             active: false,
             preview_active: false,
         }
     }
 
-    fn create_local_item(local_song: &LocalSong, empty_img: &slintimpl::Image) -> SearchWindowItem {
+    fn create_characteristic(name: &str, difficulties: &[SongDifficulty], stats: Vec<SearchWindowStats>) -> SearchWindowCharacteristic {
+        let difficulty_ints: Vec<_> = difficulties.iter().map(|difficulty| (*difficulty).into()).collect();
+        let difficulty_ints_model = slintimpl::VecModel::default();
+        difficulty_ints_model.set_vec(difficulty_ints);
+
+        let difficulty_strs: Vec<_> = difficulties.iter().map(|difficulty| Self::get_difficulty_str(*difficulty).into()).collect();
+        let difficulty_strs_model = slintimpl::VecModel::default();
+        difficulty_strs_model.set_vec(difficulty_strs);
+
+        let stats_model = slintimpl::VecModel::default();
+        stats_model.set_vec(stats);
+
+        SearchWindowCharacteristic {
+            name: name.into(),
+            difficulty_ints: slintimpl::ModelRc::new(difficulty_ints_model),
+            difficulty_strs: slintimpl::ModelRc::new(difficulty_strs_model),
+            stats: slintimpl::ModelRc::new(stats_model),
+        }
+    }
+
+    // Characteristics which can be played (TODO: all characteristics, once the game supports
+    // them).
+    fn is_playable_characteristic(name: &str) -> bool {
+        name == CHAR_STANDARD
+    }
+
+    // Order of the characteristics in Beat Saber (BeatmapCharacteristicSO sorting order).
+    fn get_characteristic_order(name: &str) -> usize {
+        ["Standard", "OneSaber", "Legacy", "NoArrows", "360Degree", "90Degree", "Lightshow", "Lawless"].iter().position(|other| *other == name).unwrap_or(usize::MAX)
+    }
+
+    // Like the difficulty buttons of Beat Saber.
+    fn get_difficulty_str(difficulty: SongDifficulty) -> &'static str {
+        match difficulty {
+            SongDifficulty::Easy => "EASY",
+            SongDifficulty::Normal => "NORMAL",
+            SongDifficulty::Hard => "HARD",
+            SongDifficulty::Expert => "EXPERT",
+            SongDifficulty::ExpertPlus => "EXPERT+",
+        }
+    }
+
+    // Selects a level of the list (e.g. the level played before) with the characteristic and
+    // difficulty (or the next lower one), and scrolls it into view.
+    fn select_level(window: &SearchWindow, download_url: &str, characteristic_name: &str, difficulty_int: i32) {
+        let Some(item_index) = window.get_items().iter().position(|item| item.download_url.as_str() == download_url) else {
+            return;
+        };
+
+        window.invoke_select(item_index as i32);
+
+        let (characteristic_index, difficulty_index) = Self::find_selection(&window.get_detail_item(), characteristic_name, difficulty_int);
+        window.set_characteristic_index(characteristic_index as i32);
+        window.set_difficulty_index(difficulty_index as i32);
+
+        window.set_scroll_item(item_index as i32);
+        window.set_scroll_serial(window.get_scroll_serial() + 1);
+    }
+
+    // Selected (characteristic name, difficulty) of the level details.
+    fn get_selection(window: &SearchWindow) -> Option<(String, i32)> {
+        let characteristic = window.get_detail_item().characteristics.row_data(usize::try_from(window.get_characteristic_index()).ok()?)?;
+        let difficulty_int = characteristic.difficulty_ints.row_data(usize::try_from(window.get_difficulty_index()).ok()?)?;
+
+        Some((characteristic.name.to_string(), difficulty_int))
+    }
+
+    // (characteristic index, difficulty index) of a level for the previous selection.
+    fn find_selection(item: &SearchWindowItem, characteristic_name: &str, difficulty_int: i32) -> (usize, usize) {
+        let characteristic_index = item.characteristics.iter().position(|characteristic| characteristic.name.as_str() == characteristic_name).unwrap_or(0);
+        let characteristic = item.characteristics.row_data(characteristic_index).unwrap_or_default();
+
+        (characteristic_index, Self::find_difficulty(&characteristic, difficulty_int))
+    }
+
+    // Index of the difficulty, or of the next lower one (the lowest, if there is no lower one).
+    fn find_difficulty(characteristic: &SearchWindowCharacteristic, difficulty_int: i32) -> usize {
+        let difficulty_ints: Vec<_> = characteristic.difficulty_ints.iter().collect();
+
+        difficulty_ints.iter().position(|other| *other == difficulty_int)
+            .or_else(|| difficulty_ints.iter().rposition(|other| *other < difficulty_int))
+            .unwrap_or(0)
+    }
+
+    // Stats of a difficulty like in the level details of Beat Saber (German number format).
+    fn create_stats(notes: usize, walls: usize, bombs: usize, nps_opt: Option<f32>) -> SearchWindowStats {
+        SearchWindowStats {
+            nps: nps_opt.filter(|nps| *nps > 0.0).map_or_else(String::new, |nps| format!("{:.2}", nps).replace('.', ",")).into(),
+            notes: notes.to_string().into(),
+            walls: walls.to_string().into(),
+            bombs: bombs.to_string().into(),
+        }
+    }
+
+    // "m:ss" -> seconds
+    fn parse_duration(duration: &str) -> Option<f32> {
+        let (minutes, seconds) = duration.split_once(':')?;
+        let duration = minutes.trim().parse::<f32>().ok()? * 60.0 + seconds.trim().parse::<f32>().ok()?;
+        (duration > 0.0).then_some(duration)
+    }
+
+    // Letter index (like in Beat Saber): the first level of each starting letter of the titles,
+    // other characters as "#".
+    fn get_letters(items: &[SearchWindowItem]) -> Vec<SearchWindowLetter> {
+        let mut letters: Vec<SearchWindowLetter> = Vec::new();
+
+        for (index, item) in items.iter().enumerate() {
+            let letter = match item.title.chars().next().map(|c| c.to_uppercase().next().unwrap_or(c)) {
+                Some(c) if c.is_alphabetic() => c.to_string(),
+                _ => "#".to_string(),
+            };
+
+            if !letters.iter().any(|entry| entry.letter.as_str() == letter) {
+                letters.push(SearchWindowLetter {
+                    letter: letter.into(),
+                    index: index as i32,
+                });
+            }
+        }
+
+        if letters.len() < 2 {
+            letters.clear();
+        }
+        letters
+    }
+
+    fn create_local_item(local_song: &LocalSong, empty_img: &slintimpl::Image, favorites: &[String]) -> SearchWindowItem {
         // Local songs are referenced by file URLs: SongZipRequest and LocalSongAudioRequest load them from disk.
 
         let duration = local_song.get_duration_opt().map_or_else(|| "-".to_string(), |duration| {
@@ -1017,8 +1566,13 @@ impl Menu {
 
         let bpm = local_song.get_bpm_opt().map_or_else(|| "-".to_string(), |bpm| format!("{:.0}", bpm));
         let url = local_song.get_url().as_str();
+        let favorite = favorites.iter().any(|favorite_url| favorite_url == url);
 
-        Self::create_item(local_song.get_name(), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, local_song.get_difficulties())
+        // TODO: all characteristics of the song, once LocalSong provides them.
+        let difficulties = local_song.get_difficulties();
+        let characteristics = if difficulties.is_empty() { Vec::new() } else { vec![Self::create_characteristic(CHAR_STANDARD, difficulties, Vec::new())] };
+
+        Self::create_item(local_song.get_name(), local_song.get_title(), local_song.get_author(), local_song.get_level_author(), empty_img, &duration, &bpm, "-", url, url, characteristics, true, favorite)
     }
 
     fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {
@@ -1132,7 +1686,7 @@ impl Scene for Menu {
 
         // Handle UI events.
 
-        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.poweredby_window, &self.settings_window];
+        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.results_window, &self.poweredby_window, &self.settings_window];
         scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
 
         // Handle virtual keyboard.
@@ -1186,8 +1740,8 @@ impl Scene for Menu {
 
                         inner.preview_info_opt = None;
                     },
-                    SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index) => {
-                        if let Err(e) = scene_mgr.load(GameParam::new(asset_mgr, song_info, beatmap_info_index, #[cfg(feature = "test")] false)) {
+                    SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice) => {
+                        if let Err(e) = scene_mgr.load(GameParam::new(asset_mgr, song_info, beatmap_info_index, #[cfg(feature = "test")] false).with_practice(practice)) {
                             self.ui_loop.add_callback({
                                 let vkbd_window_weak = self.vkbd_window.as_weak::<VirtualKeyboardWindow>();
                                 let search_window_weak = self.search_window.as_weak::<SearchWindow>();
@@ -1213,8 +1767,34 @@ impl Scene for Menu {
                     },
                     #[cfg(feature = "test")]
                     SearchMessage::TestStart => {
+                        *LAST_LEVEL.lock().unwrap() = None; // No level of the level selection.
+
                         let song_info = SongInfo::test(Arc::clone(&self.asset_mgr));
                         scene_mgr.load(GameParam::new(Arc::clone(&self.asset_mgr), song_info, 0, true)).expect("Unable to load scene");
+                    },
+                }
+            },
+            Err(e) => {
+                assert!(matches!(e, TryRecvError::Empty));
+            },
+        }
+
+        // Results: "FORTFAHREN" shows the level selection, the restart button plays the level again.
+
+        match self.results_window_rx.try_recv() {
+            Ok(msg) => {
+                let game_param_opt = match msg {
+                    ResultsMessage::Continue => None,
+                    ResultsMessage::Restart => self.restart_opt.as_ref().and_then(|restart| {
+                        SongInfo::load(Arc::clone(&restart.asset_mgr)).ok().map(|song_info| GameParam::new(Arc::clone(&restart.asset_mgr), song_info, restart.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(restart.practice))
+                    }),
+                };
+
+                match game_param_opt.map(|game_param| scene_mgr.load(game_param)) {
+                    Some(Ok(())) => (),
+                    _ => {
+                        self.results_window.set_visible(false);
+                        self.search_window.set_visible(true);
                     },
                 }
             },

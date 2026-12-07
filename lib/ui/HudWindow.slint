@@ -1,137 +1,269 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
-// In-game HUD in the style of Beat Saber: combo (left), score and multiplier
-// (right), energy bar (bottom).
+// In-game HUD like in Beat Saber: combo, score, percentage and rank (left panel),
+// multiplier and song progress (right panel), energy bar (below the notes).
+
+component FullComboLine {
+    in property<bool> shown;
+
+    height: 6px;
+
+    Rectangle {
+        width: 74%;
+        height: 4px;
+        background: root.shown ? #ffffff : #ffffff00;
+    }
+}
 
 export component ComboHud inherits WindowBase {
-    default-font-family: Const.default-font-family;
+    default-font-family: Const.bs-font;
     background: #00000000;
 
     in property<int> combo;
+    in property<bool> full-combo: true; // No miss and no bad cut yet: lines around the combo.
+    in property<string> score: "0"; // Groups of thousands like in Beat Saber (e.g. "1 018 393").
+    in property<string> percent: "100,0 %";
+    in property<string> rank: "SS";
+    in property<int> fps; // Frame rate of the renderer (0: not known yet).
 
     VerticalLayout {
-        alignment: center;
-        spacing: 6px;
+        alignment: start;
+        spacing: 0px;
+
+        // Frame rate above the upper line (e.g. to check whether the Steam Frame holds 144 Hz).
 
         Text {
-            text: "COMBO";
-            color: #ffffffd0;
-            font-size: 40px;
-            letter-spacing: 6px;
+            height: 63px;
+            text: root.fps > 0 ? "\{root.fps} FPS" : "";
+            color: Const.bs-hud-dim;
+            font-size: 44px;
+            font-weight: 500;
             horizontal-alignment: center;
+            vertical-alignment: center;
         }
 
         Rectangle {
-            height: 4px;
-            background: #ffffffa0;
+            height: 7px;
+        }
+
+        FullComboLine {
+            shown: root.full-combo;
+        }
+
+        Text {
+            text: "COMBO";
+            color: #ffffff;
+            font-size: 64px;
+            font-weight: 600;
+            horizontal-alignment: center;
         }
 
         Text {
             text: root.combo;
             color: #ffffff;
             font-size: 96px;
+            font-weight: 600;
             horizontal-alignment: center;
         }
 
-        Rectangle {
-            height: 4px;
-            background: #ffffffa0;
+        FullComboLine {
+            shown: root.full-combo;
         }
-    }
-}
 
-export component ScoreHud inherits WindowBase {
-    default-font-family: Const.default-font-family;
-    background: #00000000;
-
-    in property<int> score;
-    in property<string> rank;
-    in property<string> percent;
-    in property<int> multiplier: 1;
-    in property<float> multiplier-progress; // 0..1
-    in property<string> time;
-
-    VerticalLayout {
-        alignment: center;
-        spacing: 8px;
-
-        HorizontalLayout {
-            alignment: center;
-
-            Rectangle {
-                width: 150px;
-                height: 150px;
-                border-radius: 75px;
-                border-width: 6px;
-                border-color: #ffffff60;
-                background: #00000040;
-
-                // Progress to the next multiplier.
-                Rectangle {
-                    y: parent.height - self.height;
-                    width: parent.width;
-                    height: parent.height * root.multiplier-progress;
-                    border-radius: 75px;
-                    background: #1f8fff70;
-                }
-
-                Text {
-                    text: "x" + root.multiplier;
-                    color: #ffffff;
-                    font-size: 64px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
+        Rectangle {
+            height: 34px;
         }
 
         Text {
             text: root.score;
             color: #ffffff;
-            font-size: 72px;
+            font-size: 64px;
+            font-weight: 600;
             horizontal-alignment: center;
         }
 
         Text {
-            text: root.rank + "  " + root.percent;
-            color: #ffffffc0;
-            font-size: 36px;
+            text: root.percent;
+            color: Const.bs-hud-dim;
+            font-size: 44px;
+            font-weight: 500;
             horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.rank;
+            color: #ffffff80;
+            font-size: 120px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component ScoreHud inherits WindowBase {
+    default-font-family: Const.bs-font;
+    background: #00000000;
+
+    in property<int> multiplier: 1;
+    in property<float> multiplier-progress; // 0..1
+    in property<float> progress; // Song progress 0..1
+    in property<string> time: "0:00 | 0:00";
+
+    property<length> ring-size: 210px;
+    property<angle> arc: Math.clamp(root.multiplier-progress, 0, 1) * 360deg;
+
+    VerticalLayout {
+        alignment: start;
+        spacing: 18px;
+
+        // Multiplier: ring with the progress to the next multiplier.
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: root.ring-size;
+                height: root.ring-size;
+
+                Rectangle {
+                    border-radius: self.width / 2;
+                    border-width: 6px;
+                    border-color: #ffffff40;
+                }
+
+                if (root.multiplier-progress >= 0.999) : Rectangle {
+                    border-radius: self.width / 2;
+                    border-width: 6px;
+                    border-color: #ffffff;
+                }
+
+                if (root.multiplier-progress > 0.001 && root.multiplier-progress < 0.999) : Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 100;
+                    viewbox-height: 100;
+                    stroke: #ffffff;
+                    stroke-width: 6px;
+
+                    MoveTo {
+                        x: 50;
+                        y: 1.5;
+                    }
+
+                    ArcTo {
+                        x: 50 + 48.5 * Math.sin(root.arc);
+                        y: 50 - 48.5 * Math.cos(root.arc);
+                        radius-x: 48.5;
+                        radius-y: 48.5;
+                        large-arc: root.arc > 180deg;
+                        sweep: true;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Text {
+                            text: "x";
+                            color: #ffffff;
+                            font-family: Const.bs-font-slanted;
+                            font-size: 56px;
+                        }
+
+                        Rectangle {
+                            height: 44px;
+                        }
+                    }
+
+                    Text {
+                        text: root.multiplier;
+                        color: #ffffff;
+                        font-family: Const.bs-font-slanted;
+                        font-size: 120px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Song progress.
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 300px;
+                height: 8px;
+                background: #ffffff38;
+
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * Math.clamp(root.progress, 0, 1);
+                    height: parent.height;
+                    background: #ffffff;
+                }
+            }
         }
 
         Text {
             text: root.time;
-            color: #ffffff90;
-            font-size: 28px;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 56px;
             horizontal-alignment: center;
         }
     }
 }
 
 export component EnergyHud inherits WindowBase {
-    default-font-family: Const.default-font-family;
+    default-font-family: Const.bs-font;
     background: #00000000;
 
     in property<float> energy: 0.5; // 0..1
 
-    Rectangle {
-        x: 10px;
-        y: 10px;
-        width: parent.width - 20px;
-        height: parent.height - 20px;
-        border-radius: 8px;
-        border-width: 3px;
-        border-color: #ffffff80;
-        background: #00000060;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 16px;
+        alignment: stretch;
+
+        Image {
+            width: 40px;
+            source: @image-url("image/bs-cross.svg");
+            colorize: #ffffff70;
+            image-fit: contain;
+        }
 
         Rectangle {
-            x: 6px;
-            y: 6px;
-            width: (parent.width - 12px) * root.energy;
-            height: parent.height - 12px;
-            border-radius: 4px;
-            background: root.energy < 0.2 ? #ff4040 : #ffffff;
+            horizontal-stretch: 1;
+
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 22px;
+                background: #00000070;
+                border-width: 2px;
+                border-color: #ffffff50;
+
+                Rectangle {
+                    x: 3px;
+                    y: 3px;
+                    width: (parent.width - 6px) * Math.clamp(root.energy, 0, 1);
+                    height: parent.height - 6px;
+                    background: root.energy < 0.2 ? #ff3c3c : #ffffff;
+                }
+            }
+        }
+
+        Image {
+            width: 40px;
+            source: @image-url("image/bs-flash.svg");
+            colorize: #ffffff70;
+            image-fit: contain;
         }
     }
 }
