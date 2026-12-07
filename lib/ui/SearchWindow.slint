@@ -4,8 +4,9 @@ import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
 // Level selection like in Beat Saber ("SOLO"): tabs for the music packs, the own maps, the
-// favorites and the search, the pack covers in a grid (3 rows, 1 row when a level is
-// selected), the levels of the selected pack and the details of the selected level with
+// favorites and the search, the pack covers in a grid (rows of covers; only the row of the
+// selected pack is shown, all rows open while the pointer is over the grid, like Beat
+// Saber's AnnotatedBeatmapLevelCollectionsGridView), the levels of the selected pack and the details of the selected level with
 // stats, difficulties, "ÜBEN" and "SPIELEN".
 
 global LocalConst {
@@ -473,8 +474,16 @@ export component SearchWindow inherits WindowBase {
     in property<int> scroll-serial; // ... once this is changed.
 
     property<bool> has-grid: root.tab <= 1;
-    property<int> grid-rows: root.show-detail ? 1 : 3;
-    property<int> grid-cols: Math.ceil(root.pack-count / root.grid-rows);
+    // Grid like in Beat Saber: row by row, closed (only the row of the selected pack) or
+    // open (all rows, at most 3 visible, scrollable) while the pointer is over it.
+    property<length> grid-x: 18px + LocalConst.tabs-width + LocalConst.spacing;
+    property<length> grid-y: 18px + 64px + LocalConst.spacing;
+    property<length> grid-width: root.width - root.grid-x - 18px;
+    property<int> grid-cols: Math.max(1, Math.floor((root.grid-width + 8px) / LocalConst.tile-step));
+    property<int> grid-rows: Math.max(1, Math.ceil(root.pack-count / root.grid-cols));
+    property<int> selected-row: Math.floor(root.selected-pack.pos / root.grid-cols);
+    property<bool> grid-closed-by-select; // Selecting a pack closes the grid until the pointer leaves it.
+    property<bool> grid-open: grid-hover.has-hover && !root.grid-closed-by-select && root.pack-count > root.grid-cols;
     property<SearchWindowPack> selected-pack: root.packs[root.pack-index];
     property<SearchWindowCharacteristic> characteristic: root.detail-item.characteristics[root.characteristic-index];
     property<SearchWindowStats> detail-stats: root.characteristic.stats[root.difficulty-index];
@@ -561,7 +570,7 @@ export component SearchWindow inherits WindowBase {
         // Tabs and pack grid (or the search).
 
         Rectangle {
-            height: root.has-grid ? root.grid-rows * LocalConst.tile-step - 8px : 70px;
+            height: root.has-grid ? LocalConst.tile-step - 8px : 70px;
 
             Rectangle {
                 x: 0px;
@@ -618,40 +627,6 @@ export component SearchWindow inherits WindowBase {
                 y: 0px;
                 width: parent.width - self.x;
                 height: parent.height;
-
-                if (root.has-grid) : Flickable {
-                    property<int> scroll-serial: root.scroll-serial;
-
-                    // Scroll the selected pack into view.
-                    function scroll-to-pack() {
-                        self.viewport-x = Math.max(Math.min(0px, self.width - self.viewport-width), Math.min(0px, (self.width - LocalConst.tile-step) / 2 - Math.floor(root.selected-pack.pos / root.grid-rows) * LocalConst.tile-step));
-                    }
-
-                    width: parent.width;
-                    height: parent.height;
-                    viewport-width: Math.max(self.width, root.grid-cols * LocalConst.tile-step);
-                    viewport-height: self.height;
-
-                    init => {
-                        self.scroll-to-pack();
-                    }
-
-                    changed scroll-serial => {
-                        self.scroll-to-pack();
-                    }
-
-                    for pack[index] in root.packs : PackTile {
-                        visible: pack.tab == root.tab;
-                        x: Math.floor(pack.pos / root.grid-rows) * LocalConst.tile-step;
-                        y: Math.mod(pack.pos, root.grid-rows) * LocalConst.tile-step;
-                        pack: pack;
-                        active: root.pack-index == index;
-
-                        clicked => {
-                            root.select-pack(index);
-                        }
-                    }
-                }
 
                 Rectangle {
                     visible: root.tab == 3;
@@ -1087,6 +1062,75 @@ export component SearchWindow inherits WindowBase {
 
             if (!root.show-detail && !(root.has-grid && root.selected-pack.has-cover)) : Rectangle {
                 horizontal-stretch: 1;
+            }
+        }
+    }
+
+    // Pack grid on top of the list (it opens over the levels like in Beat Saber).
+
+    Rectangle {
+        visible: root.has-grid;
+        x: root.grid-x;
+        y: root.grid-y;
+        width: root.grid-width;
+        height: (root.grid-open ? Math.min(root.grid-rows, 3) * LocalConst.tile-step : LocalConst.tile-step) - 8px;
+        clip: true;
+        border-radius: 8px;
+        background: root.grid-open ? #0d1428f0 : transparent;
+
+        animate height {
+            duration: 200ms;
+            easing: cubic-bezier(0.33, 1, 0.68, 1);
+        }
+
+        grid-hover := TouchArea {
+            changed has-hover => {
+                if (!self.has-hover) {
+                    root.grid-closed-by-select = false;
+                }
+            }
+
+            Flickable {
+                property<int> scroll-serial: root.scroll-serial;
+                property<bool> open: root.grid-open;
+
+                // Closed: the row of the selected pack. Open: the selected row in view.
+                function scroll-to-row() {
+                    if (self.open) {
+                        self.viewport-y = Math.max(Math.min(0px, self.height - self.viewport-height + 8px), -Math.max(0, Math.min(root.selected-row - 1, root.grid-rows - 3)) * LocalConst.tile-step);
+                    } else {
+                        self.viewport-y = -root.selected-row * LocalConst.tile-step;
+                    }
+                }
+
+                interactive: root.grid-open;
+                viewport-width: self.width;
+                viewport-height: root.grid-rows * LocalConst.tile-step;
+
+                init => {
+                    self.scroll-to-row();
+                }
+
+                changed open => {
+                    self.scroll-to-row();
+                }
+
+                changed scroll-serial => {
+                    self.scroll-to-row();
+                }
+
+                for pack[index] in root.packs : PackTile {
+                    visible: pack.tab == root.tab;
+                    x: Math.mod(pack.pos, root.grid-cols) * LocalConst.tile-step;
+                    y: Math.floor(pack.pos / root.grid-cols) * LocalConst.tile-step;
+                    pack: pack;
+                    active: root.pack-index == index;
+
+                    clicked => {
+                        root.grid-closed-by-select = true;
+                        root.select-pack(index);
+                    }
+                }
             }
         }
     }

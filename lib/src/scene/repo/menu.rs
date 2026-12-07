@@ -114,6 +114,7 @@ pub struct Menu {
     restart_opt: Option<RestartInfo>,
     poweredby_window: Rc<Window>,
     settings_window: Rc<Window>,
+    head_height_mutex: Arc<Mutex<Option<f32>>>,
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     pointer: Rc<Pointer>,
@@ -307,41 +308,115 @@ impl Menu {
 
         let env_info = crate::environment::get_env_info();
 
-        let window_param = WindowParam::new(600, 720, move || {
-            let window = SettingsWindow::new().unwrap();
+        let head_height_mutex: Arc<Mutex<Option<f32>>> = Arc::new(Mutex::new(None));
 
-            let settings = Settings::get();
-            window.set_reduce_debris(settings.reduce_debris);
-            window.set_env_effects(settings.env_effects.to_index());
-            window.set_bs_environment(settings.bs_environment);
-            window.set_env_colors(settings.env_colors_from_environment);
-            window.set_no_fail(settings.no_fail);
-            window.set_show_perf(settings.show_perf);
-            window.set_env_info(env_info.into());
+        let window_param = WindowParam::new(640, 900, {
+            let head_height_mutex = Arc::clone(&head_height_mutex);
 
-            window.on_changed({
-                let window_weak = window.as_weak();
+            move || {
+                let window = SettingsWindow::new().unwrap();
 
-                move || {
-                    let window = window_weak.unwrap();
+                let settings = Settings::get();
+                window.set_reduce_debris(settings.reduce_debris);
+                window.set_env_effects(settings.env_effects.to_index());
+                window.set_bs_environment(settings.bs_environment);
+                window.set_env_colors(settings.env_colors_from_environment);
+                window.set_no_fail(settings.no_fail);
+                window.set_show_perf(settings.show_perf);
+                window.set_left_handed(settings.left_handed);
+                window.set_auto_height(settings.auto_player_height);
+                window.set_no_huds(settings.no_texts_and_huds);
+                window.set_advanced_hud(settings.advanced_hud);
+                window.set_env_info(env_info.into());
+                Self::update_settings_texts(&window, &settings);
 
-                    Settings::update(|settings| {
-                        settings.reduce_debris = window.get_reduce_debris();
-                        settings.env_effects = EnvEffects::from_index(window.get_env_effects());
-                        settings.bs_environment = window.get_bs_environment();
-                        settings.env_colors_from_environment = window.get_env_colors();
-                        settings.no_fail = window.get_no_fail();
-                        settings.show_perf = window.get_show_perf();
-                    });
-                }
-            });
+                window.on_changed({
+                    let window_weak = window.as_weak();
 
-            window
+                    move || {
+                        let window = window_weak.unwrap();
+
+                        Settings::update(|settings| {
+                            settings.reduce_debris = window.get_reduce_debris();
+                            settings.env_effects = EnvEffects::from_index(window.get_env_effects());
+                            settings.bs_environment = window.get_bs_environment();
+                            settings.env_colors_from_environment = window.get_env_colors();
+                            settings.no_fail = window.get_no_fail();
+                            settings.show_perf = window.get_show_perf();
+                            settings.left_handed = window.get_left_handed();
+                            settings.auto_player_height = window.get_auto_height();
+                            settings.no_texts_and_huds = window.get_no_huds();
+                            settings.advanced_hud = window.get_advanced_hud();
+                        });
+                    }
+                });
+
+                // Steps like in Beat Saber: height 1 cm, volumes and trail 10 %, room 5 cm and 5°.
+
+                window.on_step({
+                    let window_weak = window.as_weak();
+
+                    move |id, dir| {
+                        let window = window_weak.unwrap();
+                        let dir = dir as f32;
+
+                        Settings::update(|settings| {
+                            match id.as_str() {
+                                "height" => settings.player_height = (settings.player_height + dir * 0.01).clamp(1.0, 2.5),
+                                "sfx" => settings.sfx_volume = Self::step_percent(settings.sfx_volume, dir),
+                                "trail" => settings.saber_trail_intensity = Self::step_percent(settings.saber_trail_intensity, dir),
+                                "volume" => settings.volume = Self::step_percent(settings.volume, dir),
+                                "room-x" => settings.room_center[0] = Self::step_room(settings.room_center[0], dir),
+                                "room-y" => settings.room_center[1] = Self::step_room(settings.room_center[1], dir),
+                                "room-z" => settings.room_center[2] = Self::step_room(settings.room_center[2], dir),
+                                "room-rot" => settings.room_rotation = (settings.room_rotation + dir * 5.0).rem_euclid(360.0),
+                                _ => {}
+                            }
+                        });
+
+                        Self::update_settings_texts(&window, &Settings::get());
+                    }
+                });
+
+                window.on_measure_height({
+                    let window_weak = window.as_weak();
+                    let head_height_mutex = Arc::clone(&head_height_mutex);
+
+                    move || {
+                        let window = window_weak.unwrap();
+
+                        if let Some(head_height) = *head_height_mutex.lock().unwrap() {
+                            Settings::update(|settings| {
+                                settings.player_height = (head_height + super::game::HEAD_TO_PLAYER_HEIGHT).clamp(1.0, 2.5);
+                            });
+
+                            Self::update_settings_texts(&window, &Settings::get());
+                        }
+                    }
+                });
+
+                window.on_reset_room({
+                    let window_weak = window.as_weak();
+
+                    move || {
+                        let window = window_weak.unwrap();
+
+                        Settings::update(|settings| {
+                            settings.room_center = [0.0; 3];
+                            settings.room_rotation = 0.0;
+                        });
+
+                        Self::update_settings_texts(&window, &Settings::get());
+                    }
+                });
+
+                window
+            }
         });
 
         let settings_window = model_reg.create(window_param);
         settings_window.set_visible(true);
-        settings_window.set_scale(1.5, 1.8);
+        settings_window.set_scale(1.5, 2.1);
         settings_window.set_pos(&Vector3::new(-2.3, 1.9, 1.5));
         settings_window.set_rot(&Quaternion::from_angle_z(Deg(50.0)));
 
@@ -1288,6 +1363,7 @@ impl Menu {
             restart_opt,
             poweredby_window,
             settings_window,
+            head_height_mutex,
             saber_l,
             saber_r,
             pointer,
@@ -1358,6 +1434,28 @@ impl Menu {
 
     // Updates the pack model (the covers of packs which are already shown are kept). Returns
     // the packs with covers to load: (index, map, cover filename).
+    fn step_percent(value: f32, dir: f32) -> f32 {
+        ((value * 10.0).round() + dir).clamp(0.0, 10.0) / 10.0
+    }
+
+    fn step_room(value: f32, dir: f32) -> f32 {
+        (((value * 20.0).round() + dir) / 20.0).clamp(-2.0, 2.0)
+    }
+
+    fn update_settings_texts(window: &SettingsWindow, settings: &Settings) {
+        let meters = |value: f32| format!("{:.2} m", value).replace('.', ",").replace("-0,00", "0,00");
+        let percent = |value: f32| format!("{} %", (value * 100.0).round() as i32);
+
+        window.set_height_text(meters(settings.player_height).into());
+        window.set_sfx_text(percent(settings.sfx_volume).into());
+        window.set_trail_text(percent(settings.saber_trail_intensity).into());
+        window.set_volume_text(percent(settings.volume).into());
+        window.set_room_x_text(meters(settings.room_center[0]).into());
+        window.set_room_y_text(meters(settings.room_center[1]).into());
+        window.set_room_z_text(meters(settings.room_center[2]).into());
+        window.set_room_rot_text(format!("{}°", settings.room_rotation.round() as i32).into());
+    }
+
     fn update_packs(window: &SearchWindow, entries: &[PackEntry]) -> Vec<(usize, Url, String)> {
         let model = window.get_packs();
         let old: Vec<SearchWindowPack> = (0..model.row_count()).filter_map(|index| model.row_data(index)).collect();
@@ -1646,6 +1744,12 @@ impl Menu {
 impl Scene for Menu {
     fn update(&self, scene_mgr: &SceneManager, scene_input: &SceneInput) {
         let inner = &mut *self.inner.borrow_mut();
+
+        // Remember the head height for the "MESSEN" button of the settings window.
+
+        if let Some(head_pos) = &scene_input.head_pos_opt {
+            *self.head_height_mutex.lock().unwrap() = Some(head_pos.z);
+        }
 
         // Start audio on first update, and when ended.
         // TODO: implement lifecycle methods?

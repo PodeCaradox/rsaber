@@ -14,7 +14,6 @@ const SAMPLING_FREQUENCY: f32 = 120.0; // [Hz] _samplingFrequency
 const GRANULARITY: usize = 45; // _granularity: rows of the trail mesh
 const WHITE_SECTION_MAX_DURATION: f32 = 0.03; // [s] _whiteSectionMaxDuration
 const CAPACITY: usize = 51; // Samples: ceil(_samplingFrequency * _trailDuration) + 3
-const TRAIL_ALPHA: f32 = 0.5; // Alpha of the trail tint color (the color is the saber color)
 
 // Blade along the saber [m] (Beat Saber: bottom and top of the blade, the trail width is the
 // distance).
@@ -44,7 +43,8 @@ impl SaberFx {
 
         Self {
             start: Instant::now(),
-            color: [color.0[0], color.0[1], color.0[2], TRAIL_ALPHA],
+            // Alpha of the trail tint: Beat Saber "Intensität der Säbelspur" (default 0.5).
+            color: [color.0[0], color.0[1], color.0[2], crate::settings::Settings::get().saber_trail_intensity.clamp(0.0, 1.0)],
             glows,
             segments,
             elements: TrailElements::new(),

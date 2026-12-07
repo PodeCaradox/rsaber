@@ -78,7 +78,8 @@ impl HitSoundBank {
         (!self.bad.is_empty()).then(|| self.bad[random as usize % self.bad.len()])
     }
 
-    pub fn create(&self) -> (HitSounds, HitSoundsHandle) {
+    // gain: volume of the effects (settings).
+    pub fn create(&self, gain: f32) -> (HitSounds, HitSoundsHandle) {
         let (tx, rx) = mpsc::channel();
 
         let input = HitSounds {
@@ -87,6 +88,7 @@ impl HitSoundBank {
                 sample_rate: clip.sample_rate,
             }).collect(),
             rx,
+            gain: gain.max(0.0),
         };
 
         let handle = HitSoundsHandle {
@@ -154,6 +156,7 @@ impl HitSoundsHandle {
 pub struct HitSounds {
     clips: Vec<Clip>,
     rx: Receiver<Command>,
+    gain: f32,
 }
 
 impl AudioInput for HitSounds {
@@ -187,6 +190,7 @@ impl AudioInput for HitSounds {
             rx: self.rx,
             voices: Vec::new(),
             disconnected: false,
+            gain: GAIN * self.gain,
         }
     }
 }
@@ -206,6 +210,7 @@ pub struct HitSoundsSource {
     rx: Receiver<Command>,
     voices: Vec<Voice>,
     disconnected: bool,
+    gain: f32,
 }
 
 impl AudioSource for HitSoundsSource {
@@ -252,6 +257,7 @@ impl AudioSource for HitSoundsSource {
         buf.fill(0.0);
 
         let channels = self.channels;
+        let gain = self.gain;
 
         for voice in self.voices.iter_mut() {
             let samples = &self.clips[voice.clip];
@@ -262,7 +268,7 @@ impl AudioSource for HitSoundsSource {
                 }
 
                 voice.volume += (voice.target_volume - voice.volume) * VOLUME_SMOOTHING;
-                let sample = samples[voice.pos] * voice.volume * GAIN;
+                let sample = samples[voice.pos] * voice.volume * gain;
 
                 for value in frame.iter_mut() {
                     *value += sample;

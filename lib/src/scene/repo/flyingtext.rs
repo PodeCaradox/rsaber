@@ -89,6 +89,11 @@ impl FlyingTexts {
     }
 
     fn show(&mut self, text: String, size: f32, start: V3, target: V3, alpha_mul: f32, id_opt: Option<u32>) {
+        // Beat Saber "Kein Text und keine HUDs": no flying texts.
+        if crate::settings::Settings::get().no_texts_and_huds {
+            return;
+        }
+
         // Use a free window, otherwise the oldest one.
 
         let index = self.slots.iter().position(|slot| !slot.active).unwrap_or_else(|| {

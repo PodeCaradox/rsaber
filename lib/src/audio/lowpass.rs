@@ -19,15 +19,18 @@ const RESONANCE_Q: f32 = 1.0; // Unity: AudioLowPassFilter.lowpassResonanceQ (de
 pub struct AudioLowPass<T> {
     inner_input: T,
     target: Arc<AtomicU32>,
+    gain: f32,
 }
 
 impl<T: AudioInput> AudioLowPass<T> {
-    pub fn new(inner_input: T) -> (Self, AudioLowPassHandle) {
+    // volume: volume of the settings (multiplied with the music group volume of Beat Saber).
+    pub fn new(inner_input: T, volume: f32) -> (Self, AudioLowPassHandle) {
         let target = Arc::new(AtomicU32::new(LOWPASS_NORMAL.to_bits()));
 
         let input = Self {
             inner_input,
             target: Arc::clone(&target),
+            gain: MUSIC_GAIN * volume.max(0.0),
         };
 
         (input, AudioLowPassHandle { target })
@@ -41,6 +44,7 @@ impl<T: AudioInput> AudioInput for AudioLowPass<T> {
         AudioLowPassSource {
             inner_source: self.inner_input.build(channels, sample_rate),
             target: self.target,
+            gain: self.gain,
             channels: channels.max(1) as usize,
             sample_rate: sample_rate.max(1) as f32,
             cutoff: LOWPASS_NORMAL,
@@ -53,6 +57,7 @@ impl<T: AudioInput> AudioInput for AudioLowPass<T> {
 pub struct AudioLowPassSource<T> {
     inner_source: T,
     target: Arc<AtomicU32>,
+    gain: f32,
     channels: usize,
     sample_rate: f32,
     cutoff: f32,
@@ -67,7 +72,8 @@ impl<T: AudioSource> AudioSource for AudioLowPassSource<T> {
             return result;
         }
 
-        buf.iter_mut().for_each(|sample| *sample *= MUSIC_GAIN);
+        let gain = self.gain;
+        buf.iter_mut().for_each(|sample| *sample *= gain);
 
         // Cutoff frequency towards the target (Beat Saber: lerp with deltaTime * smooth).
 

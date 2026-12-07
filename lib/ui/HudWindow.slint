@@ -43,6 +43,7 @@ export component ComboHud inherits WindowBase {
     in property<string> percent: "100,0 %";
     in property<string> rank: "SS";
     in property<int> fps; // Frame rate of the renderer (0: not known yet).
+    in property<bool> advanced: true; // Beat Saber "Erweitertes HUD": percentage and rank.
 
     VerticalLayout {
         alignment: start;
@@ -100,7 +101,7 @@ export component ComboHud inherits WindowBase {
             horizontal-alignment: center;
         }
 
-        Text {
+        if (root.advanced) : Text {
             text: root.percent;
             color: Const.bs-hud-dim;
             font-size: 44px;
@@ -108,7 +109,7 @@ export component ComboHud inherits WindowBase {
             horizontal-alignment: center;
         }
 
-        Text {
+        if (root.advanced) : Text {
             text: root.rank;
             color: #ffffff80;
             font-size: 120px;
