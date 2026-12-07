@@ -342,6 +342,15 @@ export component SettingsWindow inherits WindowBase {
                     root.tab = 2;
                 }
             }
+
+            Tab {
+                text: "FARBEN";
+                active: root.tab == 3;
+
+                clicked => {
+                    root.tab = 3;
+                }
+            }
         }
 
         Flickable {
@@ -605,16 +614,6 @@ export component SettingsWindow inherits WindowBase {
                     }
 
                     ModifierRow {
-                        label: "Farben der Umgebung";
-                        hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
-                        checked <=> root.env-colors;
-
-                        toggled => {
-                            root.changed();
-                        }
-                    }
-
-                    ModifierRow {
                         label: "Leistungsanzeige";
                         hint: "CPU- und GPU-Zeiten über den FPS im Spiel";
                         checked <=> root.show-perf;
@@ -636,6 +635,20 @@ export component SettingsWindow inherits WindowBase {
                         color: Const.bs-text-dim;
                         font-size: 18px;
                         wrap: word-wrap;
+                    }
+                }
+
+                if (root.tab == 3) : VerticalLayout {
+                    spacing: 10px;
+
+                    ModifierRow {
+                        label: "Farben der Umgebung";
+                        hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
+                        checked <=> root.env-colors;
+
+                        toggled => {
+                            root.changed();
+                        }
                     }
                 }
             }
