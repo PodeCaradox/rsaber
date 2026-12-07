@@ -1211,6 +1211,20 @@ const INST_FAKEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See ver
     15 => Float32x3, // model_pos
 ];
 
+// Arc like Beat Saber's sliders (Custom/SliderNoteCrossedStrips): two crossed additive strips
+// along a Bezier path, which is evaluated and moved in the vertex shader (see p_arc.wgsl).
+const INST_ARC_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
+    1 => Float32x4, // p0, w: time until the head arrives
+    2 => Float32x4, // p1, w: speed
+    3 => Float32x4, // p2, w: duration of zone 3
+    4 => Float32x4, // p3, w: duration of the zones 2 and 3
+    5 => Float32x4, // p4, w: distance of zone 2
+    6 => Float32x4, // p5, w: distance of zone 3
+    7 => Float32x4, // p6, w: two segments
+    8 => Float32x4, // color (rgb times intensity), width
+    9 => Float32x4, // y offset of the notes, height of the rise
+];
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstFakeGlowBuf {
@@ -1279,6 +1293,12 @@ impl InstTexture {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstArcBuf {
+    pub data: [[f32; 4]; 9],
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -1304,6 +1324,7 @@ pub mod InstShaderSize {
     pub static Saber: usize = mem::size_of::<super::InstSaberBuf>();
     pub static SaberGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
     pub static ObstacleGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
+    pub static Arc: usize = mem::size_of::<super::InstArcBuf>();
 }
 
 #[derive(Clone)]
@@ -1328,6 +1349,7 @@ pub enum InstShaderType {
     Saber, // Opaque.
     SaberGlow, // Added to the frame.
     ObstacleGlow, // Added to the frame.
+    Arc, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -1351,6 +1373,7 @@ impl InstShaderType {
             InstShaderType::Saber => "saber",
             InstShaderType::SaberGlow => "saberglow",
             InstShaderType::ObstacleGlow => "obstacleglow",
+            InstShaderType::Arc => "arc",
         }
     }
 
@@ -1376,6 +1399,7 @@ impl InstShaderType {
             InstShaderType::Saber => (InstShaderSize::Saber, INST_SABER_ATTRS.as_slice()),
             InstShaderType::SaberGlow => (InstShaderSize::SaberGlow, INST_FAKEGLOW_ATTRS.as_slice()),
             InstShaderType::ObstacleGlow => (InstShaderSize::ObstacleGlow, INST_FAKEGLOW_ATTRS.as_slice()),
+            InstShaderType::Arc => (InstShaderSize::Arc, INST_ARC_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1405,12 +1429,13 @@ impl InstShaderType {
             InstShaderType::BurnMark => false, // See is_late().
             InstShaderType::Saber => false,
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::Arc => false, // See is_late().
         }
     }
 
     // Drawn after the opaque objects without sorting (additive, no depth write).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark)
+        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1426,7 +1451,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1480,6 +1505,7 @@ impl InstShaderType {
             InstShaderType::BurnMark => InstShaderImplType::BurnMark(InstBurnMark::new()),
             InstShaderType::Saber => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bind group.
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => InstShaderImplType::Texture(InstTexture::new()),
+            InstShaderType::Arc => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bindings.
         }
     }
 }

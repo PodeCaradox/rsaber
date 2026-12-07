@@ -16,11 +16,11 @@ use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, format_score};
 use crate::songdef::SongDifficulty;
-use crate::songinfo::{ColorScheme, NjsTimeline, NoteCutDir, NoteType, ObstacleDepth, SongInfo};
+use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume, BAD_CUT_VOLUME, GOOD_CUT_VOLUME, SFX_GAIN};
+use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, LINK_SMALL_BOX, NOTE_BIG_BOX, NOTE_SMALL_BOX, NoteBoxDef, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, ScoreHud, UILoop, UIManagerRc};
@@ -58,6 +58,24 @@ const DEBRIS_CUT_DIR_MULTIPLIER: f32 = 0.12;
 const DEBRIS_MOVE_SPEED_MULTIPLIER: f32 = 0.5;
 const DEBRIS_ROTATION: f32 = 4.0; // [rad/s]
 const DEBRIS_UP_DOWN_HEIGHT: f32 = 1.3; // [m] Debris of notes cut below fall down, above fly up.
+
+// Beat Saber: SliderMeshController, SliderIntensityEffect, material SliderCrossedStrips.
+const ARC_ANCHOR_OFFSET: f32 = 0.225; // [m] Half of the note size (0.45 * 0.5).
+const ARC_MID_ANCHOR_OFFSET: f32 = 0.5; // [m]
+const ARC_MID_MOD_Z: f32 = 0.15;
+const ARC_MID_MOD_Y: f32 = 0.25;
+const ARC_MID_MOD_X: f32 = 0.25;
+const ARC_WIDTH: f32 = 0.15; // [m]
+const ARC_SHORT_HEAD_INTENSITY: f32 = 1.2;
+const ARC_LONG_HEAD_INTENSITY: f32 = 0.8;
+const ARC_TAIL_INTENSITY: f32 = 1.5;
+const ARC_LONG_DURATION: f32 = 1.0; // [s] TODO: Beat Saber passes it to SliderIntensityEffect.Init, the value is estimated.
+const ARC_ATTRACT_DIST: f32 = 0.5; // [m] Saber near the arc (vibration), estimated like the attractor fade length.
+const ARC_MAX_SEGMENT_LEN: [f32; 2] = [5.0, 15.0]; // [m] Short and medium arcs (see ARC_SEGMENTS).
+
+// Beat Saber: BurstSliderSpawner.
+const LINK_TIME_TO_NEXT: f32 = 0.4; // [s]
+const LINK_LAST_TIME_TO_NEXT: f32 = 1.0; // [s]
 
 // Pause menu (like in Beat Saber).
 const PAUSE_ACTION_NONE: u8 = 0;
@@ -117,6 +135,8 @@ pub struct Game {
     cube_infos: Box<[Rc<CubeInfo>]>,
     obstacle_infos: Box<[Rc<ObstacleInfo>]>,
     bomb_infos: Box<[Rc<BombInfo>]>,
+    link_infos: Box<[Rc<LinkInfo>]>,
+    arc_infos: Box<[Rc<ArcInfo>]>,
     combo_hud_weak: slintimpl::Weak<ComboHud>,
     score_hud_weak: slintimpl::Weak<ScoreHud>,
     energy_hud_weak: slintimpl::Weak<EnergyHud>,
@@ -248,7 +268,39 @@ struct CubeInfo {
     long_sound: Cell<bool>, // Beat Saber uses the long hit sound, if the next note of the same color is far away.
     time_to_next: Cell<f32>, // Time to the next note [s] (lifetime of the cut effects).
     color: Color,
+    score_def: ScoreDef, // Chain heads and notes with arcs score differently.
     cube: Rc<Cube>,
+}
+
+// Link of a chain (Beat Saber: burst slider element).
+struct LinkInfo {
+    ts: f32,
+    ts_spawn: f32,
+    zone_info: ZoneInfo,
+    x: f32,
+    z: f32,
+    note_type: NoteType,
+    angle: f32,
+    big_box: NoteBoxDef, // Elongated towards the previous link.
+    reduce_debris: bool,
+    time_to_next: f32, // [s] Lifetime of the debris and the cut effects.
+    color: Color,
+    link: Rc<ChainLink>,
+}
+
+// Arc (Beat Saber: slider).
+struct ArcInfo {
+    head_ts: f32,
+    tail_ts: f32,
+    ts_spawn: f32,
+    zone_info: ZoneInfo,
+    saber_index: usize,
+    color: Color,
+    head_intensity: f32,
+    points: [[f32; 3]; 7], // Control points in the space of the arc (x, height, distance from the head).
+    two_segments: bool,
+    segments_index: u16,
+    arc: Rc<ArcRibbon>,
 }
 
 struct ObstacleInfo {
@@ -287,6 +339,8 @@ struct Inner {
     cube_range_end: usize,
     obstacle_range_end: usize,
     bomb_range_end: usize,
+    link_range_end: usize,
+    arc_range_end: usize,
     prev_audio_ts: f32,
     prev_firm_click: bool,
     paused: bool,
@@ -409,6 +463,11 @@ impl Game {
         };
         let symbol_phong_param = PhongParam::new(0.5, 0.3, 0.6, 16.0);
 
+        // Notes with chains and arcs score differently (Beat Saber: NoteData.scoringType).
+
+        let chains = beatmap.get_chains();
+        let sliders = beatmap.get_sliders();
+
         let mut cube_infos = Box::from_iter(beatmap.get_notes().iter().filter_map(|note_data| {
             let bpm_pos = note_data.get_bpm_pos();
 
@@ -457,6 +516,11 @@ impl Game {
                 },
             };
 
+            let chain_head = chains.iter().any(|chain| note_at(note_data, chain.bpm_pos, chain.x, chain.y, chain.note_type));
+            let arc_head = sliders.iter().any(|slider| note_at(note_data, slider.bpm_pos, slider.x, slider.y, slider.note_type));
+            let arc_tail = sliders.iter().any(|slider| note_at(note_data, slider.tail_bpm_pos, slider.tail_x, slider.tail_y, slider.note_type));
+            let score_def = ScoreDef::for_note(chain_head, arc_head, arc_tail);
+
             let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
             let cube = model_reg.create(cube_param);
             cube.set_scale(OBJ_SIZE);
@@ -476,6 +540,7 @@ impl Game {
                 long_sound: Cell::new(false),
                 time_to_next: Cell::new(2.0),
                 color: *color,
+                score_def,
                 cube,
             });
 
@@ -507,6 +572,139 @@ impl Game {
                 tss[i].1.time_to_next.set(next_ts_opt.map_or(2.0, |next_ts| next_ts - tss[i].0));
             }
         }
+
+        // Setup chain links (Beat Saber: BurstSliderSpawner.ProcessSliderData): the links lie on a
+        // quadratic Bezier curve from the head to the tail, the inner control point at half the
+        // distance in the cut direction of the head, squish shortens the curve. The time lerps
+        // from the head to the tail, the links point along the curve and are cut in any direction.
+
+        let mut link_infos = Vec::new();
+
+        for chain in chains {
+            let (Some(head_ts), Some(tail_ts), Some(ts_notejump)) = (bpm_info.get_ts(chain.bpm_pos), bpm_info.get_ts(chain.tail_bpm_pos), bpm_info.get_ts(chain.bpm_pos + notejump_bpm_offset)) else {
+                continue;
+            };
+
+            if chain.slice_count < 2 {
+                continue;
+            }
+
+            let (head_x, head_z) = Self::calc_xz_center(chain.x, chain.y);
+            let (tail_x, tail_z) = Self::calc_xz_center(chain.tail_x, chain.tail_y);
+
+            let v = [tail_x - head_x, tail_z - head_z];
+            let dist = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            let dir = cut_dir_vec(chain.cut_dir, chain.angle_offset);
+            let p1 = [dir[0] * dist * 0.5, dir[1] * dist * 0.5];
+
+            let color = match chain.note_type {
+                NoteType::Left => color_l,
+                NoteType::Right => color_r,
+            };
+
+            for i in 1..chain.slice_count {
+                let t = i as f32 / (chain.slice_count - 1) as f32;
+                let s = t * chain.squish;
+
+                let pos = [2.0 * (1.0 - s) * s * p1[0] + s * s * v[0], 2.0 * (1.0 - s) * s * p1[1] + s * s * v[1]];
+                let mut tangent = [2.0 * (1.0 - s) * p1[0] + 2.0 * s * (v[0] - p1[0]), 2.0 * (1.0 - s) * p1[1] + 2.0 * s * (v[1] - p1[1])];
+
+                if tangent[0].abs() + tangent[1].abs() < 1.0e-6 {
+                    tangent = dir;
+                }
+
+                let ts = head_ts + (tail_ts - head_ts) * t;
+                let time_to_prev = t * (tail_ts - head_ts) * 0.5;
+
+                let link_speed = njs_at(head_ts);
+                let zone_info = Self::calc_zone_info(&base_zone_info, link_speed, ts_notejump - head_ts);
+                let ts_spawn = ts - zone_info.get_in123_t();
+
+                let link_param = ChainLinkParam::new(color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
+                let link = model_reg.create(link_param);
+                link.set_scale(OBJ_SIZE);
+
+                link_infos.push(Rc::new(LinkInfo {
+                    ts,
+                    ts_spawn,
+                    zone_info,
+                    x: head_x + pos[0],
+                    z: head_z + pos[1],
+                    note_type: chain.note_type,
+                    angle: dir_to_angle(&tangent),
+                    big_box: LINK_BIG_BOX.elongated(link_speed * time_to_prev),
+                    reduce_debris: settings.reduce_debris,
+                    time_to_next: if i == chain.slice_count - 1 { LINK_LAST_TIME_TO_NEXT } else { LINK_TIME_TO_NEXT },
+                    color: *color,
+                    link,
+                }));
+            }
+        }
+
+        link_infos.sort_unstable_by(|link_info1, link_info2| link_info1.ts_spawn.total_cmp(&link_info2.ts_spawn));
+        let link_infos = link_infos.into_boxed_slice();
+
+        // Setup arcs (Beat Saber: SliderMeshController.CreateBezierPathAndMesh).
+
+        let mut arc_infos = Vec::new();
+
+        for slider in sliders {
+            let (Some(head_ts), Some(tail_ts), Some(ts_notejump)) = (bpm_info.get_ts(slider.bpm_pos), bpm_info.get_ts(slider.tail_bpm_pos), bpm_info.get_ts(slider.bpm_pos + notejump_bpm_offset)) else {
+                continue;
+            };
+
+            if tail_ts <= head_ts {
+                continue;
+            }
+
+            let zone_info = Self::calc_zone_info(&base_zone_info, njs_at(head_ts), ts_notejump - head_ts);
+            let ts_spawn = head_ts - zone_info.get_in123_t();
+            let head_note = beatmap.get_notes().iter().any(|note_data| note_at(note_data, slider.bpm_pos, slider.x, slider.y, slider.note_type));
+            let (points, two_segments) = calc_arc_points(slider, head_note, (tail_ts - head_ts) * zone_info.in3_v);
+
+            // Beat Saber has meshes with more segments for longer arcs.
+
+            let mut len = 0.0;
+            let mut prev = arc_path(&points, two_segments, 0.0);
+
+            for i in 1..=32 {
+                let p = arc_path(&points, two_segments, i as f32 / 32.0);
+                len += ((p[0] - prev[0]).powi(2) + (p[1] - prev[1]).powi(2) + (p[2] - prev[2]).powi(2)).sqrt();
+                prev = p;
+            }
+
+            let segments_index = ARC_MAX_SEGMENT_LEN.iter().position(|max_len| len < *max_len).unwrap_or(ARC_MAX_SEGMENT_LEN.len()) as u16;
+
+            let (saber_index, color) = match slider.note_type {
+                NoteType::Left => (0, color_l),
+                NoteType::Right => (1, color_r),
+            };
+
+            let head_intensity = if tail_ts - head_ts < ARC_LONG_DURATION {
+                ARC_SHORT_HEAD_INTENSITY
+            } else {
+                ARC_LONG_HEAD_INTENSITY
+            };
+
+            let arc = model_reg.create(ArcRibbonParam::new());
+
+            arc_infos.push(Rc::new(ArcInfo {
+                head_ts,
+                tail_ts,
+                ts_spawn,
+                zone_info,
+                saber_index,
+                color: *color,
+                head_intensity,
+                points,
+                two_segments,
+                segments_index,
+                arc,
+            }));
+        }
+
+        arc_infos.sort_unstable_by(|arc_info1, arc_info2| arc_info1.ts_spawn.total_cmp(&arc_info2.ts_spawn));
+        let arc_infos = arc_infos.into_boxed_slice();
 
         // Setup obstacles.
 
@@ -702,7 +900,7 @@ impl Game {
 
         // Song duration for the HUD (until the last object).
 
-        let song_duration = cube_infos.iter().map(|cube_info| cube_info.ts).chain(bomb_infos.iter().map(|bomb_info| bomb_info.ts)).fold(0.0_f32, f32::max) + 1.0;
+        let song_duration = cube_infos.iter().map(|cube_info| cube_info.ts).chain(bomb_infos.iter().map(|bomb_info| bomb_info.ts)).chain(link_infos.iter().map(|link_info| link_info.ts)).fold(0.0_f32, f32::max) + 1.0;
 
         // Setup floor.
         // TODO: This is not correct, just a quick hack to make wallmaps look good.
@@ -864,6 +1062,8 @@ impl Game {
             cube_range_end: 0,
             obstacle_range_end: 0,
             bomb_range_end: 0,
+            link_range_end: 0,
+            arc_range_end: 0,
             prev_audio_ts: 0.0, // TODO: is this correct to default it to 0?
             prev_firm_click: true,
             paused: false,
@@ -889,6 +1089,8 @@ impl Game {
             cube_infos,
             obstacle_infos,
             bomb_infos,
+            link_infos,
+            arc_infos,
             combo_hud_weak,
             score_hud_weak,
             energy_hud_weak,
@@ -960,6 +1162,32 @@ impl Game {
                     alive_objs.push(Box::new(obj));
 
                     *bomb_range_end = i + 1;
+                } else {
+                    break;
+                }
+            }
+
+            // Handle chain links.
+
+            for i in inner.link_range_end..self.link_infos.len() {
+                let link_info = &self.link_infos[i];
+
+                if link_info.ts_spawn <= audio_ts {
+                    alive_objs.push(Box::new(LinkObj::new(Rc::clone(link_info))));
+                    inner.link_range_end = i + 1;
+                } else {
+                    break;
+                }
+            }
+
+            // Handle arcs.
+
+            for i in inner.arc_range_end..self.arc_infos.len() {
+                let arc_info = &self.arc_infos[i];
+
+                if arc_info.ts_spawn <= audio_ts {
+                    alive_objs.push(Box::new(ArcObj::new(Rc::clone(arc_info))));
+                    inner.arc_range_end = i + 1;
                 } else {
                     break;
                 }
@@ -1426,7 +1654,7 @@ impl Obj for CubeObj {
 
             if cube_info.ts < ts_out {
                 cube_info.cube.set_visible(false);
-                game_stats.miss(self.voice, &self.last_pos);
+                game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def);
                 return UpdateResult::Remove;
             }
         }
@@ -1495,7 +1723,7 @@ impl Obj for CubeObj {
             if good {
                 game_stats.good_cut(index, &cut_info, &pos, &rot, self.voice, cube_info, saber_index);
             } else {
-                game_stats.bad_cut(&cut_info, self.voice);
+                game_stats.bad_cut(&cut_info, self.voice, &cube_info.score_def);
             }
 
             self.voice = HitVoice::Done;
@@ -1622,6 +1850,271 @@ impl Obj for CubeSlicedObj {
         } else {
             UpdateResult::Remove
         }
+    }
+
+    #[cfg(feature = "test")]
+    fn get_type(&self) -> ObjType {
+        ObjType::Cube
+    }
+}
+
+// Chain link: moves like a note, any cut direction, fixed score.
+struct LinkObj {
+    link_info: Rc<LinkInfo>,
+    last_pos: Vector3<f32>,
+}
+
+impl LinkObj {
+    fn new(link_info: Rc<LinkInfo>) -> Self {
+        link_info.link.set_visible(true);
+
+        Self {
+            link_info,
+            last_pos: Vector3::new(0.0, 0.0, 0.0),
+        }
+    }
+}
+
+impl Obj for LinkObj {
+    fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
+        let link_info = &self.link_info;
+        let zone_info = &link_info.zone_info;
+
+        if link_info.ts < audio_ts - zone_info.get_out_t() {
+            link_info.link.set_visible(false);
+            game_stats.link_miss(&self.last_pos);
+            return UpdateResult::Remove;
+        }
+
+        let (y, (z_base, angle)) = zone_info.calc(link_info.ts - audio_ts, |state| {
+            match state {
+                ZoneInfoState::In1 => (0.0, 0.0),
+                ZoneInfoState::In2(factor) => (calc_z_base(factor), link_info.angle * factor),
+                ZoneInfoState::In3 | ZoneInfoState::Out => (CUBE_BOMB_FLOOR, link_info.angle),
+            }
+        });
+
+        let pos = Vector3::new(link_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, link_info.z + z_base);
+        let rot = Quaternion::from_angle_y(Deg(angle));
+        link_info.link.set_pos(&pos);
+        link_info.link.set_rot(&rot);
+        self.last_pos = pos;
+
+        let saber_index = match link_info.note_type {
+            NoteType::Left => 0,
+            NoteType::Right => 1,
+        };
+
+        for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
+            let Some(pose) = pose_opt else {
+                continue;
+            };
+
+            let Some(rect) = game_stats.get_cut_rect(index) else {
+                continue;
+            };
+
+            if !rect.overlaps_box(&pos, &rot, &link_info.big_box) {
+                continue;
+            }
+
+            let cut_info = rect.calc_cut_info(&pos, &rot, true, index == saber_index);
+            let good = cut_info.is_good();
+
+            if !good && !rect.overlaps_box(&pos, &rot, &LINK_SMALL_BOX) {
+                continue;
+            }
+
+            pose.apply_haptic_preset(HAPTIC_CHAIN_LINK.0, HAPTIC_CHAIN_LINK.1);
+
+            if good {
+                game_stats.link_good_cut(index, &cut_info, &pos, &rot, link_info);
+            } else {
+                game_stats.link_bad_cut(&cut_info);
+            }
+
+            if link_info.reduce_debris {
+                link_info.link.set_visible(false);
+                return UpdateResult::Remove;
+            }
+
+            link_info.link.sliced();
+
+            // Debris like the notes (Beat Saber: NoteDebrisSpawner, also for the links).
+
+            let move_dir = Vector3::new(0.0, -1.0, 0.0);
+            let projected = cut_info.saber_dir - move_dir * cut_info.saber_dir.dot(move_dir);
+            let mut v = projected * (cut_info.saber_speed * DEBRIS_CUT_DIR_MULTIPLIER) + move_dir * (zone_info.get_out_v() * DEBRIS_MOVE_SPEED_MULTIPLIER);
+
+            if cut_info.point.z < DEBRIS_UP_DOWN_HEIGHT {
+                v.z = v.z.min(0.0);
+            } else {
+                v.z = v.z.max(0.0);
+            }
+
+            let lifetime = (link_info.time_to_next + 0.05).clamp(0.2, 2.0);
+            let normal = rot * Vector3::unit_x();
+            let angular = normal.cross(projected) * (DEBRIS_ROTATION / (link_info.time_to_next * 2.0).max(1.0));
+
+            let new_alive_objs: AliveObjs = vec![
+                Box::new(LinkSlicedObj::new(Rc::clone(link_info), &pos, &rot, false, &(v - normal * DEBRIS_FROM_CENTER_SPEED), &angular, lifetime)),
+                Box::new(LinkSlicedObj::new(Rc::clone(link_info), &pos, &rot, true, &(v + normal * DEBRIS_FROM_CENTER_SPEED), &angular, lifetime)),
+            ];
+
+            return UpdateResult::Replace(new_alive_objs);
+        }
+
+        UpdateResult::Keep
+    }
+
+    #[cfg(feature = "test")]
+    fn get_type(&self) -> ObjType {
+        ObjType::Cube
+    }
+}
+
+struct LinkSlicedObj {
+    link_info: Rc<LinkInfo>,
+    pos: Vector3<f32>,
+    rot: Quaternion<f32>,
+    right: bool,
+    v: Vector3<f32>, // [m/s]
+    angular: Vector3<f32>, // [rad/s]
+    lifetime: f32, // [s]
+    age: f32, // [s]
+}
+
+impl LinkSlicedObj {
+    fn new(link_info: Rc<LinkInfo>, pos: &Vector3<f32>, rot: &Quaternion<f32>, right: bool, v: &Vector3<f32>, angular: &Vector3<f32>, lifetime: f32) -> Self {
+        Self {
+            link_info,
+            pos: *pos,
+            rot: *rot,
+            right,
+            v: *v,
+            angular: *angular,
+            lifetime,
+            age: 0.0,
+        }
+    }
+}
+
+impl Obj for LinkSlicedObj {
+    fn update(&mut self, _audio_ts: f32, ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
+        let link = &self.link_info.link;
+
+        self.age += ts_diff;
+        self.v.z -= G * ts_diff;
+        self.pos += self.v * ts_diff;
+
+        let angle = self.angular.magnitude() * ts_diff;
+        if angle > 1.0e-6 {
+            self.rot = Quaternion::from_axis_angle(self.angular.normalize(), Rad(angle)) * self.rot;
+        }
+
+        let visible = self.age < self.lifetime && self.pos.z > -OBJ_SIZE;
+
+        match (self.right, visible) {
+            (false, true) => {
+                link.set_pos_l(&self.pos);
+                link.set_rot_l(&self.rot);
+            },
+            (true, true) => {
+                link.set_pos_r(&self.pos);
+                link.set_rot_r(&self.rot);
+            },
+            (false, false) => link.set_visible_l(false),
+            (true, false) => link.set_visible_r(false),
+        }
+
+        if visible {
+            UpdateResult::Keep
+        } else {
+            UpdateResult::Remove
+        }
+    }
+
+    #[cfg(feature = "test")]
+    fn get_type(&self) -> ObjType {
+        ObjType::Cube
+    }
+}
+
+// Arc: the ribbon moves in the vertex shader (see p_arc.wgsl), here the instance data, the
+// intensity and the vibration are updated.
+struct ArcObj {
+    arc_info: Rc<ArcInfo>,
+}
+
+impl ArcObj {
+    fn new(arc_info: Rc<ArcInfo>) -> Self {
+        arc_info.arc.set_visible(true, arc_info.segments_index);
+
+        Self {
+            arc_info,
+        }
+    }
+}
+
+impl Obj for ArcObj {
+    fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
+        let arc_info = &self.arc_info;
+        let zone_info = &arc_info.zone_info;
+
+        // The strips fade out at the player, so the arc is done after its tail.
+
+        if audio_ts > arc_info.tail_ts + 0.1 {
+            arc_info.arc.set_visible(false, arc_info.segments_index);
+            return UpdateResult::Remove;
+        }
+
+        // Beat Saber: SliderIntensityEffect, from the head to the tail intensity.
+
+        let progress = ((audio_ts - arc_info.head_ts) / (arc_info.tail_ts - arc_info.head_ts)).clamp(0.0, 1.0);
+        let intensity = arc_info.head_intensity + (ARC_TAIL_INTENSITY - arc_info.head_intensity) * progress;
+
+        let p = &arc_info.points;
+        let color = arc_info.color.0;
+
+        arc_info.arc.set(&InstArcBuf {
+            data: [
+                [p[0][0], p[0][1], p[0][2], arc_info.head_ts - audio_ts],
+                [p[1][0], p[1][1], p[1][2], zone_info.in3_v],
+                [p[2][0], p[2][1], p[2][2], zone_info.in3_t],
+                [p[3][0], p[3][1], p[3][2], zone_info.in23_t],
+                [p[4][0], p[4][1], p[4][2], zone_info.in2_dist],
+                [p[5][0], p[5][1], p[5][2], zone_info.in3_dist],
+                [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
+                [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
+                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR, 0.0, 0.0],
+            ],
+        });
+
+        // Beat Saber: SliderHapticFeedbackInteractionEffect, the saber of the arc's color
+        // vibrates while it follows the arc at the player.
+
+        if audio_ts >= arc_info.head_ts && let Some(pose) = [scene_input.pose_l_opt, scene_input.pose_r_opt][arc_info.saber_index] && let Some((bottom, top)) = game_stats.get_blade(arc_info.saber_index) {
+            let z = (audio_ts - arc_info.head_ts) * zone_info.in3_v;
+            let mut best = arc_path(p, arc_info.two_segments, 0.0);
+
+            for i in 1..=64 {
+                let point = arc_path(p, arc_info.two_segments, i as f32 / 64.0);
+
+                if (point[2] - z).abs() < (best[2] - z).abs() {
+                    best = point;
+                }
+            }
+
+            let point = Vector3::new(best[0], OBJ_SIZE / 2.0 + OFFSET_Y, best[1]);
+            let blade = top - bottom;
+            let t = ((point - bottom).dot(blade) / blade.magnitude2().max(1.0e-6)).clamp(0.0, 1.0);
+
+            if (bottom + blade * t - point).magnitude() < ARC_ATTRACT_DIST {
+                pose.apply_haptic_preset(HAPTIC_ARC.0, HAPTIC_ARC.1);
+            }
+        }
+
+        UpdateResult::Keep
     }
 
     #[cfg(feature = "test")]
@@ -1983,7 +2476,7 @@ impl GameStats {
 
     #[expect(clippy::too_many_arguments)]
     fn good_cut(&mut self, saber: usize, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
-        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time);
+        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, &cube_info.score_def);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             let volume = GOOD_CUT_VOLUME;
@@ -2008,8 +2501,8 @@ impl GameStats {
         self.changed();
     }
 
-    fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice) {
-        self.scoring.bad_cut();
+    fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice, def: &ScoreDef) {
+        self.scoring.bad_cut_def(def);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             if let HitVoice::Playing(id) = voice {
@@ -2025,13 +2518,36 @@ impl GameStats {
         self.changed();
     }
 
-    fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>) {
-        self.scoring.miss();
+    fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>, def: &ScoreDef) {
+        self.scoring.miss_def(def);
 
         if let Some((_, handle)) = &self.hit_sounds_opt && let HitVoice::Playing(id) = voice {
             handle.stop(id);
         }
 
+        self.flying_texts.spawn_miss(pos);
+        self.changed();
+    }
+
+    // Chain links: a fixed score, no hit sound (Beat Saber plays it only for the head).
+    fn link_good_cut(&mut self, saber: usize, cut_info: &CutInfo, link_pos: &Vector3<f32>, link_rot: &Quaternion<f32>, link_info: &LinkInfo) {
+        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], link_pos, link_rot, cut_info.center_dist, self.time, &ScoreDef::CHAIN_LINK);
+
+        let lifetime_mul = (link_info.time_to_next + 0.1).clamp(0.5, 2.0);
+        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &link_info.color, lifetime_mul);
+        self.flying_texts.spawn_score(id, score, &cut_info.point);
+
+        self.changed();
+    }
+
+    fn link_bad_cut(&mut self, cut_info: &CutInfo) {
+        self.scoring.bad_cut_def(&ScoreDef::CHAIN_LINK);
+        self.flying_texts.spawn_bad_cut(&cut_info.point);
+        self.changed();
+    }
+
+    fn link_miss(&mut self, pos: &Vector3<f32>) {
+        self.scoring.miss_def(&ScoreDef::CHAIN_LINK);
         self.flying_texts.spawn_miss(pos);
         self.changed();
     }
@@ -2086,4 +2602,115 @@ cfg_select! {
 
 fn calc_z_base(factor: f32) -> f32 {
     CUBE_BOMB_FLOOR * Deg(90.0 * factor).sin()    
+}
+
+
+// Beat Saber: NoteCutDirectionExtensions.RotationAngle [deg] (any: like down).
+fn bs_rotation_angle(cut_dir: NoteCutDir) -> f32 {
+    match cut_dir {
+        NoteCutDir::Up => 180.0,
+        NoteCutDir::Down | NoteCutDir::Any => 0.0,
+        NoteCutDir::Left => -90.0,
+        NoteCutDir::Right => 90.0,
+        NoteCutDir::UpLeft => -135.0,
+        NoteCutDir::UpRight => 135.0,
+        NoteCutDir::DownLeft => -45.0,
+        NoteCutDir::DownRight => 45.0,
+    }
+}
+
+// Cut direction (x: right, z: up) including the angle offset [deg].
+fn cut_dir_vec(cut_dir: NoteCutDir, angle_offset: f32) -> [f32; 2] {
+    let angle = (bs_rotation_angle(cut_dir) + angle_offset).to_radians();
+    [angle.sin(), -angle.cos()]
+}
+
+// Rotation angle (around y, see CubeObj) of a note pointing in the direction (x: right, z: up).
+fn dir_to_angle(dir: &[f32; 2]) -> f32 {
+    (-dir[0]).atan2(-dir[1]).to_degrees()
+}
+
+// Is the note at this position (heads and tails of chains and arcs)?
+fn note_at(note: &Note, bpm_pos: f32, x: f32, y: f32, note_type: NoteType) -> bool {
+    (note.get_bpm_pos() - bpm_pos).abs() < 1.0e-3 && (note.get_x() - x).abs() < 1.0e-3 && (note.get_y() - y).abs() < 1.0e-3 && note.get_note_type() == note_type
+}
+
+// Control points of an arc (Beat Saber: SliderMeshController.CreateBezierPathAndMesh) in the space
+// of the arc (x, height of the final note position, distance from the head): anchors near the
+// notes, control points in the cut directions times the length multipliers, with a mid anchor
+// (two segments) for arcs turning around on the same line.
+fn calc_arc_points(slider: &Slider, head_note: bool, tail_dist: f32) -> ([[f32; 3]; 7], bool) {
+    let add = |a: [f32; 3], b: [f32; 3], f: f32| [a[0] + b[0] * f, a[1] + b[1] * f, a[2] + b[2] * f];
+
+    let (head_x, head_z) = Game::calc_xz_center(slider.x, slider.y);
+    let (tail_x, tail_z) = Game::calc_xz_center(slider.tail_x, slider.tail_y);
+
+    let head_dir = cut_dir_vec(slider.cut_dir, slider.angle_offset);
+    let tail_dir = cut_dir_vec(slider.tail_cut_dir, slider.tail_angle_offset);
+
+    let head_offset = if head_note { ARC_ANCHOR_OFFSET } else { ARC_ANCHOR_OFFSET * 0.1 };
+
+    let anchor_head = [head_x + head_dir[0] * head_offset, head_z + CUBE_BOMB_FLOOR + head_dir[1] * head_offset, ARC_ANCHOR_OFFSET];
+    let anchor_tail = [tail_x - tail_dir[0] * ARC_ANCHOR_OFFSET, tail_z + CUBE_BOMB_FLOOR - tail_dir[1] * ARC_ANCHOR_OFFSET, tail_dist + ARC_ANCHOR_OFFSET];
+
+    let control = |cut_dir: NoteCutDir, dir: [f32; 2]| if cut_dir == NoteCutDir::Any { [0.0; 3] } else { [dir[0], dir[1], -1.0e-5] };
+
+    let head_control = add(anchor_head, control(slider.cut_dir, head_dir), slider.mult);
+    let tail_control = add(anchor_tail, control(slider.tail_cut_dir, tail_dir), -slider.tail_mult);
+
+    let same_plane = slider.cut_dir != NoteCutDir::Any && slider.tail_cut_dir != NoteCutDir::Any && (head_dir[0] * tail_dir[1] - head_dir[1] * tail_dir[0]).abs() < 1.0e-3;
+
+    let mid_dir_opt = match slider.mid_anchor {
+        _ if !same_plane || (slider.x - slider.tail_x).abs() > 1.0e-3 => None,
+        SliderMidAnchor::Straight => None,
+        SliderMidAnchor::Clockwise => Some([head_dir[1], -head_dir[0]]),
+        SliderMidAnchor::CounterClockwise => Some([-head_dir[1], head_dir[0]]),
+    };
+
+    let Some(mid_dir) = mid_dir_opt else {
+        return ([anchor_head, head_control, tail_control, anchor_tail, anchor_tail, anchor_tail, anchor_tail], false);
+    };
+
+    let mid = add(add(anchor_head, anchor_tail, 1.0), [mid_dir[0], mid_dir[1], 0.0], ARC_MID_ANCHOR_OFFSET * 2.0).map(|c| c * 0.5);
+
+    let c1 = [head_control[0] - mid[0], head_control[1] - mid[1], head_control[2] - mid[2]];
+    let c2 = [tail_control[0] - mid[0], tail_control[1] - mid[1], tail_control[2] - mid[2]];
+
+    let modifier = |index: usize, factor: f32| {
+        let value = (c1[index].abs() + c2[index].abs()) * factor;
+
+        if (c1[index] - c2[index]).abs() < 1.0e-5 {
+            0.0
+        } else if c1[index] < c2[index] {
+            -value
+        } else {
+            value
+        }
+    };
+
+    let mod_x = modifier(0, ARC_MID_MOD_X);
+    let mod_y = modifier(1, ARC_MID_MOD_Y);
+    let mod_z = (c1[2].abs() + c2[2].abs()) * ARC_MID_MOD_Z;
+
+    let mid_before = [mid[0] + mod_x, mid[1] + mod_y, mid[2] - mod_z];
+    let mid_after = [mid[0] - mod_x, mid[1] - mod_y, mid[2] + mod_z];
+
+    ([anchor_head, head_control, mid_before, mid, mid_after, tail_control, anchor_tail], true)
+}
+
+// Point of the path of an arc (like p_arc.wgsl).
+fn arc_path(points: &[[f32; 3]; 7], two_segments: bool, t: f32) -> [f32; 3] {
+    let bezier = |p: &[[f32; 3]], t: f32| {
+        let u = 1.0 - t;
+        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        [0, 1, 2].map(|i| p[0][i] * w[0] + p[1][i] * w[1] + p[2][i] * w[2] + p[3][i] * w[3])
+    };
+
+    if !two_segments {
+        bezier(&points[0..4], t)
+    } else if t < 0.5 {
+        bezier(&points[0..4], t * 2.0)
+    } else {
+        bezier(&points[3..7], t * 2.0 - 1.0)
+    }
 }
