@@ -1705,12 +1705,13 @@ impl Obj for CubeObj {
 
         let ts = if !test { cube_info.ts - audio_ts } else { 0.0 };
 
+        let jump_offset_y = game_stats.jump_offset_y;
         let (y, (z_base, angle)) = zone_info.calc(ts, |state| {
             match state {
                 ZoneInfoState::In1 => (0.0, 0.0),
-                ZoneInfoState::In2(factor) => (calc_z_base(factor), cube_info.angle * factor),
-                ZoneInfoState::In3 => (CUBE_BOMB_FLOOR, cube_info.angle),
-                ZoneInfoState::Out => (CUBE_BOMB_FLOOR, cube_info.angle),
+                ZoneInfoState::In2(factor) => (calc_z_base(factor, jump_offset_y), cube_info.angle * factor),
+                ZoneInfoState::In3 => (CUBE_BOMB_FLOOR + jump_offset_y, cube_info.angle),
+                ZoneInfoState::Out => (CUBE_BOMB_FLOOR + jump_offset_y, cube_info.angle),
             }
         });
 
@@ -1926,11 +1927,12 @@ impl Obj for LinkObj {
             return UpdateResult::Remove;
         }
 
+        let jump_offset_y = game_stats.jump_offset_y;
         let (y, (z_base, angle)) = zone_info.calc(link_info.ts - audio_ts, |state| {
             match state {
                 ZoneInfoState::In1 => (0.0, 0.0),
-                ZoneInfoState::In2(factor) => (calc_z_base(factor), link_info.angle * factor),
-                ZoneInfoState::In3 | ZoneInfoState::Out => (CUBE_BOMB_FLOOR, link_info.angle),
+                ZoneInfoState::In2(factor) => (calc_z_base(factor, jump_offset_y), link_info.angle * factor),
+                ZoneInfoState::In3 | ZoneInfoState::Out => (CUBE_BOMB_FLOOR + jump_offset_y, link_info.angle),
             }
         });
 
@@ -2113,7 +2115,9 @@ impl Obj for ArcObj {
         let progress = ((audio_ts - arc_info.head_ts) / (arc_info.tail_ts - arc_info.head_ts)).clamp(0.0, 1.0);
         let intensity = arc_info.head_intensity + (ARC_TAIL_INTENSITY - arc_info.head_intensity) * progress;
 
-        let p = &arc_info.points;
+        // Beat Saber: the notes (and so the arcs) are moved up/down for the player height.
+        let jump_offset_y = game_stats.jump_offset_y;
+        let p = &arc_info.points.map(|point| [point[0], point[1] + jump_offset_y, point[2]]);
         let color = arc_info.color.0;
 
         arc_info.arc.set(&InstArcBuf {
@@ -2126,7 +2130,7 @@ impl Obj for ArcObj {
                 [p[5][0], p[5][1], p[5][2], zone_info.in3_dist],
                 [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
                 [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
-                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR, 0.0, 0.0],
+                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR + jump_offset_y, 0.0, 0.0],
             ],
         });
 
@@ -2294,12 +2298,13 @@ impl Obj for BombObj {
 
         let ts = if !test { bomb_info.ts - audio_ts } else { 0.0 };
 
+        let jump_offset_y = game_stats.jump_offset_y;
         let (y, z_base) = zone_info.calc(ts, |state| {
             match state {
                 ZoneInfoState::In1 => 0.0,
-                ZoneInfoState::In2(factor) => calc_z_base(factor),
-                ZoneInfoState::In3 => CUBE_BOMB_FLOOR,
-                ZoneInfoState::Out => CUBE_BOMB_FLOOR,
+                ZoneInfoState::In2(factor) => calc_z_base(factor, jump_offset_y),
+                ZoneInfoState::In3 => CUBE_BOMB_FLOOR + jump_offset_y,
+                ZoneInfoState::Out => CUBE_BOMB_FLOOR + jump_offset_y,
             }
         });
 
@@ -2353,6 +2358,7 @@ struct GameStats {
     auto_player_height: bool,
     height_change_weight: f32,
     jump_offset_y: f32, // [m] Beat Saber: PlayerHeightToJumpOffsetYProvider
+    room_height: f32, // [m] Height offset of the room adjustment (settings).
 }
 
 // Beat Saber: PlayerHeightSettingsController / PlayerHeightDetector (head position to player height).
@@ -2387,6 +2393,7 @@ impl GameStats {
             auto_player_height: Settings::get().auto_player_height,
             height_change_weight: 0.0,
             jump_offset_y: Settings::jump_offset_y(settings_height()),
+            room_height: Settings::get_play_space().room_center[2],
         }
     }
 
@@ -2401,7 +2408,9 @@ impl GameStats {
             return;
         };
 
-        let height = head.z + HEAD_TO_PLAYER_HEIGHT;
+        // Above the floor of the room, independent of the room adjustment (Beat Saber:
+        // PlayerTransforms.headPseudoLocalPos).
+        let height = head.z + self.room_height + HEAD_TO_PLAYER_HEIGHT;
         let delta = height - self.player_height;
         self.height_change_weight += delta * self.dt * if delta > 0.0 { 16.0 } else { 2.0 };
 
@@ -2680,8 +2689,11 @@ cfg_select! {
     _ => {},
 }
 
-fn calc_z_base(factor: f32) -> f32 {
-    CUBE_BOMB_FLOOR * Deg(90.0 * factor).sin()    
+// Rise of the notes/bombs in zone 2 to their height at the player. Beat Saber moves the highest
+// jump position for the player height (PlayerHeightToJumpOffsetYProvider.jumpOffsetY), the notes
+// are at this position when they reach the player.
+fn calc_z_base(factor: f32, jump_offset_y: f32) -> f32 {
+    (CUBE_BOMB_FLOOR + jump_offset_y) * Deg(90.0 * factor).sin()
 }
 
 

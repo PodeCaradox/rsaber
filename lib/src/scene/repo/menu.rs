@@ -386,6 +386,10 @@ impl Menu {
                         let window = window_weak.unwrap();
 
                         if let Some(head_height) = *head_height_mutex.lock().unwrap() {
+                            // Beat Saber measures the head above the floor of the room (pseudo local
+                            // position), independent of the room adjustment.
+                            let head_height = head_height + Settings::get_play_space().room_center[2];
+
                             Settings::update(|settings| {
                                 settings.player_height = (head_height + super::game::HEAD_TO_PLAYER_HEIGHT).clamp(1.0, 2.5);
                             });
