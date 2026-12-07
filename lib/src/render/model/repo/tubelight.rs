@@ -13,7 +13,7 @@ use crate::ui::UIManagerRc;
 const QUADS: usize = 3;
 
 // Light tube or laser: additive glow along the local z axis (z = 0..1),
-// see p_glow.wgsl. Scale x/y is the glow radius, scale z the length.
+// see p_glow.wgsl. Scale x is the glow radius at the start, y at the end, z the length.
 #[derive(Default)]
 pub struct TubeLightParam;
 

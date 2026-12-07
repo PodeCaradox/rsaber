@@ -1271,7 +1271,12 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>
     model.set_glow_param([core, glow, 0.35 + tube.white, end_fade]);
     model.set_visible(false);
 
-    (model, Vector3::new(glow_radius, glow_radius, length))
+    // Beat Saber: TubeBloomPrePassLight _startWidth/_endWidth, tapered lasers (relative to the wider end).
+    let (start_w, end_w) = tube.prepass.map_or((1.0, 1.0), |prepass| (prepass.start_width.max(0.0), prepass.end_width.max(0.0)));
+    let max_w = start_w.max(end_w);
+    let (start_mul, end_mul) = if max_w > 1.0e-4 { (start_w / max_w, end_w / max_w) } else { (1.0, 1.0) };
+
+    (model, Vector3::new(glow_radius * start_mul, glow_radius * end_mul, length))
 }
 
 // lightmap_st: scale and offset of the lightmap texture coordinates of the renderer.
