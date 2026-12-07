@@ -11,6 +11,7 @@ use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioTimestamp, Hi
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
+use crate::render::burnmark::{BurnMarkRenderer, BurnMarkShared};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, format_score};
@@ -748,7 +749,8 @@ impl Game {
 
         // Cut effects and flying texts (like in Beat Saber).
 
-        let cut_fx = CutFx::new(&mut model_reg);
+        let burn_marks = BurnMarkShared::new(&output_device);
+        let cut_fx = CutFx::new(&mut model_reg, models_opt.as_ref(), &burn_marks, [color_l, color_r]);
         let flying_texts = FlyingTexts::new(&mut model_reg, &ui_loop);
 
         // Pause menu with pointer (like in Beat Saber).
@@ -813,6 +815,10 @@ impl Game {
                 .create_node()
                 .build_with_param(Rc::clone(fog));
         }
+
+        let _burn_mark_renderer: Rc<BurnMarkRenderer> = rgb
+            .create_node()
+            .build_with_param(burn_marks);
 
         let model_renderer: Rc<ModelRenderer> = rgb
             .create_node()
@@ -1490,12 +1496,21 @@ impl Obj for CubeObj {
                 return UpdateResult::Remove;
             }
 
-            cube_info.cube.sliced();
-
-            // Debris like in Beat Saber (NoteDebrisSpawner): the halves fly apart along the
-            // cut normal, with a part of the saber movement and of the note movement.
+            // Debris like in Beat Saber (NoteDebrisSpawner, NoteDebris): two pieces, cut along
+            // the saber plane (with the imported note model).
 
             let move_vec = Vector3::new(0.0, -zone_info.get_out_v(), 0.0);
+
+            if game_stats.spawn_note_debris(&cut_info, &pos, &rot, &move_vec, cube_info.time_to_next.get(), &cube_info.color) {
+                cube_info.cube.set_visible(false);
+                return UpdateResult::Remove;
+            }
+
+            // Otherwise the halves of the model fly apart along the cut normal, with a part of
+            // the saber movement and of the note movement.
+
+            cube_info.cube.sliced();
+
             let lifetime = (cube_info.time_to_next.get() + 0.05).clamp(0.2, 2.0);
 
             let move_dir = Vector3::new(0.0, -1.0, 0.0);
@@ -1816,6 +1831,10 @@ impl GameStats {
         self.movements[index].last().map(|sample| (sample.bottom, sample.top))
     }
 
+    fn spawn_note_debris(&mut self, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, move_vec: &Vector3<f32>, time_to_next: f32, color: &Color) -> bool {
+        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE, color, time_to_next, move_vec)
+    }
+
     fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, color: &Color) {
         self.cut_fx.spawn_wall_sparkles(saber, point, color, self.dt);
     }
@@ -1852,6 +1871,7 @@ impl GameStats {
 
     fn pause(&mut self) {
         self.cut_fx.update_clash(None, 0.0);
+        self.cut_fx.stop_burn();
 
         if let Some((_, handle)) = &self.hit_sounds_opt {
             handle.stop_all();
@@ -1968,6 +1988,8 @@ impl GameStats {
         }
 
         self.cut_fx.update_clash(self.clash_opt, self.dt);
+        let blades = [self.get_blade(0), self.get_blade(1)];
+        self.cut_fx.update_burn(&blades, self.dt);
         self.cut_fx.update(self.dt);
         self.flying_texts.update(self.dt);
     }

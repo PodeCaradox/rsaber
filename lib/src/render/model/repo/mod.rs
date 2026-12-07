@@ -4,11 +4,20 @@ pub use billboard::*;
 mod bomb;
 pub use bomb::*;
 
+mod bombdebris;
+pub use bombdebris::*;
+
 mod bsmodels;
 pub use bsmodels::*;
 
+mod burnmark;
+pub use burnmark::*;
+
 mod cube;
 pub use cube::*;
+
+mod debris;
+pub use debris::*;
 
 mod envmesh;
 pub use envmesh::*;

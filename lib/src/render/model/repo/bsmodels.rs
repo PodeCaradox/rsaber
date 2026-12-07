@@ -122,6 +122,9 @@ impl BsModels {
             if matches!(inst_sh_type, InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot) {
                 primitive_state.cull_mode = None; // Quads.
             }
+            if matches!(inst_sh_type, InstShaderType::NoteDebris) {
+                primitive_state.cull_mode = None; // The inside of the cut note is visible.
+            }
 
             submeshes.push(Submesh::new(*index_start, *index_start + *index_count, *base_vertex, primitive_state, inst_sh_type.clone()));
         }

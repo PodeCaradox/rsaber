@@ -13,7 +13,13 @@ use crate::util::StatsRc;
 mod game;
 pub use game::*;
 
+mod bombfx;
+
+mod burnfx;
+
 mod cutfx;
+
+mod debrisfx;
 
 mod flyingtext;
 

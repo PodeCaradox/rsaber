@@ -103,14 +103,14 @@ impl Bomb {
 }
 
 // Beat Saber: BombNoteHD->_SimpleColor (0.251 in gamma space).
-const BOMB_COLOR: Color = Color([0.0513, 0.0513, 0.0513]);
+pub const BOMB_NOTE_COLOR: Color = Color([0.0513, 0.0513, 0.0513]);
 
 impl Model for Bomb {
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
-        InstNoteBuf::fill(&BOMB_COLOR, &BOMB_MATERIAL, &Vector3::new(inner.scale, inner.scale, inner.scale), &Quaternion::one(), &inner.pos)
+        InstNoteBuf::fill(&BOMB_NOTE_COLOR, &BOMB_MATERIAL, &Vector3::new(inner.scale, inner.scale, inner.scale), &Quaternion::one(), &inner.pos)
     }
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
