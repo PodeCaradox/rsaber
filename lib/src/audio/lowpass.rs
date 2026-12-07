@@ -10,6 +10,9 @@ use crate::audio::{AudioInput, AudioSource, AudioSourceState};
 pub const LOWPASS_NORMAL: f32 = 22000.0; // [Hz] Beat Saber: MainAudioEffects.ResumeNormalSound
 pub const LOWPASS_MUFFLED: f32 = 150.0; // [Hz] Beat Saber: MainAudioEffects.TriggerLowPass
 
+// Beat Saber: MainAudioMixer, default snapshot, group Music: -3.93 dB.
+pub const MUSIC_GAIN: f32 = 0.636;
+
 const SMOOTH: f32 = 8.0; // [1/s] Beat Saber: MainAudioEffects._smooth
 const RESONANCE_Q: f32 = 1.0; // Unity: AudioLowPassFilter.lowpassResonanceQ (default)
 
@@ -63,6 +66,8 @@ impl<T: AudioSource> AudioSource for AudioLowPassSource<T> {
         if !matches!(result, AudioSourceState::Playing) {
             return result;
         }
+
+        buf.iter_mut().for_each(|sample| *sample *= MUSIC_GAIN);
 
         // Cutoff frequency towards the target (Beat Saber: lerp with deltaTime * smooth).
 

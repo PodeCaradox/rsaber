@@ -20,7 +20,7 @@ use crate::songinfo::{ColorScheme, NjsTimeline, NoteCutDir, NoteType, ObstacleDe
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume};
+use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume, BAD_CUT_VOLUME, GOOD_CUT_VOLUME, SFX_GAIN};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, ScoreHud, UILoop, UIManagerRc};
@@ -1966,7 +1966,7 @@ impl GameStats {
             return voice;
         };
 
-        let volume = speed_to_volume(self.movements[saber_index].get_blade_speed());
+        let volume = speed_to_volume(self.movements[saber_index].get_blade_speed()) * SFX_GAIN;
 
         match voice {
             HitVoice::NotStarted if audio_ts >= cube_info.ts - HIT_SOUND_BEAT_OFFSET => {
@@ -1986,7 +1986,7 @@ impl GameStats {
         let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
-            let volume = speed_to_volume(cut_info.saber_speed).max(0.2);
+            let volume = GOOD_CUT_VOLUME;
 
             match voice {
                 HitVoice::Playing(id) => handle.set_volume(id, volume),
@@ -2017,7 +2017,7 @@ impl GameStats {
             }
 
             if let Some(clip) = bank.pick_bad(self.next_random()) {
-                handle.start(clip, 1.0);
+                handle.start(clip, BAD_CUT_VOLUME);
             }
         }
 
