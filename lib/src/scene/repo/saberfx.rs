@@ -1,90 +1,171 @@
-// Saber effects like in Beat Saber: glowing blade and saber trail.
+// Saber effects like in Beat Saber: the fake glows of the saber (without bloom post-processing)
+// and the saber trail (SaberTrail, SaberTrailRenderer, TrailElementCollection).
 
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Instant;
 
-use cgmath::{InnerSpace, Quaternion, Vector3};
+use cgmath::{InnerSpace, Quaternion, Vector3, Zero};
 
-use crate::render::model::{Color, ModelRegistry, SABER_DIR, TrailParam, TrailSegment, TubeLight, TubeLightParam};
+use crate::render::model::{BsModels, Color, ModelRegistry, SABER_DIR, SaberGlow, SaberGlowParam, SaberGlowType, TrailParam, TrailSegment};
 
-const TRAIL_DURATION: f32 = 0.32; // [s] (Beat Saber: SaberTrail._trailDuration)
-const TRAIL_WHITE_DURATION: f32 = 0.03; // [s] (Beat Saber: SaberTrail._whiteSectionMaxDuration)
-const TRAIL_SEGMENTS: usize = 64;
-const TRAIL_GAIN: f32 = 0.75;
+// Beat Saber: SaberTrail of BasicSaberModel.
+const TRAIL_DURATION: f32 = 0.4; // [s] _trailDuration
+const SAMPLING_FREQUENCY: f32 = 120.0; // [Hz] _samplingFrequency
+const GRANULARITY: usize = 45; // _granularity: rows of the trail mesh
+const WHITE_SECTION_MAX_DURATION: f32 = 0.03; // [s] _whiteSectionMaxDuration
+const CAPACITY: usize = 51; // Samples: ceil(_samplingFrequency * _trailDuration) + 3
+const TRAIL_ALPHA: f32 = 0.5; // Alpha of the trail tint color (the color is the saber color)
 
-const BLADE_BOTTOM: f32 = 0.08; // [m] along the saber
-const BLADE_TOP: f32 = 1.0; // [m]
-const BLADE_GLOW_RADIUS: f32 = 0.04; // [m]
-const BLADE_GAIN: f32 = 0.9;
+// Blade along the saber [m] (Beat Saber: bottom and top of the blade, the trail width is the
+// distance).
+const BLADE_BOTTOM: f32 = 0.0;
+const BLADE_TOP: f32 = 1.0;
 
 pub struct SaberFx {
     start: Instant,
-    color: Color,
-    blade: Rc<TubeLight>,
+    color: [f32; 4], // Trail color: linear, alpha
+    glows: [Rc<SaberGlow>; 2],
     segments: Box<[Rc<TrailSegment>]>,
-    samples: VecDeque<(f32, Vector3<f32>, Vector3<f32>)>, // (ts, bottom, top), newest first
+    elements: TrailElements,
+    sampling_opt: Option<Sampling>, // None: the trail is reset.
+}
+
+struct Sampling {
+    last_element_time: f32,
+    prev_time: f32,
+    prev_bottom: Vector3<f32>,
+    prev_top: Vector3<f32>,
 }
 
 impl SaberFx {
-    pub fn new(model_reg: &mut ModelRegistry, color: &Color) -> Self {
-        let blade = model_reg.create(TubeLightParam::new());
-        blade.set_glow_param([0.3, 0.9, 1.0, 0.03]);
-        blade.set_color(&Color([color.0[0] * BLADE_GAIN, color.0[1] * BLADE_GAIN, color.0[2] * BLADE_GAIN]));
-
-        let segments = Box::from_iter((0..TRAIL_SEGMENTS).map(|_| model_reg.create(TrailParam::new())));
+    pub fn new(model_reg: &mut ModelRegistry, color: &Color, models_opt: Option<Rc<BsModels>>) -> Self {
+        let glows = [SaberGlowType::Blade, SaberGlowType::Handle].map(|glow_type| model_reg.create(SaberGlowParam::new(glow_type, color).with_models(models_opt.clone())));
+        let segments = Box::from_iter((0..GRANULARITY - 1).map(|_| model_reg.create(TrailParam::new())));
 
         Self {
             start: Instant::now(),
-            color: *color,
-            blade,
+            color: [color.0[0], color.0[1], color.0[2], TRAIL_ALPHA],
+            glows,
             segments,
-            samples: VecDeque::with_capacity(TRAIL_SEGMENTS + 1),
+            elements: TrailElements::new(),
+            sampling_opt: None,
         }
     }
 
     pub fn update(&mut self, pose_opt: Option<(&Vector3<f32>, &Quaternion<f32>)>) {
         let Some((pos, rot)) = pose_opt else {
-            self.blade.set_visible(false);
-            self.samples.clear();
+            for glow in self.glows.iter() {
+                glow.set_visible(false);
+            }
 
             for segment in self.segments.iter() {
                 segment.set_visible(false);
             }
 
+            self.sampling_opt = None;
             return;
         };
 
-        let ts = self.start.elapsed().as_secs_f32();
+        // Fake glows.
+
+        for glow in self.glows.iter() {
+            glow.set_pose(pos, rot);
+            glow.set_visible(true);
+        }
+
+        // Trail (Beat Saber: SaberTrail.LateUpdate): the samples are taken with a fixed
+        // frequency, interpolated between the last two frames.
+
+        let time = self.start.elapsed().as_secs_f32();
         let dir = rot * SABER_DIR.normalize();
         let bottom = pos + dir * BLADE_BOTTOM;
         let top = pos + dir * BLADE_TOP;
 
-        // Blade.
+        if let Some(sampling) = &mut self.sampling_opt {
+            let step = 1.0 / SAMPLING_FREQUENCY;
+            let count = ((time - sampling.last_element_time) * SAMPLING_FREQUENCY).floor().max(0.0) as usize;
 
-        self.blade.set_transform(&Vector3::new(BLADE_GLOW_RADIUS, BLADE_GLOW_RADIUS, BLADE_TOP - BLADE_BOTTOM), rot, &bottom);
-        self.blade.set_visible(true);
+            // After a long frame, the older samples would be overwritten anyway.
 
-        // Trail.
+            let skip = count.saturating_sub(CAPACITY);
+            sampling.last_element_time += skip as f32 * step;
 
-        self.samples.push_front((ts, bottom, top));
+            for _ in skip..count {
+                sampling.last_element_time += step;
 
-        while self.samples.len() > TRAIL_SEGMENTS + 1 || self.samples.back().is_some_and(|(sample_ts, _, _)| ts - *sample_ts > TRAIL_DURATION) && self.samples.len() > 1 {
-            self.samples.pop_back();
+                let dt = time - sampling.prev_time;
+                let lerp = if dt > 0.0 { (time - sampling.last_element_time) / dt } else { 0.0 };
+                let sample_bottom = bottom + (sampling.prev_bottom - bottom) * lerp;
+                let sample_top = top + (sampling.prev_top - top) * lerp;
+
+                self.elements.set_head(&sample_bottom, &sample_top, sampling.last_element_time);
+                self.elements.move_tail_to_head();
+            }
+
+            sampling.prev_time = time;
+            sampling.prev_bottom = bottom;
+            sampling.prev_top = top;
+        } else {
+            self.elements.init(&bottom, &top, time);
+            self.sampling_opt = Some(Sampling {
+                last_element_time: time,
+                prev_time: time,
+                prev_bottom: bottom,
+                prev_top: top,
+            });
         }
 
-        let color = self.color;
+        self.elements.set_head(&bottom, &top, time);
+        self.elements.update_distances();
 
-        for (i, segment) in self.segments.iter().enumerate() {
-            if i + 1 < self.samples.len() {
-                let (ts0, bottom0, top0) = self.samples[i];
-                let (ts1, bottom1, top1) = self.samples[i + 1];
+        // Not moving: no trail.
 
-                let alpha0 = calc_alpha(ts - ts0);
-                let alpha1 = calc_alpha(ts - ts1);
+        if self.elements.total_distance < 1.0e-5 {
+            for segment in self.segments.iter() {
+                segment.set_visible(false);
+            }
 
-                segment.set(&[bottom0.into(), top0.into(), bottom1.into(), top1.into()], &color, &[alpha0, alpha1, calc_white(ts - ts0), calc_white(ts - ts1)]);
-                segment.set_visible(alpha0 > 0.001);
+            return;
+        }
+
+        // Rows of the trail mesh (Beat Saber: SaberTrailRenderer.UpdateVertices): along the
+        // distance of the samples, white at the newest part (less if the saber is fast).
+
+        let half_width = (BLADE_TOP - BLADE_BOTTOM) * 0.5;
+        let mut rows = [(Vector3::zero(), Vector3::zero(), [0.0; 4], 0.0); GRANULARITY]; // (bottom, top, color, v)
+        let mut state = LerpState::default();
+        let (mut row_pos, mut row_normal, mut row_time) = self.elements.interpolate(0.0, &mut state);
+
+        for (i, row) in rows.iter_mut().enumerate() {
+            let age = time - row_time;
+            let (next_pos, next_normal, next_time) = self.elements.interpolate((i + 1) as f32 / GRANULARITY as f32, &mut state);
+
+            let color = if age < WHITE_SECTION_MAX_DURATION {
+                let white = 1.0 - age / WHITE_SECTION_MAX_DURATION;
+                let speed = ((next_pos - row_pos).magnitude() * GRANULARITY as f32 / TRAIL_DURATION).max(2.5);
+                let factor = 2.5 / speed * 0.8 + 1.0 - 0.8;
+
+                self.color.map(|c| c + (1.0 - c) * white * factor) // Lerp to white (unclamped).
+            } else {
+                self.color
+            };
+
+            *row = (row_pos - row_normal * half_width, row_pos + row_normal * half_width, color, age / TRAIL_DURATION);
+
+            row_pos = next_pos;
+            row_normal = next_normal;
+            row_time = next_time;
+        }
+
+        for (segment, pair) in self.segments.iter().zip(rows.windows(2)) {
+            let (bottom0, top0, color0, v0) = pair[0];
+            let (bottom1, top1, color1, v1) = pair[1];
+
+            // Beyond the end of the trail, the texture is transparent.
+
+            if v0 < 1.0 {
+                segment.set(&[bottom0.into(), top0.into(), bottom1.into(), top1.into()], &[color0, color1], &[v0, v1]);
+                segment.set_visible(true);
             } else {
                 segment.set_visible(false);
             }
@@ -92,11 +173,147 @@ impl SaberFx {
     }
 }
 
-fn calc_alpha(age: f32) -> f32 {
-    let f = 1.0 - (age / TRAIL_DURATION).clamp(0.0, 1.0);
-    f * f * TRAIL_GAIN
+#[derive(Clone, Copy)]
+struct TrailElement {
+    pos: Vector3<f32>, // Middle of the blade
+    normal: Vector3<f32>, // Bottom -> top
+    time: f32,
+    distance: f32, // From the head
+    local_distance: f32, // From the previous element
 }
 
-fn calc_white(age: f32) -> f32 {
-    (1.0 - age / TRAIL_WHITE_DURATION).clamp(0.0, 1.0)
+impl TrailElement {
+    fn new(bottom: &Vector3<f32>, top: &Vector3<f32>, time: f32) -> Self {
+        Self {
+            pos: (bottom + top) * 0.5,
+            normal: top - bottom,
+            time,
+            distance: 0.0,
+            local_distance: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LerpState {
+    segment_index: usize,
+    segment_lerp: f32,
+}
+
+// Beat Saber: TrailElementCollection, a ring buffer of the samples, the head (index 0) is the
+// current position of the blade.
+struct TrailElements {
+    elements: Box<[TrailElement]>,
+    head_index: usize,
+    total_distance: f32,
+}
+
+impl TrailElements {
+    fn new() -> Self {
+        let element = TrailElement::new(&Vector3::zero(), &Vector3::zero(), 0.0);
+
+        Self {
+            elements: Box::from([element; CAPACITY]),
+            head_index: 0,
+            total_distance: 0.0,
+        }
+    }
+
+    fn init(&mut self, bottom: &Vector3<f32>, top: &Vector3<f32>, time: f32) {
+        self.elements.fill(TrailElement::new(bottom, top, time));
+        self.head_index = 0;
+        self.total_distance = 0.0;
+    }
+
+    fn get(&self, index: usize) -> &TrailElement {
+        &self.elements[(self.head_index + index) % CAPACITY]
+    }
+
+    fn get_mut(&mut self, index: usize) -> &mut TrailElement {
+        &mut self.elements[(self.head_index + index) % CAPACITY]
+    }
+
+    fn set_head(&mut self, bottom: &Vector3<f32>, top: &Vector3<f32>, time: f32) {
+        let head = TrailElement::new(bottom, top, time);
+        *self.get_mut(0) = head;
+
+        let next = self.get_mut(1);
+        next.local_distance = (next.pos - head.pos).magnitude();
+    }
+
+    fn move_tail_to_head(&mut self) {
+        self.head_index = (self.head_index + CAPACITY - 1) % CAPACITY;
+
+        let next = *self.get(1);
+        *self.get_mut(0) = TrailElement {
+            distance: 0.0,
+            local_distance: 0.0,
+            ..next
+        };
+    }
+
+    fn update_distances(&mut self) {
+        let mut total = 0.0;
+
+        for index in 0..CAPACITY {
+            let element = self.get_mut(index);
+            total += element.local_distance;
+            element.distance = total;
+        }
+
+        self.total_distance = total;
+    }
+
+    // Position, normal (normalized) and time at t (0..1) of the total distance, a Catmull-Rom
+    // spline through the samples. The state is reused for increasing t.
+    fn interpolate(&self, t: f32, state: &mut LerpState) -> (Vector3<f32>, Vector3<f32>, f32) {
+        self.update_lerp_state(t, state);
+
+        let index = state.segment_index;
+        let lerp = state.segment_lerp;
+
+        let e0 = self.get(index.saturating_sub(1));
+        let e1 = self.get(index);
+        let e2 = self.get((index + 1).min(CAPACITY - 1));
+        let e3 = self.get((index + 2).min(CAPACITY - 1));
+
+        let pos = catmull_rom(e0.pos, e1.pos, e2.pos, e3.pos, lerp);
+        let normal = catmull_rom(e0.normal, e1.normal, e2.normal, e3.normal, lerp);
+        let normal = if normal.magnitude2() > 1.0e-12 { normal.normalize() } else { SABER_DIR };
+        let time = e1.time + (e2.time - e1.time) * lerp.clamp(0.0, 1.0);
+
+        (pos, normal, time)
+    }
+
+    fn update_lerp_state(&self, t: f32, state: &mut LerpState) {
+        let distance = (t * self.total_distance).min(self.total_distance);
+
+        if distance <= 0.0 {
+            state.segment_index = 0;
+            state.segment_lerp = 0.0;
+            return;
+        }
+
+        for index in state.segment_index + 1..CAPACITY {
+            let element = self.get(index);
+
+            if element.distance >= distance {
+                state.segment_index = index - 1;
+                state.segment_lerp = if element.local_distance > 0.0 { (distance - element.distance + element.local_distance) / element.local_distance } else { 1.0 };
+                return;
+            }
+        }
+
+        state.segment_index = CAPACITY - 2;
+        state.segment_lerp = 1.0;
+    }
+}
+
+// Beat Saber: SplineUtils.Interpolate.
+fn catmull_rom(p0: Vector3<f32>, p1: Vector3<f32>, p2: Vector3<f32>, p3: Vector3<f32>, t: f32) -> Vector3<f32> {
+    let a = p0 * -0.5 + p1 * 1.5 - p2 * 1.5 + p3 * 0.5;
+    let b = p0 - p1 * 2.5 + p2 * 2.0 - p3 * 0.5;
+    let c = (p2 - p0) * 0.5;
+
+    ((a * t + b) * t + c) * t + p1
 }

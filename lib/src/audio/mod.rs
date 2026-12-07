@@ -9,3 +9,6 @@ pub use file::*;
 
 mod hitsound;
 pub use hitsound::*;
+
+mod lowpass;
+pub use lowpass::*;

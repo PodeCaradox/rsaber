@@ -17,7 +17,15 @@ pub struct BsModels {
     reflection_gpu: RefCell<Option<(Sampler, TextureView)>>,
     glows: [Option<TexData>; 2], // [NoteGlow]
     glows_gpu: RefCell<[Option<(Sampler, TextureView)>; 2]>,
+    textures: HashMap<String, TexData>, // See BS_TEXTURES.
+    textures_gpu: RefCell<HashMap<String, (Sampler, TextureView)>>,
 }
+
+// Imported textures by name (file name without .tex): the fake glows of Beat Saber without
+// bloom post-processing (sabers: Custom/Parametric3SliceSprite, walls: Custom/ParametricBoxFakeGlow).
+pub const SABER_GLOW_TEXTURE: &str = "saber_glow";
+pub const OBSTACLE_GLOW_TEXTURE: &str = "obstacle_glow";
+pub const BS_TEXTURES: [&str; 2] = [SABER_GLOW_TEXTURE, OBSTACLE_GLOW_TEXTURE];
 
 // 8-bit texture (alpha) with all mip levels, rows as stored by Unity (starting at the bottom).
 pub struct TexData {
@@ -25,6 +33,63 @@ pub struct TexData {
     pub height: u32,
     pub mip_count: u32,
     pub data: Vec<u8>,
+}
+
+impl TexData {
+    // Texture calculated by f(u, v) -> 0..1 (e.g. if the texture of Beat Saber is not imported),
+    // with all mip levels (2x2 box filter like the importer).
+    pub fn generate(width: u32, height: u32, f: impl Fn(f32, f32) -> f32) -> Self {
+        let mut data = Vec::new();
+
+        for y in 0..height {
+            for x in 0..width {
+                let value = f((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
+                data.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+
+        let (mut w, mut h) = (width as usize, height as usize);
+        let mut start = 0;
+        let mut mip_count = 1;
+
+        while w > 1 || h > 1 {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+
+            for y in 0..nh {
+                let (y0, y1) = ((2 * y).min(h - 1) * w, (2 * y + 1).min(h - 1) * w);
+
+                for x in 0..nw {
+                    let (x0, x1) = ((2 * x).min(w - 1), (2 * x + 1).min(w - 1));
+                    let sum = data[start + y0 + x0] as u32 + data[start + y0 + x1] as u32 + data[start + y1 + x0] as u32 + data[start + y1 + x1] as u32;
+                    data.push(((sum + 2) / 4) as u8);
+                }
+            }
+
+            start += w * h;
+            (w, h) = (nw, nh);
+            mip_count += 1;
+        }
+
+        Self {
+            width,
+            height,
+            mip_count,
+            data,
+        }
+    }
+
+    // Sampler (linear, clamp to edge) and texture (R8).
+    pub fn upload(&self, output_device: &OutputDeviceRc) -> (Sampler, TextureView) {
+        let view = output_device.create_texture_2d_mips(self.width, self.height, self.mip_count, TextureFormat::R8Unorm, 1, &self.data);
+        let sampler = output_device.create_sampler(&OutputSamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        (sampler, view)
+    }
 }
 
 // Glows on the front of the notes (Beat Saber: NoteArrowGlow, NoteCircleGlow).
@@ -51,7 +116,21 @@ impl BsModels {
             reflection_gpu: RefCell::new(None),
             glows: [None, None],
             glows_gpu: RefCell::new([None, None]),
+            textures: HashMap::new(),
+            textures_gpu: RefCell::new(HashMap::new()),
         }
+    }
+
+    pub fn set_texture(&mut self, name: &str, tex: TexData) {
+        self.textures.insert(name.to_string(), tex);
+    }
+
+    // Sampler and texture of an imported texture (see BS_TEXTURES), uploaded once.
+    pub fn get_texture(&self, name: &str, output_device: &OutputDeviceRc) -> Option<(Sampler, TextureView)> {
+        let tex = self.textures.get(name)?;
+        let mut gpu = self.textures_gpu.borrow_mut();
+
+        Some(gpu.entry(name.to_string()).or_insert_with(|| tex.upload(output_device)).clone())
     }
 
     pub fn set_note_glows(&mut self, arrow_opt: Option<TexData>, circle_opt: Option<TexData>) {

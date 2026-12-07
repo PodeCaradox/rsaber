@@ -2015,6 +2015,75 @@ def export_note_reflection(env, note_cube, model_dir):
     return True
 
 
+def _main_tex(mat):
+    """Texture _MainTex of a material or None."""
+    if mat is None:
+        return None
+    for entry in mat["m_SavedProperties"]["m_TexEnvs"]:
+        if entry["first"] == "_MainTex":
+            return mat["__file"].deref(entry["second"]["m_Texture"])
+    return None
+
+
+def _renderer_material(go):
+    """First material of the mesh renderer of go or None."""
+    for c in go["m_Component"]:
+        mr = go["__file"].deref(c["component"])
+        if mr is not None and mr["__class_id"] == CLASS_MESHRENDERER:
+            for m in mr.get("m_Materials", []):
+                mat = mr["__file"].deref(m)
+                if mat is not None:
+                    return mat
+    return None
+
+
+def _script_of(go, class_name):
+    """MonoBehaviour of the class on go or None."""
+    for c in go["m_Component"]:
+        comp = go["__file"].deref(c["component"])
+        if comp is not None and comp["__class_id"] == CLASS_MONOBEHAVIOUR:
+            script = comp["__file"].deref(comp.get("m_Script"))
+            if script is not None and script.get("m_ClassName") == class_name:
+                return comp
+    return None
+
+
+def _write_tex_r8(path, w, h, px):
+    """8-bit texture: "RTX1", width, height, mip count, R8 data of all mip levels."""
+    mips = _mips_r8(w, h, px)
+    with open(path, "wb") as f:
+        f.write(b"RTX1" + struct.pack("<III", w, h, len(mips)))
+        for mip in mips:
+            f.write(mip)
+
+
+def export_fake_glows(env, saber, model_dir):
+    """Textures of the fake glows (Beat Saber without bloom post-processing, i.e.
+    MainEffectContainer.PostProcessEnabled = false): saber_glow.tex (FakeGlow0 of the saber,
+    Custom/Parametric3SliceSprite) and obstacle_glow.tex (ObstacleMaterialSetter._fakeGlowLWMaterial,
+    Custom/ParametricBoxFakeGlow), the alpha of the textures like the note glows."""
+    texs = []
+
+    fake_glow = _child(saber, "FakeGlow0") if saber is not None else None
+    texs.append(("saber_glow", "saber glow", _main_tex(_renderer_material(fake_glow)) if fake_glow is not None else None))
+
+    obstacle = _node_with_script(env, "Obstacle", "ObstacleController") or _node_of(env, "Obstacle")
+    setter = _script_of(obstacle, "ObstacleMaterialSetter") if obstacle is not None else None
+    mat = setter["__file"].deref(setter.get("_fakeGlowLWMaterial")) if setter is not None else None
+    texs.append(("obstacle_glow", "obstacle glow", _main_tex(mat)))
+
+    done = []
+    for name, label, tex in texs:
+        alpha = _texture_alpha(env, tex) if tex is not None else None
+        if alpha is None:
+            print("  Models: {} texture not found".format(label))
+            continue
+        w, h, px = alpha
+        _write_tex_r8(os.path.join(model_dir, name + ".tex"), w, h, px)
+        done.append(label)
+    return done
+
+
 class ModelStore:
     def __init__(self):
         self.vertices = bytearray()
@@ -2125,6 +2194,13 @@ def export_models(shared_bundles, bundle_dir, out_dir):
                 p, n, t = parts["SaberHandle"]
                 store.add("saber_handle", [to_saber(x) for x in p], [to_saber(x) for x in n], t)
 
+            # Blade (Custom/SaberBlade) and glowing edges (Custom/GlowingInstancedLW) are shaded
+            # differently, so they are separate meshes. saber_ray (both) is for older rsaber builds.
+            for name, mesh_name in (("SaberBlade", "saber_blade"), ("SaberGlowingEdges", "saber_edges")):
+                if parts[name] is not None:
+                    p, n, t = parts[name]
+                    store.add(mesh_name, [to_saber(x) for x in p], [to_saber(x) for x in n], t)
+
             ray_pos, ray_nrm, ray_tris = [], [], []
             for name in ("SaberBlade", "SaberGlowingEdges"):
                 if parts[name] is not None:
@@ -2143,6 +2219,7 @@ def export_models(shared_bundles, bundle_dir, out_dir):
     os.makedirs(model_dir, exist_ok=True)
 
     glows = export_note_glows(env, note_cube, store, model_dir) if note_cube is not None else []
+    glows += export_fake_glows(env, saber, model_dir)
 
     with open(os.path.join(model_dir, "models.bin"), "wb") as f:
         f.write(store.vertices)

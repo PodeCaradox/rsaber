@@ -1,8 +1,10 @@
-// Saber trail: additive ribbon segment between two samples of the saber blade
-// (like the saber trail in Beat Saber: colored, white at the newest part).
+// Saber trail like in Beat Saber (SaberTrailRenderer with material SlashTrailLW,
+// Custom/CustomParticles with MAIN_TEXTURE, TEXTURE_COLOR, VERTEX_COLOR): a segment between two
+// rows of the trail mesh, added to the frame. The color of the rows is the trail color (white
+// at the newest part), the texture (FullTrail) fades the trail with the age of the rows.
 //
-// The mesh is a unit quad: pos.x selects the sample (0: newer, 1: older), pos.y
-// the position along the blade (0: bottom, 1: tip).
+// The mesh is a unit quad: pos.x selects the row (0: newer, 1: older), pos.y the position
+// along the blade (0: bottom, 1: top).
 
 #COMMON#
 
@@ -15,22 +17,21 @@ struct VertexIn {
     // Per-vertex
     @location(0) pos: vec3<f32>,
     // Per-instance
-    @location(10) p0: vec3<f32>, // Bottom of the newer sample
-    @location(11) p1: vec3<f32>, // Tip of the newer sample
-    @location(12) p2: vec3<f32>, // Bottom of the older sample
-    @location(13) p3: vec3<f32>, // Tip of the older sample
-    @location(14) color: vec3<f32>,
-    @location(15) fade: vec4<f32>, // Alpha of newer/older sample, white of newer/older sample
+    @location(9) p0: vec3<f32>, // Bottom of the newer row
+    @location(10) p1: vec3<f32>, // Top of the newer row
+    @location(11) p2: vec3<f32>, // Bottom of the older row
+    @location(12) p3: vec3<f32>, // Top of the older row
+    @location(13) color0: vec4<f32>, // Color of the newer row (linear), alpha
+    @location(14) color1: vec4<f32>, // Color of the older row
+    @location(15) v: vec2<f32>, // Texture coordinate of the newer/older row (age / trail duration)
 }
 
 // Implementation
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec3<f32>,
-    @location(1) alpha: f32,
-    @location(2) white: f32,
-    @location(3) along: f32,
+    @location(0) color: vec4<f32>,
+    @location(1) v: f32,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
@@ -40,20 +41,28 @@ struct VertexOut {
 
     var out: VertexOut;
     out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4<f32>(world_pos, 1.0);
-    out.color = in.color;
-    out.alpha = mix(in.fade.x, in.fade.y, in.pos.x);
-    out.white = mix(in.fade.z, in.fade.w, in.pos.x);
-    out.along = in.pos.y;
+    out.color = mix(in.color0, in.color1, in.pos.x);
+    out.v = mix(in.v.x, in.v.y, in.pos.x);
 
     return out;
 }
 
-@fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Brighter towards the tip, soft edges at the bottom and at the tip.
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        return value / 12.92;
+    }
 
-    let profile = smoothstep(0.0, 0.35, in.along) * (1.0 - smoothstep(0.92, 1.0, in.along)) * (0.35 + 0.65 * in.along);
-    let white = clamp(in.white, 0.0, 1.0);
-    let rgb = mix(in.color, vec3<f32>(1.0, 1.0, 1.0) * max(max(in.color.r, in.color.g), in.color.b) * 1.2, white) * in.alpha * profile;
+    return pow((value + 0.055) / 1.055, 2.4);
+}
+
+@fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // FullTrail: (1 - v)^2 (sRGB), clamped beyond the end of the trail.
+
+    let f = clamp(1.0 - in.v, 0.0, 1.0);
+    let tex = srgb_to_linear(f * f);
+
+    // _Color, _Intensity, _AlphaMultiplier: 1; added to the frame (rgb * alpha).
+    let rgb = tex * in.color.rgb * in.color.a;
 
     return vec4<f32>(rgb, 0.0);
 }

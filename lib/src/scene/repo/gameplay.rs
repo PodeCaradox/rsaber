@@ -48,6 +48,7 @@ const SABER_CLASH_DELAY: f32 = 0.1; // [s]
 // Beat Saber: HapticPresetSO (duration [s], strength).
 pub const HAPTIC_CUT: (f32, f32) = (0.13, 1.0);
 pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
+pub const HAPTIC_HEAD_IN_OBSTACLE: (f32, f32) = (0.13, 10.0);
 
 // Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
 pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
@@ -716,6 +717,13 @@ impl Scoring {
 
         self.combo = 0;
         self.change_energy(ENERGY_BOMB);
+    }
+
+    // The head entered obstacles (Beat Saber: ComboController and ScoreController,
+    // headDidEnterObstaclesEvent): combo break, multiplier decreased.
+    pub fn head_entered_obstacles(&mut self) {
+        self.dec_multiplier();
+        self.combo = 0;
     }
 
     // Head inside an obstacle.

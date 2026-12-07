@@ -33,9 +33,6 @@ pub use menu::*;
 const STATS_BORDER: f32 = 0.01;
 const STATS_REFRESH: f32 = 1.0; // [s]
 
-const SABER_HANDLE_PHONG_PARAM: PhongParam = PhongParam::new(0.1, 0.2, 0.3, 64.0);
-const SABER_RAY_PHONG_PARAM: PhongParam = PhongParam::new(1.0, 0.0, 0.0, 0.0);
-
 // Convenience methods used by scenes.
 
 pub fn create_floor(model_reg: &mut ModelRegistry, div_x: u32, div_y: u32) {
@@ -101,16 +98,10 @@ pub fn create_stats_window(model_reg: &mut ModelRegistry, stats: StatsRc, ui_loo
 }
 
 pub fn create_saber(model_reg: &mut ModelRegistry, color_l: &Color, color_r: &Color, models_opt: Option<Rc<BsModels>>) -> (Rc<Saber>, Rc<Saber>) {
-    // The handle of the Beat Saber saber model is dark, the blade is colored.
+    // Shaded like the saber of Beat Saber (see Saber), with the imported model if available.
 
-    let bs_model = models_opt.as_ref().is_some_and(|models| models.has("saber_handle"));
-    let handle_color = |color: &Color| if bs_model { Color([0.06, 0.06, 0.07]) } else { *color };
-
-    let saber_param = SaberParam::new(&handle_color(color_l), &SABER_HANDLE_PHONG_PARAM, color_l, &SABER_RAY_PHONG_PARAM).with_models(models_opt.clone());
-    let saber_l = model_reg.create(saber_param);
-
-    let saber_param = SaberParam::new(&handle_color(color_r), &SABER_HANDLE_PHONG_PARAM, color_r, &SABER_RAY_PHONG_PARAM).with_models(models_opt);
-    let saber_r = model_reg.create(saber_param);
+    let saber_l = model_reg.create(SaberParam::new(color_l).with_models(models_opt.clone()));
+    let saber_r = model_reg.create(SaberParam::new(color_r).with_models(models_opt));
 
     (saber_l, saber_r)
 }
