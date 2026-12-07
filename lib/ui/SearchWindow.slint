@@ -501,6 +501,9 @@ export component SearchWindow inherits WindowBase {
     callback toggle-favorite();
     callback back();
 
+    // Height of the level list (for the letter index), see list.
+    in-out property<length> letter-area-height: 600px;
+
     init => {
         root.orig-order-index = order.current-index;
     }
@@ -726,7 +729,9 @@ export component SearchWindow inherits WindowBase {
                         alignment: center;
 
                         for letter in root.letters : Rectangle {
-                            height: Math.min(30px, (list.height - 8px) / Math.max(1, root.letters.length));
+                            // The list height comes via changed (a binding to list.height would be a
+                            // binding loop with the layout).
+                            height: Math.min(30px, (root.letter-area-height - 8px) / Math.max(1, root.letters.length));
 
                             letter-text := BsText {
                                 text: letter.letter;
@@ -739,7 +744,7 @@ export component SearchWindow inherits WindowBase {
 
                             letter-touch := TouchArea {
                                 clicked => {
-                                    list.viewport-y = Math.max(Math.min(0px, list.height - list.viewport-height), -letter.index * LocalConst.row-height);
+                                    list.content-y = Math.max(Math.min(0px, list.height - list.content-height), -letter.index * LocalConst.row-height);
                                 }
                             }
                         }
@@ -748,15 +753,19 @@ export component SearchWindow inherits WindowBase {
                     list := Flickable {
                         property<int> scroll-serial: root.scroll-serial;
 
+                        changed height => {
+                            root.letter-area-height = self.height;
+                        }
+
                         // Scroll the requested level into view (in the middle of the list).
                         function scroll-to-item() {
                             if (root.scroll-item >= 0) {
-                                self.viewport-y = Math.max(Math.min(0px, self.height - self.viewport-height), Math.min(0px, (self.height - LocalConst.row-height) / 2 - root.scroll-item * LocalConst.row-height));
+                                self.content-y = Math.max(Math.min(0px, self.height - self.content-height), Math.min(0px, (self.height - LocalConst.row-height) / 2 - root.scroll-item * LocalConst.row-height));
                             }
                         }
 
                         horizontal-stretch: 1;
-                        viewport-height: root.items.length * LocalConst.row-height;
+                        content-height: root.items.length * LocalConst.row-height;
 
                         init => {
                             self.scroll-to-item();
@@ -791,13 +800,13 @@ export component SearchWindow inherits WindowBase {
                             Image {
                                 width: 26px;
                                 source: @image-url("image/bs-chevron-up.svg");
-                                colorize: list.viewport-y < 0 ? #ffffff : #ffffff40;
+                                colorize: list.content-y < 0 ? #ffffff : #ffffff40;
                                 image-fit: contain;
                             }
 
                             up-touch := TouchArea {
                                 clicked => {
-                                    list.viewport-y = Math.min(0px, list.viewport-y + list.height - LocalConst.row-height);
+                                    list.content-y = Math.min(0px, list.content-y + list.height - LocalConst.row-height);
                                 }
                             }
                         }
@@ -811,11 +820,11 @@ export component SearchWindow inherits WindowBase {
                                 background: #ffffff18;
                             }
 
-                            if (list.viewport-height > list.height) : Rectangle {
+                            if (list.content-height > list.height) : Rectangle {
                                 x: (parent.width - 4px) / 2;
                                 width: 4px;
-                                height: Math.max(24px, parent.height * list.height / list.viewport-height);
-                                y: (parent.height - self.height) * ((-list.viewport-y) / (list.viewport-height - list.height));
+                                height: Math.max(24px, parent.height * list.height / list.content-height);
+                                y: (parent.height - self.height) * ((-list.content-y) / (list.content-height - list.height));
                                 border-radius: 2px;
                                 background: #ffffffb0;
                             }
@@ -829,13 +838,13 @@ export component SearchWindow inherits WindowBase {
                             Image {
                                 width: 26px;
                                 source: @image-url("image/bs-chevron-down.svg");
-                                colorize: list.viewport-y > list.height - list.viewport-height ? #ffffff : #ffffff40;
+                                colorize: list.content-y > list.height - list.content-height ? #ffffff : #ffffff40;
                                 image-fit: contain;
                             }
 
                             down-touch := TouchArea {
                                 clicked => {
-                                    list.viewport-y = Math.max(Math.min(0px, list.height - list.viewport-height), list.viewport-y - (list.height - LocalConst.row-height));
+                                    list.content-y = Math.max(Math.min(0px, list.height - list.content-height), list.content-y - (list.height - LocalConst.row-height));
                                 }
                             }
                         }
@@ -1097,15 +1106,15 @@ export component SearchWindow inherits WindowBase {
                 // Closed: the row of the selected pack. Open: the selected row in view.
                 function scroll-to-row() {
                     if (self.open) {
-                        self.viewport-y = Math.max(Math.min(0px, self.height - self.viewport-height + 8px), -Math.max(0, Math.min(root.selected-row - 1, root.grid-rows - 3)) * LocalConst.tile-step);
+                        self.content-y = Math.max(Math.min(0px, self.height - self.content-height + 8px), -Math.max(0, Math.min(root.selected-row - 1, root.grid-rows - 3)) * LocalConst.tile-step);
                     } else {
-                        self.viewport-y = -root.selected-row * LocalConst.tile-step;
+                        self.content-y = -root.selected-row * LocalConst.tile-step;
                     }
                 }
 
                 interactive: root.grid-open;
-                viewport-width: self.width;
-                viewport-height: root.grid-rows * LocalConst.tile-step;
+                content-width: self.width;
+                content-height: root.grid-rows * LocalConst.tile-step;
 
                 init => {
                     self.scroll-to-row();
