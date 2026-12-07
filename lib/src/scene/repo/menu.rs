@@ -1329,32 +1329,7 @@ impl Menu {
 
         // Setup main menu window.
 
-        let window_param = WindowParam::new(1400, 700, move || {
-            let window = MainMenuWindow::new().unwrap();
-
-            window.on_solo_clicked({
-                let main_menu_tx = main_menu_tx.clone();
-
-                move || {
-                    main_menu_tx.send(MainMenuMessage::Solo).unwrap();
-                }
-            });
-
-            window.on_settings_clicked({
-                let main_menu_tx = main_menu_tx.clone();
-
-                move || {
-                    main_menu_tx.send(MainMenuMessage::Settings).unwrap();
-                }
-            });
-
-            window
-        });
-
-        let main_menu_window = model_reg.create(window_param);
-        main_menu_window.set_visible(!in_solo);
-        main_menu_window.set_scale(3.36, 1.68); // 2.4 mm per px like the level selection.
-        main_menu_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+        let main_menu_window = Self::create_main_menu_window(&mut model_reg, main_menu_tx, in_solo);
 
         if !in_solo {
             settings_window.set_visible(false);
@@ -1635,6 +1610,88 @@ impl Menu {
     }
 
     // Like the difficulty buttons of Beat Saber.
+    // Main menu window like in Beat Saber (own function: keeps Menu::new small for the compiler).
+    #[inline(never)]
+    fn create_main_menu_window(model_reg: &mut ModelRegistry, main_menu_tx: mailbox::Sender<MainMenuMessage>, in_solo: bool) -> Rc<Window> {
+        let window_param = WindowParam::new(1400, 700, move || {
+            let window = MainMenuWindow::new().unwrap();
+
+            window.on_solo_clicked({
+                let main_menu_tx = main_menu_tx.clone();
+
+                move || {
+                    main_menu_tx.send(MainMenuMessage::Solo).unwrap();
+                }
+            });
+
+            window.on_settings_clicked({
+                let main_menu_tx = main_menu_tx.clone();
+
+                move || {
+                    main_menu_tx.send(MainMenuMessage::Settings).unwrap();
+                }
+            });
+
+            window
+        });
+
+        let main_menu_window = model_reg.create(window_param);
+        main_menu_window.set_visible(!in_solo);
+        main_menu_window.set_scale(3.36, 1.68); // 2.4 mm per px like the level selection.
+        main_menu_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+        main_menu_window
+    }
+
+    // Main menu: SOLO shows the level selection with the player settings, EINSTELLUNGEN
+    // shows/hides the settings next to the main menu, the back button of the level selection
+    // returns to the main menu.
+    #[inline(never)]
+    fn handle_main_menu(&self) {
+        match self.main_menu_rx.try_recv() {
+            Ok(msg) => {
+                match msg {
+                    MainMenuMessage::Solo => {
+                        self.main_menu_window.set_visible(false);
+                        self.search_window.set_visible(true);
+                        self.settings_window.set_visible(true);
+                    },
+                    MainMenuMessage::Settings => {
+                        let open = !self.settings_window.is_visible();
+                        self.settings_window.set_visible(open);
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.set_settings_open(open);
+                                }
+                            }
+                        });
+                    },
+                    MainMenuMessage::Back => {
+                        self.search_window.set_visible(false);
+                        self.settings_window.set_visible(false);
+                        self.main_menu_window.set_visible(true);
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.set_settings_open(false);
+                                }
+                            }
+                        });
+                    },
+                }
+            },
+            Err(e) => {
+                assert!(matches!(e, TryRecvError::Empty));
+            },
+        }
+    }
+
     fn get_difficulty_str(difficulty: SongDifficulty) -> &'static str {
         match difficulty {
             SongDifficulty::Easy => "EASY",
@@ -1962,49 +2019,7 @@ impl Scene for Menu {
         // shows/hides the settings next to the main menu, the back button of the level selection
         // returns to the main menu.
 
-        match self.main_menu_rx.try_recv() {
-            Ok(msg) => {
-                match msg {
-                    MainMenuMessage::Solo => {
-                        self.main_menu_window.set_visible(false);
-                        self.search_window.set_visible(true);
-                        self.settings_window.set_visible(true);
-                    },
-                    MainMenuMessage::Settings => {
-                        let open = !self.settings_window.is_visible();
-                        self.settings_window.set_visible(open);
-
-                        self.ui_loop.add_callback({
-                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
-
-                            move || {
-                                if let Some(window) = window_weak.upgrade() {
-                                    window.set_settings_open(open);
-                                }
-                            }
-                        });
-                    },
-                    MainMenuMessage::Back => {
-                        self.search_window.set_visible(false);
-                        self.settings_window.set_visible(false);
-                        self.main_menu_window.set_visible(true);
-
-                        self.ui_loop.add_callback({
-                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
-
-                            move || {
-                                if let Some(window) = window_weak.upgrade() {
-                                    window.set_settings_open(false);
-                                }
-                            }
-                        });
-                    },
-                }
-            },
-            Err(e) => {
-                assert!(matches!(e, TryRecvError::Empty));
-            },
-        }
+        self.handle_main_menu();
 
         // Results: "FORTFAHREN" shows the level selection, the restart button plays the level again.
 
