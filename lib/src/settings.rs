@@ -47,6 +47,24 @@ pub struct Settings {
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
     pub favorites: Vec<String>, // Favorite levels (URLs of the local songs), like the favorites of Beat Saber.
     pub show_perf: bool, // Performance display (CPU/GPU times) below the frame rate in the HUD.
+    // Player settings of Beat Saber (defaults like Beat Saber's).
+    pub player_height: f32, // [m] Beat Saber: notes and walls are placed for this height.
+    pub auto_player_height: bool, // Beat Saber "Automatische Spielerhöhe": measured while playing.
+    pub left_handed: bool, // Beat Saber "Linkshänder": the map is mirrored (BeatmapDataMirrorTransform).
+    pub sfx_volume: f32, // Beat Saber "Lautstärke der Soundeffekte" (0..1).
+    pub volume: f32, // Beat Saber "Lautstärke" (audio settings, 0..1).
+    pub saber_trail_intensity: f32, // Beat Saber "Intensität der Säbelspur" (0..1).
+    pub no_texts_and_huds: bool, // Beat Saber "Kein Text und keine HUDs".
+    pub advanced_hud: bool, // Beat Saber "Erweitertes HUD".
+    pub room_center: [f32; 3], // Beat Saber "Raum anpassen": position of the play space [m] (x: right, y: forward, z: up).
+    pub room_rotation: f32, // Beat Saber "Raum anpassen": rotation of the play space [deg].
+}
+
+// Values needed every frame (room adjustment), without cloning all settings.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaySpace {
+    pub room_center: [f32; 3],
+    pub room_rotation: f32,
 }
 
 impl Default for Settings {
@@ -59,6 +77,16 @@ impl Default for Settings {
             no_fail: false,
             favorites: Vec::new(),
             show_perf: true,
+            player_height: 1.8,
+            auto_player_height: false,
+            left_handed: false,
+            sfx_volume: 0.7,
+            volume: 1.0,
+            saber_trail_intensity: 0.5,
+            no_texts_and_huds: false,
+            advanced_hud: false,
+            room_center: [0.0; 3],
+            room_rotation: 0.0,
         }
     }
 }
@@ -68,6 +96,20 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Setting
 impl Settings {
     pub fn get() -> Settings {
         SETTINGS.lock().unwrap().clone()
+    }
+
+    pub fn get_play_space() -> PlaySpace {
+        let settings = SETTINGS.lock().unwrap();
+
+        PlaySpace {
+            room_center: settings.room_center,
+            room_rotation: settings.room_rotation,
+        }
+    }
+
+    // Beat Saber: PlayerHeightToJumpOffsetYProvider.JumpOffsetYForPlayerHeight [m].
+    pub fn jump_offset_y(player_height: f32) -> f32 {
+        ((player_height - 1.8) * 0.5).clamp(-0.2, 0.6)
     }
 
     pub fn update<F: FnOnce(&mut Settings)>(func: F) {

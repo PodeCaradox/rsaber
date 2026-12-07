@@ -94,6 +94,19 @@ struct Origin {
     rot: Quaternion<f32>,
 }
 
+impl Origin {
+    // The origin moved and rotated by the room adjustment of the settings (Beat Saber:
+    // "Raum anpassen", room center and rotation of the play space).
+    fn adjusted(&self, play_space: &crate::settings::PlaySpace) -> Origin {
+        let [x, y, z] = play_space.room_center;
+
+        Origin {
+            pos: self.pos + self.rot * Vector3::new(x, y, z),
+            rot: self.rot * Quaternion::from_angle_z(Deg(play_space.room_rotation)),
+        }
+    }
+}
+
 #[expect(clippy::large_enum_variant)]
 enum Begin<'a> {
     NoRender,
@@ -917,7 +930,8 @@ impl XROutput {
 
         let mut view_m = [Matrix4::zero().into(), Matrix4::zero().into()];
 
-        let origin = inner.origin_opt.as_ref().unwrap();
+        let play_space = crate::settings::Settings::get_play_space();
+        let origin = &inner.origin_opt.as_ref().unwrap().adjusted(&play_space);
         let origin_calc_m = MY_TO_OPENXR_M * Matrix4::from_translation(origin.pos) * Matrix4::from(origin.rot);
 
         for (view_calc_m_single, view_m_single) in view_calc_m.iter().zip(view_m.iter_mut()) {
@@ -981,6 +995,7 @@ impl XROutput {
 
         let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), scroll_l, &self.xr_left_haptic);
         let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), scroll_r, &self.xr_right_haptic);
+
         
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos, head_m);
         Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt))

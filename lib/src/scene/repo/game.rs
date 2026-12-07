@@ -443,6 +443,7 @@ impl Game {
         );
 
         let beatmap = beatmap_info.load().map_err(|e| format!("Unable to load beatmap: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
+        let beatmap = if Settings::get().left_handed { beatmap.mirrored() } else { beatmap }; // Beat Saber "Linkshänder"
         let bpm_info = song_info.get_bpm_info().map_err(|e| format!("Unable to load bpm info: {:?}", e))?.with_bpm_events(beatmap.get_bpm_events()); // TODO: instead of debug, use display trait for formatting error msg?
 
         // Note jump speed changes of the map (v4.1): the speed of each object is the one at its
@@ -877,20 +878,29 @@ impl Game {
         // extends the panel upwards, 3 mm per px). Right: multiplier and song progress.
 
         let combo_rot = Quaternion::from_angle_z(Deg(8.0)) * hud_rot;
-        let combo_hud = model_reg.create(WindowParam::new(400, 680, || ComboHud::new().unwrap()));
-        combo_hud.set_visible(true);
+        // Beat Saber "Kein Text und keine HUDs" and "Erweitertes HUD".
+        let hud_settings = Settings::get();
+        let show_huds = !hud_settings.no_texts_and_huds;
+        let advanced_hud = hud_settings.advanced_hud;
+
+        let combo_hud = model_reg.create(WindowParam::new(400, 680, move || {
+            let hud = ComboHud::new().unwrap();
+            hud.set_advanced(advanced_hud);
+            hud
+        }));
+        combo_hud.set_visible(show_huds);
         combo_hud.set_scale(1.2, 2.04);
         combo_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105)));
         combo_hud.set_rot(&combo_rot);
 
         let score_hud = model_reg.create(WindowParam::new(400, 350, || ScoreHud::new().unwrap()));
-        score_hud.set_visible(true);
+        score_hud.set_visible(show_huds);
         score_hud.set_scale(1.2, 1.05);
         score_hud.set_pos(&Vector3::new(2.0, 7.0, 1.1));
         score_hud.set_rot(&(Quaternion::from_angle_z(Deg(-8.0)) * hud_rot));
 
         let energy_hud = model_reg.create(WindowParam::new(800, 60, || EnergyHud::new().unwrap()));
-        energy_hud.set_visible(true);
+        energy_hud.set_visible(show_huds);
         energy_hud.set_scale(2.4, 0.18);
         energy_hud.set_pos(&Vector3::new(0.0, 6.0, 0.25));
         energy_hud.set_rot(&Quaternion::from_angle_x(Deg(-35.0)));
@@ -898,7 +908,7 @@ impl Game {
         // Performance display above the frame rate (see Settings::show_perf).
 
         let perf_hud = model_reg.create(WindowParam::new(400, 100, || PerfHud::new().unwrap()));
-        perf_hud.set_visible(Settings::get().show_perf);
+        perf_hud.set_visible(show_huds && hud_settings.show_perf);
         perf_hud.set_scale(1.2, 0.3);
         perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 0.17)));
         perf_hud.set_rot(&combo_rot);
@@ -1010,7 +1020,8 @@ impl Game {
         // Hit sounds (imported from the own Beat Saber installation, see tools/bs_env_import).
 
         let hit_sounds_opt = crate::environment::find_sounds_dir().and_then(|dir| HitSoundBank::load(&dir)).map(|bank| {
-            let (input, handle) = bank.create();
+            let settings = Settings::get();
+            let (input, handle) = bank.create(settings.sfx_volume / 0.7 * settings.volume); // Beat Saber's default effects volume is 0.7.
             audio_engine.add(input);
             (bank, handle)
         });
@@ -1050,7 +1061,7 @@ impl Game {
             let asset_file = param.asset_mgr.open(song_info.get_song_filename()).map_err(|e| format!("Unable to open audio file: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
 
             let (input, handle) = AudioFile::new(asset_file);
-            let (input, lowpass) = AudioLowPass::new(input);
+            let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume);
             let ts = audio_engine.add(input);
 
             let audio_info = AudioInfo {
@@ -2200,7 +2211,8 @@ impl Obj for ObstacleObj {
         let ts_start = if !test { obstacle_info.ts_start - audio_ts } else { 0.0 };
         let (y, _) = zone_info.calc(ts_start, |_| {});
 
-        let pos = Vector3::new(obstacle_info.x, y + OFFSET_Y + obstacle_info.offset_y, obstacle_info.z);
+        // Beat Saber: the walls are moved up/down for the player height (jumpOffsetY).
+        let pos = Vector3::new(obstacle_info.x, y + OFFSET_Y + obstacle_info.offset_y, obstacle_info.z + game_stats.jump_offset_y);
         obstacle_info.obstacle.set_pos(&pos);
 
         // Saber in the wall like in Beat Saber (ObstacleSaberSparkleEffectManager): rumble,
@@ -2336,6 +2348,18 @@ struct GameStats {
     head_obstacles: u32, // Obstacles containing the head in this frame.
     head_in_obstacle: bool,
     head_haptic_end: f32, // [s]
+    // Player height like in Beat Saber (fixed or measured while playing, PlayerHeightDetector).
+    player_height: f32, // [m]
+    auto_player_height: bool,
+    height_change_weight: f32,
+    jump_offset_y: f32, // [m] Beat Saber: PlayerHeightToJumpOffsetYProvider
+}
+
+// Beat Saber: PlayerHeightSettingsController / PlayerHeightDetector (head position to player height).
+pub const HEAD_TO_PLAYER_HEIGHT: f32 = 0.1; // [m]
+
+fn settings_height() -> f32 {
+    Settings::get().player_height.clamp(1.0, 2.5)
 }
 
 // Beat Saber: HeadInObstacleHapticEffect._minimalHapticDuration
@@ -2359,7 +2383,32 @@ impl GameStats {
             head_obstacles: 0,
             head_in_obstacle: false,
             head_haptic_end: -1.0,
+            player_height: settings_height(),
+            auto_player_height: Settings::get().auto_player_height,
+            height_change_weight: 0.0,
+            jump_offset_y: Settings::jump_offset_y(settings_height()),
         }
+    }
+
+    // Beat Saber: PlayerHeightDetector.LateUpdate (head height + 0.1 m, rising faster than
+    // falling, slower later in the song).
+    fn update_player_height(&mut self, head_opt: Option<Vector3<f32>>) {
+        if !self.auto_player_height {
+            return;
+        }
+
+        let Some(head) = head_opt else {
+            return;
+        };
+
+        let height = head.z + HEAD_TO_PLAYER_HEIGHT;
+        let delta = height - self.player_height;
+        self.height_change_weight += delta * self.dt * if delta > 0.0 { 16.0 } else { 2.0 };
+
+        let t = (self.dt * self.height_change_weight.abs() * 4.0 / (self.time * 0.1 + 1.0)).clamp(0.0, 1.0);
+        self.player_height += (height - self.player_height) * t;
+        self.height_change_weight *= 0.9;
+        self.jump_offset_y = Settings::jump_offset_y(self.player_height);
     }
 
     fn get_scoring(&self) -> &Scoring {
@@ -2431,6 +2480,8 @@ impl GameStats {
         self.last_instant_opt = Some(now);
         self.dt = dt;
         self.time += dt;
+
+        self.update_player_height(scene_input.head_pos_opt);
 
         for (index, pose_opt) in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().enumerate() {
             match pose_opt {

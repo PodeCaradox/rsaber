@@ -921,6 +921,69 @@ pub struct BoostEvent {
 }
 
 impl Beatmap {
+    // Beat Saber "Linkshänder" (BeatmapDataMirrorTransform): the map is mirrored left/right,
+    // the colors (saber types) are swapped.
+    pub fn mirrored(mut self) -> Self {
+        fn mirror_dir(dir: NoteCutDir) -> NoteCutDir {
+            match dir {
+                NoteCutDir::Left => NoteCutDir::Right,
+                NoteCutDir::Right => NoteCutDir::Left,
+                NoteCutDir::UpLeft => NoteCutDir::UpRight,
+                NoteCutDir::UpRight => NoteCutDir::UpLeft,
+                NoteCutDir::DownLeft => NoteCutDir::DownRight,
+                NoteCutDir::DownRight => NoteCutDir::DownLeft,
+                other => other,
+            }
+        }
+
+        fn mirror_type(note_type: NoteType) -> NoteType {
+            match note_type {
+                NoteType::Left => NoteType::Right,
+                NoteType::Right => NoteType::Left,
+            }
+        }
+
+        for note in self.notes.iter_mut() {
+            note.x = 3.0 - note.x;
+            note.note_type = mirror_type(note.note_type);
+            note.cut_dir = mirror_dir(note.cut_dir);
+            note.angle_offset = -note.angle_offset;
+        }
+
+        for bomb in self.bombs.iter_mut() {
+            bomb.x = 3.0 - bomb.x;
+        }
+
+        for obstacle in self.obstacles.iter_mut() {
+            obstacle.x = 4.0 - obstacle.x - obstacle.width;
+        }
+
+        for chain in self.chains.iter_mut() {
+            chain.x = 3.0 - chain.x;
+            chain.tail_x = 3.0 - chain.tail_x;
+            chain.note_type = mirror_type(chain.note_type);
+            chain.cut_dir = mirror_dir(chain.cut_dir);
+            chain.angle_offset = -chain.angle_offset;
+        }
+
+        for slider in self.sliders.iter_mut() {
+            slider.x = 3.0 - slider.x;
+            slider.tail_x = 3.0 - slider.tail_x;
+            slider.note_type = mirror_type(slider.note_type);
+            slider.cut_dir = mirror_dir(slider.cut_dir);
+            slider.angle_offset = -slider.angle_offset;
+            slider.tail_cut_dir = mirror_dir(slider.tail_cut_dir);
+            slider.tail_angle_offset = -slider.tail_angle_offset;
+            slider.mid_anchor = match slider.mid_anchor {
+                SliderMidAnchor::Clockwise => SliderMidAnchor::CounterClockwise,
+                SliderMidAnchor::CounterClockwise => SliderMidAnchor::Clockwise,
+                other => other,
+            };
+        }
+
+        self
+    }
+
     fn load<S: AsRef<str>>(asset_mgr: AssetManagerRc, filename: S) -> Result<Self> {
         let asset_file = asset_mgr.open(&format!("/{}", filename.as_ref()))?;
         let buf = asset_file.read_str()?;

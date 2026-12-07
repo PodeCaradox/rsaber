@@ -2,8 +2,9 @@ import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
 // Player options like the panel left of the level selection in Beat Saber: modifiers
-// ("MODIFIKATOREN") and player settings ("SPIELEREINSTELLUNGEN"), with the texts of the
-// German Beat Saber.
+// ("MODIFIKATOREN"), player settings ("SPIELEREINSTELLUNGEN") and the settings of Beat
+// Saber's settings menu ("EINSTELLUNGEN": room adjustment, audio, graphics), with the texts
+// of the German Beat Saber.
 
 global LocalConst {
     out property<length> row-height: 70px;
@@ -145,22 +146,162 @@ component Segment {
     }
 }
 
+
+// Value with "<" and ">" like the stepper settings of Beat Saber.
+component StepperRow {
+    in property<string> label;
+    in property<string> value;
+
+    callback step(int); // -1, 1
+
+    min-height: 62px;
+
+    Rectangle {
+        border-radius: 6px;
+        background: #ffffff0c;
+    }
+
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 8px;
+        spacing: 8px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 30px;
+            vertical-alignment: center;
+        }
+
+        StepButton {
+            text: "<";
+
+            clicked => {
+                root.step(-1);
+            }
+        }
+
+        Text {
+            width: 150px;
+            text: root.value;
+            color: Const.bs-cyan-light;
+            font-family: Const.bs-font-slanted;
+            font-size: 30px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        StepButton {
+            text: ">";
+
+            clicked => {
+                root.step(1);
+            }
+        }
+    }
+}
+
+component StepButton {
+    in property<string> text;
+
+    callback clicked();
+
+    width: 54px;
+
+    Rectangle {
+        y: (parent.height - 46px) / 2;
+        height: 46px;
+        border-radius: 6px;
+        background: touch.has-hover ? #ffffff30 : #ffffff14;
+
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 32px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component ActionButton {
+    in property<string> text;
+
+    callback clicked();
+
+    min-height: 56px;
+    horizontal-stretch: 1;
+
+    Rectangle {
+        border-radius: 6px;
+        background: touch.has-hover ? Const.bs-cyan-light : Const.bs-cyan;
+
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-family: Const.bs-font-slanted;
+            font-size: 28px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Const.bs-text-dim;
+    font-family: Const.bs-font-slanted;
+    font-size: 28px;
+}
+
 export component SettingsWindow inherits WindowBase {
     default-font-family: Const.bs-font-slanted;
     default-font-size: 28px;
     background: #00000000;
 
+    // Modifiers
+    in-out property<bool> no-fail: false;
+    // Player settings
+    in-out property<bool> left-handed: false;
+    in property<string> height-text: "1,80 m";
+    in-out property<bool> auto-height: false;
+    in property<string> sfx-text: "70 %";
     in-out property<bool> reduce-debris: false;
+    in-out property<bool> no-huds: false;
+    in-out property<bool> advanced-hud: false;
+    in property<string> trail-text: "50 %";
     in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
+    // Settings
+    in property<string> room-x-text: "0,00 m";
+    in property<string> room-y-text: "0,00 m";
+    in property<string> room-z-text: "0,00 m";
+    in property<string> room-rot-text: "0°";
+    in property<string> volume-text: "100 %";
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
-    in-out property<bool> no-fail: false;
     in-out property<bool> show-perf: true;
     in property<string> env-info;
 
-    property<int> tab: 0;
+    property<int> tab: 1;
 
     callback changed();
+    callback step(string, int); // Setting id, direction (-1, 1)
+    callback measure-height();
+    callback reset-room();
 
     Rectangle {
         border-radius: 10px;
@@ -170,7 +311,6 @@ export component SettingsWindow inherits WindowBase {
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
-        alignment: start;
 
         HorizontalLayout {
             spacing: 4px;
@@ -185,138 +325,311 @@ export component SettingsWindow inherits WindowBase {
             }
 
             Tab {
-                text: "SPIELEREINSTELLUNGEN";
+                text: "SPIELER";
                 active: root.tab == 1;
 
                 clicked => {
                     root.tab = 1;
                 }
             }
-        }
 
-        if (root.tab == 0) : VerticalLayout {
-            spacing: 10px;
+            Tab {
+                text: "EINSTELLUNGEN";
+                active: root.tab == 2;
 
-            HorizontalLayout {
-                padding-top: 6px;
-                padding-bottom: 6px;
-                spacing: 14px;
-
-                Text {
-                    text: "Max. Rang";
-                    color: #ffffff;
-                    font-size: 40px;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    text: "SS";
-                    color: Const.bs-cyan-light;
-                    font-size: 48px;
-                    vertical-alignment: center;
-                }
-            }
-
-            ModifierRow {
-                label: "Kein Fehlschlag";
-                value: "-50 %";
-                hint: "Bei leerer Energie geht es weiter (halbe Punkte)";
-                checked <=> root.no-fail;
-
-                toggled => {
-                    root.changed();
+                clicked => {
+                    root.tab = 2;
                 }
             }
         }
 
-        if (root.tab == 1) : VerticalLayout {
-            spacing: 10px;
+        Flickable {
+            vertical-stretch: 1;
+            viewport-height: content.preferred-height;
 
-            ModifierRow {
-                label: "Leistungsanzeige";
-                hint: "CPU- und GPU-Zeiten unter den FPS im Spiel";
-                checked <=> root.show-perf;
+            content := VerticalLayout {
+                spacing: 10px;
+                alignment: start;
 
-                toggled => {
-                    root.changed();
-                }
-            }
+                if (root.tab == 0) : VerticalLayout {
+                    spacing: 10px;
 
-            ModifierRow {
-                label: "Rückstände reduzieren";
-                hint: "Geschnittene Blöcke verschwinden sofort";
-                checked <=> root.reduce-debris;
+                    HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 14px;
 
-                toggled => {
-                    root.changed();
-                }
-            }
+                        Text {
+                            text: "Max. Rang";
+                            color: #ffffff;
+                            font-size: 40px;
+                            vertical-alignment: center;
+                        }
 
-            Text {
-                text: "Umgebungseffekte";
-                color: Const.bs-text-dim;
-                font-size: 28px;
-            }
+                        Text {
+                            text: "SS";
+                            color: Const.bs-cyan-light;
+                            font-size: 48px;
+                            vertical-alignment: center;
+                        }
+                    }
 
-            HorizontalLayout {
-                spacing: 8px;
+                    ModifierRow {
+                        label: "Kein Fehlschlag";
+                        value: "-50 %";
+                        hint: "Bei leerer Energie geht es weiter (halbe Punkte)";
+                        checked <=> root.no-fail;
 
-                Segment {
-                    text: "Alle Effekte";
-                    active: root.env-effects == 0;
-
-                    clicked => {
-                        root.env-effects = 0;
-                        root.changed();
+                        toggled => {
+                            root.changed();
+                        }
                     }
                 }
 
-                Segment {
-                    text: "Kein Flackern";
-                    active: root.env-effects == 1;
+                // Player settings (Beat Saber: PlayerSettingsPanelController).
 
-                    clicked => {
-                        root.env-effects = 1;
-                        root.changed();
+                if (root.tab == 1) : VerticalLayout {
+                    spacing: 10px;
+
+                    ModifierRow {
+                        label: "Linkshänder";
+                        hint: "Die Map wird gespiegelt";
+                        checked <=> root.left-handed;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        StepperRow {
+                            horizontal-stretch: 1;
+                            label: "Spielerhöhe";
+                            value: root.height-text;
+
+                            step(dir) => {
+                                root.step("height", dir);
+                            }
+                        }
+
+                        ActionButton {
+                            horizontal-stretch: 0;
+                            width: 140px;
+                            text: "MESSEN";
+
+                            clicked => {
+                                root.measure-height();
+                            }
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Automatische Spielerhöhe";
+                        hint: "Die Höhe wird während des Spielens gemessen";
+                        checked <=> root.auto-height;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Lautstärke der Soundeffekte";
+                        value: root.sfx-text;
+
+                        step(dir) => {
+                            root.step("sfx", dir);
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Rückstände reduzieren";
+                        hint: "Geschnittene Blöcke verschwinden sofort";
+                        checked <=> root.reduce-debris;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Kein Text und keine HUDs";
+                        checked <=> root.no-huds;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Erweitertes HUD";
+                        hint: "Prozent und Rang unter der Punktzahl";
+                        checked <=> root.advanced-hud;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Intensität der Säbelspur";
+                        value: root.trail-text;
+
+                        step(dir) => {
+                            root.step("trail", dir);
+                        }
+                    }
+
+                    SectionTitle {
+                        text: "Umgebungseffekte";
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Segment {
+                            text: "Alle Effekte";
+                            active: root.env-effects == 0;
+
+                            clicked => {
+                                root.env-effects = 0;
+                                root.changed();
+                            }
+                        }
+
+                        Segment {
+                            text: "Kein Flackern";
+                            active: root.env-effects == 1;
+
+                            clicked => {
+                                root.env-effects = 1;
+                                root.changed();
+                            }
+                        }
+
+                        Segment {
+                            text: "Keine Effekte";
+                            active: root.env-effects == 2;
+
+                            clicked => {
+                                root.env-effects = 2;
+                                root.changed();
+                            }
+                        }
                     }
                 }
 
-                Segment {
-                    text: "Keine Effekte";
-                    active: root.env-effects == 2;
+                // Settings menu of Beat Saber: room adjustment, audio, graphics.
 
-                    clicked => {
-                        root.env-effects = 2;
-                        root.changed();
+                if (root.tab == 2) : VerticalLayout {
+                    spacing: 10px;
+
+                    SectionTitle {
+                        text: "Raum anpassen";
+                    }
+
+                    StepperRow {
+                        label: "Position X";
+                        value: root.room-x-text;
+
+                        step(dir) => {
+                            root.step("room-x", dir);
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Position Y";
+                        value: root.room-y-text;
+
+                        step(dir) => {
+                            root.step("room-y", dir);
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Position Z";
+                        value: root.room-z-text;
+
+                        step(dir) => {
+                            root.step("room-z", dir);
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Drehung";
+                        value: root.room-rot-text;
+
+                        step(dir) => {
+                            root.step("room-rot", dir);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        ActionButton {
+                            text: "ZURÜCKSETZEN";
+
+                            clicked => {
+                                root.reset-room();
+                            }
+                        }
+                    }
+
+                    SectionTitle {
+                        text: "Audio";
+                    }
+
+                    StepperRow {
+                        label: "Lautstärke";
+                        value: root.volume-text;
+
+                        step(dir) => {
+                            root.step("volume", dir);
+                        }
+                    }
+
+                    SectionTitle {
+                        text: "Grafik";
+                    }
+
+                    ModifierRow {
+                        label: "Beat-Saber-Umgebung";
+                        hint: "Importierte Umgebung der Map verwenden";
+                        checked <=> root.bs-environment;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Farben der Umgebung";
+                        hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
+                        checked <=> root.env-colors;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    ModifierRow {
+                        label: "Leistungsanzeige";
+                        hint: "CPU- und GPU-Zeiten über den FPS im Spiel";
+                        checked <=> root.show-perf;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    Text {
+                        text: root.env-info;
+                        color: Const.bs-text-dim;
+                        font-size: 22px;
+                        wrap: word-wrap;
                     }
                 }
-            }
-
-            ModifierRow {
-                label: "Beat-Saber-Umgebung";
-                hint: "Importierte Umgebung der Map verwenden";
-                checked <=> root.bs-environment;
-
-                toggled => {
-                    root.changed();
-                }
-            }
-
-            ModifierRow {
-                label: "Farben der Umgebung";
-                hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
-                checked <=> root.env-colors;
-
-                toggled => {
-                    root.changed();
-                }
-            }
-
-            Text {
-                text: root.env-info;
-                color: Const.bs-text-dim;
-                font-size: 22px;
-                wrap: word-wrap;
             }
         }
     }
