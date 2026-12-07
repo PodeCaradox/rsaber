@@ -61,6 +61,12 @@ export struct SearchWindowItem {
 }
 
 // Music pack (like the pack selection of Beat Saber).
+// Letter index of the list (like in Beat Saber): letter and the first level with it.
+export struct SearchWindowLetter {
+    letter: string,
+    index: int,
+}
+
 export struct SearchWindowPack {
     id: string,
     name: string,
@@ -450,6 +456,7 @@ export component SearchWindow inherits WindowBase {
     in property<SearchWindowMode> mode;
     in-out property<bool> show-detail: false;
     in property<[SearchWindowItem]> items;
+    in property<[SearchWindowLetter]> letters;
     in property<SearchWindowItem> detail-item;
     in-out property<int> characteristic-index;
     in-out property<int> difficulty-index;
@@ -736,6 +743,32 @@ export component SearchWindow inherits WindowBase {
                 if (root.mode == SearchWindowMode.Item) : HorizontalLayout {
                     vertical-stretch: 1;
                     spacing: 6px;
+
+                    // Letter index like in Beat Saber: jumps to the first level with the letter.
+
+                    if (root.letters.length > 0) : VerticalLayout {
+                        width: 30px;
+                        alignment: center;
+
+                        for letter in root.letters : Rectangle {
+                            height: Math.min(30px, (list.height - 8px) / Math.max(1, root.letters.length));
+
+                            letter-text := BsText {
+                                text: letter.letter;
+                                font-size: Math.min(24px, parent.height);
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: letter-touch.has-hover ? Const.bs-cyan : Const.text-color;
+                            }
+
+                            letter-touch := TouchArea {
+                                clicked => {
+                                    list.viewport-y = Math.max(Math.min(0px, list.height - list.viewport-height), -letter.index * LocalConst.row-height);
+                                }
+                            }
+                        }
+                    }
 
                     list := Flickable {
                         property<int> scroll-serial: root.scroll-serial;

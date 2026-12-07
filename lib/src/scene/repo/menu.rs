@@ -17,7 +17,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{AboutWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -156,6 +156,8 @@ struct RestartInfo {
 // Level selection like in Beat Saber: tabs with the music packs (imported from Beat Saber),
 // the own maps, the favorites and the search (local songs and BeatSaver).
 const PACK_ID_CUSTOM: &str = "rsaber:custom";
+const MENU_BACKGROUND: [f64; 3] = [0.006, 0.010, 0.022]; // Linear, dark blue like Beat Saber's menu.
+const MENU_STARS: usize = 300;
 const TAB_PACKS: i32 = 0;
 const TAB_CUSTOM: i32 = 1;
 const TAB_FAVORITES: i32 = 2;
@@ -357,6 +359,7 @@ impl Menu {
             move || {
                 let window = SearchWindow::new().unwrap();
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
 
                 let handles_mutex = Arc::new(Mutex::new(Vec::new()));
@@ -485,6 +488,10 @@ impl Menu {
 
                             window.set_mode(SearchWindowMode::Item);
 
+                            // Letter index of the list (like in Beat Saber: custom levels and favorites).
+                            let letters = if tab == TAB_CUSTOM || tab == TAB_FAVORITES { Self::get_letters(&items) } else { Vec::new() };
+                            window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::from(letters)));
+
                             let model = window.get_items();
                             let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
                             model.set_vec(items);
@@ -508,6 +515,8 @@ impl Menu {
                                 }
                             }
                         } else {
+                            window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+
                             let model = window.get_items();
                             let model = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowItem>>().expect("Model expected");
                             model.set_vec(Vec::new());
@@ -1220,6 +1229,11 @@ impl Menu {
         create_floor(&mut model_reg, 30, 30);
         create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
 
+        // Background like the menu of Beat Saber: dark blue with stars.
+
+        model_reg.set_clear_color(MENU_BACKGROUND);
+        Self::create_stars(&mut model_reg);
+
         // Setup sabers.
 
         let color_scheme = ColorScheme::default();
@@ -1280,6 +1294,30 @@ impl Menu {
             rg,
             inner: RefCell::new(inner),
         })
+    }
+
+    // Stars around the player (like the background of Beat Saber's menu), fixed positions.
+    fn create_stars(model_reg: &mut ModelRegistry) {
+        let mut seed: u32 = 0x2545_f491;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+
+        for _ in 0..MENU_STARS {
+            let azimuth = rand() * std::f32::consts::TAU;
+            let z = 0.05 + 0.95 * rand(); // Above the horizon.
+            let r = (1.0 - z * z).sqrt();
+            let dist = 40.0 + 30.0 * rand();
+            let pos = Vector3::new(r * azimuth.cos(), r * azimuth.sin(), z) * dist;
+
+            let size = dist * (0.003 + 0.004 * rand());
+            let intensity = 0.4 + 0.6 * rand();
+
+            let star = model_reg.create(BillboardParam::new());
+            star.set(&pos, size, &[intensity * 0.85, intensity * 0.92, intensity, 1.0]);
+            star.set_visible(true);
+        }
     }
 
     // Music packs: the packs of the local songs (sorted like in Beat Saber) and the own maps
@@ -1491,6 +1529,31 @@ impl Menu {
         let (minutes, seconds) = duration.split_once(':')?;
         let duration = minutes.trim().parse::<f32>().ok()? * 60.0 + seconds.trim().parse::<f32>().ok()?;
         (duration > 0.0).then_some(duration)
+    }
+
+    // Letter index (like in Beat Saber): the first level of each starting letter of the titles,
+    // other characters as "#".
+    fn get_letters(items: &[SearchWindowItem]) -> Vec<SearchWindowLetter> {
+        let mut letters: Vec<SearchWindowLetter> = Vec::new();
+
+        for (index, item) in items.iter().enumerate() {
+            let letter = match item.title.chars().next().map(|c| c.to_uppercase().next().unwrap_or(c)) {
+                Some(c) if c.is_alphabetic() => c.to_string(),
+                _ => "#".to_string(),
+            };
+
+            if !letters.iter().any(|entry| entry.letter.as_str() == letter) {
+                letters.push(SearchWindowLetter {
+                    letter: letter.into(),
+                    index: index as i32,
+                });
+            }
+        }
+
+        if letters.len() < 2 {
+            letters.clear();
+        }
+        letters
     }
 
     fn create_local_item(local_song: &LocalSong, empty_img: &slintimpl::Image, favorites: &[String]) -> SearchWindowItem {

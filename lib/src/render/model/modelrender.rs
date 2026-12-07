@@ -177,6 +177,7 @@ pub struct ModelRegistry {
     ui_manager: UIManagerRc,
     model_infos: ModelInfos,
     fog_opt: Option<FogSharedRc>,
+    clear_color: [f64; 3], // Linear background color (without fog).
 }
 
 struct ModelInfo {
@@ -195,7 +196,13 @@ impl ModelRegistry {
             ui_manager,
             model_infos: HashMap::new(),
             fog_opt: None,
+            clear_color: [0.0; 3],
         }
+    }
+
+    // Background color (linear), if there is no fog (e.g. the menu like in Beat Saber).
+    pub fn set_clear_color(&mut self, color: [f64; 3]) {
+        self.clear_color = color;
     }
 
     // Bloom fog: the models are fogged and the fog is the background.
@@ -270,6 +277,7 @@ pub struct ModelRenderer {
     uni_bg: BindGroup,
     fog_opt: Option<FogSharedRc>,
     background_opt: Option<RenderPipeline>, // Fog as background
+    clear_color: [f64; 3],
     render_infos: Box<[RenderInfo]>,
     buf: Buffer,
     inner: RefCell<Inner>,
@@ -573,6 +581,7 @@ impl ModelRenderer {
             uni_bg,
             fog_opt,
             background_opt,
+            clear_color: [0.0; 3],
             render_infos,
             buf,
             inner: RefCell::new(inner),
@@ -652,7 +661,9 @@ impl RenderNodeBuildWithParam for ModelRenderer {
     type Param = ModelRegistry;
 
     fn build(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, param: Self::Param, in_out: Self::InOut) -> Self {
-        ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, param.fog_opt, in_out)
+        let mut model_renderer = ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, param.fog_opt, in_out);
+        model_renderer.clear_color = param.clear_color;
+        model_renderer
     }
 }
 
@@ -706,9 +717,9 @@ impl RenderNodeExec for ModelRenderer {
                 resolve_target: multisample_view_opt.map(|_| color_view),
                 ops: Operations {
                     load: LoadOp::Clear(Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
+                        r: self.clear_color[0],
+                        g: self.clear_color[1],
+                        b: self.clear_color[2],
                         a: 1.0,
                     }),
                     store: multisample_view_opt.map_or(StoreOp::Store, |_| StoreOp::Discard), // MSAA: Discard MSAA buffer, retain resolve buffer.
