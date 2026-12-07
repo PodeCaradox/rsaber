@@ -12,6 +12,10 @@
 //   arrow and no stab (movement along the note axis). Dot notes: any direction, also stabs.
 // - Score: pre-swing 70 (100 degrees), post-swing 30 (60 degrees), accuracy 15 (distance of
 //   the note center to the cut plane, 0.3 m), multiplier x1/x2/x4/x8, energy.
+// - Chains and arcs (ScoreModel, BurstSliderGameNoteController): chain heads have no
+//   post-swing, links any cut direction, flat boxes elongated towards the player, a fixed score
+//   of 20 and less energy. Arcs give their head the full post-swing, their tail the full
+//   pre-swing.
 
 use cgmath::{InnerSpace, Quaternion, Vector3, Zero};
 
@@ -35,6 +39,29 @@ pub const NOTE_SMALL_BOX: NoteBoxDef = NoteBoxDef {
     half: [0.175, 0.175, 0.175],
 };
 
+// Chain links are flat (Beat Saber: BurstSliderNote/NoteCube/BigCuttable and SmallCuttable).
+pub const LINK_BIG_BOX: NoteBoxDef = NoteBoxDef {
+    center: [0.0, -0.25, 0.0],
+    half: [0.4, 0.5, 0.1],
+};
+
+pub const LINK_SMALL_BOX: NoteBoxDef = NoteBoxDef {
+    center: [0.0, 0.0, 0.0],
+    half: [0.175, 0.175, 0.05],
+};
+
+impl NoteBoxDef {
+    // The box elongated towards the player (Beat Saber: BurstSliderGameNoteController.
+    // SetBigCuttableColliderSize, by the distance the link moves in the time to the previous
+    // link), so a swing along the chain cuts the links before they arrive.
+    pub fn elongated(&self, len: f32) -> NoteBoxDef {
+        NoteBoxDef {
+            center: [self.center[0], self.center[1] - len * 0.5, self.center[2]],
+            half: [self.half[0], self.half[1] + len * 0.5, self.half[2]],
+        }
+    }
+}
+
 // Beat Saber: BombNote/Mesh (sphere collider).
 pub const BOMB_RADIUS: f32 = 0.18; // [m]
 
@@ -48,6 +75,11 @@ const SABER_CLASH_DELAY: f32 = 0.1; // [s]
 // Beat Saber: HapticPresetSO (duration [s], strength).
 pub const HAPTIC_CUT: (f32, f32) = (0.13, 1.0);
 pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
+// Chain links and arcs have their own presets in Beat Saber (NoteCutHapticEffect._chainLinkPreset,
+// SliderHapticFeedbackInteractionEffect._hapticPreset), their values are not in the game data
+// that is read here, so these are estimates: short and weak.
+pub const HAPTIC_CHAIN_LINK: (f32, f32) = (0.05, 0.5);
+pub const HAPTIC_ARC: (f32, f32) = (0.01, 0.3);
 
 // Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
 pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
@@ -56,10 +88,7 @@ const MOVEMENT_SAMPLES: usize = 500;
 const SWING_RATING_TIME: f32 = 0.4; // [s]
 
 const MAX_CENTER_DIST: f32 = 0.3; // [m]
-const MAX_BEFORE_CUT_SCORE: f32 = 70.0;
-const MAX_AFTER_CUT_SCORE: f32 = 30.0;
-const MAX_CENTER_DIST_SCORE: f32 = 15.0;
-pub const MAX_CUT_SCORE: u32 = 115;
+pub const MAX_CUT_SCORE: u32 = 115; // Normal note, see ScoreDef.
 
 // Beat Saber: GameEnergyCounter.
 const ENERGY_START: f32 = 0.5;
@@ -68,6 +97,60 @@ const ENERGY_BAD_CUT: f32 = -0.1;
 const ENERGY_MISS: f32 = -0.15;
 const ENERGY_BOMB: f32 = -0.15;
 const ENERGY_OBSTACLE: f32 = -1.3; // [1/s]
+const ENERGY_LINK_GOOD_CUT: f32 = 0.002;
+const ENERGY_LINK_BAD_CUT: f32 = -0.025;
+const ENERGY_LINK_MISS: f32 = -0.03;
+
+// Score of a cut (Beat Saber: ScoreModel.NoteScoreDefinition for the scoring types of the
+// notes): maximum accuracy score, range of the pre-swing and post-swing score (the rating
+// lerps from min to max, min = max is a fixed part), fixed score (chain links).
+#[derive(Clone, Copy)]
+pub struct ScoreDef {
+    pub center_dist: u32,
+    pub before: (u32, u32),
+    pub after: (u32, u32),
+    pub fixed: u32,
+    pub link: bool, // Chain link (energy).
+}
+
+impl ScoreDef {
+    const fn new(center_dist: u32, before: (u32, u32), after: (u32, u32), fixed: u32, link: bool) -> Self {
+        Self {
+            center_dist,
+            before,
+            after,
+            fixed,
+            link,
+        }
+    }
+
+    pub const NORMAL: Self = Self::new(15, (0, 70), (0, 30), 0, false);
+    pub const CHAIN_LINK: Self = Self::new(0, (0, 0), (0, 0), 20, true);
+
+    // Notes with chains and arcs: the head of a chain has no post-swing, the arcs give the full
+    // post-swing to their head and the full pre-swing to their tail.
+    pub fn for_note(chain_head: bool, arc_head: bool, arc_tail: bool) -> Self {
+        match (chain_head, arc_head, arc_tail) {
+            (false, false, false) => Self::NORMAL,
+            (false, true, false) => Self::new(15, (0, 70), (30, 30), 0, false), // ArcHead
+            (false, false, true) => Self::new(15, (70, 70), (0, 30), 0, false), // ArcTail
+            (false, true, true) => Self::new(15, (70, 70), (30, 30), 0, false), // ArcHeadArcTail
+            (true, false, false) => Self::new(15, (0, 70), (0, 0), 0, false), // ChainHead
+            (true, false, true) => Self::new(15, (70, 70), (30, 30), 0, false), // ChainHeadArcTail
+            (true, true, false) => Self::new(15, (0, 70), (30, 30), 0, false), // ChainHeadArcHead
+            (true, true, true) => Self::new(15, (70, 70), (30, 30), 0, false), // ChainHeadArcHeadArcTail
+        }
+    }
+
+    pub fn max(&self) -> u32 {
+        self.center_dist + self.before.1 + self.after.1 + self.fixed
+    }
+
+    // The score depends on the swing (Beat Saber: CutScoreBuffer.Init).
+    fn has_swing(&self) -> bool {
+        self.before.1 > 0 && self.before.0 != self.before.1 || self.after.1 > 0 && self.after.0 != self.after.1
+    }
+}
 
 // Unity: Vector3.Angle [deg].
 fn angle_deg(a: &V3, b: &V3) -> f32 {
@@ -544,13 +627,15 @@ impl SwingRatingCounter {
     }
 }
 
-// Beat Saber: CutScoreBuffer.
-fn calc_cut_score(before_rating: f32, after_rating: f32, center_dist: f32) -> (u32, u32, u32) {
-    let before = round_to_int(MAX_BEFORE_CUT_SCORE * before_rating);
-    let after = round_to_int(MAX_AFTER_CUT_SCORE * after_rating);
-    let acc = round_to_int(MAX_CENTER_DIST_SCORE * (1.0 - (center_dist / MAX_CENTER_DIST).clamp(0.0, 1.0)));
+// Beat Saber: CutScoreBuffer. Returns the score and if the accuracy score is the maximum.
+fn calc_cut_score(def: &ScoreDef, before_rating: f32, after_rating: f32, center_dist: f32) -> (u32, bool) {
+    let lerp = |(min, max): (u32, u32), rating: f32| min as f32 + (max as f32 - min as f32) * rating;
 
-    (before, after, acc)
+    let before = round_to_int(lerp(def.before, before_rating));
+    let after = round_to_int(lerp(def.after, after_rating));
+    let acc = round_to_int(def.center_dist as f32 * (1.0 - (center_dist / MAX_CENTER_DIST).clamp(0.0, 1.0)));
+
+    (before + after + acc + def.fixed, def.center_dist > 0 && acc >= def.center_dist)
 }
 
 struct PendingCut {
@@ -560,6 +645,7 @@ struct PendingCut {
     center_dist: f32,
     multiplier: u32,
     time: f32,
+    def: ScoreDef,
 }
 
 pub struct FinishedCut {
@@ -617,8 +703,8 @@ impl Scoring {
         }
     }
 
-    fn add_max_score(&mut self) {
-        // Perfect play: 1 note x1, 4 notes x2, 8 notes x4, then x8.
+    fn add_max_score(&mut self, max_cut_score: u32) {
+        // Perfect play: 1 note x1, 4 notes x2, 8 notes x4, then x8 (chain links count as notes).
 
         let multiplier = match self.notes_seen {
             0 => 1,
@@ -627,7 +713,7 @@ impl Scoring {
             _ => 8,
         };
 
-        self.max_score += MAX_CUT_SCORE * multiplier;
+        self.max_score += max_cut_score * multiplier;
         self.notes_seen += 1;
     }
 
@@ -665,21 +751,30 @@ impl Scoring {
     }
 
     // Good cut: the swing rating continues with the next blade samples. Returns the id of
-    // the cut and the current (not yet final) score.
-    pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32) -> (u32, u32) {
-        self.add_max_score();
+    // the cut and the current (not yet final) score. Without swing rating (e.g. chain links),
+    // the score is final.
+    #[expect(clippy::too_many_arguments)]
+    pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32, def: &ScoreDef) -> (u32, u32) {
+        self.add_max_score(def.max());
         self.inc_multiplier();
 
         self.good_cuts += 1;
         self.combo += 1;
         self.max_combo = self.max_combo.max(self.combo);
-        self.change_energy(ENERGY_GOOD_CUT);
-
-        let counter = SwingRatingCounter::new(movement, note_pos, note_rot);
-        let (before, after, acc) = calc_cut_score(counter.before_rating, counter.after_rating, center_dist);
+        self.change_energy(if def.link { ENERGY_LINK_GOOD_CUT } else { ENERGY_GOOD_CUT });
 
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+
+        if !def.has_swing() || movement.last().is_none() {
+            let (score, _) = calc_cut_score(def, 0.0, 0.0, center_dist);
+            self.score += score * self.multiplier;
+
+            return (id, score);
+        }
+
+        let counter = SwingRatingCounter::new(movement, note_pos, note_rot);
+        let (score, _) = calc_cut_score(def, counter.before_rating, counter.after_rating, center_dist);
 
         self.pending.push(PendingCut {
             id,
@@ -688,27 +783,36 @@ impl Scoring {
             center_dist,
             multiplier: self.multiplier,
             time,
+            def: *def,
         });
 
-        (id, before + after + acc)
+        (id, score)
     }
 
     pub fn bad_cut(&mut self) {
-        self.add_max_score();
+        self.bad_cut_def(&ScoreDef::NORMAL);
+    }
+
+    pub fn bad_cut_def(&mut self, def: &ScoreDef) {
+        self.add_max_score(def.max());
         self.dec_multiplier();
 
         self.bad_cuts += 1;
         self.combo = 0;
-        self.change_energy(ENERGY_BAD_CUT);
+        self.change_energy(if def.link { ENERGY_LINK_BAD_CUT } else { ENERGY_BAD_CUT });
     }
 
     pub fn miss(&mut self) {
-        self.add_max_score();
+        self.miss_def(&ScoreDef::NORMAL);
+    }
+
+    pub fn miss_def(&mut self, def: &ScoreDef) {
+        self.add_max_score(def.max());
         self.dec_multiplier();
 
         self.misses += 1;
         self.combo = 0;
-        self.change_energy(ENERGY_MISS);
+        self.change_energy(if def.link { ENERGY_LINK_MISS } else { ENERGY_MISS });
     }
 
     pub fn bomb(&mut self) {
@@ -745,15 +849,14 @@ impl Scoring {
             // No blade samples (saber not tracked): finish after the rating time.
 
             if cut.counter.finished || time - cut.time > SWING_RATING_TIME + 0.1 {
-                let (before, after, acc) = calc_cut_score(cut.counter.before_rating, cut.counter.after_rating, cut.center_dist);
-                let score = before + after + acc;
+                let (score, acc_max) = calc_cut_score(&cut.def, cut.counter.before_rating, cut.counter.after_rating, cut.center_dist);
 
                 self.score += score * cut.multiplier;
 
                 finished.push(FinishedCut {
                     id: cut.id,
                     score,
-                    acc_max: acc as f32 >= MAX_CENTER_DIST_SCORE,
+                    acc_max,
                 });
 
                 self.pending.swap_remove(i);

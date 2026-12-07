@@ -920,6 +920,26 @@ impl InstParticleBuf {
     }
 }
 
+// Arc like Beat Saber's sliders (Custom/SliderNoteCrossedStrips): two crossed additive strips
+// along a Bezier path, which is evaluated and moved in the vertex shader (see p_arc.wgsl).
+const INST_ARC_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
+    1 => Float32x4, // p0, w: time until the head arrives
+    2 => Float32x4, // p1, w: speed
+    3 => Float32x4, // p2, w: duration of zone 3
+    4 => Float32x4, // p3, w: duration of the zones 2 and 3
+    5 => Float32x4, // p4, w: distance of zone 2
+    6 => Float32x4, // p5, w: distance of zone 3
+    7 => Float32x4, // p6, w: two segments
+    8 => Float32x4, // color (rgb times intensity), width
+    9 => Float32x4, // y offset of the notes, height of the rise
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstArcBuf {
+    pub data: [[f32; 4]; 9],
+}
+
 #[expect(non_snake_case)]
 #[expect(non_upper_case_globals)]
 pub mod InstShaderSize {
@@ -940,6 +960,7 @@ pub mod InstShaderSize {
     pub static NoteArrow: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowAdd: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
+    pub static Arc: usize = mem::size_of::<super::InstArcBuf>();
 }
 
 #[derive(Clone)]
@@ -959,6 +980,7 @@ pub enum InstShaderType {
     NoteArrow, // Opaque.
     NoteGlowAdd, // Added to the frame.
     NoteGlowDot, // Premultiplied alpha.
+    Arc, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -977,6 +999,7 @@ impl InstShaderType {
             InstShaderType::Note => "note",
             InstShaderType::Particle => "particle",
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
+            InstShaderType::Arc => "arc",
         }
     }
 
@@ -997,6 +1020,7 @@ impl InstShaderType {
             InstShaderType::NoteArrow => (InstShaderSize::NoteArrow, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowAdd => (InstShaderSize::NoteGlowAdd, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
+            InstShaderType::Arc => (InstShaderSize::Arc, INST_ARC_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1022,12 +1046,13 @@ impl InstShaderType {
             InstShaderType::Particle => false, // See is_late().
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
+            InstShaderType::Arc => false, // See is_late().
         }
     }
 
     // Drawn after the opaque objects without sorting (additive, no depth write).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot)
+        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::Arc)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1043,7 +1068,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::Arc => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1087,6 +1112,7 @@ impl InstShaderType {
             InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
             InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
+            InstShaderType::Arc => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bindings.
         }
     }
 }

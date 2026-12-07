@@ -762,6 +762,8 @@ pub struct Beatmap {
     notes: Box<[Note]>,
     obstacles: Box<[Obstacle]>,
     bombs: Box<[Bomb]>,
+    chains: Box<[Chain]>,
+    sliders: Box<[Slider]>,
     events: Box<[LightEvent]>,
     boost_events: Box<[BoostEvent]>,
     event_box_groups: Vec<EventBoxGroup>,
@@ -845,6 +847,8 @@ impl Beatmap {
             notes: notes.into_boxed_slice(),
             obstacles: obstacles.into_boxed_slice(),
             bombs: bombs.into_boxed_slice(),
+            chains: Box::from([]),
+            sliders: Box::from([]),
             events: Box::from([]),
             boost_events: Box::from([]),
             event_box_groups: Vec::new(),
@@ -856,10 +860,18 @@ impl Beatmap {
             notes: notes.into_boxed_slice(),
             obstacles: obstacles.into_boxed_slice(),
             bombs: bombs.into_boxed_slice(),
+            chains: Box::from([]),
+            sliders: Box::from([]),
             events: Box::from([]),
             boost_events: Box::from([]),
             event_box_groups: Vec::new(),
         }
+    }
+
+    fn with_chains_and_sliders(mut self, chains: Vec<Chain>, sliders: Vec<Slider>) -> Self {
+        self.chains = chains.into_boxed_slice();
+        self.sliders = sliders.into_boxed_slice();
+        self
     }
 
     fn with_events(mut self, events: Vec<LightEvent>, boost_events: Vec<BoostEvent>) -> Self {
@@ -897,6 +909,16 @@ impl Beatmap {
     pub fn get_bombs(&self) -> &[Bomb] {
         &self.bombs
     }
+
+    // Chains (Beat Saber: burst sliders), since map version 3.
+    pub fn get_chains(&self) -> &[Chain] {
+        &self.chains
+    }
+
+    // Arcs (Beat Saber: sliders), since map version 3.
+    pub fn get_sliders(&self) -> &[Slider] {
+        &self.sliders
+    }
 }
 
 pub struct Note {
@@ -905,18 +927,19 @@ pub struct Note {
     y: f32,
     note_type: NoteType,
     cut_dir: NoteCutDir,
+    angle_offset: f32,
     color_opt: Option<Color>,
     notejump_speed_opt: Option<f32>,
     notejump_bpm_offset_opt: Option<f32>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NoteType {
     Left,
     Right,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum NoteCutDir {
     #[default]
     Up,
@@ -939,10 +962,17 @@ impl Note {
             y,
             note_type,
             cut_dir,
+            angle_offset: 0.0,
             color_opt,
             notejump_speed_opt,
             notejump_bpm_offset_opt,
         }
+    }
+
+    // Angle offset of the cut direction (since map version 3, "a").
+    fn with_angle_offset(mut self, angle_offset: f32) -> Self {
+        self.angle_offset = if angle_offset.is_finite() { angle_offset } else { 0.0 };
+        self
     }
 
     pub fn get_bpm_pos(&self) -> f32 {
@@ -965,6 +995,11 @@ impl Note {
         self.cut_dir
     }
 
+    // Counterclockwise rotation of the cut direction [deg] (Beat Saber: cutDirectionAngleOffset).
+    pub fn get_angle_offset(&self) -> f32 {
+        self.angle_offset
+    }
+
     pub fn get_color_opt(&self) -> Option<&Color> {
         self.color_opt.as_ref()
     }
@@ -976,6 +1011,49 @@ impl Note {
     pub fn get_notejump_bpm_offset_opt(&self) -> Option<f32> {
         self.notejump_bpm_offset_opt
     }
+}
+
+// Chain (Beat Saber: burst slider): the head is a color note at the same position, the links
+// (slices) follow on a curve to the tail. Positions are grid coordinates like Note::x/y.
+pub struct Chain {
+    pub bpm_pos: f32,
+    pub x: f32,
+    pub y: f32,
+    pub note_type: NoteType,
+    pub cut_dir: NoteCutDir,
+    pub angle_offset: f32, // [deg], see Note::get_angle_offset().
+    pub tail_bpm_pos: f32,
+    pub tail_x: f32,
+    pub tail_y: f32,
+    pub slice_count: u32, // Including the head.
+    pub squish: f32,
+}
+
+// Arc (Beat Saber: slider): a glowing ribbon from the head to the tail, usually starting and
+// ending at color notes. Positions are grid coordinates like Note::x/y.
+pub struct Slider {
+    pub bpm_pos: f32,
+    pub x: f32,
+    pub y: f32,
+    pub note_type: NoteType,
+    pub cut_dir: NoteCutDir,
+    pub angle_offset: f32, // [deg]
+    pub mult: f32, // Length multiplier of the control point at the head.
+    pub tail_bpm_pos: f32,
+    pub tail_x: f32,
+    pub tail_y: f32,
+    pub tail_cut_dir: NoteCutDir,
+    pub tail_angle_offset: f32, // [deg]
+    pub tail_mult: f32,
+    pub mid_anchor: SliderMidAnchor,
+}
+
+// Beat Saber: SliderMidAnchorMode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SliderMidAnchor {
+    Straight,
+    Clockwise,
+    CounterClockwise,
 }
 
 pub struct Obstacle {
@@ -1283,6 +1361,10 @@ struct Beatmap_V3 {
     obstacles: Vec<Beatmap_V3_Obstacle>,
     #[serde(rename = "bombNotes")]
     bombs: Vec<Beatmap_V3_Bomb>,
+    #[serde(rename = "burstSliders", default)]
+    chains: Vec<Value>, // Parsed leniently, see parse_v3_chains().
+    #[serde(rename = "sliders", default)]
+    sliders: Vec<Value>, // Parsed leniently, see parse_v3_sliders().
     #[serde(rename = "basicBeatmapEvents", default)]
     events: Vec<Value>, // Parsed leniently, see parse_events().
     #[serde(rename = "colorBoostBeatmapEvents", default)]
@@ -1315,14 +1397,14 @@ impl Beatmap_V3 {
                 notejump_bpm_offset_opt = custom_data.notejump_bpm_offset_opt;
             }
 
-            let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note.cut_dir, color_opt, notejump_speed_opt, notejump_bpm_offset_opt);
+            let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note.cut_dir, color_opt, notejump_speed_opt, notejump_bpm_offset_opt).with_angle_offset(raw_note.angle_offset);
             notes.push(note);
         }
 
         for raw_obstacle in self.obstacles {
             let (mut x, mut y, mut width, mut height) = match parse_obstacle(raw_obstacle.x, raw_obstacle.y, raw_obstacle.width, raw_obstacle.height) {
                 Ok(r) => r,
-                Err(_) => continue, 
+                Err(_) => continue,
             };
 
             let (bpm_pos, duration, fast) = convert_duration(raw_obstacle.bpm_pos, raw_obstacle.duration);
@@ -1385,7 +1467,10 @@ impl Beatmap_V3 {
         boost_events.extend(parse_boost_events(&self.boost_events, "b", "o"));
         boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events))
+        let chains = parse_v3_chains(&self.chains, &notes);
+        let sliders = parse_v3_sliders(&self.sliders, &notes);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_chains_and_sliders(chains, sliders))
     }
 }
 
@@ -1399,6 +1484,8 @@ struct Beatmap_V3_Note {
     note_type: i32,
     #[serde(rename = "d")]
     cut_dir: NoteCutDir,
+    #[serde(rename = "a", default)]
+    angle_offset: f32,
     #[serde(rename = "customData")]
     custom_data_opt: Option<Beatmap_V3_Note_CustomData>,
 }
@@ -1474,6 +1561,14 @@ struct Beatmap_V4 {
     bombs: Vec<Beatmap_V4_Bomb>,
     #[serde(rename = "bombNotesData")]
     bomb_datas: Vec<Beatmap_V4_BombData>,
+    #[serde(rename = "chains")]
+    chains: Vec<Value>, // Parsed leniently, see parse_v4_chains().
+    #[serde(rename = "chainsData")]
+    chain_datas: Vec<Value>,
+    #[serde(rename = "arcs")]
+    sliders: Vec<Value>, // Parsed leniently, see parse_v4_sliders().
+    #[serde(rename = "arcsData")]
+    slider_datas: Vec<Value>,
 }
 
 impl Beatmap_V4 {
@@ -1482,17 +1577,20 @@ impl Beatmap_V4 {
         let mut obstacles = Vec::new();
         let mut bombs = Vec::new();
 
-        for raw_note in self.notes {
-            if let Some(raw_note_data) = self.note_datas.get(raw_note.data_index as usize) { 
+        for raw_note in &self.notes {
+            if let Some(raw_note_data) = self.note_datas.get(raw_note.data_index as usize) {
                 let (x, y, note_type) = match parse_note(raw_note_data.x, raw_note_data.y, raw_note_data.note_type) {
                     Ok(r) => r,
-                    Err(_) => continue, 
+                    Err(_) => continue,
                 };
 
-                let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note_data.cut_dir, None, None, None);
+                let note = Note::new(raw_note.bpm_pos, x, y, note_type, raw_note_data.cut_dir, None, None, None).with_angle_offset(raw_note_data.angle_offset);
                 notes.push(note);
             }
         }
+
+        let chains = parse_v4_chains(&self.chains, &self.chain_datas, &self.note_datas);
+        let sliders = parse_v4_sliders(&self.sliders, &self.slider_datas, &self.note_datas);
 
         for raw_obstacle in self.obstacles {
             if let Some(raw_obstacle_data) = self.obstacle_datas.get(raw_obstacle.data_index as usize) { 
@@ -1518,13 +1616,13 @@ impl Beatmap_V4 {
             }
         }
 
-        Ok(Beatmap::new(notes, obstacles, bombs))
+        Ok(Beatmap::new(notes, obstacles, bombs).with_chains_and_sliders(chains, sliders))
     }
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Beatmap_V4_Note { 
+struct Beatmap_V4_Note {
     #[serde(rename = "b")]
     bpm_pos: f32,
     #[serde(rename = "i")]
@@ -1533,13 +1631,15 @@ struct Beatmap_V4_Note {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Beatmap_V4_NoteData { 
+struct Beatmap_V4_NoteData {
     x: i32,
     y: i32,
     #[serde(rename = "c")]
     note_type: i32,
     #[serde(rename = "d")]
     cut_dir: NoteCutDir,
+    #[serde(rename = "a")]
+    angle_offset: f32,
 }
 
 #[derive(Deserialize, Default)]
@@ -1667,6 +1767,173 @@ fn json_bool(value: &Value, key: &str) -> Option<bool> {
 
 fn json_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+// Chains and arcs are parsed leniently like the events: Beat Saber omits fields with default
+// values (0), invalid entries are skipped.
+
+fn json_i32_or_0(value: &Value, key: &str) -> i32 {
+    value.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).map_or(0, |v| v as i32)
+}
+
+fn json_f32_or(value: &Value, key: &str, default: f32) -> f32 {
+    json_f32(value, key).filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+fn parse_cut_dir(raw: i32) -> Option<NoteCutDir> {
+    match raw {
+        0 => Some(NoteCutDir::Up),
+        1 => Some(NoteCutDir::Down),
+        2 => Some(NoteCutDir::Left),
+        3 => Some(NoteCutDir::Right),
+        4 => Some(NoteCutDir::UpLeft),
+        5 => Some(NoteCutDir::UpRight),
+        6 => Some(NoteCutDir::DownLeft),
+        7 => Some(NoteCutDir::DownRight),
+        8 => Some(NoteCutDir::Any),
+        _ => None,
+    }
+}
+
+fn parse_mid_anchor(raw: i32) -> SliderMidAnchor {
+    match raw {
+        1 => SliderMidAnchor::Clockwise,
+        2 => SliderMidAnchor::CounterClockwise,
+        _ => SliderMidAnchor::Straight,
+    }
+}
+
+fn parse_tail_pos(raw_x: i32, raw_y: i32) -> Option<(f32, f32)> {
+    ((0..=3).contains(&raw_x) && (0..=2).contains(&raw_y)).then(|| convert_pos(raw_x, raw_y))
+}
+
+// Angle offset of the color note at the position (map version 3 has none for chains and arcs,
+// they are attached to the color notes).
+fn find_angle_offset(notes: &[Note], bpm_pos: f32, x: f32, y: f32, note_type: NoteType) -> f32 {
+    notes.iter()
+        .find(|note| (note.bpm_pos - bpm_pos).abs() < 1.0e-3 && note.x == x && note.y == y && note.note_type == note_type)
+        .map_or(0.0, |note| note.angle_offset)
+}
+
+const MAX_CHAIN_SLICES: i32 = 256;
+
+// Map version 3: burstSliders (b, x, y, c, d, tb, tx, ty, sc, s).
+fn parse_v3_chains(raw_chains: &[Value], notes: &[Note]) -> Vec<Chain> {
+    raw_chains.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
+        let bpm_pos = json_f32_or(raw, "b", 0.0);
+        let tail_bpm_pos = json_f32_or(raw, "tb", 0.0);
+        let (x, y, note_type) = parse_note(json_i32_or_0(raw, "x"), json_i32_or_0(raw, "y"), json_i32_or_0(raw, "c")).ok()?;
+        let cut_dir = parse_cut_dir(json_i32_or_0(raw, "d"))?;
+        let (tail_x, tail_y) = parse_tail_pos(json_i32_or_0(raw, "tx"), json_i32_or_0(raw, "ty"))?;
+
+        (tail_bpm_pos >= bpm_pos).then(|| Chain {
+            bpm_pos,
+            x,
+            y,
+            note_type,
+            cut_dir,
+            angle_offset: find_angle_offset(notes, bpm_pos, x, y, note_type),
+            tail_bpm_pos,
+            tail_x,
+            tail_y,
+            slice_count: json_i32_or_0(raw, "sc").clamp(0, MAX_CHAIN_SLICES) as u32,
+            squish: json_f32_or(raw, "s", 1.0),
+        })
+    }).collect()
+}
+
+// Map version 3: sliders (b, c, x, y, d, mu, tb, tx, ty, tc, tmu, m).
+fn parse_v3_sliders(raw_sliders: &[Value], notes: &[Note]) -> Vec<Slider> {
+    raw_sliders.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
+        let bpm_pos = json_f32_or(raw, "b", 0.0);
+        let tail_bpm_pos = json_f32_or(raw, "tb", 0.0);
+        let (x, y, note_type) = parse_note(json_i32_or_0(raw, "x"), json_i32_or_0(raw, "y"), json_i32_or_0(raw, "c")).ok()?;
+        let cut_dir = parse_cut_dir(json_i32_or_0(raw, "d"))?;
+        let (tail_x, tail_y) = parse_tail_pos(json_i32_or_0(raw, "tx"), json_i32_or_0(raw, "ty"))?;
+        let tail_cut_dir = parse_cut_dir(json_i32_or_0(raw, "tc"))?;
+
+        (tail_bpm_pos >= bpm_pos).then(|| Slider {
+            bpm_pos,
+            x,
+            y,
+            note_type,
+            cut_dir,
+            angle_offset: find_angle_offset(notes, bpm_pos, x, y, note_type),
+            mult: json_f32_or(raw, "mu", 0.0),
+            tail_bpm_pos,
+            tail_x,
+            tail_y,
+            tail_cut_dir,
+            tail_angle_offset: find_angle_offset(notes, tail_bpm_pos, tail_x, tail_y, note_type),
+            tail_mult: json_f32_or(raw, "tmu", 0.0),
+            mid_anchor: parse_mid_anchor(json_i32_or_0(raw, "m")),
+        })
+    }).collect()
+}
+
+// Map version 4: chains (hb, tb, i: index of the head in colorNotesData, ci: index in
+// chainsData) and chainsData (tx, ty, c: slice count, s: squish).
+fn parse_v4_chains(raw_chains: &[Value], raw_chain_datas: &[Value], note_datas: &[Beatmap_V4_NoteData]) -> Vec<Chain> {
+    let null = Value::Null; // Missing data: default values.
+
+    raw_chains.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
+        let bpm_pos = json_f32_or(raw, "hb", 0.0);
+        let tail_bpm_pos = json_f32_or(raw, "tb", 0.0);
+        let head = note_datas.get(usize::try_from(json_i32_or_0(raw, "i")).ok()?)?;
+        let data = usize::try_from(json_i32_or_0(raw, "ci")).ok().and_then(|index| raw_chain_datas.get(index)).unwrap_or(&null);
+
+        let (x, y, note_type) = parse_note(head.x, head.y, head.note_type).ok()?;
+        let (tail_x, tail_y) = parse_tail_pos(json_i32_or_0(data, "tx"), json_i32_or_0(data, "ty"))?;
+
+        (tail_bpm_pos >= bpm_pos).then(|| Chain {
+            bpm_pos,
+            x,
+            y,
+            note_type,
+            cut_dir: head.cut_dir,
+            angle_offset: if head.angle_offset.is_finite() { head.angle_offset } else { 0.0 },
+            tail_bpm_pos,
+            tail_x,
+            tail_y,
+            slice_count: json_i32_or_0(data, "c").clamp(0, MAX_CHAIN_SLICES) as u32,
+            squish: json_f32_or(data, "s", 1.0),
+        })
+    }).collect()
+}
+
+// Map version 4: arcs (hb, tb, hi/ti: index of the head/tail in colorNotesData, ai: index in
+// arcsData) and arcsData (m, tm: control point multipliers, a: mid anchor mode).
+fn parse_v4_sliders(raw_sliders: &[Value], raw_slider_datas: &[Value], note_datas: &[Beatmap_V4_NoteData]) -> Vec<Slider> {
+    let null = Value::Null; // Missing data: default values.
+
+    raw_sliders.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
+        let bpm_pos = json_f32_or(raw, "hb", 0.0);
+        let tail_bpm_pos = json_f32_or(raw, "tb", 0.0);
+        let head = note_datas.get(usize::try_from(json_i32_or_0(raw, "hi")).ok()?)?;
+        let tail = note_datas.get(usize::try_from(json_i32_or_0(raw, "ti")).ok()?)?;
+        let data = usize::try_from(json_i32_or_0(raw, "ai")).ok().and_then(|index| raw_slider_datas.get(index)).unwrap_or(&null);
+
+        let (x, y, note_type) = parse_note(head.x, head.y, head.note_type).ok()?;
+        let (tail_x, tail_y) = parse_tail_pos(tail.x, tail.y)?;
+        let finite_or_0 = |v: f32| if v.is_finite() { v } else { 0.0 };
+
+        (tail_bpm_pos >= bpm_pos).then(|| Slider {
+            bpm_pos,
+            x,
+            y,
+            note_type,
+            cut_dir: head.cut_dir,
+            angle_offset: finite_or_0(head.angle_offset),
+            mult: json_f32_or(data, "m", 0.0),
+            tail_bpm_pos,
+            tail_x,
+            tail_y,
+            tail_cut_dir: tail.cut_dir,
+            tail_angle_offset: finite_or_0(tail.angle_offset),
+            tail_mult: json_f32_or(data, "tm", 0.0),
+            mid_anchor: parse_mid_anchor(json_i32_or_0(data, "a")),
+        })
+    }).collect()
 }
 
 // Light events with event type 5 are color boost events.

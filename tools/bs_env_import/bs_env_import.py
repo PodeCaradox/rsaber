@@ -1993,6 +1993,44 @@ def export_note_reflection(env, note_cube, model_dir):
     return True
 
 
+def export_chain_arc_models(env, store, model_dir):
+    """Chain links and arcs (Beat Saber: BurstSliderNote, the slider prefabs):
+    - note_slice_l, note_slice_r: halves of the link (CubeNoteSliceHD) in the space of the notes.
+    - link_circle: quad of the dot on the link (NoteCircleGlow, the texture of the note dot).
+    The arcs need no data: the noise texture of SliderCrossedStrips is DXT1 without alpha
+    and therefore has no visible effect."""
+    done = []
+
+    link = _node_of(env, "BurstSliderNote")
+    cube = _child(link, "NoteCube") if link is not None else None
+    mesh = _mesh_of(cube) if cube is not None else None
+    if mesh is not None:
+        m = decode_mesh(mesh, mesh["__file"])
+        pos = [(p[0] * 2.0, p[2] * 2.0, p[1] * 2.0) for p in m["positions"]]
+        nrm = [(n[0], n[2], n[1]) for n in (m["normals"] or [(0.0, 1.0, 0.0)] * len(pos))]
+        tris = []
+        for sub in m["submeshes"]:
+            tris += [tuple(sub[i:i + 3]) for i in range(0, len(sub) - 2, 3)]
+        store.add("note_slice_l", pos, nrm, [t for t in tris if sum(pos[i][0] for i in t) < 0])
+        store.add("note_slice_r", pos, nrm, [t for t in tris if sum(pos[i][0] for i in t) >= 0])
+        done.append("link")
+
+        # Unity's quad (-0.5..0.5, facing -z) like the glows of the notes (UV in the normal).
+        circle = _child(cube, "Circle")
+        tr = _transform_of(circle) if circle is not None else None
+        if tr is not None:
+            lp, lr, ls = tr["m_LocalPosition"], tr["m_LocalRotation"], tr["m_LocalScale"]
+            qpos, uvs = [], []
+            for qx, qy in ((-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)):
+                v = qrot((lr["x"], lr["y"], lr["z"], lr["w"]), (qx * ls["x"], qy * ls["y"], 0.0))
+                v = (v[0] + lp["x"], v[1] + lp["y"], v[2] + lp["z"])
+                qpos.append((v[0] * 2.0, v[2] * 2.0, v[1] * 2.0))
+                uvs.append((qx + 0.5, qy + 0.5, 0.0))
+            store.add("link_circle", qpos, uvs, [(0, 1, 2), (2, 1, 3)], normalize=False)
+
+    return done
+
+
 class ModelStore:
     def __init__(self):
         self.vertices = bytearray()
@@ -2112,6 +2150,7 @@ def export_models(shared_bundles, bundle_dir, out_dir):
     os.makedirs(model_dir, exist_ok=True)
 
     glows = export_note_glows(env, note_cube, store, model_dir) if note_cube is not None else []
+    chain_arc = export_chain_arc_models(env, store, model_dir)
 
     with open(os.path.join(model_dir, "models.bin"), "wb") as f:
         f.write(store.vertices)
@@ -2125,6 +2164,8 @@ def export_models(shared_bundles, bundle_dir, out_dir):
         names.append("note reflection")
     if glows:
         names.append("glow textures (%s)" % ", ".join(glows))
+    if chain_arc:
+        names.append("chains and arcs (%s)" % ", ".join(chain_arc))
 
     print("  Models: {}".format(", ".join(names)))
 
