@@ -1,0 +1,15 @@
+{
+  "_version": "2.6.0",
+  "_notes": [
+    {"_time": 1, "_lineIndex": 1, "_lineLayer": 0, "_type": 0, "_cutDirection": 1},
+    {"_time": 2, "_lineIndex": 2, "_lineLayer": 0, "_type": 1, "_cutDirection": 1},
+    {"_time": 3, "_lineIndex": 2, "_lineLayer": 1, "_type": 3, "_cutDirection": 0}
+  ],
+  "_sliders": [
+    {"_colorType": 0, "_headTime": 1, "_headLineIndex": 1, "_headLineLayer": 0, "_headControlPointLengthMultiplier": 1, "_headCutDirection": 1,
+     "_tailTime": 2, "_tailLineIndex": 1, "_tailLineLayer": 2, "_tailControlPointLengthMultiplier": 1, "_tailCutDirection": 0, "_sliderMidAnchorMode": 0}
+  ],
+  "_obstacles": [{"_time": 4, "_lineIndex": 0, "_type": 0, "_duration": 1, "_width": 1}],
+  "_events": [{"_time": 0, "_type": 0, "_value": 1, "_floatValue": 1}, {"_time": 1, "_type": 5, "_value": 1}],
+  "_waypoints": []
+}

@@ -391,6 +391,11 @@ impl BeatmapInfo {
     pub fn get_env_removal(&self) -> &[String] {
         &self.env_removal
     }
+
+    #[expect(dead_code, reason = "Used by tools/mapcheck.")]
+    pub fn get_filename(&self) -> &str {
+        &self.filename
+    }
 }
 
 #[derive(Deserialize)]
@@ -1439,7 +1444,7 @@ impl Beatmap_V2 {
                 let mut notejump_speed_opt = None;
                 let mut notejump_bpm_offset_opt = None;
 
-                if let Some(custom_data) = raw_note.custom_data_opt {
+                if let Some(custom_data) = raw_note.custom_data_opt.0 {
                     color_opt = match parse_noodle_color(custom_data.color_opt.as_deref()) {
                         Ok(color_opt) => color_opt,
                         Err(_) => continue,
@@ -1494,7 +1499,7 @@ impl Beatmap_V2 {
             let mut notejump_bpm_offset_opt = None;
             let mut custom_geometry = false;
 
-            if let Some(custom_data) = raw_obstacle.custom_data_opt {
+            if let Some(custom_data) = raw_obstacle.custom_data_opt.0 {
                 match parse_noodle_pos(custom_data.pos_opt.as_deref()) {
                     Ok(pos_opt) => if let Some(pos) = pos_opt {
                         (x, y) = (pos.0, pos.1);
@@ -1566,8 +1571,8 @@ struct Beatmap_V2_Note {
     note_type: i32,
     #[serde(rename = "_cutDirection")]
     cut_dir: NoteCutDir,
-    #[serde(rename = "_customData")]
-    custom_data_opt: Option<Beatmap_V2_Note_CustomData>,
+    #[serde(rename = "_customData", default)]
+    custom_data_opt: Lenient<Beatmap_V2_Note_CustomData>, // Mod data: ignored if invalid
 }
 
 #[derive(Deserialize)]
@@ -1597,8 +1602,8 @@ struct Beatmap_V2_Obstacle {
     height_opt: Option<i32>,
     #[serde(rename = "_type", deserialize_with = "de_int_opt")]
     obstacle_type_opt: Option<i32>,
-    #[serde(rename = "_customData")]
-    custom_data_opt: Option<Beatmap_V2_Obstacle_CustomData>,
+    #[serde(rename = "_customData", default)]
+    custom_data_opt: Lenient<Beatmap_V2_Obstacle_CustomData>, // Mod data: ignored if invalid
 }
 
 #[derive(Deserialize)]
@@ -1664,7 +1669,7 @@ impl Beatmap_V3 {
             let mut notejump_speed_opt = None;
             let mut notejump_bpm_offset_opt = None;
 
-            if let Some(custom_data) = raw_note.custom_data_opt {
+            if let Some(custom_data) = raw_note.custom_data_opt.0 {
                 color_opt = match parse_noodle_color(custom_data.color_opt.as_deref()) {
                     Ok(color_opt) => color_opt,
                     Err(_) => continue,
@@ -1693,7 +1698,7 @@ impl Beatmap_V3 {
             let mut notejump_bpm_offset_opt = None;
             let mut custom_geometry = false;
 
-            if let Some(custom_data) = raw_obstacle.custom_data_opt {
+            if let Some(custom_data) = raw_obstacle.custom_data_opt.0 {
                 match parse_noodle_pos(custom_data.pos_opt.as_deref()) {
                     Ok(pos_opt) => if let Some(pos) = pos_opt {
                         (x, y) = (pos.0, pos.1);
@@ -1781,8 +1786,8 @@ struct Beatmap_V3_Note {
     cut_dir: NoteCutDir,
     #[serde(rename = "a")]
     angle_offset: f32,
-    #[serde(rename = "customData")]
-    custom_data_opt: Option<Beatmap_V3_Note_CustomData>,
+    #[serde(rename = "customData", default)]
+    custom_data_opt: Lenient<Beatmap_V3_Note_CustomData>, // Mod data: ignored if invalid
 }
 
 #[derive(Deserialize)]
@@ -1810,8 +1815,8 @@ struct Beatmap_V3_Obstacle {
     width: i32,
     #[serde(rename = "h", deserialize_with = "de_int")]
     height: i32,
-    #[serde(rename = "customData")]
-    custom_data_opt: Option<Beatmap_V3_Obstacle_CustomData>,
+    #[serde(rename = "customData", default)]
+    custom_data_opt: Lenient<Beatmap_V3_Obstacle_CustomData>, // Mod data: ignored if invalid
 }
 
 #[derive(Deserialize)]

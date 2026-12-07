@@ -75,6 +75,51 @@ jobs:
           --prerelease \
           --target "${GITHUB_SHA}"
 
+  # Map loader tests: tools/mapcheck compiles the map parsing modules of rsaber_lib standalone.
+  mapcheck:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Update rust
+      run: rustup update
+
+    - name: Cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          tools/mapcheck/target
+        key: mapcheck-${{ hashFiles('tools/mapcheck/Cargo.toml') }}
+        restore-keys: mapcheck-
+
+    - name: Test
+      run: cargo test --manifest-path tools/mapcheck/Cargo.toml -- --nocapture
+
+    - name: Build
+      run: |
+        cargo build --release --manifest-path tools/mapcheck/Cargo.toml
+        mkdir -p output
+        cp tools/mapcheck/target/release/mapcheck output/mapcheck_linux_x86_64
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: mapcheck_linux_x86_64
+        path: output/mapcheck_linux_x86_64
+
+    # Sample of BeatSaver maps of all format versions. Informational: broken community maps or
+    # an unreachable BeatSaver don't fail the build.
+    - name: BeatSaver maps
+      continue-on-error: true
+      run: |
+        python3 tools/mapcheck/beatsaver_sample.py /tmp/beatsaver 12
+        output/mapcheck_linux_x86_64 -v /tmp/beatsaver | tee /tmp/beatsaver_report.txt
+        { echo '```'; grep -v '^  ' /tmp/beatsaver_report.txt | tail -n 200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
   shaders:
     runs-on: ubuntu-24.04
 

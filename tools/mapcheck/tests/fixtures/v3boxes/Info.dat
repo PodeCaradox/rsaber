@@ -1,0 +1,25 @@
+{
+  "_version": "2.1.0",
+  "_songName": "Fixture v3",
+  "_songAuthorName": "rsaber",
+  "_levelAuthorName": "rsaber",
+  "_beatsPerMinute": 120,
+  "_songFilename": "song.ogg",
+  "_coverImageFilename": "cover.jpg",
+  "_environmentName": "WeaveEnvironment",
+  "_difficultyBeatmapSets": [
+    {
+      "_beatmapCharacteristicName": "Standard",
+      "_difficultyBeatmaps": [
+        {
+          "_difficulty": "Expert",
+          "_difficultyRank": 7,
+          "_beatmapFilename": "Expert.dat",
+          "_noteJumpMovementSpeed": 16,
+          "_noteJumpStartBeatOffset": 0,
+          "_customData": {"_color": "not a color"}
+        }
+      ]
+    }
+  ]
+}

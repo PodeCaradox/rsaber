@@ -6,3 +6,6 @@ __pycache__/
 
 # Imported Beat Saber environments (personal use only, never commit)
 environments/
+
+# tools/mapcheck build output
+/tools/mapcheck/target
