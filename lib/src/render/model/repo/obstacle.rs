@@ -314,6 +314,20 @@ impl Obstacle {
         Some(t_opt.map(|t| a + (b - a) * t))
     }
 
+    // Is the point inside the (visible) obstacle? Beat Saber: PlayerHeadAndObstacleInteraction
+    // (the head position in the bounds of the obstacle).
+    pub fn contains_point(&self, p: &Vector3<f32>) -> bool {
+        let inner = self.inner.borrow();
+
+        if !self.handle.get_visible(0) {
+            return false;
+        }
+
+        let half = [inner.scale.0 * POS, inner.scale.1 * POS, inner.scale.2 * POS];
+        let lp = inner.rot.conjugate() * (p - inner.pos);
+        (0..3).all(|axis| lp[axis].abs() <= half[axis])
+    }
+
     pub fn calc_box(&self) -> (Vector3<f32>, Vector3<f32>) {
         // Calculate bounding box, left-front-bottom and right-back-top.
 

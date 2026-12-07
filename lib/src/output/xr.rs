@@ -774,6 +774,7 @@ impl XROutput {
                         let scene_input = SceneInput {
                             pose_l_opt: pose_l_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                             pose_r_opt: pose_r_opt.as_ref().map(|pose| pose as &dyn ScenePose),
+                            head_pos_opt: Some(*frame.get_cam_pos()),
                             display_instant_opt,
                         };
 

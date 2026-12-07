@@ -7,7 +7,7 @@ use std::time::Instant;
 use cgmath::{Angle, Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::asset::AssetManagerRc;
-use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioTimestamp, HitSoundBank, HitSoundsHandle};
+use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioTimestamp, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
@@ -18,7 +18,7 @@ use crate::songinfo::{ColorScheme, NoteCutDir, NoteType, ObstacleDepth, SongInfo
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume};
+use super::gameplay::{BOMB_RADIUS, CutInfo, CutRect, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, NOTE_BIG_BOX, NOTE_SMALL_BOX, SABER_LEN, SaberMovement, Scoring, check_saber_clash, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, ScoreHud, UILoop, UIManagerRc};
@@ -261,6 +261,7 @@ struct BombInfo {
 struct AudioInfo {
     handle: AudioFileHandle,
     ts: AudioTimestamp,
+    lowpass: AudioLowPassHandle, // Muffled song while the head is in a wall.
 }
 
 struct Inner {
@@ -800,11 +801,13 @@ impl Game {
             let asset_file = param.asset_mgr.open(song_info.get_song_filename()).map_err(|e| format!("Unable to open audio file: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
 
             let (input, handle) = AudioFile::new(asset_file);
+            let (input, lowpass) = AudioLowPass::new(input);
             let ts = audio_engine.add(input);
 
             let audio_info = AudioInfo {
                 handle,
                 ts,
+                lowpass,
             };
 
             Some(audio_info)
@@ -991,6 +994,14 @@ impl Game {
                     alive_objs.append(&mut new_alive_objs);
                 },
             }
+        }
+
+        // Head in walls (Beat Saber: the song is muffled with a low-pass filter).
+
+        game_stats.update_head_in_obstacles(scene_input);
+
+        if let Some(audio_info) = &self.audio_info_opt {
+            audio_info.lowpass.set_target(if game_stats.is_head_in_obstacle() { LOWPASS_MUFFLED } else { LOWPASS_NORMAL });
         }
 
         // Score (post swing rating), effects and HUD.
@@ -1581,6 +1592,12 @@ impl Obj for ObstacleObj {
                 }
             }
         }
+
+        // Head in the wall.
+
+        if let Some(head_pos) = &scene_input.head_pos_opt && obstacle_info.obstacle.contains_point(head_pos) {
+            game_stats.head_in_obstacle();
+        }
         
         UpdateResult::Keep
     }
@@ -1689,7 +1706,13 @@ struct GameStats {
     random: Cell<u32>,
     cut_fx: CutFx,
     flying_texts: FlyingTexts,
+    head_obstacles: u32, // Obstacles containing the head in this frame.
+    head_in_obstacle: bool,
+    head_haptic_end: f32, // [s]
 }
+
+// Beat Saber: HeadInObstacleHapticEffect._minimalHapticDuration
+const HEAD_HAPTIC_MIN_DURATION: f32 = 0.2; // [s]
 
 impl GameStats {
     fn new(hit_sounds_opt: Option<(HitSoundBank, HitSoundsHandle)>, cut_fx: CutFx, flying_texts: FlyingTexts) -> Self {
@@ -1706,6 +1729,9 @@ impl GameStats {
             random: Cell::new(0x2545_F491),
             cut_fx,
             flying_texts,
+            head_obstacles: 0,
+            head_in_obstacle: false,
+            head_haptic_end: -1.0,
         }
     }
 
@@ -1724,6 +1750,42 @@ impl GameStats {
     // Current blade (bottom, top) of a saber.
     fn get_blade(&self, index: usize) -> Option<(Vector3<f32>, Vector3<f32>)> {
         self.movements[index].last().map(|sample| (sample.bottom, sample.top))
+    }
+
+    // The head is inside an obstacle in this frame.
+    fn head_in_obstacle(&mut self) {
+        self.head_obstacles += 1;
+    }
+
+    fn is_head_in_obstacle(&self) -> bool {
+        self.head_in_obstacle
+    }
+
+    // After all obstacles were checked, like in Beat Saber (PlayerHeadAndObstacleInteraction):
+    // entering walls breaks the combo and decreases the multiplier, inside the energy drains,
+    // both controllers rumble (at least 0.2 s).
+    fn update_head_in_obstacles(&mut self, scene_input: &SceneInput) {
+        let inside = self.head_obstacles > 0;
+        self.head_obstacles = 0;
+
+        if inside && !self.head_in_obstacle {
+            self.scoring.head_entered_obstacles();
+            self.head_haptic_end = self.time + HEAD_HAPTIC_MIN_DURATION;
+            self.changed();
+        }
+
+        if inside {
+            self.scoring.obstacle(self.dt);
+            self.changed();
+        }
+
+        if inside || self.time < self.head_haptic_end {
+            for pose in [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten() {
+                pose.apply_haptic_preset(HAPTIC_HEAD_IN_OBSTACLE.0, HAPTIC_HEAD_IN_OBSTACLE.1);
+            }
+        }
+
+        self.head_in_obstacle = inside;
     }
 
     fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, color: &Color) {

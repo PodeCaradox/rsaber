@@ -34,6 +34,9 @@ pub struct SceneInput<'a> {
     pub pose_l_opt: Option<&'a dyn ScenePose>,
     pub pose_r_opt: Option<&'a dyn ScenePose>,
 
+    // Position of the head (center between the eyes) in game space, if known.
+    pub head_pos_opt: Option<Vector3<f32>>,
+
     // Predicted point in time when the frame being rendered becomes visible (if known).
     // The poses are predicted for the same point in time.
     pub display_instant_opt: Option<Instant>,
