@@ -9,6 +9,7 @@ use std::rc::Rc;
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
 use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
+use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
@@ -47,6 +48,27 @@ impl Surface {
         match self {
             Surface::Phong(model) => model.set_transform(scale, rot, pos),
             Surface::Lit(model, _) => model.set_transform(scale, rot, pos),
+        }
+    }
+
+    fn set_visible(&self, visible: bool) {
+        match self {
+            Surface::Phong(model) => model.set_visible(visible),
+            Surface::Lit(model, _) => model.set_visible(visible),
+        }
+    }
+
+    // Material properties set by float FX events (only lit surfaces, see FxState).
+    fn set_fx(&self, props: &[u32; 4], values: &[Option<f32>; 4]) {
+        if let Surface::Lit(model, _) = self {
+            let mut active = [0u32; 4];
+            for (index, (prop, value_opt)) in props.iter().zip(values.iter()).enumerate() {
+                if let Some(value) = value_opt {
+                    active[index] = *prop;
+                    model.set_fx(index, *value);
+                }
+            }
+            model.set_fx_slots(&active);
         }
     }
 
@@ -188,10 +210,15 @@ impl AnimState {
         }
     }
 
-    fn update(&mut self, ts: f32) {
+    // scales: local scale per node set by float FX events (FloatLocalScaleEffect).
+    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>) {
         for index in 0..self.nodes.len() {
             let node = &self.nodes[index];
             let mut local = node.local;
+
+            if let Some(Some(scale)) = scales_opt.and_then(|scales| scales.get(index)) {
+                local.scale = *scale;
+            }
 
             // Rotation groups set the local rotation (LightRotationEventHandler, transform mode 0).
             if !node.rotations.is_empty() {
@@ -537,6 +564,7 @@ pub struct EnvRuntime {
     events: Box<[EnvEvent]>, // Events of the moving effects.
     group_colors: Box<[(usize, Box<[ColorEvent]>)]>, // (slot, color events of a light group element)
     anim_opt: Option<AnimState>,
+    fx_opt: Option<FxState>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     particle_systems: Box<[ParticleSystem]>,
@@ -817,6 +845,23 @@ impl EnvRuntime {
 
         let anim_opt = (!pack.anim_nodes.is_empty()).then(|| AnimState::new(&pack.anim_nodes, &pack, &mut group_events));
 
+        // Float FX: runtime objects of the pack renderers (see the creation above).
+        let mut fx_renderers = Vec::with_capacity(pack.renderers.len());
+        let (mut renderer_index, mut glow_index) = (0, 0);
+        for renderer in pack.renderers.iter() {
+            if pack.meshes.is_empty() {
+                break;
+            }
+            if renderer.emissive.is_some() {
+                fx_renderers.push(FxRenderer::Glow(glow_index));
+                glow_index += 1;
+            } else {
+                fx_renderers.push(if renderer.mat.is_some() { FxRenderer::Lit(renderer_index) } else { FxRenderer::Other(renderer_index) });
+                renderer_index += 1;
+            }
+        }
+        let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
+
         let slots_len = slots.len();
         let groups_len = groups.len();
         let pairs_len = pairs.len();
@@ -835,6 +880,7 @@ impl EnvRuntime {
             events: move_events,
             group_colors,
             anim_opt,
+            fx_opt,
             palette: palette.clone(),
             fog_env_opt,
             particle_systems,
@@ -902,8 +948,16 @@ impl EnvRuntime {
             }
         }
 
+        if let Some(fx) = &mut self.fx_opt {
+            fx.update(ts);
+
+            if let Some(fog_env) = &self.fog_env_opt {
+                fog_env.set_sdf_points(&fx.output.sdf_points);
+            }
+        }
+
         if let Some(anim) = &mut self.anim_opt {
-            anim.update(ts);
+            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]));
         }
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
@@ -990,7 +1044,12 @@ impl EnvRuntime {
             fog_env.clear_lines();
         }
 
-        for tube in self.tubes.iter() {
+        for (tube_index, tube) in self.tubes.iter().enumerate() {
+            if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false)) {
+                tube.model.set_visible(false);
+                continue; // Switched off (float FX).
+            }
+
             let state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
             let intensity = state[3] * tube.gain;
 
@@ -1022,11 +1081,12 @@ impl EnvRuntime {
 
         // Meshes glowing in the color of a light.
 
-        for glow in self.glows.iter() {
+        for (glow_index, glow) in self.glows.iter().enumerate() {
             let state = glow.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
             let intensity = state[3] * glow.gain;
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.glow_off.get(glow_index).copied().unwrap_or(false));
 
-            if intensity > MIN_VISIBLE {
+            if intensity > MIN_VISIBLE && !off {
                 glow.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
                 if let Some(anim) = &self.anim_opt && let Some(node) = glow.anim_opt {
@@ -1047,8 +1107,13 @@ impl EnvRuntime {
 
         // Surfaces: base color + light of the nearby tubes.
 
-        for renderer in self.renderers.iter() {
+        for (renderer_index, renderer) in self.renderers.iter().enumerate() {
             renderer.model.update_color(&renderer.base, &renderer.lights, &self.states);
+
+            if let Some(fx) = &self.fx_opt {
+                renderer.model.set_visible(!fx.output.renderer_off[renderer_index]);
+                renderer.model.set_fx(&fx.output.renderer_props[renderer_index], &fx.output.renderer_values[renderer_index]);
+            }
 
             if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
                 let (scale, rot, pos) = anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos);

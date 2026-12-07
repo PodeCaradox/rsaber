@@ -390,6 +390,8 @@ impl ModelFactory for EnvLitMeshParam {
                 color: self.color,
                 reflection: [0.0; 3],
                 emission: [0.0; 4],
+                fx: [0.0; 4],
+                fx_slots: 0,
                 scale: Vector3::new(1.0, 1.0, 1.0),
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
@@ -409,12 +411,26 @@ struct LitInner {
     color: [f32; 3],
     reflection: [f32; 3],
     emission: [f32; 4],
+    fx: [f32; 4],
+    fx_slots: u32, // 0: no material property is set by float FX events
     scale: Vector3<f32>,
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
 }
 
 impl EnvLitMesh {
+    // Material properties set by float FX events (ENVLIT_FX_*, up to 4), see set_fx().
+    pub fn set_fx_slots(&self, props: &[u32]) {
+        let mut inner = self.inner.borrow_mut();
+        inner.fx_slots = props.iter().take(4).enumerate().fold(0, |slots, (index, prop)| slots | ((prop & 0xff) << (index * 8)));
+    }
+
+    pub fn set_fx(&self, index: usize, value: f32) {
+        if index < 4 {
+            self.inner.borrow_mut().fx[index] = value;
+        }
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.handle.set_visible(self.submesh, visible);
     }
@@ -447,6 +463,6 @@ impl Model for EnvLitMesh {
         assert!(inst_index == self.submesh);
 
         let inner = self.inner.borrow();
-        InstEnvLitBuf::fill(self.surface, &inner.color, &inner.reflection, &inner.emission, &inner.scale, &inner.rot, &inner.pos)
+        InstEnvLitBuf::fill(self.surface, &inner.color, &inner.reflection, &inner.emission, &inner.fx, inner.fx_slots, &inner.scale, &inner.rot, &inner.pos)
     }
 }

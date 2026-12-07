@@ -43,6 +43,10 @@ pub struct Pack {
     #[serde(default)]
     pub translation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
+    pub fx_targets: Vec<PackFxTarget>,
+    #[serde(default)]
+    pub sdf_points: Vec<PackSdfPoint>,
+    #[serde(default)]
     pub fog: Option<PackFog>,
     #[serde(default)]
     pub sky: Option<PackSky>,
@@ -102,6 +106,9 @@ pub struct PackEmission {
     pub noise_panning: [f32; 3],
     #[serde(default = "one")]
     pub noise_intensity: f32,
+    // 3D noise: intensity of the positive and negative SDF points (see PackSdfPoint).
+    #[serde(default)]
+    pub sdf: [f32; 2],
     #[serde(default)]
     pub distortion: Option<PackDistortion>, // Of the emission texture coordinates
     #[serde(default)]
@@ -413,6 +420,75 @@ pub struct PackLightGroup {
     pub translation_counts: [i32; 3],
     #[serde(default)]
     pub color: bool,
+    #[serde(default)]
+    pub fx_count: i32, // Elements of float FX events (0: count)
+}
+
+// Float FX target of a light group element (Beat Saber: FloatFxGroup, FloatFxGroupEffectTarget).
+// The value of the element is mapped like Beat Saber, see EnvRuntime.
+#[derive(Deserialize)]
+pub struct PackFxTarget {
+    pub group: i32,
+    pub element: i32,
+    #[serde(default)]
+    pub trigger: bool, // Only triggered: no start value, no transitions.
+    #[serde(flatten)]
+    pub kind: PackFxKind,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackFxKind {
+    // Material property of renderers: clamp(value * mul, bounds).
+    Material {
+        renderers: Vec<u32>,
+        prop: u32, // ENVLIT_FX_*
+        #[serde(default = "one")]
+        mul: f32,
+        bounds: [f32; 2],
+    },
+    // Local scale of an animated node: scale * clamp(value, bounds).
+    Scale {
+        node: u32,
+        scale: [f32; 3],
+        bounds: [f32; 2],
+    },
+    // Objects switched on and off. Array (pair: false): from the last option on, the first one
+    // whose threshold <= value is on. Pair: the first option is on if value == 0, else the
+    // second one.
+    Switch {
+        #[serde(default)]
+        pair: bool,
+        options: Vec<PackFxSwitchOption>,
+    },
+    // SDF point radius (sqrt): scale * clamp(value, bounds).
+    Sdf {
+        point: u32,
+        #[serde(default = "one")]
+        scale: f32,
+        bounds: [f32; 2],
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+pub struct PackFxSwitchOption {
+    #[serde(default)]
+    pub threshold: f32,
+    #[serde(default)]
+    pub renderers: Vec<u32>,
+    #[serde(default)]
+    pub tubes: Vec<u32>,
+    #[serde(default = "yes")]
+    pub active: bool, // Before the first value (trigger only).
+}
+
+// Point of the signed distance field of the emission (Beat Saber: SDFPoint, SDFArrayManager).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackSdfPoint {
+    pub pos: [f32; 3],
+    pub sqrt_radius: f32, // < 0: negative point
 }
 
 // Transform animated by light groups: world = parent * pre * local, where Beat Saber
@@ -812,6 +888,21 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
         || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
         return Err("Environment refers to unknown animated node".to_string());
+    }
+
+    let renderer_len = pack.renderers.len() as u32;
+    let tube_len = pack.tubes.len() as u32;
+    for target in &pack.fx_targets {
+        let valid = match &target.kind {
+            PackFxKind::Material { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
+            PackFxKind::Scale { node, .. } => (*node as usize) < anim_len,
+            PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
+            PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
+            PackFxKind::Unknown => true,
+        };
+        if !valid {
+            return Err("Environment float FX target is invalid".to_string());
+        }
     }
 
     for ring_set in &pack.rings {

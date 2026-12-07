@@ -8,8 +8,9 @@
 // - Metallic and smoothness can be scaled per vertex (vertex color: r, a).
 // - Dirt texture (OCCLUSION): the color is multiplied by 1 + intensity * (dirt - 1).
 // - Emission: emission texture (_EMISSIONTEXTURE_SIMPLE), vertex color (_VERTEXMODE_EMISSION)
-//   or 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF, without the SDF points) in
-//   the emission color (set by a light or the material), the emission suppresses the fog.
+//   or 3D noise and SDF points in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF) in the
+//   emission color (set by a light or the material), the emission suppresses the fog.
+// - Material properties set by float FX events per instance (see apply_fx()).
 // - Bloom fog: the surface fades into the color of the blurred lights.
 // The static parameters of a surface are in the storage buffer surfaces (EnvLitParam).
 
@@ -32,6 +33,8 @@ struct VertexIn {
     @location(9) reflection: vec3<f32>,
     @location(10) emission: vec4<f32>, // Linear color, alpha
     @location(11) surface: u32,
+    @location(12) fx: vec4<f32>, // Values of material properties (float FX events)
+    @location(7) fx_slots: u32, // FX_* of the values (8 bits each, 0: none)
     @location(13) model_scale: vec3<f32>,
     @location(14) model_rot: vec4<f32>,
     @location(15) model_pos: vec3<f32>,
@@ -62,6 +65,7 @@ struct Surface {
     mask2_st: vec4<f32>,
     gradient: vec4<f32>, // texture layer (< 0: none), position, speed (per 20 s), intensity
     gradient_st: vec4<f32>,
+    sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -112,6 +116,8 @@ struct VertexOut {
     @location(7) uv1: vec2<f32>,
     @location(8) vertex_color: vec4<f32>,
     @location(9) @interpolate(flat) surface: u32,
+    @location(10) @interpolate(flat) fx: vec4<f32>,
+    @location(11) @interpolate(flat) fx_slots: u32,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
@@ -129,8 +135,63 @@ struct VertexOut {
     out.uv1 = in.uv1;
     out.vertex_color = in.vertex_color;
     out.surface = in.surface;
+    out.fx = in.fx;
+    out.fx_slots = in.fx_slots;
 
     return out;
+}
+
+// Material properties set by float FX events (Beat Saber: FloatMaterialPropertyEffectTarget),
+// see ENVLIT_FX_*.
+const FX_EMISSION_BRIGHTNESS: u32 = 1u;
+const FX_TIME_OFFSET: u32 = 2u;
+const FX_GRADIENT_POSITION: u32 = 3u;
+const FX_NOISE_SCALE: u32 = 4u;
+const FX_NOISE_INTENSITY: u32 = 5u;
+const FX_MASK_INTENSITY: u32 = 6u;
+const FX_MASK2_INTENSITY: u32 = 7u;
+const FX_GRADIENT_INTENSITY: u32 = 8u;
+const FX_SDF_POINT_INTENSITY: u32 = 9u;
+const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
+
+fn apply_fx(surf: ptr<function, Surface>, slots: u32, values: vec4<f32>) {
+    for (var i = 0u; i < 4u; i++) {
+        let value = values[i];
+        switch (slots >> (i * 8u)) & 0xffu {
+            case FX_EMISSION_BRIGHTNESS: { (*surf).emission.z = value; }
+            case FX_TIME_OFFSET: { (*surf).emission5.w = value; }
+            case FX_GRADIENT_POSITION: { (*surf).gradient.y = value; }
+            case FX_NOISE_SCALE: { (*surf).emission4.w = value; }
+            case FX_NOISE_INTENSITY: { (*surf).emission3.w = value; }
+            case FX_MASK_INTENSITY: { (*surf).mask.y = value; }
+            case FX_MASK2_INTENSITY: { (*surf).mask2.y = value; }
+            case FX_GRADIENT_INTENSITY: { (*surf).gradient.w = value; }
+            case FX_SDF_POINT_INTENSITY: { (*surf).sdf.x = value; }
+            case FX_SDF_NEGATIVE_INTENSITY: { (*surf).sdf.y = value; }
+            default: {}
+        }
+    }
+}
+
+// Emission of the SDF points (Beat Saber: _SDFPointArray): positive points add, negative points
+// darken. Returns (sum of the positive points, factor of the negative points).
+fn sdf_emission(world_pos: vec3<f32>, point_intensity: f32, negative_intensity: f32) -> vec2<f32> {
+    var positive = 0.0;
+    var negative = 1.0;
+
+    for (var i = 0u; i < 3u; i++) {
+        let point = uni.sdf_points[i];
+        let d = world_pos - point.xyz;
+        let dist = sqrt(sqrt(dot(d, d)));
+        let v = max(abs(point.w) - dist, 0.0);
+        if point.w < 0.0 {
+            negative *= clamp(1.0 - v * negative_intensity, 0.0, 1.0);
+        } else {
+            positive += v * point_intensity;
+        }
+    }
+
+    return vec2<f32>(positive, negative);
 }
 
 // Light of the 6 bake ids, weighted by the channels of the baked textures.
@@ -169,7 +230,10 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let surf = surfaces[in.surface];
+    var surf = surfaces[in.surface];
+    if in.fx_slots != 0u {
+        apply_fx(&surf, in.fx_slots, in.fx);
+    }
 
     // Derivatives of the texture coordinates (in uniform control flow), the textures are only
     // sampled if needed.
@@ -282,7 +346,8 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
             value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32(surf.emission.y + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
         } else {
             let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * surf.emission4.w + surf.emission3.xyz + t * surf.emission4.xyz; // Unity axes
-            value = vec2<f32>(textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * surf.emission3.w);
+            let sdf = sdf_emission(in.world_pos, surf.sdf.x, surf.sdf.y);
+            value = vec2<f32>(sdf.x * sdf.y + textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * surf.emission3.w);
         }
 
         if surf.mask.x >= 0.0 {

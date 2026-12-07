@@ -1,0 +1,248 @@
+// Float FX of the light groups (Beat Saber: FloatFxGroup and its effect targets): the value of
+// an element (see lightgroups::eval_float()) sets material properties, scales transforms,
+// switches objects on and off or scales the points of the signed distance field of the
+// emission.
+//
+// Like Beat Saber, every element starts with the value 0 (FloatFxEventHandler), except for
+// groups which are only triggered (TriggerFloatFxGroupEffect): they keep the scene's state until
+// their first event and have no transitions.
+
+use cgmath::Vector3;
+
+use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
+use crate::environment::pack::{Pack, PackFxKind};
+
+// Runtime objects of a pack renderer.
+#[derive(Clone, Copy)]
+pub enum FxRenderer {
+    Lit(usize), // Index of the renderer instance (lit surface).
+    Other(usize), // Renderer instance without material properties.
+    Glow(usize), // Index of the glow instance.
+}
+
+struct SwitchOption {
+    threshold: f32,
+    renderers: Box<[usize]>,
+    glows: Box<[usize]>,
+    tubes: Box<[usize]>,
+    active: bool, // State before the first value (trigger only).
+}
+
+enum FxKind {
+    Material {
+        renderers: Box<[(usize, usize)]>, // (renderer instance, index of the value, see FxOutput)
+        mul: f32,
+        bounds: [f32; 2],
+    },
+    Scale {
+        node: usize,
+        scale: Vector3<f32>,
+        bounds: [f32; 2],
+    },
+    Switch {
+        pair: bool,
+        options: Box<[SwitchOption]>,
+    },
+    Sdf {
+        point: usize,
+        scale: f32,
+        bounds: [f32; 2],
+    },
+}
+
+struct FxTarget {
+    timeline: usize,
+    trigger: bool,
+    kind: FxKind,
+}
+
+// Results of an update, applied by the runtime.
+pub struct FxOutput {
+    pub renderer_props: Box<[[u32; 4]]>, // Material properties (ENVLIT_FX_*) per lit renderer instance.
+    pub renderer_values: Box<[[Option<f32>; 4]]>,
+    pub renderer_off: Box<[bool]>,
+    pub glow_off: Box<[bool]>,
+    pub tube_off: Box<[bool]>,
+    pub scales: Box<[Option<Vector3<f32>>]>, // Local scale per animated node.
+    pub sdf_points: [[f32; 4]; 3],
+}
+
+pub struct FxState {
+    targets: Box<[FxTarget]>,
+    timelines: Box<[Box<[FloatFxEvent]>]>,
+    sdf_base: [[f32; 4]; 3],
+    pub output: FxOutput,
+}
+
+impl FxState {
+    // renderers: runtime objects of the pack renderers, renderer_count, glow_count: number of
+    // renderer and glow instances.
+    pub fn new(pack: &Pack, events: &LightGroupEvents, renderers: &[FxRenderer], renderer_count: usize, glow_count: usize) -> Option<Self> {
+        if pack.fx_targets.is_empty() && pack.sdf_points.is_empty() {
+            return None;
+        }
+
+        let mut renderer_props = vec![[0u32; 4]; renderer_count];
+        let mut timelines = Vec::new();
+        let mut targets = Vec::new();
+
+        for target in pack.fx_targets.iter() {
+            let kind = match &target.kind {
+                PackFxKind::Material { renderers: pack_renderers, prop, mul, bounds } => {
+                    let mut list = Vec::new();
+
+                    for pack_renderer in pack_renderers.iter() {
+                        let Some(FxRenderer::Lit(renderer)) = renderers.get(*pack_renderer as usize).copied() else {
+                            continue;
+                        };
+
+                        // Up to 4 properties per renderer.
+                        let props = &mut renderer_props[renderer];
+                        let index_opt = props.iter().position(|p| p == prop).or_else(|| props.iter().position(|p| *p == 0));
+                        if let Some(index) = index_opt {
+                            props[index] = *prop;
+                            list.push((renderer, index));
+                        }
+                    }
+
+                    FxKind::Material {
+                        renderers: list.into_boxed_slice(),
+                        mul: *mul,
+                        bounds: *bounds,
+                    }
+                },
+                PackFxKind::Scale { node, scale, bounds } => FxKind::Scale {
+                    node: *node as usize,
+                    scale: Vector3::new(scale[0], scale[1], scale[2]),
+                    bounds: *bounds,
+                },
+                PackFxKind::Switch { pair, options } => FxKind::Switch {
+                    pair: *pair,
+                    options: Box::from_iter(options.iter().map(|option| {
+                        let mut lits = Vec::new();
+                        let mut glows = Vec::new();
+                        for pack_renderer in option.renderers.iter() {
+                            match renderers.get(*pack_renderer as usize) {
+                                Some(FxRenderer::Lit(index)) | Some(FxRenderer::Other(index)) => lits.push(*index),
+                                Some(FxRenderer::Glow(index)) => glows.push(*index),
+                                None => (),
+                            }
+                        }
+
+                        SwitchOption {
+                            threshold: option.threshold,
+                            renderers: lits.into_boxed_slice(),
+                            glows: glows.into_boxed_slice(),
+                            tubes: Box::from_iter(option.tubes.iter().map(|tube| *tube as usize)),
+                            active: option.active,
+                        }
+                    })),
+                },
+                PackFxKind::Sdf { point, scale, bounds } => FxKind::Sdf {
+                    point: *point as usize,
+                    scale: *scale,
+                    bounds: *bounds,
+                },
+                PackFxKind::Unknown => continue,
+            };
+
+            targets.push(FxTarget {
+                timeline: timelines.len(),
+                trigger: target.trigger,
+                kind,
+            });
+            timelines.push(events.floats.get(&(target.group, target.element)).cloned().unwrap_or_else(|| Box::from([])));
+        }
+
+        let mut sdf_base = [[0.0f32; 4]; 3];
+        for (base, point) in sdf_base.iter_mut().zip(pack.sdf_points.iter()) {
+            *base = [point.pos[0], point.pos[1], point.pos[2], point.sqrt_radius];
+        }
+
+        Some(Self {
+            targets: targets.into_boxed_slice(),
+            timelines: timelines.into_boxed_slice(),
+            sdf_base,
+            output: FxOutput {
+                renderer_values: vec![[None; 4]; renderer_count].into_boxed_slice(),
+                renderer_props: renderer_props.into_boxed_slice(),
+                renderer_off: vec![false; renderer_count].into_boxed_slice(),
+                glow_off: vec![false; glow_count].into_boxed_slice(),
+                tube_off: vec![false; pack.tubes.len()].into_boxed_slice(),
+                scales: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
+                sdf_points: sdf_base,
+            },
+        })
+    }
+
+    pub fn update(&mut self, ts: f32) {
+        let output = &mut self.output;
+        output.sdf_points = self.sdf_base;
+
+        for target in self.targets.iter() {
+            let timeline = &self.timelines[target.timeline];
+
+            // Trigger only: the value of the last event, no transitions.
+            let value_opt = if target.trigger {
+                let index = timeline.partition_point(|event| event.time <= ts);
+                (index > 0).then(|| lightgroups::eval_float(&timeline[index - 1..index], ts)).flatten()
+            } else {
+                Some(lightgroups::eval_float(timeline, ts).unwrap_or(0.0))
+            };
+
+            match &target.kind {
+                FxKind::Material { renderers, mul, bounds } => {
+                    let value_opt = value_opt.map(|value| (value * mul).clamp(bounds[0], bounds[1].max(bounds[0])));
+                    for (renderer, index) in renderers.iter() {
+                        output.renderer_values[*renderer][*index] = value_opt;
+                    }
+                },
+                FxKind::Scale { node, scale, bounds } => {
+                    if let Some(scales) = output.scales.get_mut(*node) {
+                        *scales = value_opt.map(|value| *scale * value.clamp(bounds[0], bounds[1].max(bounds[0])));
+                    }
+                },
+                FxKind::Switch { pair, options } => {
+                    // Beat Saber: SwitchGameObjectArrayEffectTarget, SwitchGameObjectEffectTarget.
+                    let mut found = false;
+                    for (index, option) in options.iter().enumerate().rev() {
+                        let active = match value_opt {
+                            Some(value) if *pair => (value.abs() < 1e-5) == (index == 0),
+                            Some(value) => {
+                                if !found && value >= option.threshold {
+                                    found = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                            None => option.active,
+                        };
+
+                        for renderer in option.renderers.iter() {
+                            if let Some(off) = output.renderer_off.get_mut(*renderer) {
+                                *off = !active;
+                            }
+                        }
+                        for glow in option.glows.iter() {
+                            if let Some(off) = output.glow_off.get_mut(*glow) {
+                                *off = !active;
+                            }
+                        }
+                        for tube in option.tubes.iter() {
+                            if let Some(off) = output.tube_off.get_mut(*tube) {
+                                *off = !active;
+                            }
+                        }
+                    }
+                },
+                FxKind::Sdf { point, scale, bounds } => {
+                    if let (Some(value), Some(sdf_point)) = (value_opt, output.sdf_points.get_mut(*point)) {
+                        // Beat Saber: FloatSDFPointScaleEffect sets SDFPoint.sqrtRadius.
+                        sdf_point[3] = scale * value.clamp(bounds[0], bounds[1].max(bounds[0]));
+                    }
+                },
+            }
+        }
+    }
+}

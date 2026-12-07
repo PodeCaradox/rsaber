@@ -1,6 +1,6 @@
 // Event boxes of the newer Beat Saber lighting system ("v3 lights"): event box groups
-// distribute color, rotation and translation events over the elements of a light group
-// of the environment. The boxes are unpacked into events per element at runtime
+// distribute color, rotation, translation and float FX events over the elements of a light
+// group of the environment. The boxes are unpacked into events per element at runtime
 // (see environment::lightgroups), because this needs the light groups of the environment.
 
 use serde_json::Value;
@@ -10,6 +10,7 @@ pub enum BoxType {
     Color,
     Rotation,
     Translation,
+    FloatFx, // Values of effects (material properties, scales, switches, ...)
 }
 
 pub struct EventBoxGroup {
@@ -63,6 +64,8 @@ pub struct BoxEvent {
     pub direction: i32, // 0: automatic, 1: clockwise, 2: counter clockwise
     // Translation
     pub translation: f32,
+    // Float FX
+    pub value: f32,
 }
 
 // Ease type of the beatmap files -> Beat Saber EaseType (Tweening).
@@ -103,6 +106,8 @@ pub fn parse_v4(value: &Value) -> Vec<EventBoxGroup> {
     let rotation_events = array(value, "lightRotationEvents");
     let translation_boxes = array(value, "lightTranslationEventBoxes");
     let translation_events = array(value, "lightTranslationEvents");
+    let fx_boxes = array(value, "fxEventBoxes");
+    let fx_events = array(value, "floatFxEvents");
 
     let mut groups = Vec::new();
 
@@ -111,6 +116,7 @@ pub fn parse_v4(value: &Value) -> Vec<EventBoxGroup> {
             1 => BoxType::Color,
             2 => BoxType::Rotation,
             3 => BoxType::Translation,
+            4 => BoxType::FloatFx,
             _ => continue,
         };
 
@@ -125,6 +131,7 @@ pub fn parse_v4(value: &Value) -> Vec<EventBoxGroup> {
                 BoxType::Color => (color_boxes.get(int(raw_box, "e") as usize), color_events),
                 BoxType::Rotation => (rotation_boxes.get(int(raw_box, "e") as usize), rotation_events),
                 BoxType::Translation => (translation_boxes.get(int(raw_box, "e") as usize), translation_events),
+                BoxType::FloatFx => (fx_boxes.get(int(raw_box, "e") as usize), fx_events),
             };
 
             let Some(box_data) = box_data_opt else {
@@ -156,6 +163,9 @@ pub fn parse_v4(value: &Value) -> Vec<EventBoxGroup> {
                     },
                     BoxType::Translation => {
                         event.translation = float(data, "t");
+                    },
+                    BoxType::FloatFx => {
+                        event.value = float(data, "v");
                     },
                 }
 

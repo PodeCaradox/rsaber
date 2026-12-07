@@ -9,6 +9,7 @@ use std::path::{self, PathBuf};
 use crate::APP_NAME;
 
 mod fogenv;
+mod fx;
 
 mod lightgroups;
 

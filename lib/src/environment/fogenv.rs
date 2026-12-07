@@ -325,6 +325,7 @@ impl SurfaceMat {
             lit.emission3 = [e.noise_offset[0], e.noise_offset[1], e.noise_offset[2], e.noise_intensity];
             lit.emission4 = [e.noise_panning[0], e.noise_panning[1], e.noise_panning[2], e.noise_scale];
             lit.emission5 = [e.uv_mul[0], e.uv_mul[1], if e.time_freeze { 1.0 } else { 0.0 }, e.time_offset];
+            lit.sdf = [e.sdf[0], e.sdf[1], 0.0, 0.0];
 
             if let Some(d) = &e.distortion {
                 lit.distortion = [d.tex as f32, d.strength, d.axes[0], d.axes[1]];
@@ -609,6 +610,11 @@ impl FogEnv {
     }
 
     // ts: time of the song [s]
+    // Points of the signed distance field of the emission (Beat Saber: SDFArrayManager).
+    pub fn set_sdf_points(&self, points: &[[f32; 4]; 3]) {
+        self.fog.frame_mut().sdf_points = *points;
+    }
+
     pub fn update(&mut self, states: &[Rgba], palette: &EnvPalette, boost: bool, ts: f32) {
         let mut frame = self.fog.frame_mut();
 

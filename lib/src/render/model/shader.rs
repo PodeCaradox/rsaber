@@ -568,11 +568,13 @@ impl InstMirrorBuf {
 // Environment surface like Beat Saber's Custom/SimpleLit (see pn_envlit.wgsl). The static
 // parameters of the surfaces are in a storage buffer (EnvLitParam, see EnvMeshData), the
 // instances have the dynamic colors and the index of their surface.
-const INST_ENVLIT_ATTRS: [VertexAttribute; 7] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ENVLIT_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x3, // color
     9 => Float32x3, // reflection
     10 => Float32x4, // emission: color (linear), alpha
     11 => Uint32, // surface (index of EnvLitParam)
+    12 => Float32x4, // fx: values of material properties set by float FX events
+    7 => Uint32, // fx_slots: ENVLIT_FX_* of the 4 values (8 bits each, 0: none)
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -723,6 +725,7 @@ pub struct EnvLitParam {
     pub mask2_st: [f32; 4],
     pub gradient: [f32; 4], // texture layer (< 0: none), position, speed (per 20 s), intensity
     pub gradient_st: [f32; 4],
+    pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
 }
 
 #[repr(C)]
@@ -732,16 +735,34 @@ pub struct InstEnvLitBuf {
     reflection: [f32; 3],
     emission: [f32; 4],
     surface: u32,
+    fx: [f32; 4],
+    fx_slots: u32,
     model_buf: ModelBuf,
 }
 
+// Material properties which can be set by float FX events (Beat Saber:
+// FloatMaterialPropertyEffectTarget), see pn_envlit.wgsl->apply_fx().
+pub const ENVLIT_FX_EMISSION_BRIGHTNESS: u32 = 1; // _EmissionBrightness
+pub const ENVLIT_FX_TIME_OFFSET: u32 = 2; // _TimeOffset
+pub const ENVLIT_FX_GRADIENT_POSITION: u32 = 3; // _EmissionGradientPosition
+pub const ENVLIT_FX_NOISE_SCALE: u32 = 4; // _SDFNoiseScale
+pub const ENVLIT_FX_NOISE_INTENSITY: u32 = 5; // _SDFNoiseIntensity
+pub const ENVLIT_FX_MASK_INTENSITY: u32 = 6; // _EmissionMaskIntensity
+pub const ENVLIT_FX_MASK2_INTENSITY: u32 = 7; // _SecondaryEmissionMaskIntensity
+pub const ENVLIT_FX_GRADIENT_INTENSITY: u32 = 8; // _EmissionGradientIntensity
+pub const ENVLIT_FX_SDF_POINT_INTENSITY: u32 = 9; // _SDFPointIntensity
+pub const ENVLIT_FX_SDF_NEGATIVE_INTENSITY: u32 = 10; // _SDFNegativeIntensity
+
 impl InstEnvLitBuf {
-    pub fn fill(surface: u32, color: &[f32; 3], reflection: &[f32; 3], emission: &[f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill(surface: u32, color: &[f32; 3], reflection: &[f32; 3], emission: &[f32; 4], fx: &[f32; 4], fx_slots: u32, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
         Self {
             color: *color,
             reflection: *reflection,
             emission: *emission,
             surface,
+            fx: *fx,
+            fx_slots,
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }

@@ -592,6 +592,30 @@ def export_light_groups(scene):
                             "dist_limits": [round(dist["x"], 5), round(dist["y"], 5)],
                         })
 
+    # Float FX (FloatFxGroup): the targets of the elements, see collect_fx_targets().
+
+    fx_targets = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "FloatFxGroup":
+                continue
+            g = group_of_ptr(comp, comp.get("_lightGroup"))
+            if g is None:
+                continue
+            targets = comp.get("_targets", [])
+            g["fx_count"] = max(g.get("fx_count", 0), len(targets))
+            trigger = bool(comp.get("_isTriggerOnly", 0))
+            for element, ptr in enumerate(targets):
+                for entry in fx_target_entries(scene, comp["__file"].deref(ptr)):
+                    entry.update({"group": g["id"], "element": element})
+                    if trigger:
+                        entry["trigger"] = True
+                    if entry["kind"] == "scale":
+                        add_anim(entry["_node"])
+                    fx_targets.append(entry)
+
     # Animated nodes, parents first (scene.nodes is in depth first order).
     order = {id(n): i for i, n in enumerate(scene.nodes)}
     anim_order.sort(key=lambda n: order[id(n)])
@@ -612,6 +636,9 @@ def export_light_groups(scene):
 
     for t in rotation_targets + translation_targets:
         t["node"] = anim_index[id(t.pop("_node"))]
+    for t in fx_targets:
+        if t["kind"] == "scale":
+            t["node"] = anim_index[id(t.pop("_node"))]
 
     def anim_of(node):
         """Nearest animated node (the node itself or an ancestor) and the transform relative to it."""
@@ -623,7 +650,154 @@ def export_light_groups(scene):
         return anim_index[id(n)], chain(n, node)
 
     light_groups = sorted(groups.values(), key=lambda g: g["id"])
-    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of
+    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets
+
+
+# Material properties which float FX events can set (rsaber: ENVLIT_FX_*).
+FX_PROPS = {
+    "_EmissionBrightness": 1,
+    "_TimeOffset": 2,
+    "_EmissionGradientPosition": 3,
+    "_SDFNoiseScale": 4,
+    "_SDFNoiseIntensity": 5,
+    "_EmissionMaskIntensity": 6,
+    "_SecondaryEmissionMaskIntensity": 7,
+    "_EmissionGradientIntensity": 8,
+    "_SDFPointIntensity": 9,
+    "_SDFNegativeIntensity": 10,
+}
+
+_fx_unsupported = set()
+
+
+def _bounds(comp, default):
+    b = comp.get("_valueBounds") or {}
+    return [round(b.get("x", default[0]), 6), round(b.get("y", default[1]), 6)]
+
+
+def fx_target_entries(scene, tc, depth=0):
+    """Entries of a float FX target (FloatFxGroupEffectTarget): material property of renderers
+    ("_nodes", resolved later), local scale of transforms ("_node"), switched objects
+    ("_options": [(threshold, node)]), SDF point radius ("_point")."""
+    if tc is None or depth > 4:
+        return []
+    cls = scene.cls(tc)
+    if cls == "FloatFxGroupEffectCollectionTarget":
+        return [e for ptr in tc.get("_floatFxGroupEffectTargets", []) for e in fx_target_entries(scene, tc["__file"].deref(ptr), depth + 1)]
+    if cls in ("FloatArrayMaterialPropertyEffectTarget", "FloatMaterialPropertyEffectTarget"):
+        prop = FX_PROPS.get(tc.get("_propertyName"))
+        if prop is None:
+            _fx_unsupported.add("{} {}".format(cls, tc.get("_propertyName")))
+            return []
+        ptrs = tc.get("_materialPropertyBlockControllers", []) if cls.startswith("FloatArray") else [tc.get("_materialPropertyBlockController")]
+        nodes = []
+        for ptr in ptrs:
+            ctrl = tc["__file"].deref(ptr)
+            if ctrl is None:
+                continue
+            for rp in ctrl.get("_renderers", []):
+                rn = scene.node_of_pptr(ctrl, rp)
+                if rn is not None:
+                    nodes.append(rn)
+        if not nodes:
+            return []
+        return [{"kind": "material", "_nodes": nodes, "prop": prop, "mul": round(tc.get("_granularityMultiplier", 1.0), 6), "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatLocalScaleEffect":
+        nodes = [n for n in (scene.node_of_pptr(tc, p) for p in tc.get("_transforms", [])) if n is not None]
+        if not nodes:
+            return []
+        # Beat Saber: the start scale is the local scale of the last transform (Awake).
+        start = to_rs_s(vec3(nodes[-1].tr["m_LocalScale"]))
+        return [{"kind": "scale", "_node": n, "scale": [round(c, 6) for c in start], "bounds": _bounds(tc, (1.0, 10.0))} for n in nodes]
+    if cls == "SwitchGameObjectArrayEffectTarget":
+        options = [(round(o.get("threshold", 0.0), 6), scene.node_of_pptr(tc, o.get("gameObject"))) for o in tc.get("gameObjects", []) if isinstance(o, dict)]
+        return [{"kind": "switch", "_options": options}]
+    if cls == "SwitchGameObjectEffectTarget":
+        options = [(0.0, scene.node_of_pptr(tc, tc.get("_gameObject01"))), (0.0, scene.node_of_pptr(tc, tc.get("_gameObject02")))]
+        return [{"kind": "switch", "pair": True, "_options": options}]
+    if cls == "FloatSDFPointScaleEffect":
+        point = tc["__file"].deref(tc.get("_colorPoints"))
+        if point is None:
+            return []
+        return [{"kind": "sdf", "_point": (point["__file"].name, point["__path_id"]), "bounds": _bounds(tc, (1.0, 10.0))}]
+    _fx_unsupported.add(cls)
+    return []
+
+
+def export_sdf_points(scene):
+    """Points of the signed distance field of the emission (SDFArrayManager, at most 3 are used
+    by the shader): position, sqrt radius (< 0: negative). Returns (points, (file, path id) ->
+    index)."""
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "SDFArrayManager":
+                continue
+            points = []
+            index = {}
+            for ptr in comp.get("_sdfPointArray", [])[:3]:
+                point = comp["__file"].deref(ptr)
+                pn = scene.node_of_pptr(comp, ptr)
+                if point is None or pn is None:
+                    continue
+                index[(point["__file"].name, point["__path_id"])] = len(points)
+                points.append({"pos": to_rs_v(pn.pos), "sqrt_radius": round(point.get("_sqrtRadius", 1.0), 6)})
+            return points, index
+    return [], {}
+
+
+def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
+    """Pack entries of the float FX targets: renderers and tubes by index."""
+    renderer_of = {}
+    for index, rn in enumerate(renderer_nodes):
+        renderer_of.setdefault(id(rn), []).append(index)
+
+    def under(n, root):
+        while n is not None:
+            if n is root:
+                return True
+            n = n.parent
+        return False
+
+    out = []
+    for t in fx_targets:
+        t = dict(t)
+        kind = t["kind"]
+        if kind == "material":
+            t["renderers"] = sorted({i for n in t.pop("_nodes") for i in renderer_of.get(id(n), [])})
+            if not t["renderers"]:
+                continue
+        elif kind == "switch":
+            options = []
+            for threshold, sn in t.pop("_options"):
+                if sn is None:
+                    options.append({"threshold": threshold})
+                    continue
+                options.append({
+                    "threshold": threshold,
+                    "renderers": [i for i, rn in enumerate(renderer_nodes) if under(rn, sn)],
+                    "tubes": [i for i, tn in enumerate(tube_nodes) if under(tn, sn)],
+                    "active": bool(sn.active),
+                })
+            t["options"] = options
+        elif kind == "sdf":
+            point = sdf_index.get(t.pop("_point"))
+            if point is None:
+                continue
+            t["point"] = point
+        out.append(t)
+    return out
+
+
+def switch_active(node, switch_ids):
+    """Like node.active, but objects switched by float FX events count as active."""
+    n = node
+    while n is not None:
+        if not n.go["m_IsActive"] and id(n) not in switch_ids and n.parent is not None:
+            return False
+        n = n.parent
+    return True
 
 
 def provider_counts(provider):
@@ -1153,6 +1327,9 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             out["noise_offset"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoiseOffset"))]
             out["noise_panning"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoisePanning"))]
             out["noise_intensity"] = round(fl.get("_SDFNoiseIntensity", 1.0), 5)
+            # SDF points (SDFArrayManager, see export_sdf_points): intensity of positive and
+            # negative points.
+            out["sdf"] = [round(fl.get("_SDFPointIntensity", 0.0), 5), round(fl.get("_SDFNegativeIntensity", 0.0), 5)]
         # Masks: emission * lerp(1, mask, intensity) or emission + mask * intensity (add; masked
         # add approximated by add).
         masks = (
@@ -1828,12 +2005,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     })
                     node_group[id(tn)] = len(groups) - 1
 
-    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of = export_light_groups(scene)
+    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets = export_light_groups(scene)
+    switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
+    renderer_nodes = []
+    tube_nodes = []
 
     # Lights (tubes).
 
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_ids):
             continue
         for name, comp in node.comps:
             if name != "TubeBloomPrePassLightWithId":
@@ -1847,6 +2027,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                 tr = tube_entry(node, comp, *rel)
                 t["pos"], t["rot"], t["anim"] = tr["pos"], tr["rot"], anim
             tubes.append(t)
+            tube_nodes.append(node)
 
     # Static geometry.
 
@@ -1855,7 +2036,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     scene.noise3d = Noise3DStore(env)
 
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_ids):
             continue
         if has_comp(node, SKIP_OBJECT_COMPONENTS):
             continue
@@ -1951,8 +2132,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             entry.update(rs_trs(rel))
             entry["anim"] = anim
         renderers.append(entry)
+        renderer_nodes.append(node)
 
     rings = export_rings(scene, store)
+
+    sdf_points, sdf_index = export_sdf_points(scene)
+    fx_targets = resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index)
+    if _fx_unsupported:
+        print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
+        _fx_unsupported.clear()
 
     for t in tubes:
         del t["_seg"]
@@ -1984,6 +2172,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "anim_nodes": anim_nodes,
         "rotation_targets": rotation_targets,
         "translation_targets": translation_targets,
+        "fx_targets": fx_targets,
+        "sdf_points": sdf_points,
         "fog": export_fog(scene),
         "sky": export_sky(scene),
         "dir_lights": export_dir_lights(scene),
