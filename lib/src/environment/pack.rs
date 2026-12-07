@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::EnvTexture;
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -43,6 +43,10 @@ pub struct Pack {
     #[serde(default)]
     pub translation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
+    pub fx_targets: Vec<PackFxTarget>,
+    #[serde(default)]
+    pub sdf_points: Vec<PackSdfPoint>,
+    #[serde(default)]
     pub fog: Option<PackFog>,
     #[serde(default)]
     pub sky: Option<PackSky>,
@@ -54,6 +58,131 @@ pub struct Pack {
     pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
     #[serde(default)]
     pub baked: Option<PackBaked>,
+    #[serde(default)]
+    pub textures: Option<String>, // Texture array of the surfaces ("RTX3", see the importer).
+    #[serde(default)]
+    pub noise3d: Option<String>, // 3D noise texture of the emission ("RTX4", see the importer).
+}
+
+// Dirt texture of a surface (Beat Saber: OCCLUSION of Custom/SimpleLit, ENABLE_DIRT of
+// Custom/Mirror): the color is multiplied by 1 + intensity * (dirt - 1).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackDirt {
+    pub tex: u32, // Layer of the texture array
+    pub st: [f32; 4], // Scale, offset of the texture coordinates (uv0)
+    #[serde(default = "one")]
+    pub intensity: f32,
+}
+
+// Emission of a surface (Beat Saber: Custom/SimpleLit with _EMISSIONTEXTURE_SIMPLE or
+// _VERTEXMODE_EMISSION): the emission (2 channels) of the source, distorted, masked and times the
+// brightness gives the color (or the coordinate in a gradient texture).
+#[derive(Deserialize, Clone)]
+pub struct PackEmission {
+    pub mode: u32, // Source, 1: emission texture, 2: vertex color, 3: 3D noise (SDF)
+    #[serde(default)]
+    pub tex: u32, // Emission texture: layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4], // Emission texture: scale, offset of the texture coordinates
+    #[serde(default)]
+    pub speed: [f32; 2], // Emission texture: panning (texture coordinates per 20 s)
+    #[serde(default = "one2")]
+    pub uv_mul: [f32; 2], // Multiplier of the texture coordinates (uv0)
+    #[serde(default = "one")]
+    pub brightness: f32,
+    #[serde(default)]
+    pub threshold: f32, // Vertex color
+    #[serde(default = "one")]
+    pub strength: f32, // Vertex color
+    pub color: [f32; 4], // Gamma, alpha
+    #[serde(default)]
+    pub fog_suppression: f32,
+    // 3D noise: noise(world position (Unity's axes) * scale + offset + panning * time) * intensity.
+    #[serde(default = "one")]
+    pub noise_scale: f32,
+    #[serde(default)]
+    pub noise_offset: [f32; 3],
+    #[serde(default)]
+    pub noise_panning: [f32; 3],
+    #[serde(default = "one")]
+    pub noise_intensity: f32,
+    // 3D noise: intensity of the positive and negative SDF points (see PackSdfPoint).
+    #[serde(default)]
+    pub sdf: [f32; 2],
+    #[serde(default)]
+    pub distortion: Option<PackDistortion>, // Of the emission texture coordinates
+    #[serde(default)]
+    pub mask: Option<PackMask>,
+    #[serde(default)]
+    pub mask2: Option<PackMask>,
+    #[serde(default)]
+    pub gradient: Option<PackGradient>, // None: the color
+    // Time (s): the time of the song + offset or only the offset (frozen).
+    #[serde(default)]
+    pub time_freeze: bool,
+    #[serde(default)]
+    pub time_offset: f32,
+    // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
+    // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
+    #[serde(default)]
+    pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
+}
+
+// Distortion of the emission texture coordinates: uv + 2 * strength / 10 * axes * texture - 1.
+#[derive(Deserialize, Clone)]
+pub struct PackDistortion {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub panning: [f32; 2], // Texture coordinates per 10 s
+    #[serde(default)]
+    pub strength: f32,
+    #[serde(default = "one2")]
+    pub axes: [f32; 2],
+}
+
+// Emission mask: emission * lerp(1, mask, intensity) or emission + mask * intensity (add).
+#[derive(Deserialize, Clone)]
+pub struct PackMask {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub speed: [f32; 2], // Texture coordinates per 20 s
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub add: bool,
+}
+
+// Color of the emission from a gradient texture: saturate(emission * gradient(emission 2,
+// fract(position + speed * time / 20))) * intensity.
+#[derive(Deserialize, Clone)]
+pub struct PackGradient {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default = "lightmap_st")]
+    pub st: [f32; 4],
+    #[serde(default = "half")]
+    pub pos: f32,
+    #[serde(default)]
+    pub speed: f32,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub alpha: bool, // The emission is the alpha of the gradient.
+}
+
+impl PackEmission {
+    // Layers of the texture array used.
+    fn layers(&self) -> impl Iterator<Item = u32> {
+        let tex = (self.mode == 1).then_some(self.tex);
+        tex.into_iter()
+            .chain(self.distortion.as_ref().map(|d| d.tex))
+            .chain(self.mask.as_ref().map(|m| m.tex))
+            .chain(self.mask2.as_ref().map(|m| m.tex))
+            .chain(self.gradient.as_ref().map(|g| g.tex))
+    }
 }
 
 // Baked lighting (Beat Saber: BakedLightDataLoader, BakedReflectionProbe): the color channels of
@@ -266,6 +395,14 @@ pub struct PackMat {
     pub box_pos_offset: [f32; 3],
     #[serde(default)]
     pub vertex_ms: bool, // Metallic and smoothness are scaled by the vertex color (r, a).
+    #[serde(default)]
+    pub dirt: Option<PackDirt>,
+    #[serde(default)]
+    pub emission: Option<PackEmission>,
+    // Smoothness reduced where the normal changes fast (Beat Saber: SPECULAR_ANTIFLICKER):
+    // distance offset, distance scale, strength.
+    #[serde(default)]
+    pub antiflicker: Option<[f32; 3]>,
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
@@ -283,6 +420,75 @@ pub struct PackLightGroup {
     pub translation_counts: [i32; 3],
     #[serde(default)]
     pub color: bool,
+    #[serde(default)]
+    pub fx_count: i32, // Elements of float FX events (0: count)
+}
+
+// Float FX target of a light group element (Beat Saber: FloatFxGroup, FloatFxGroupEffectTarget).
+// The value of the element is mapped like Beat Saber, see EnvRuntime.
+#[derive(Deserialize)]
+pub struct PackFxTarget {
+    pub group: i32,
+    pub element: i32,
+    #[serde(default)]
+    pub trigger: bool, // Only triggered: no start value, no transitions.
+    #[serde(flatten)]
+    pub kind: PackFxKind,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackFxKind {
+    // Material property of renderers: clamp(value * mul, bounds).
+    Material {
+        renderers: Vec<u32>,
+        prop: u32, // ENVLIT_FX_*
+        #[serde(default = "one")]
+        mul: f32,
+        bounds: [f32; 2],
+    },
+    // Local scale of an animated node: scale * clamp(value, bounds).
+    Scale {
+        node: u32,
+        scale: [f32; 3],
+        bounds: [f32; 2],
+    },
+    // Objects switched on and off. Array (pair: false): from the last option on, the first one
+    // whose threshold <= value is on. Pair: the first option is on if value == 0, else the
+    // second one.
+    Switch {
+        #[serde(default)]
+        pair: bool,
+        options: Vec<PackFxSwitchOption>,
+    },
+    // SDF point radius (sqrt): scale * clamp(value, bounds).
+    Sdf {
+        point: u32,
+        #[serde(default = "one")]
+        scale: f32,
+        bounds: [f32; 2],
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+pub struct PackFxSwitchOption {
+    #[serde(default)]
+    pub threshold: f32,
+    #[serde(default)]
+    pub renderers: Vec<u32>,
+    #[serde(default)]
+    pub tubes: Vec<u32>,
+    #[serde(default = "yes")]
+    pub active: bool, // Before the first value (trigger only).
+}
+
+// Point of the signed distance field of the emission (Beat Saber: SDFPoint, SDFArrayManager).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackSdfPoint {
+    pub pos: [f32; 3],
+    pub sqrt_radius: f32, // < 0: negative point
 }
 
 // Transform animated by light groups: world = parent * pre * local, where Beat Saber
@@ -550,6 +756,10 @@ fn yes() -> bool {
     true
 }
 
+fn one2() -> [f32; 2] {
+    [1.0; 2]
+}
+
 fn one4() -> [f32; 4] {
     [1.0; 4]
 }
@@ -560,6 +770,54 @@ pub struct PackData {
     pub index_data: Vec<u8>,
     pub lightmaps: [Option<EnvTexture>; 2],
     pub probes: [Option<EnvTexture>; 2], // Cube maps
+    pub textures_opt: Option<EnvTextureArray>,
+    pub noise_opt: Option<EnvNoise3D>,
+}
+
+// 3D noise texture file ("RTX4", see the importer): R8 (linear), slice by slice.
+fn load_noise3d(path: &Path) -> Option<EnvNoise3D> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX4" {
+        return None;
+    }
+
+    let get = |offset: usize| u32::from_le_bytes([bin[offset], bin[offset + 1], bin[offset + 2], bin[offset + 3]]);
+    let (width, height, depth) = (get(4), get(8), get(12));
+    if !(1..=256).contains(&width) || !(1..=256).contains(&height) || !(1..=256).contains(&depth) {
+        return None;
+    }
+
+    let data = bin[16..].to_vec();
+    (data.len() == (width * height * depth) as usize).then_some(EnvNoise3D {
+        width,
+        height,
+        depth,
+        data,
+    })
+}
+
+// Texture array file of the surfaces ("RTX3", see the importer): RGBA8 (sRGB), square layers
+// with all mip levels, layer by layer.
+fn load_tex_array(path: &Path) -> Option<EnvTextureArray> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX3" {
+        return None;
+    }
+
+    let get = |offset: usize| u32::from_le_bytes([bin[offset], bin[offset + 1], bin[offset + 2], bin[offset + 3]]);
+    let (size, mip_count, layer_count) = (get(4), get(8), get(12));
+    if !(1..=4096).contains(&size) || mip_count == 0 || mip_count > 32 - size.leading_zeros() || !(1..=256).contains(&layer_count) {
+        return None;
+    }
+
+    let layer_len: usize = (0..mip_count).map(|mip| (size >> mip).max(1) as usize).map(|s| s * s * 4).sum();
+    let data = bin[16..].to_vec();
+    (data.len() == layer_len * layer_count as usize).then_some(EnvTextureArray {
+        size,
+        mip_count,
+        layer_count,
+        data,
+    })
 }
 
 pub fn load_pack(dir: &Path) -> Result<PackData, String> {
@@ -632,6 +890,21 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         return Err("Environment refers to unknown animated node".to_string());
     }
 
+    let renderer_len = pack.renderers.len() as u32;
+    let tube_len = pack.tubes.len() as u32;
+    for target in &pack.fx_targets {
+        let valid = match &target.kind {
+            PackFxKind::Material { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
+            PackFxKind::Scale { node, .. } => (*node as usize) < anim_len,
+            PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
+            PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
+            PackFxKind::Unknown => true,
+        };
+        if !valid {
+            return Err("Environment float FX target is invalid".to_string());
+        }
+    }
+
     for ring_set in &pack.rings {
         if ring_set.count > 256 || ring_set.meshes.iter().any(|mesh| mesh.mesh as usize >= pack.meshes.len()) {
             return Err("Environment rings are invalid".to_string());
@@ -650,11 +923,26 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         None => ([None, None], [None, None]),
     };
 
+    let noise_opt = pack.noise3d.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_noise3d(&dir.join(file)));
+    let textures_opt = pack.textures.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_array(&dir.join(file)));
+
+    // Texture layers of the surfaces must exist.
+
+    let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
+    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
+    for mat in mats {
+        if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.layers().any(|layer| layer >= layer_count)) {
+            return Err("Environment refers to unknown texture".to_string());
+        }
+    }
+
     Ok(PackData {
         pack,
         vertex_data,
         index_data,
         lightmaps,
         probes,
+        textures_opt,
+        noise_opt,
     })
 }

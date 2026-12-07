@@ -9,6 +9,7 @@ use std::path::{self, PathBuf};
 use crate::APP_NAME;
 
 mod fogenv;
+mod fx;
 
 mod lightgroups;
 pub use lightgroups::ease; // Also used for the note jump speed events of the maps.

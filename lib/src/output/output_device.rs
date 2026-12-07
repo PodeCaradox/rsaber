@@ -520,17 +520,74 @@ impl OutputDevice {
         texture.create_view(&TextureViewDescriptor::default())
     }
 
-    // 3D texture without mip levels, data: x fastest, then y, then z.
-    pub fn create_texture_3d(&self, width: u32, height: u32, depth: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
-        let size = Extent3d {
-            width,
-            height,
-            depth_or_array_layers: depth,
-        };
-
+    // 2D texture array (square layers) with mip levels, data: layer by layer, each layer with all
+    // mip levels.
+    pub fn create_texture_2d_array(&self, size: u32, mip_count: u32, layer_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
         let texture = self.device.create_texture(&TextureDescriptor {
             label: None,
-            size,
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: layer_count,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let mut offset = 0;
+
+        for layer in 0..layer_count {
+            for mip in 0..mip_count {
+                let mip_size = (size >> mip).max(1);
+                let len = (mip_size * mip_size * bytes_per_texel) as usize;
+
+                self.queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: mip,
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    &data[offset..offset + len],
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mip_size * bytes_per_texel),
+                        rows_per_image: Some(mip_size),
+                    },
+                    Extent3d {
+                        width: mip_size,
+                        height: mip_size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                offset += len;
+            }
+        }
+
+        texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    }
+
+    // 3D texture without mip levels, data: slice by slice.
+    pub fn create_texture_3d(&self, width: u32, height: u32, depth: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: depth,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D3,
@@ -552,7 +609,11 @@ impl OutputDevice {
                 bytes_per_row: Some(width * bytes_per_texel),
                 rows_per_image: Some(height),
             },
-            size,
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: depth,
+            },
         );
 
         texture.create_view(&TextureViewDescriptor {

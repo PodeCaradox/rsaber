@@ -24,7 +24,7 @@ use crate::util::StatsRc;
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uni {
     light_pos: [f32; 3],
-    _unused1: f32,
+    time: f32, // Time of the song [s] (see FogFrame)
     cam_pos: [f32; 3],
     _unused2: f32,
     fog_param: [f32; 4], // Bloom fog: attenuation, offset, height fog start, height fog height
@@ -36,6 +36,7 @@ struct Uni {
     bake_lightmap: [[f32; 4]; BAKE_IDS], // Baked lighting, see FogFrame.
     bake_probe: [[f32; 4]; BAKE_IDS],
     probe: [[f32; 4]; 3],
+    sdf_points: [[f32; 4]; 3], // See FogFrame.
     // Rest is filled by Frame->get_view_m() and the inverse view matrices. // TODO: Or have an additional, output-specific buffer?
 }
 
@@ -43,7 +44,7 @@ struct Uni {
 const UNI_TMPL: &str = "
 struct Uni {
     light_pos: vec3<f32>,
-    _unused1: f32,
+    time: f32,
     cam_pos: vec3<f32>,
     _unused2: f32,
     fog_param: vec4<f32>,
@@ -55,6 +56,7 @@ struct Uni {
     bake_lightmap: array<vec4<f32>, 6>,
     bake_probe: array<vec4<f32>, 6>,
     probe: array<vec4<f32>, 3>,
+    sdf_points: array<vec4<f32>, 3>,
     view_m: array<mat4x4<f32>, #VIEW_LEN#>,
     inv_view_m: array<mat4x4<f32>, #VIEW_LEN#>,
 }
@@ -813,9 +815,11 @@ impl RenderNodeExec for ModelRenderer {
                 uni.dir_light_color[i] = [light.color[0], light.color[1], light.color[2], 0.0];
             }
 
+            uni.time = fog_frame.time;
             uni.bake_lightmap = fog_frame.bake_lightmap;
             uni.bake_probe = fog_frame.bake_probe;
             uni.probe = fog_frame.probe;
+            uni.sdf_points = fog_frame.sdf_points;
         }
 
         let view_m_bytes = frame.get_view_m();

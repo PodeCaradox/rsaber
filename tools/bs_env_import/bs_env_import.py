@@ -593,6 +593,30 @@ def export_light_groups(scene):
                             "dist_limits": [round(dist["x"], 5), round(dist["y"], 5)],
                         })
 
+    # Float FX (FloatFxGroup): the targets of the elements, see collect_fx_targets().
+
+    fx_targets = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "FloatFxGroup":
+                continue
+            g = group_of_ptr(comp, comp.get("_lightGroup"))
+            if g is None:
+                continue
+            targets = comp.get("_targets", [])
+            g["fx_count"] = max(g.get("fx_count", 0), len(targets))
+            trigger = bool(comp.get("_isTriggerOnly", 0))
+            for element, ptr in enumerate(targets):
+                for entry in fx_target_entries(scene, comp["__file"].deref(ptr)):
+                    entry.update({"group": g["id"], "element": element})
+                    if trigger:
+                        entry["trigger"] = True
+                    if entry["kind"] == "scale":
+                        add_anim(entry["_node"])
+                    fx_targets.append(entry)
+
     # Animated nodes, parents first (scene.nodes is in depth first order).
     order = {id(n): i for i, n in enumerate(scene.nodes)}
     anim_order.sort(key=lambda n: order[id(n)])
@@ -613,6 +637,9 @@ def export_light_groups(scene):
 
     for t in rotation_targets + translation_targets:
         t["node"] = anim_index[id(t.pop("_node"))]
+    for t in fx_targets:
+        if t["kind"] == "scale":
+            t["node"] = anim_index[id(t.pop("_node"))]
 
     def anim_of(node):
         """Nearest animated node (the node itself or an ancestor) and the transform relative to it."""
@@ -624,7 +651,154 @@ def export_light_groups(scene):
         return anim_index[id(n)], chain(n, node)
 
     light_groups = sorted(groups.values(), key=lambda g: g["id"])
-    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of
+    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets
+
+
+# Material properties which float FX events can set (rsaber: ENVLIT_FX_*).
+FX_PROPS = {
+    "_EmissionBrightness": 1,
+    "_TimeOffset": 2,
+    "_EmissionGradientPosition": 3,
+    "_SDFNoiseScale": 4,
+    "_SDFNoiseIntensity": 5,
+    "_EmissionMaskIntensity": 6,
+    "_SecondaryEmissionMaskIntensity": 7,
+    "_EmissionGradientIntensity": 8,
+    "_SDFPointIntensity": 9,
+    "_SDFNegativeIntensity": 10,
+}
+
+_fx_unsupported = set()
+
+
+def _bounds(comp, default):
+    b = comp.get("_valueBounds") or {}
+    return [round(b.get("x", default[0]), 6), round(b.get("y", default[1]), 6)]
+
+
+def fx_target_entries(scene, tc, depth=0):
+    """Entries of a float FX target (FloatFxGroupEffectTarget): material property of renderers
+    ("_nodes", resolved later), local scale of transforms ("_node"), switched objects
+    ("_options": [(threshold, node)]), SDF point radius ("_point")."""
+    if tc is None or depth > 4:
+        return []
+    cls = scene.cls(tc)
+    if cls == "FloatFxGroupEffectCollectionTarget":
+        return [e for ptr in tc.get("_floatFxGroupEffectTargets", []) for e in fx_target_entries(scene, tc["__file"].deref(ptr), depth + 1)]
+    if cls in ("FloatArrayMaterialPropertyEffectTarget", "FloatMaterialPropertyEffectTarget"):
+        prop = FX_PROPS.get(tc.get("_propertyName"))
+        if prop is None:
+            _fx_unsupported.add("{} {}".format(cls, tc.get("_propertyName")))
+            return []
+        ptrs = tc.get("_materialPropertyBlockControllers", []) if cls.startswith("FloatArray") else [tc.get("_materialPropertyBlockController")]
+        nodes = []
+        for ptr in ptrs:
+            ctrl = tc["__file"].deref(ptr)
+            if ctrl is None:
+                continue
+            for rp in ctrl.get("_renderers", []):
+                rn = scene.node_of_pptr(ctrl, rp)
+                if rn is not None:
+                    nodes.append(rn)
+        if not nodes:
+            return []
+        return [{"kind": "material", "_nodes": nodes, "prop": prop, "mul": round(tc.get("_granularityMultiplier", 1.0), 6), "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatLocalScaleEffect":
+        nodes = [n for n in (scene.node_of_pptr(tc, p) for p in tc.get("_transforms", [])) if n is not None]
+        if not nodes:
+            return []
+        # Beat Saber: the start scale is the local scale of the last transform (Awake).
+        start = to_rs_s(vec3(nodes[-1].tr["m_LocalScale"]))
+        return [{"kind": "scale", "_node": n, "scale": [round(c, 6) for c in start], "bounds": _bounds(tc, (1.0, 10.0))} for n in nodes]
+    if cls == "SwitchGameObjectArrayEffectTarget":
+        options = [(round(o.get("threshold", 0.0), 6), scene.node_of_pptr(tc, o.get("gameObject"))) for o in tc.get("gameObjects", []) if isinstance(o, dict)]
+        return [{"kind": "switch", "_options": options}]
+    if cls == "SwitchGameObjectEffectTarget":
+        options = [(0.0, scene.node_of_pptr(tc, tc.get("_gameObject01"))), (0.0, scene.node_of_pptr(tc, tc.get("_gameObject02")))]
+        return [{"kind": "switch", "pair": True, "_options": options}]
+    if cls == "FloatSDFPointScaleEffect":
+        point = tc["__file"].deref(tc.get("_colorPoints"))
+        if point is None:
+            return []
+        return [{"kind": "sdf", "_point": (point["__file"].name, point["__path_id"]), "bounds": _bounds(tc, (1.0, 10.0))}]
+    _fx_unsupported.add(cls)
+    return []
+
+
+def export_sdf_points(scene):
+    """Points of the signed distance field of the emission (SDFArrayManager, at most 3 are used
+    by the shader): position, sqrt radius (< 0: negative). Returns (points, (file, path id) ->
+    index)."""
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "SDFArrayManager":
+                continue
+            points = []
+            index = {}
+            for ptr in comp.get("_sdfPointArray", [])[:3]:
+                point = comp["__file"].deref(ptr)
+                pn = scene.node_of_pptr(comp, ptr)
+                if point is None or pn is None:
+                    continue
+                index[(point["__file"].name, point["__path_id"])] = len(points)
+                points.append({"pos": to_rs_v(pn.pos), "sqrt_radius": round(point.get("_sqrtRadius", 1.0), 6)})
+            return points, index
+    return [], {}
+
+
+def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
+    """Pack entries of the float FX targets: renderers and tubes by index."""
+    renderer_of = {}
+    for index, rn in enumerate(renderer_nodes):
+        renderer_of.setdefault(id(rn), []).append(index)
+
+    def under(n, root):
+        while n is not None:
+            if n is root:
+                return True
+            n = n.parent
+        return False
+
+    out = []
+    for t in fx_targets:
+        t = dict(t)
+        kind = t["kind"]
+        if kind == "material":
+            t["renderers"] = sorted({i for n in t.pop("_nodes") for i in renderer_of.get(id(n), [])})
+            if not t["renderers"]:
+                continue
+        elif kind == "switch":
+            options = []
+            for threshold, sn in t.pop("_options"):
+                if sn is None:
+                    options.append({"threshold": threshold})
+                    continue
+                options.append({
+                    "threshold": threshold,
+                    "renderers": [i for i, rn in enumerate(renderer_nodes) if under(rn, sn)],
+                    "tubes": [i for i, tn in enumerate(tube_nodes) if under(tn, sn)],
+                    "active": bool(sn.active),
+                })
+            t["options"] = options
+        elif kind == "sdf":
+            point = sdf_index.get(t.pop("_point"))
+            if point is None:
+                continue
+            t["point"] = point
+        out.append(t)
+    return out
+
+
+def switch_active(node, switch_ids):
+    """Like node.active, but objects switched by float FX events count as active."""
+    n = node
+    while n is not None:
+        if not n.go["m_IsActive"] and id(n) not in switch_ids and n.parent is not None:
+            return False
+        n = n.parent
+    return True
 
 
 def provider_counts(provider):
@@ -651,8 +825,13 @@ def provider_counts(provider):
 
 def material_lights(scene):
     """Renderers colored by lights (MaterialLightWithId, InstancedMaterialLightWithId):
-    id(renderer node) -> [(light id, intensity, color property)]."""
+    id(renderer node) -> [(light id, intensity, color property)]. How the color of the light is
+    set (Beat Saber: ColorWasSet of the light, SetColor of the MaterialPropertyBlockColorSetter)
+    is stored in scene.light_opts[(id(renderer node), light id, property)]:
+    [alpha multiplier, min alpha, rgb mode (0: color, 1: * light alpha, 2: * alpha), rgb
+    multiplier, saturate alpha, setter: rgb * alpha]."""
     res = {}
+    scene.light_opts = {}
     for node in scene.nodes:
         if not node.active:
             continue
@@ -660,7 +839,14 @@ def material_lights(scene):
             if name == "MaterialLightWithId":
                 rn = scene.node_of_pptr(comp, comp.get("_meshRenderer"))
                 if rn is not None:
-                    res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_alphaIntensity", 1.0), comp.get("_colorProperty", "_Color")))
+                    lid, prop = comp.get("_ID", -1), comp.get("_colorProperty", "_Color")
+                    res.setdefault(id(rn), []).append((lid, comp.get("_alphaIntensity", 1.0), prop))
+                    scene.light_opts[(id(rn), lid, prop)] = [
+                        round(comp.get("_alphaIntensity", 1.0), 5), 0.0,
+                        1 if comp.get("_multiplyColorWithAlpha", 0) else 0,
+                        round(comp.get("_colorMultiplier", 1.0), 5) if comp.get("_multiplyColor", 0) else 1.0,
+                        False, False,
+                    ]
             elif name == "InstancedMaterialLightWithId":
                 setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
                 ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
@@ -669,7 +855,13 @@ def material_lights(scene):
                 for ptr in ctrl.get("_renderers", []):
                     rn = scene.node_of_pptr(ctrl, ptr)
                     if rn is not None:
-                        res.setdefault(id(rn), []).append((comp.get("_ID", -1), comp.get("_intensity", 1.0), setter.get("_property", "_Color")))
+                        lid, prop = comp.get("_ID", -1), setter.get("_property", "_Color")
+                        res.setdefault(id(rn), []).append((lid, comp.get("_intensity", 1.0), prop))
+                        scene.light_opts[(id(rn), lid, prop)] = [
+                            round(comp.get("_intensity", 1.0), 5), round(comp.get("_minAlpha", 0.0), 5),
+                            int(comp.get("_multiplyColorByAlpha", 0)), 1.0,
+                            bool(comp.get("_saturateIntensity", 0)), bool(setter.get("_multiplyWithAlpha", 0)),
+                        ]
     return res
 
 
@@ -821,6 +1013,167 @@ def _light_intensity_data(comp):
     return out
 
 
+# Textures of the surfaces (dirt, emission): one texture array per environment, every texture
+# resized to TEX_ARRAY_SIZE (square), RGBA8 (sRGB) with all mip levels (needs Pillow).
+TEX_ARRAY_SIZE = 512
+TEX_ARRAY_FILE = "textures.tex"
+TEX_ARRAY_MAX_LAYERS = 64
+
+
+def _texture_rgba_image(env, tex):
+    """Mip level 0 of a 2D texture as PIL RGBA image (sRGB), rows as stored by Unity
+    (texture coordinate v = 0 is the first row), None if not supported."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if data is None or w <= 0 or h <= 0:
+        return None
+    data = bytes(data)
+    try:
+        if fmt == 1:  # Alpha8
+            a = Image.frombytes("L", (w, h), data[:w * h])
+            img = Image.merge("RGBA", (Image.new("L", (w, h), 255),) * 3 + (a,))
+        elif fmt == 63:  # R8
+            r = Image.frombytes("L", (w, h), data[:w * h])
+            img = Image.merge("RGBA", (r, r, r, Image.new("L", (w, h), 255)))
+        elif fmt == 3:  # RGB24
+            img = Image.frombytes("RGB", (w, h), data[:w * h * 3]).convert("RGBA")
+        elif fmt == 4:  # RGBA32
+            img = Image.frombytes("RGBA", (w, h), data[:w * h * 4])
+        elif fmt == 5:  # ARGB32
+            img = Image.frombytes("RGBA", (w, h), data[:w * h * 4], "raw", "ARGB")
+        elif fmt == 10:  # DXT1
+            img = Image.frombytes("RGBA", (w, h), _decode_dxt1(data, w, h)[:w * h * 4])
+        elif fmt in (12, 25):  # DXT5, BC7
+            bw, bh = (w + 3) // 4 * 4, (h + 3) // 4 * 4
+            size = (bw // 4) * (bh // 4) * 16
+            img = Image.frombytes("RGBA", (bw, bh), data[:size], "bcn", 3 if fmt == 12 else 7).crop((0, 0, w, h))
+        else:
+            return None
+    except Exception:
+        return None
+
+    if tex.get("m_ColorSpace", 1) == 0:
+        # Linear texture: stored as sRGB like the others (rsaber samples them as sRGB).
+        def to_srgb(v):
+            return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+        lut = [max(0, min(255, int(round(255.0 * to_srgb(i / 255.0))))) for i in range(256)]
+        r, g, b, a = img.split()
+        img = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), a))
+    return img
+
+
+NOISE3D_FILE = "noise3d.tex"
+
+
+class Noise3DStore:
+    """3D noise texture of the emission (Beat Saber: _SDFNoiseTex), one per environment: "RTX4",
+    width, height, depth, then the red channel (R8) of mip level 0."""
+
+    def __init__(self, env):
+        self.env = env
+        self.key = None
+        self.data = None
+
+    def add(self, mat, prop):
+        """True, if the texture is the noise texture of the environment."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        tex = mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None
+        if tex is None or tex.get("__class_id") != 117:
+            return False
+        key = (tex["__file"].name, tex["__path_id"])
+        if self.key is not None:
+            return key == self.key
+        w, h, d, fmt = tex.get("m_Width", 0), tex.get("m_Height", 0), tex.get("m_Depth", 0), tex.get("m_Format")
+        bpp = {1: 1, 63: 1, 3: 3, 4: 4, 5: 4}.get(fmt)
+        data = _texture_data(self.env, tex)
+        if bpp is None or data is None or not (0 < w <= 256 and 0 < h <= 256 and 0 < d <= 256) or len(data) < w * h * d * bpp:
+            return False
+        first = 1 if fmt == 5 else 0  # ARGB32: red is the second byte
+        r = bytes(data[first:w * h * d * bpp:bpp])
+        if tex.get("m_ColorSpace", 1) == 1:
+            # sRGB texture: stored linear (rsaber samples it as R8).
+            def to_linear(v):
+                return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            r = r.translate(bytes(max(0, min(255, int(round(255.0 * to_linear(i / 255.0))))) for i in range(256)))
+        self.key = key
+        self.data = (w, h, d, r)
+        return True
+
+    def write(self, pack_dir):
+        if self.data is None:
+            return None
+        w, h, d, r = self.data
+        with open(os.path.join(pack_dir, NOISE3D_FILE), "wb") as f:
+            f.write(b"RTX4" + struct.pack("<III", w, h, d) + r)
+        return NOISE3D_FILE
+
+
+class TextureStore:
+    """Textures of the environment surfaces, see TEX_ARRAY_SIZE."""
+
+    def __init__(self, env):
+        self.env = env
+        self.index = {}  # (file, path id) -> layer or None
+        self.layers = []  # PIL images
+
+    def add(self, mat, prop):
+        """Layer of a texture of a material (property name), None if not available."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        tex = mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None
+        if tex is None or tex.get("__class_id") != 28:
+            return None
+        key = (tex["__file"].name, tex["__path_id"])
+        if key not in self.index:
+            img = _texture_rgba_image(self.env, tex) if len(self.layers) < TEX_ARRAY_MAX_LAYERS else None
+            if img is None:
+                self.index[key] = None
+            else:
+                from PIL import Image
+                # Enlarged like the GPU samples the texture (bilinear), reduced with Lanczos.
+                for axis in (0, 1):
+                    size = list(img.size)
+                    if size[axis] != TEX_ARRAY_SIZE:
+                        filt = Image.BILINEAR if size[axis] < TEX_ARRAY_SIZE else Image.LANCZOS
+                        size[axis] = TEX_ARRAY_SIZE
+                        img = img.resize(tuple(size), filt)
+                self.index[key] = len(self.layers)
+                self.layers.append(img)
+        return self.index[key]
+
+    @staticmethod
+    def st(mat, prop):
+        """Scale and offset of the texture coordinates of a texture property."""
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        if entry is None:
+            return [1.0, 1.0, 0.0, 0.0]
+        sc, of = entry["second"]["m_Scale"], entry["second"]["m_Offset"]
+        return [round(sc["x"], 6), round(sc["y"], 6), round(of["x"], 6), round(of["y"], 6)]
+
+    def write(self, pack_dir):
+        """Texture array file: "RTX3", size, mip count, layer count, then RGBA8 (sRGB) layer by
+        layer, each layer with all mip levels. Returns the file name or None."""
+        if not self.layers:
+            return None
+        from PIL import Image
+        size = TEX_ARRAY_SIZE
+        mips = size.bit_length()
+        out = bytearray(b"RTX3" + struct.pack("<III", size, mips, len(self.layers)))
+        for img in self.layers:
+            level = img
+            for m in range(mips):
+                s = max(1, size >> m)
+                if level.size != (s, s):
+                    level = level.resize((s, s), Image.BOX)
+                out += level.tobytes()
+        with open(os.path.join(pack_dir, TEX_ARRAY_FILE), "wb") as f:
+            f.write(out)
+        return TEX_ARRAY_FILE
+
+
 def export_baked(scene, pack_dir):
     """Baked lighting of the environment (Beat Saber: BakedLightDataLoader, BakedReflectionProbe):
     2 lightmaps and 2 reflection probe cube maps whose color channels are the light of up to 6
@@ -899,16 +1252,139 @@ def export_baked(scene, pack_dir):
     return out
 
 
-def material_entry(scene, mat):
+def srgb4(c, default):
+    return [round(c[k], 4) for k in ("r", "g", "b", "a")] if c is not None else default
+
+
+def emission_mode(mat, kws=None):
+    """Source of the emission of Custom/SimpleLit supported by rsaber: 1 emission texture
+    (_EMISSIONTEXTURE_SIMPLE), 3 3D noise (_EMISSION_TEXTURE_SOURCE_SDF), 2 vertex color
+    (_VERTEXMODE_EMISSION), 0 none."""
+    kws = material_keywords(mat) if kws is None else kws
+    if "_EMISSIONTEXTURE_SIMPLE" in kws:
+        if "_EMISSION_TEXTURE_SOURCE_SDF" in kws:
+            return 3
+        if "_EMISSION_TEXTURE_SOURCE_FILL" in kws or "_EMISSION_TEXTURE_SOURCE_MPM_G" in kws:
+            return 0
+        return 1
+    if "_VERTEXMODE_EMISSION" in kws:
+        return 2
+    return 0
+
+
+def _uv2(c, default):
+    return [round(c["r"], 6), round(c["g"], 6)] if c is not None else default
+
+
+def material_emission(scene, mat, kws, fl, col, light_entries):
+    """Emission of Custom/SimpleLit (see emission_mode), None if none: the emission (2 channels)
+    of the source, distorted (DISTORTION_SIMPLE, _DISTORTION_TARGET_EMISSIONTEX), masked
+    (EMISSION_MASK, SECONDARY_EMISSION_MASK) and times the brightness gives the color (or the
+    coordinate in a gradient texture, _EMISSIONCOLORTYPE_GRADIENT), without the SDF points and
+    the float FX events of the light groups. light_entries: lights of the renderer [(light id,
+    intensity, property, options)] (see material_lights)."""
+    mode = emission_mode(mat, kws)
+    if mode == 0:
+        return None
+    textures = getattr(scene, "textures", None)
+    if mode == 2:
+        prop = "_EmissionColor"
+        out = {
+            "mode": 2,
+            "threshold": round(fl.get("_EmissionThreshold", 0.0), 5),
+            "strength": round(fl.get("_EmissionStrength", 1.0), 5),
+        }
+    else:
+        prop = "_EmissionTexColor"
+        if textures is None:
+            return None
+        out = {
+            "mode": mode,
+            "uv_mul": _uv2(col.get("_InputUvMultiplier"), [1.0, 1.0]),
+            "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
+        }
+        if mode == 1:
+            layer = textures.add(mat, "_EmissionTex")
+            if layer is None:
+                return None
+            out["tex"] = layer
+            out["st"] = TextureStore.st(mat, "_EmissionTex")
+            out["speed"] = _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
+            if "DISTORTION_SIMPLE" in kws and "_DISTORTION_TARGET_EMISSIONTEX" in kws:
+                layer = textures.add(mat, "_DistortionTex")
+                if layer is not None:
+                    out["distortion"] = {
+                        "tex": layer,
+                        "st": TextureStore.st(mat, "_DistortionTex"),
+                        "panning": _uv2(col.get("_DistortionPanning"), [0.0, 0.0]),
+                        "strength": round(fl.get("_DistortionStrength", 0.0), 5),
+                        "axes": _uv2(col.get("_DistortionAxes"), [1.0, 1.0]),
+                    }
+        else:
+            noise = getattr(scene, "noise3d", None)
+            if noise is None or not noise.add(mat, "_SDFNoiseTex"):
+                return None
+            out["noise_scale"] = round(fl.get("_SDFNoiseScale", 1.0), 6)
+            out["noise_offset"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoiseOffset"))]
+            out["noise_panning"] = [round(c, 5) for c in vec4_xyz(col.get("_SDFNoisePanning"))]
+            out["noise_intensity"] = round(fl.get("_SDFNoiseIntensity", 1.0), 5)
+            # SDF points (SDFArrayManager, see export_sdf_points): intensity of positive and
+            # negative points.
+            out["sdf"] = [round(fl.get("_SDFPointIntensity", 0.0), 5), round(fl.get("_SDFNegativeIntensity", 0.0), 5)]
+        # Masks: emission * lerp(1, mask, intensity) or emission + mask * intensity (add; masked
+        # add approximated by add).
+        masks = (
+            ("mask", "EMISSION_MASK", "_EmissionMask", "_MASKBLEND_ADD", "_MASKBLEND_MASKED_ADD"),
+            ("mask2", "SECONDARY_EMISSION_MASK", "_SecondaryEmissionMask", "_SECONDARY_MASK_BLEND_ADD", "_SECONDARY_MASK_BLEND_MASKED_ADD"),
+        )
+        for key, kw, tex_prop, add_kw, masked_add_kw in masks:
+            if kw not in kws:
+                continue
+            layer = textures.add(mat, tex_prop)
+            if layer is None:
+                continue
+            out[key] = {
+                "tex": layer,
+                "st": TextureStore.st(mat, tex_prop),
+                "speed": _uv2(col.get(tex_prop + "Speed"), [0.0, 0.0]),
+                "intensity": round(fl.get(tex_prop + "Intensity", 1.0), 5),
+                "add": add_kw in kws or masked_add_kw in kws,
+            }
+        if "_EMISSIONCOLORTYPE_GRADIENT" in kws:
+            layer = textures.add(mat, "_EmissionGradientTex")
+            if layer is not None:
+                out["gradient"] = {
+                    "tex": layer,
+                    "st": TextureStore.st(mat, "_EmissionGradientTex"),
+                    "pos": round(fl.get("_EmissionGradientPosition", 0.5) % 1.0, 5),
+                    "speed": round(fl.get("_EmissionGradientPanningSpeed", 0.0), 5),
+                    "intensity": round(fl.get("_EmissionGradientIntensity", 1.0), 5),
+                    "alpha": fl.get("_EmissionGradientAffectsAlpha", 0.0) > 0.5,
+                }
+        if "_CUSTOM_TIME_FREEZE" in kws:
+            out["time_freeze"] = True
+        if fl.get("_TimeOffset", 0.0):
+            out["time_offset"] = round(fl["_TimeOffset"], 5)
+    out["color"] = srgb4(col.get(prop), [0.0, 0.0, 0.0, 1.0])
+    out["fog_suppression"] = round(fl.get("_MainEffectFogSuppression", 0.0), 5)
+    light = next((e for e in light_entries if e[2] == prop), None)
+    if light is not None:
+        out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    return out
+
+
+def material_entry(scene, mat, light_entries=()):
     """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
-    ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog."""
+    ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog.
+    light_entries: lights of the renderer, see material_emission."""
     shader = scene.shader_name(mat)
     kws = material_keywords(mat)
     fl = mat_props(mat, "m_Floats")
     col = mat_props(mat, "m_Colors")
+    textures = getattr(scene, "textures", None)
 
     if shader == "Custom/SimpleLit":
-        return {
+        entry = {
             "color": srgb3(col.get("_Color"), [1.0, 1.0, 1.0]),
             "nominal": srgb3(col.get("_NominalDiffuseLevel"), [0.0, 0.0, 0.0]),
             "ambient_mul": round(fl.get("_AmbientMultiplier", 1.0), 4),
@@ -936,8 +1412,60 @@ def material_entry(scene, mat):
             "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "vertex_ms": "_VERTEXMODE_METALSMOOTHNESS" in kws,
         }
+        # Dirt texture (OCCLUSION): the lit color is multiplied by 1 + intensity * (dirt - 1).
+        if "OCCLUSION" in kws and not any(k.startswith("_OCCLUSION_SOURCE") for k in kws) and textures is not None:
+            layer = textures.add(mat, "_DirtTex")
+            if layer is not None:
+                uvm = col.get("_InputUvMultiplier", {"r": 1.0, "g": 1.0})
+                st = TextureStore.st(mat, "_DirtTex")
+                entry["dirt"] = {
+                    "tex": layer,
+                    "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
+                    "intensity": round(fl.get("_OcclusionIntensity", 1.0), 5),
+                }
+        emission = material_emission(scene, mat, kws, fl, col, light_entries)
+        if emission is not None:
+            entry["emission"] = emission
+        # Smoothness reduced where the normal changes fast (less flickering reflections).
+        if "SPECULAR_ANTIFLICKER" in kws:
+            entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]
+        return entry
 
-    # Other shaders (mirrors, water, ...): their color with reflections, fogged.
+    if shader == "Custom/Mirror":
+        # Mirror floor: lightmap * tint (Beat Saber also adds the mirrored scene, which rsaber
+        # approximates with the reflections of the lights) * dirt texture, fogged.
+        entry = {
+            "color": srgb3(col.get("_TintColor"), [1.0, 1.0, 1.0]),
+            "nominal": [0.0, 0.0, 0.0],
+            "ambient_mul": 1.0,
+            "ambient_min": 0.0,
+            "diffuse": False,
+            "specular": False,
+            "smoothness": 0.8,
+            "metallic": round(fl.get("_Metallic", 0.0), 4),
+            "specular_intensity": 1.0,
+            "reflection": 0.5,
+            "fog": True,
+            "height_fog": False,
+            "fog_start": round(fl.get("_FogStartOffset", 0.0), 4),
+            "fog_scale": round(fl.get("_FogScale", 1.0), 4),
+            "fog_height_scale": 1.0,
+            "fog_height_offset": 0.0,
+            "lightmap": "LIGHTMAP" in kws,
+        }
+        if not entry["lightmap"]:
+            entry["diffuse"] = entry["specular"] = True
+        if "ENABLE_DIRT" in kws and textures is not None:
+            layer = textures.add(mat, "_DirtTex")
+            if layer is not None:
+                entry["dirt"] = {
+                    "tex": layer,
+                    "st": TextureStore.st(mat, "_DirtTex"),
+                    "intensity": round(fl.get("_DirtIntensity", 1.0), 5),
+                }
+        return entry
+
+    # Other shaders (water, ...): their color with reflections, fogged.
     base = col.get("_TintColor") if shader == "Custom/Mirror" else None
     if base is None:
         base = col.get("_Color")
@@ -1478,12 +2006,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     })
                     node_group[id(tn)] = len(groups) - 1
 
-    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of = export_light_groups(scene)
+    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets = export_light_groups(scene)
+    switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
+    renderer_nodes = []
+    tube_nodes = []
 
     # Lights (tubes).
 
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_ids):
             continue
         for name, comp in node.comps:
             if name != "TubeBloomPrePassLightWithId":
@@ -1497,13 +2028,16 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                 tr = tube_entry(node, comp, *rel)
                 t["pos"], t["rot"], t["anim"] = tr["pos"], tr["rot"], anim
             tubes.append(t)
+            tube_nodes.append(node)
 
     # Static geometry.
 
     mat_lights = material_lights(scene)
+    scene.textures = TextureStore(env)
+    scene.noise3d = Noise3DStore(env)
 
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_ids):
             continue
         if has_comp(node, SKIP_OBJECT_COMPONENTS):
             continue
@@ -1561,8 +2095,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
             weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
         weights = {lid: min(1.5, w) for lid, w in weights.items()}
+        emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor", 3: "_EmissionTexColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
         for lid, inten, prop in node_lights:
             # The light colors the emission (texture) or lights the mesh like a point light.
+            if prop == emission_prop:
+                continue  # Emission of the material (see material_emission).
             if prop in ("_EmissionTexColor", "_EmissionColor"):
                 weights[lid] = weights.get(lid, 0.0) + 4.0 * inten
             elif "PointLight" in prop:
@@ -1586,7 +2123,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             entry["emissive"] = emissive
             entry["lights"] = []
         else:
-            mat = material_entry(scene, mats[0])
+            mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
             color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
             if color_light is not None:
                 mat["color_light"] = color_light
@@ -1596,8 +2133,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             entry.update(rs_trs(rel))
             entry["anim"] = anim
         renderers.append(entry)
+        renderer_nodes.append(node)
 
     rings = export_rings(scene, store)
+
+    sdf_points, sdf_index = export_sdf_points(scene)
+    fx_targets = resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index)
+    if _fx_unsupported:
+        print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
+        _fx_unsupported.clear()
 
     for t in tubes:
         del t["_seg"]
@@ -1629,6 +2173,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "anim_nodes": anim_nodes,
         "rotation_targets": rotation_targets,
         "translation_targets": translation_targets,
+        "fx_targets": fx_targets,
+        "sdf_points": sdf_points,
         "fog": export_fog(scene),
         "sky": export_sky(scene),
         "dir_lights": export_dir_lights(scene),
@@ -1642,6 +2188,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     baked = export_baked(scene, pack_dir)
     if baked is not None:
         pack["baked"] = baked
+    tex_file = scene.textures.write(pack_dir)
+    if tex_file is not None:
+        pack["textures"] = tex_file
+    noise_file = scene.noise3d.write(pack_dir)
+    if noise_file is not None:
+        pack["noise3d"] = noise_file
     with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)

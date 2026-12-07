@@ -6,7 +6,13 @@
 //   channels are the light of up to 6 bake ids, colored by the lights of the light show.
 //   Without them, the reflections of the lights are approximated per object (see reflection).
 // - Metallic and smoothness can be scaled per vertex (vertex color: r, a).
+// - Dirt texture (OCCLUSION): the color is multiplied by 1 + intensity * (dirt - 1).
+// - Emission: emission texture (_EMISSIONTEXTURE_SIMPLE), vertex color (_VERTEXMODE_EMISSION)
+//   or 3D noise and SDF points in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF) in the
+//   emission color (set by a light or the material), the emission suppresses the fog.
+// - Material properties set by float FX events per instance (see apply_fx()).
 // - Bloom fog: the surface fades into the color of the blurred lights.
+// The static parameters of a surface are in the storage buffer surfaces (EnvLitParam).
 
 #COMMON#
 
@@ -24,16 +30,42 @@ struct VertexIn {
     @location(4) vertex_color: vec4<f32>,
     // Per-instance
     @location(8) color: vec3<f32>,
-    @location(9) ambient: vec3<f32>,
-    @location(10) reflection: vec3<f32>,
-    @location(11) param: vec4<f32>, // smoothness, metallic, specular intensity, flags
-    @location(12) fog: vec4<f32>, // start offset, scale, height scale, height offset
-    @location(5) lightmap_st: vec4<f32>, // scale, offset of the lightmap texture coordinates
-    @location(6) probe: vec4<f32>, // box projection size offset, reflection probe intensity
-    @location(7) probe2: vec4<f32>, // box projection position offset
+    @location(9) reflection: vec3<f32>,
+    @location(10) emission: vec4<f32>, // Linear color, alpha
+    @location(11) surface: u32,
+    @location(12) fx: vec4<f32>, // Values of material properties (float FX events)
+    @location(7) fx_slots: u32, // FX_* of the values (8 bits each, 0: none)
     @location(13) model_scale: vec3<f32>,
     @location(14) model_rot: vec4<f32>,
     @location(15) model_pos: vec3<f32>,
+}
+
+struct Surface {
+    ambient: vec4<f32>,
+    param: vec4<f32>, // smoothness, metallic, specular intensity, flags
+    fog: vec4<f32>, // start offset, scale, height scale, height offset
+    lightmap_st: vec4<f32>,
+    probe: vec4<f32>, // box projection size offset, reflection probe intensity
+    probe2: vec4<f32>, // box projection position offset
+    dirt: vec4<f32>, // texture layer (< 0: none), intensity
+    dirt_st: vec4<f32>,
+    emission: vec4<f32>, // mode, texture layer, brightness, fog suppression
+    emission_st: vec4<f32>,
+    emission2: vec4<f32>, // texture: speed (uv per 20 s), vertex color: threshold, strength
+    emission3: vec4<f32>, // noise: offset, intensity
+    antiflicker: vec4<f32>, // distance offset, distance scale, strength (0: off)
+    emission4: vec4<f32>, // noise: panning, scale
+    emission5: vec4<f32>, // uv0 multiplier, time frozen, time offset
+    distortion: vec4<f32>, // texture layer (< 0: none), strength, axes
+    distortion_st: vec4<f32>,
+    distortion2: vec4<f32>, // panning (uv per 10 s), flags (EMISSION_MASK_ADD, ...)
+    mask: vec4<f32>, // texture layer (< 0: none), intensity, speed (uv per 20 s)
+    mask_st: vec4<f32>,
+    mask2: vec4<f32>,
+    mask2_st: vec4<f32>,
+    gradient: vec4<f32>, // texture layer (< 0: none), position, speed (per 20 s), intensity
+    gradient_st: vec4<f32>,
+    sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -43,6 +75,12 @@ struct VertexIn {
 @group(1) @binding(2) var lightmap2_tex: texture_2d<f32>;
 @group(1) @binding(3) var probe1_tex: texture_cube<f32>;
 @group(1) @binding(4) var probe2_tex: texture_cube<f32>;
+// Textures of the surfaces (dirt, emission), sRGB.
+@group(1) @binding(5) var repeat_smp: sampler;
+@group(1) @binding(6) var surface_tex: texture_2d_array<f32>;
+@group(1) @binding(7) var<storage, read> surfaces: array<Surface>;
+// 3D noise of the emission (linear).
+@group(1) @binding(8) var noise_tex: texture_3d<f32>;
 
 // Implementation
 
@@ -55,6 +93,14 @@ const PROBE: u32 = 32u;
 const BOX: u32 = 64u;
 const VERTEX_MS: u32 = 128u;
 
+const EMISSION_TEXTURE: u32 = 1u;
+const EMISSION_VERTEX: u32 = 2u;
+const EMISSION_NOISE: u32 = 3u;
+
+const EMISSION_MASK_ADD: u32 = 1u;
+const EMISSION_MASK2_ADD: u32 = 2u;
+const EMISSION_GRADIENT_ALPHA: u32 = 4u;
+
 // Beat Saber: the lightmaps hold the light / 2 in gamma space, 2^2.2.
 const LIGHTMAP_SCALE: f32 = 4.5947933;
 
@@ -64,14 +110,14 @@ struct VertexOut {
     @location(1) normal: vec3<f32>,
     @location(2) fog_clip: vec4<f32>,
     @location(3) color: vec3<f32>,
-    @location(4) ambient: vec3<f32>,
-    @location(5) reflection: vec3<f32>,
-    @location(6) param: vec4<f32>,
-    @location(7) fog: vec4<f32>,
-    @location(8) lightmap_uv: vec2<f32>,
-    @location(9) ms: vec2<f32>, // Scale of metallic, smoothness
-    @location(10) probe: vec4<f32>,
-    @location(11) probe2: vec3<f32>,
+    @location(4) reflection: vec3<f32>,
+    @location(5) emission: vec4<f32>,
+    @location(6) uv0: vec2<f32>,
+    @location(7) uv1: vec2<f32>,
+    @location(8) vertex_color: vec4<f32>,
+    @location(9) @interpolate(flat) surface: u32,
+    @location(10) @interpolate(flat) fx: vec4<f32>,
+    @location(11) @interpolate(flat) fx_slots: u32,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
@@ -83,18 +129,69 @@ struct VertexOut {
     out.normal = apply_rot(normalize(apply_scale(in.normal, 1.0 / in.model_scale)), in.model_rot);
     out.fog_clip = uni.fog_view_m * vec4<f32>(pos, 1.0);
     out.color = in.color;
-    out.ambient = in.ambient;
     out.reflection = in.reflection;
-    out.param = in.param;
-    out.fog = in.fog;
-    out.lightmap_uv = in.uv1 * in.lightmap_st.xy + in.lightmap_st.zw;
-
-    let flags = u32(in.param.w + 0.5);
-    out.ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
-    out.probe = in.probe;
-    out.probe2 = in.probe2.xyz;
+    out.emission = in.emission;
+    out.uv0 = in.uv0;
+    out.uv1 = in.uv1;
+    out.vertex_color = in.vertex_color;
+    out.surface = in.surface;
+    out.fx = in.fx;
+    out.fx_slots = in.fx_slots;
 
     return out;
+}
+
+// Material properties set by float FX events (Beat Saber: FloatMaterialPropertyEffectTarget),
+// see ENVLIT_FX_*.
+const FX_EMISSION_BRIGHTNESS: u32 = 1u;
+const FX_TIME_OFFSET: u32 = 2u;
+const FX_GRADIENT_POSITION: u32 = 3u;
+const FX_NOISE_SCALE: u32 = 4u;
+const FX_NOISE_INTENSITY: u32 = 5u;
+const FX_MASK_INTENSITY: u32 = 6u;
+const FX_MASK2_INTENSITY: u32 = 7u;
+const FX_GRADIENT_INTENSITY: u32 = 8u;
+const FX_SDF_POINT_INTENSITY: u32 = 9u;
+const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
+
+fn apply_fx(surf: ptr<function, Surface>, slots: u32, values: vec4<f32>) {
+    for (var i = 0u; i < 4u; i++) {
+        let value = values[i];
+        switch (slots >> (i * 8u)) & 0xffu {
+            case FX_EMISSION_BRIGHTNESS: { (*surf).emission.z = value; }
+            case FX_TIME_OFFSET: { (*surf).emission5.w = value; }
+            case FX_GRADIENT_POSITION: { (*surf).gradient.y = value; }
+            case FX_NOISE_SCALE: { (*surf).emission4.w = value; }
+            case FX_NOISE_INTENSITY: { (*surf).emission3.w = value; }
+            case FX_MASK_INTENSITY: { (*surf).mask.y = value; }
+            case FX_MASK2_INTENSITY: { (*surf).mask2.y = value; }
+            case FX_GRADIENT_INTENSITY: { (*surf).gradient.w = value; }
+            case FX_SDF_POINT_INTENSITY: { (*surf).sdf.x = value; }
+            case FX_SDF_NEGATIVE_INTENSITY: { (*surf).sdf.y = value; }
+            default: {}
+        }
+    }
+}
+
+// Emission of the SDF points (Beat Saber: _SDFPointArray): positive points add, negative points
+// darken. Returns (sum of the positive points, factor of the negative points).
+fn sdf_emission(world_pos: vec3<f32>, point_intensity: f32, negative_intensity: f32) -> vec2<f32> {
+    var positive = 0.0;
+    var negative = 1.0;
+
+    for (var i = 0u; i < 3u; i++) {
+        let point = uni.sdf_points[i];
+        let d = world_pos - point.xyz;
+        let dist = sqrt(sqrt(dot(d, d)));
+        let v = max(abs(point.w) - dist, 0.0);
+        if point.w < 0.0 {
+            negative *= clamp(1.0 - v * negative_intensity, 0.0, 1.0);
+        } else {
+            positive += v * point_intensity;
+        }
+    }
+
+    return vec2<f32>(positive, negative);
 }
 
 // Light of the 6 bake ids, weighted by the channels of the baked textures.
@@ -133,17 +230,39 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Sampled in uniform control flow (mip level from the derivatives).
-    let lightmap1 = textureSample(lightmap1_tex, baked_smp, in.lightmap_uv).rgb;
-    let lightmap2 = textureSample(lightmap2_tex, baked_smp, in.lightmap_uv).rgb;
+    var surf = surfaces[in.surface];
+    if in.fx_slots != 0u {
+        apply_fx(&surf, in.fx_slots, in.fx);
+    }
 
-    let flags = u32(in.param.w + 0.5);
-    let smoothness = in.param.x * in.ms.y;
-    let metallic = in.param.y * in.ms.x;
-    let specular_intensity = in.param.z;
+    // Derivatives of the texture coordinates (in uniform control flow), the textures are only
+    // sampled if needed.
+
+    let uv0_dx = dpdx(in.uv0);
+    let uv0_dy = dpdy(in.uv0);
+    let uv1_dx = dpdx(in.uv1);
+    let uv1_dy = dpdy(in.uv1);
 
     let n = normalize(in.normal);
+    // Like Beat Saber: change of the interpolated (not normalized) normal.
+    let n_dx = dpdx(in.normal);
+    let n_dy = dpdy(in.normal);
+
+    let flags = u32(surf.param.w + 0.5);
+    let ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
+    var smoothness = surf.param.x * ms.y;
+    let metallic = surf.param.y * ms.x;
+    let specular_intensity = surf.param.z;
+
     let to_frag = in.world_pos - uni.cam_pos;
+
+    // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
+    // camera).
+    if surf.antiflicker.z > 0.0 {
+        let amount = clamp((surf.antiflicker.x - length(to_frag)) * surf.antiflicker.y, 0.0, 1.0) * surf.antiflicker.z;
+        let change = min(max(dot(n_dx, n_dx), dot(n_dy, n_dy)), 1.0);
+        smoothness += amount * (min(1.0 - pow(change, 0.333), smoothness) - smoothness);
+    }
     let v = to_frag * inverseSqrt(max(dot(to_frag, to_frag), 1e-8));
     let r = v - 2.0 * dot(v, n) * n;
 
@@ -172,15 +291,18 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     specular *= k;
 
     let lit = diffuse * in.color;
-    var color = in.color * in.ambient + in.reflection;
+    var color = in.color * surf.ambient.rgb + in.reflection;
 
     if (flags & LIGHTMAP) != 0u {
+        let uv = in.uv1 * surf.lightmap_st.xy + surf.lightmap_st.zw;
+        let lightmap1 = textureSampleGrad(lightmap1_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
+        let lightmap2 = textureSampleGrad(lightmap2_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
         color += bake_sum(lightmap1, lightmap2, uni.bake_lightmap) * LIGHTMAP_SCALE * (1.0 - metallic) * in.color;
     }
 
     if (flags & PROBE) != 0u {
-        let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, in.probe.xyz, in.probe2, smoothness);
-        color += probe * in.probe.w * mix(vec3<f32>(1.0), in.color, metallic) * 2.0 * (0.2 + 0.8 * metallic) * smoothness;
+        let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, surf.probe.xyz, surf.probe2.xyz, smoothness);
+        color += probe * surf.probe.w * mix(vec3<f32>(1.0), in.color, metallic) * 2.0 * (0.2 + 0.8 * metallic) * smoothness;
     }
 
     if (flags & DIFFUSE) != 0u {
@@ -192,8 +314,85 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         color += specular * mix(vec3<f32>(0.04), base, metallic) * specular_intensity;
     }
 
+    // Emission (Beat Saber: Custom/SimpleLit). The emission (2 channels) of the source (emission
+    // texture or 3D noise), distorted, masked and times the brightness, gives the color (or the
+    // coordinate in a gradient texture), times _EmissionTexColor (premultiplied by its alpha).
+
+    let emission_mode = u32(surf.emission.x + 0.5);
+    var fog_suppression = 0.0;
+
+    if emission_mode == EMISSION_TEXTURE || emission_mode == EMISSION_NOISE {
+        // Beat Saber: _Time.y (s) + _TimeOffset, frozen (_CUSTOM_TIME_FREEZE): only _TimeOffset.
+        let t = select(uni.time, 0.0, surf.emission5.z > 0.5) + surf.emission5.w;
+        let t20 = t * 0.05; // _Time.x
+
+        let uv = in.uv0 * surf.emission5.xy;
+        let uv_dx = uv0_dx * surf.emission5.xy;
+        let uv_dy = uv0_dy * surf.emission5.xy;
+        let emission_flags = u32(surf.distortion2.z + 0.5);
+
+        var value: vec2<f32>;
+        if emission_mode == EMISSION_TEXTURE {
+            var uv_e = uv;
+            if surf.distortion.x >= 0.0 {
+                let st = surf.distortion_st;
+                let uv_d = uv * st.xy + st.zw + t * 0.1 * surf.distortion2.xy * st.xy;
+                let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32(surf.distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+                uv_e = uv + 0.2 * surf.distortion.y * surf.distortion.zw * d - 1.0;
+            }
+
+            let st = surf.emission_st;
+            let uv_t = uv_e * st.xy + st.zw + t20 * surf.emission2.xy * st.xy;
+            value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32(surf.emission.y + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+        } else {
+            let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * surf.emission4.w + surf.emission3.xyz + t * surf.emission4.xyz; // Unity axes
+            let sdf = sdf_emission(in.world_pos, surf.sdf.x, surf.sdf.y);
+            value = vec2<f32>(sdf.x * sdf.y + textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * surf.emission3.w);
+        }
+
+        if surf.mask.x >= 0.0 {
+            let st = surf.mask_st;
+            let uv_m = uv * st.xy + st.zw + t20 * surf.mask.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32(surf.mask.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            value = select(value * (1.0 + surf.mask.y * (m - 1.0)), value + surf.mask.y * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
+        }
+        if surf.mask2.x >= 0.0 {
+            let st = surf.mask2_st;
+            let uv_m = uv * st.xy + st.zw + t20 * surf.mask2.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32(surf.mask2.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            value = select(value * (1.0 + surf.mask2.y * (m - 1.0)), value + surf.mask2.y * m, (emission_flags & EMISSION_MASK2_ADD) != 0u);
+        }
+        value *= surf.emission.z;
+
+        var e = value.x;
+        var rgb = vec3<f32>(e);
+        if surf.gradient.x >= 0.0 {
+            let pos = fract(surf.gradient.y + surf.gradient.z * t20);
+            let gradient = textureSampleLevel(surface_tex, repeat_smp, vec2<f32>(value.y, pos) * surf.gradient_st.xy, i32(surf.gradient.x + 0.5), 0.0);
+            e = select(value.x, gradient.a, (emission_flags & EMISSION_GRADIENT_ALPHA) != 0u);
+            rgb = clamp(e * gradient.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * surf.gradient.w;
+        }
+
+        color += rgb * in.emission.rgb * in.emission.a;
+        fog_suppression = e * surf.emission.w * in.emission.a;
+    } else if emission_mode == EMISSION_VERTEX {
+        let x = clamp((in.vertex_color.g - surf.emission2.z) / max(1.0 - surf.emission2.z, 0.0001), 0.0, 1.0);
+        let e = x * x * (3.0 - 2.0 * x) * surf.emission2.w;
+        color += e * in.emission.rgb * in.emission.a;
+        fog_suppression = e * surf.emission.w * in.emission.a * in.emission.a;
+    }
+
+    // Dirt texture.
+
+    if surf.dirt.x >= 0.0 {
+        let uv = in.uv0 * surf.dirt_st.xy + surf.dirt_st.zw;
+        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32(surf.dirt.x + 0.5), uv0_dx * surf.dirt_st.xy, uv0_dy * surf.dirt_st.xy).r;
+        color *= 1.0 + surf.dirt.y * (dirt - 1.0);
+    }
+
     let fog_rgb = fog_color(in.fog_clip);
-    let amount = select(0.0, fog_amount(in.world_pos, in.fog, (flags & HEIGHT_FOG) != 0u), (flags & FOG) != 0u);
+    let fog = vec4<f32>(surf.fog.x, surf.fog.y * (1.0 - fog_suppression), surf.fog.z, surf.fog.w);
+    let amount = select(0.0, fog_amount(in.world_pos, fog, (flags & HEIGHT_FOG) != 0u), (flags & FOG) != 0u);
 
     return vec4<f32>(mix(color, fog_rgb, amount), 1.0);
 }

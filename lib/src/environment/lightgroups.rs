@@ -1,6 +1,7 @@
 // Light groups ("v3 lights"): unpacks the event boxes of a map into events per element
-// of the light groups of the environment and evaluates the color, rotation and
-// translation of the elements over time.
+// of the light groups of the environment and evaluates the color, rotation, translation and
+// float FX values (effects like material properties, scales and switches) of the elements over
+// time.
 //
 // Follows Beat Saber: index filters (incl. random order and limits), beat and value
 // distribution, box groups which cut off the events of earlier groups, events which
@@ -44,17 +45,27 @@ pub struct TranslationEvent {
     distribution: f32,
 }
 
-// Events per element: (group id, element) for colors, (group id, element, axis) else.
+#[derive(Clone, Copy)]
+pub struct FloatFxEvent {
+    pub time: f32,
+    use_previous: bool,
+    ease: i32,
+    value: f32,
+}
+
+// Events per element: (group id, element) for colors and float FX, (group id, element, axis)
+// else.
 #[derive(Default)]
 pub struct LightGroupEvents {
     pub colors: HashMap<(i32, i32), Box<[ColorEvent]>>,
     pub rotations: HashMap<(i32, i32, i32), Box<[RotationEvent]>>,
     pub translations: HashMap<(i32, i32, i32), Box<[TranslationEvent]>>,
+    pub floats: HashMap<(i32, i32), Box<[FloatFxEvent]>>,
 }
 
 impl LightGroupEvents {
     pub fn is_empty(&self) -> bool {
-        self.colors.is_empty() && self.rotations.is_empty() && self.translations.is_empty()
+        self.colors.is_empty() && self.rotations.is_empty() && self.translations.is_empty() && self.floats.is_empty()
     }
 }
 
@@ -358,6 +369,7 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                 BoxType::Color => (0u8, 0, if light_group.color_count > 0 { light_group.color_count } else { light_group.count }),
                 BoxType::Rotation => (1u8, axis as i32, light_group.rotation_counts[axis]),
                 BoxType::Translation => (2u8, axis as i32, light_group.translation_counts[axis]),
+                BoxType::FloatFx => (3u8, 0, if light_group.fx_count > 0 { light_group.fx_count } else { light_group.count }),
             };
 
             let Some(filter) = IndexFilter::new(&event_box.filter, size) else {
@@ -388,6 +400,7 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
     let mut colors: HashMap<(i32, i32), Vec<ColorEvent>> = HashMap::new();
     let mut rotations: HashMap<(i32, i32, i32), Vec<RotationEvent>> = HashMap::new();
     let mut translations: HashMap<(i32, i32, i32), Vec<TranslationEvent>> = HashMap::new();
+    let mut floats: HashMap<(i32, i32), Vec<FloatFxEvent>> = HashMap::new();
 
     for ((group_id, element, type_code, subtype), chain) in chains.iter() {
         for (index, data) in chain.iter().enumerate() {
@@ -445,6 +458,23 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                             rotation: (distribution + event.rotation) * direction,
                             loops: event.loops + extra_loops,
                             direction: event.direction,
+                        });
+                    },
+                    3 => {
+                        if beat > max_beat {
+                            continue;
+                        }
+
+                        let Some(time) = beat_to_time(beat) else {
+                            continue;
+                        };
+
+                        // Beat Saber: FloatFxBeatmapEventDataBox, value + distribution.
+                        floats.entry((*group_id, *element)).or_default().push(FloatFxEvent {
+                            time,
+                            use_previous: event.use_previous,
+                            ease: event.ease,
+                            value: event.value + distribution,
                         });
                     },
                     _ => {
@@ -508,10 +538,21 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
         (key, events.into_boxed_slice())
     }).collect();
 
+    let floats = floats.into_iter().map(|(key, mut events)| {
+        events.sort_by(|event1, event2| event1.time.total_cmp(&event2.time));
+        for index in 1..events.len() {
+            if events[index].use_previous {
+                events[index].value = events[index - 1].value;
+            }
+        }
+        (key, events.into_boxed_slice())
+    }).collect();
+
     LightGroupEvents {
         colors,
         rotations,
         translations,
+        floats,
     }
 }
 
@@ -652,6 +693,26 @@ pub fn eval_translation(events: &[TranslationEvent], ts: f32, limits: [f32; 2], 
         },
         _ => from,
     }
+}
+
+// Float FX value of an element (FloatFxEventHandler): the value of the last event, a transition
+// to the next event if it has an ease type. Before the first event: None (Beat Saber sets 0 at
+// the start, except for groups which are only triggered).
+pub fn eval_float(events: &[FloatFxEvent], ts: f32) -> Option<f32> {
+    let index = events.partition_point(|event| event.time <= ts);
+    if index == 0 {
+        return None;
+    }
+
+    let event = &events[index - 1];
+
+    Some(match events.get(index) {
+        Some(next) if next.ease != 0 => {
+            let p = progress(ts - event.time, next.time - event.time);
+            event.value + (next.value - event.value) * ease(p, next.ease)
+        },
+        _ => event.value,
+    })
 }
 
 // Mathf.Sign

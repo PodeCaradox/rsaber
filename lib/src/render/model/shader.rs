@@ -1,9 +1,10 @@
 use std::mem;
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use bytemuck::{Pod, Zeroable};
 use cgmath::{Quaternion, Vector3};
-use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState, Face, FrontFace, PolygonMode, PrimitiveState, PrimitiveTopology, Sampler, SamplerBindingType, ShaderStages, TextureSampleType, TextureView, TextureViewDimension, VertexAttribute, VertexStepMode, vertex_attr_array};
+use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, Buffer, BufferBindingType, BlendFactor, BlendOperation, BlendState, Face, FrontFace, PolygonMode, PrimitiveState, PrimitiveTopology, Sampler, SamplerBindingType, ShaderStages, TextureSampleType, TextureView, TextureViewDimension, VertexAttribute, VertexStepMode, vertex_attr_array};
 
 use crate::output::{OutputBindGroupLayoutDesc, OutputDeviceRc, OutputVertexBufferLayout};
 use crate::util::IndexMap;
@@ -136,7 +137,9 @@ pub enum BindLayoutType {
     SingleSampler,
     SingleTexture2D,
     SingleTextureCube,
+    SingleTexture2DArray,
     SingleTexture3D,
+    StorageBuffer, // Read-only, fragment shader only
 }
 
 type BindLayout = (BindLayoutType, u32);
@@ -564,17 +567,16 @@ impl InstMirrorBuf {
     }
 }
 
-// Environment surface like Beat Saber's Custom/SimpleLit: ambient, 5 directional lights
-// (diffuse, specular), reflections of the lights and bloom fog (see pn_envlit.wgsl).
-const INST_ENVLIT_ATTRS: [VertexAttribute; 11] = vertex_attr_array![ // See vertex shader->@location().
+// Environment surface like Beat Saber's Custom/SimpleLit (see pn_envlit.wgsl). The static
+// parameters of the surfaces are in a storage buffer (EnvLitParam, see EnvMeshData), the
+// instances have the dynamic colors and the index of their surface.
+const INST_ENVLIT_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x3, // color
-    9 => Float32x3, // ambient
-    10 => Float32x3, // reflection
-    11 => Float32x4, // param: smoothness, metallic, specular intensity, flags
-    12 => Float32x4, // fog: start offset, scale, height scale, height offset
-    5 => Float32x4, // lightmap_st: scale, offset of the lightmap texture coordinates
-    6 => Float32x4, // probe: box projection size offset, reflection probe intensity
-    7 => Float32x4, // probe2: box projection position offset
+    9 => Float32x3, // reflection
+    10 => Float32x4, // emission: color (linear), alpha
+    11 => Uint32, // surface (index of EnvLitParam)
+    12 => Float32x4, // fx: values of material properties set by float FX events
+    7 => Uint32, // fx_slots: ENVLIT_FX_* of the 4 values (8 bits each, 0: none)
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -589,24 +591,49 @@ pub const ENVLIT_PROBE: u32 = 32; // Baked reflection probe.
 pub const ENVLIT_BOX: u32 = 64; // Box projection of the reflection probe.
 pub const ENVLIT_VERTEX_MS: u32 = 128; // Metallic and smoothness scaled by the vertex color.
 
-// Textures of the baked lighting: lightmap 1, 2 (2D), reflection probe 1, 2 (cube).
+pub const ENVLIT_EMISSION_TEXTURE: u32 = 1; // Emission texture (_EMISSIONTEXTURE_SIMPLE).
+pub const ENVLIT_EMISSION_VERTEX: u32 = 2; // Emission by the vertex color (_VERTEXMODE_EMISSION).
+pub const ENVLIT_EMISSION_NOISE: u32 = 3;
+
+// Flags of the emission (EnvLitParam.distortion2.z).
+pub const ENVLIT_EMISSION_MASK_ADD: u32 = 1;
+pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
+pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
+
+// GPU resources of the environment surfaces (see EnvMeshData): sampler of the baked lighting,
+// lightmap 1, 2 (2D), reflection probe 1, 2 (cube), repeating sampler, textures of the surfaces
+// (2D array), surfaces (storage buffer of EnvLitParam), 3D noise texture.
+#[derive(Clone)]
+pub struct EnvLitResources {
+    pub sampler: Sampler,
+    pub baked: [TextureView; 4],
+    pub repeat_sampler: Sampler,
+    pub textures: TextureView,
+    pub surfaces: Buffer,
+    pub noise: TextureView,
+}
+
+pub trait EnvLitSource {
+    fn get_resources(&self, output_device: &OutputDeviceRc) -> EnvLitResources;
+}
+
 pub struct InstEnvLit {
-    textures_opt: Option<(Sampler, [TextureView; 4])>,
+    source_opt: Option<Rc<dyn EnvLitSource>>,
 }
 
 impl InstEnvLit {
     fn new() -> Self {
         Self {
-            textures_opt: None,
+            source_opt: None,
         }
     }
 
-    pub fn has_textures(&self) -> bool {
-        self.textures_opt.is_some()
+    pub fn has_source(&self) -> bool {
+        self.source_opt.is_some()
     }
 
-    pub fn set_textures(&mut self, sampler: &Sampler, textures: &[TextureView; 4]) {
-        self.textures_opt = Some((sampler.clone(), textures.clone()));
+    pub fn set_source(&mut self, source: Rc<dyn EnvLitSource>) {
+        self.source_opt = Some(source);
     }
 
     fn get_bind_layouts(&self) -> BindLayouts {
@@ -616,11 +643,16 @@ impl InstEnvLit {
             (BindLayoutType::SingleTexture2D, 1), // 2
             (BindLayoutType::SingleTextureCube, 1), // 3
             (BindLayoutType::SingleTextureCube, 1), // 4
+            (BindLayoutType::SingleSampler, 1), // 5
+            (BindLayoutType::SingleTexture2DArray, 1), // 6
+            (BindLayoutType::StorageBuffer, 1), // 7
+            (BindLayoutType::SingleTexture3D, 1), // 8
         ])
     }
 
     fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
-        let (sampler, textures) = self.textures_opt.as_ref().expect("Environment textures are not set");
+        let source = self.source_opt.as_ref().expect("Environment resources are not set");
+        let res = source.get_resources(&output_device);
 
         output_device.create_bind_group(&BindGroupDescriptor {
             label: None,
@@ -628,66 +660,111 @@ impl InstEnvLit {
             entries: &[
                 BindGroupEntry {
                     binding: 0, // See vertex/fragment shader->@binding().
-                    resource: BindingResource::Sampler(sampler),
+                    resource: BindingResource::Sampler(&res.sampler),
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::TextureView(&textures[0]),
+                    resource: BindingResource::TextureView(&res.baked[0]),
                 },
                 BindGroupEntry {
                     binding: 2,
-                    resource: BindingResource::TextureView(&textures[1]),
+                    resource: BindingResource::TextureView(&res.baked[1]),
                 },
                 BindGroupEntry {
                     binding: 3,
-                    resource: BindingResource::TextureView(&textures[2]),
+                    resource: BindingResource::TextureView(&res.baked[2]),
                 },
                 BindGroupEntry {
                     binding: 4,
-                    resource: BindingResource::TextureView(&textures[3]),
+                    resource: BindingResource::TextureView(&res.baked[3]),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Sampler(&res.repeat_sampler),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: BindingResource::TextureView(&res.textures),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: res.surfaces.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: BindingResource::TextureView(&res.noise),
                 },
             ]
         })
     }
 }
 
+// Static parameters of a surface (storage buffer, see pn_envlit.wgsl->Surface).
 #[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
+#[derive(Copy, Clone, Default, Pod, Zeroable)]
 pub struct EnvLitParam {
-    pub color: [f32; 3], // Linear
-    pub ambient: [f32; 3], // Linear
+    pub ambient: [f32; 4], // Linear, w: unused
     pub param: [f32; 4], // smoothness, metallic, specular intensity, flags
     pub fog: [f32; 4], // start offset, scale, height scale, height offset
     pub lightmap_st: [f32; 4], // scale, offset of the lightmap texture coordinates
     pub probe: [f32; 4], // box projection size offset, reflection probe intensity
-    pub probe2: [f32; 4], // box projection position offset
+    pub probe2: [f32; 4], // box projection position offset, unused
+    pub dirt: [f32; 4], // texture layer (< 0: none), intensity, unused, unused
+    pub dirt_st: [f32; 4], // scale, offset of the texture coordinates (uv0)
+    pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
+    pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates
+    pub emission2: [f32; 4], // texture: speed (uv per 20 s), vertex color: threshold, strength
+    pub emission3: [f32; 4], // noise: offset, intensity
+    pub antiflicker: [f32; 4], // distance offset, distance scale, strength (0: off), unused
+    pub emission4: [f32; 4], // noise: panning, scale
+    pub emission5: [f32; 4], // uv0 multiplier, time frozen (1: only the offset), time offset
+    pub distortion: [f32; 4], // texture layer (< 0: none), strength, axes
+    pub distortion_st: [f32; 4],
+    pub distortion2: [f32; 4], // panning (uv per 10 s), flags (ENVLIT_EMISSION_MASK_ADD, ...), unused
+    pub mask: [f32; 4], // texture layer (< 0: none), intensity, speed (uv per 20 s)
+    pub mask_st: [f32; 4],
+    pub mask2: [f32; 4],
+    pub mask2_st: [f32; 4],
+    pub gradient: [f32; 4], // texture layer (< 0: none), position, speed (per 20 s), intensity
+    pub gradient_st: [f32; 4],
+    pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstEnvLitBuf {
     color: [f32; 3],
-    ambient: [f32; 3],
     reflection: [f32; 3],
-    param: [f32; 4],
-    fog: [f32; 4],
-    lightmap_st: [f32; 4],
-    probe: [f32; 4],
-    probe2: [f32; 4],
+    emission: [f32; 4],
+    surface: u32,
+    fx: [f32; 4],
+    fx_slots: u32,
     model_buf: ModelBuf,
 }
 
+// Material properties which can be set by float FX events (Beat Saber:
+// FloatMaterialPropertyEffectTarget), see pn_envlit.wgsl->apply_fx().
+pub const ENVLIT_FX_EMISSION_BRIGHTNESS: u32 = 1; // _EmissionBrightness
+pub const ENVLIT_FX_TIME_OFFSET: u32 = 2; // _TimeOffset
+pub const ENVLIT_FX_GRADIENT_POSITION: u32 = 3; // _EmissionGradientPosition
+pub const ENVLIT_FX_NOISE_SCALE: u32 = 4; // _SDFNoiseScale
+pub const ENVLIT_FX_NOISE_INTENSITY: u32 = 5; // _SDFNoiseIntensity
+pub const ENVLIT_FX_MASK_INTENSITY: u32 = 6; // _EmissionMaskIntensity
+pub const ENVLIT_FX_MASK2_INTENSITY: u32 = 7; // _SecondaryEmissionMaskIntensity
+pub const ENVLIT_FX_GRADIENT_INTENSITY: u32 = 8; // _EmissionGradientIntensity
+pub const ENVLIT_FX_SDF_POINT_INTENSITY: u32 = 9; // _SDFPointIntensity
+pub const ENVLIT_FX_SDF_NEGATIVE_INTENSITY: u32 = 10; // _SDFNegativeIntensity
+
 impl InstEnvLitBuf {
-    pub fn fill(lit: &EnvLitParam, color: &[f32; 3], reflection: &[f32; 3], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill(surface: u32, color: &[f32; 3], reflection: &[f32; 3], emission: &[f32; 4], fx: &[f32; 4], fx_slots: u32, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
         Self {
             color: *color,
-            ambient: lit.ambient,
             reflection: *reflection,
-            param: lit.param,
-            fog: lit.fog,
-            lightmap_st: lit.lightmap_st,
-            probe: lit.probe,
-            probe2: lit.probe2,
+            emission: *emission,
+            surface,
+            fx: *fx,
+            fx_slots,
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }
@@ -1459,7 +1536,10 @@ impl InstShaderImplType {
 
                 BindGroupLayoutEntry {
                     binding: i.try_into().unwrap(), // See vertex/fragment shader->@binding().
-                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    visibility: match t {
+                        BindLayoutType::StorageBuffer => ShaderStages::FRAGMENT,
+                        _ => ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    },
                     ty: match t {
                         BindLayoutType::Sampler | BindLayoutType::SingleSampler => BindingType::Sampler(SamplerBindingType::Filtering),
                         BindLayoutType::Texture => BindingType::Texture {
@@ -1483,6 +1563,13 @@ impl InstShaderImplType {
                             view_dimension: TextureViewDimension::Cube,
                             multisampled: false,
                         },
+                        BindLayoutType::SingleTexture2DArray => BindingType::Texture {
+                            sample_type: TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
                         BindLayoutType::SingleTexture3D => BindingType::Texture {
                             sample_type: TextureSampleType::Float {
                                 filterable: true,
@@ -1490,10 +1577,17 @@ impl InstShaderImplType {
                             view_dimension: TextureViewDimension::D3,
                             multisampled: false,
                         },
+                        BindLayoutType::StorageBuffer => BindingType::Buffer {
+                            ty: BufferBindingType::Storage {
+                                read_only: true,
+                            },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                     },
                     count: match t {
                         BindLayoutType::Sampler | BindLayoutType::Texture => NonZeroU32::new(*count),
-                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube | BindLayoutType::SingleTexture3D => None,
+                        BindLayoutType::SingleSampler | BindLayoutType::SingleTexture2D | BindLayoutType::SingleTextureCube | BindLayoutType::SingleTexture2DArray | BindLayoutType::SingleTexture3D | BindLayoutType::StorageBuffer => None,
                     },
                 }
             }));

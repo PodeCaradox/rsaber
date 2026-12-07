@@ -3,12 +3,14 @@
 // The colors of Beat Saber's lights are sRGB (gamma) colors, the mixing of colors is done
 // in gamma space like in Beat Saber and converted to linear for rendering.
 
+use std::cell::Cell;
+
 use cgmath::Vector3;
 
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -187,10 +189,46 @@ impl Prepass {
 
 // Shading of a surface (Beat Saber: Custom/SimpleLit).
 pub struct SurfaceMat {
-    pub lit: EnvLitParam,
+    lit: EnvLitParam,
     color: [f32; 3], // Linear
     color_light_opt: Option<(usize, f32)>, // (slot, intensity)
     reflection: [f32; 3], // Factor of the reflected light colors
+    emission: [f32; 4], // Linear, alpha (if not set by a light)
+    emission_light_opt: Option<EmissionLight>,
+    surface_opt: Cell<Option<u32>>, // Index of the static parameters (see EnvMeshData->add_surface())
+}
+
+// Emission color set by a light (Beat Saber: ColorWasSet of InstancedMaterialLightWithId or
+// MaterialLightWithId, then SetColor of MaterialPropertyBlockColorSetter).
+struct EmissionLight {
+    slot: usize,
+    alpha_mul: f32,
+    min_alpha: f32,
+    rgb_mode: i32, // 0: color, 1: * light alpha, 2: * alpha
+    rgb_mul: f32,
+    saturate: bool,
+    setter_mul_alpha: bool,
+}
+
+impl EmissionLight {
+    // Linear color, alpha.
+    fn eval(&self, states: &[Rgba]) -> [f32; 4] {
+        let c = state_to_gamma(&states[self.slot]);
+
+        let mut a = c[3].max(self.min_alpha) * self.alpha_mul;
+        if self.saturate {
+            a = a.clamp(0.0, 1.0);
+        }
+
+        let f = match self.rgb_mode {
+            1 => c[3],
+            2 => a,
+            _ => 1.0,
+        } * self.rgb_mul * if self.setter_mul_alpha { a } else { 1.0 };
+
+        // Unity: MaterialPropertyBlock.SetColor converts the color to linear.
+        [gamma_to_linear(c[0] * f), gamma_to_linear(c[1] * f), gamma_to_linear(c[2] * f), a]
+    }
 }
 
 // Which baked lighting textures the environment has.
@@ -243,19 +281,127 @@ impl SurfaceMat {
             color.map(|c| mat.reflection * (1.0 + (c - 1.0) * metallic) * 2.0 * (0.2 + 0.8 * metallic) * mat.smoothness)
         };
 
+        // Dirt texture.
+
+        let (dirt, dirt_st) = match &mat.dirt {
+            Some(dirt) => ([dirt.tex as f32, dirt.intensity, 0.0, 0.0], dirt.st),
+            None => ([-1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]),
+        };
+
+        // Static parameters, the emission is added below.
+
+        let mut lit = EnvLitParam {
+            ambient: [ambient[0], ambient[1], ambient[2], 0.0],
+            param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
+            fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
+            lightmap_st,
+            probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
+            probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
+            dirt,
+            dirt_st,
+            emission_st: [1.0, 1.0, 0.0, 0.0],
+            antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
+            distortion: [-1.0, 0.0, 0.0, 0.0],
+            distortion_st: [1.0, 1.0, 0.0, 0.0],
+            mask: [-1.0, 0.0, 0.0, 0.0],
+            mask_st: [1.0, 1.0, 0.0, 0.0],
+            mask2: [-1.0, 0.0, 0.0, 0.0],
+            mask2_st: [1.0, 1.0, 0.0, 0.0],
+            gradient: [-1.0, 0.0, 0.0, 0.0],
+            gradient_st: [1.0, 1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        // Emission.
+
+        let mut emission = [0.0; 4];
+        let mut emission_light_opt = None;
+
+        if let Some(e) = &mat.emission && (e.mode == ENVLIT_EMISSION_TEXTURE || e.mode == ENVLIT_EMISSION_VERTEX || e.mode == ENVLIT_EMISSION_NOISE) {
+            let mut emission_flags = 0;
+
+            lit.emission = [e.mode as f32, e.tex as f32, e.brightness, e.fog_suppression];
+            lit.emission_st = e.st;
+            lit.emission2 = [e.speed[0], e.speed[1], e.threshold, e.strength];
+            lit.emission3 = [e.noise_offset[0], e.noise_offset[1], e.noise_offset[2], e.noise_intensity];
+            lit.emission4 = [e.noise_panning[0], e.noise_panning[1], e.noise_panning[2], e.noise_scale];
+            lit.emission5 = [e.uv_mul[0], e.uv_mul[1], if e.time_freeze { 1.0 } else { 0.0 }, e.time_offset];
+            lit.sdf = [e.sdf[0], e.sdf[1], 0.0, 0.0];
+
+            if let Some(d) = &e.distortion {
+                lit.distortion = [d.tex as f32, d.strength, d.axes[0], d.axes[1]];
+                lit.distortion_st = d.st;
+                lit.distortion2 = [d.panning[0], d.panning[1], 0.0, 0.0];
+            }
+            if let Some(m) = &e.mask {
+                lit.mask = [m.tex as f32, m.intensity, m.speed[0], m.speed[1]];
+                lit.mask_st = m.st;
+                if m.add {
+                    emission_flags |= ENVLIT_EMISSION_MASK_ADD;
+                }
+            }
+            if let Some(m) = &e.mask2 {
+                lit.mask2 = [m.tex as f32, m.intensity, m.speed[0], m.speed[1]];
+                lit.mask2_st = m.st;
+                if m.add {
+                    emission_flags |= ENVLIT_EMISSION_MASK2_ADD;
+                }
+            }
+            if let Some(g) = &e.gradient {
+                lit.gradient = [g.tex as f32, g.pos, g.speed, g.intensity];
+                lit.gradient_st = g.st;
+                if g.alpha {
+                    emission_flags |= ENVLIT_EMISSION_GRADIENT_ALPHA;
+                }
+            }
+            lit.distortion2[2] = emission_flags as f32;
+
+            // Unity: material colors are converted to linear.
+            emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
+
+            emission_light_opt = e.light.and_then(|(light_id, alpha_mul, min_alpha, rgb_mode, rgb_mul, saturate, setter_mul_alpha)| get_slot(light_id).map(|slot| EmissionLight {
+                slot,
+                alpha_mul,
+                min_alpha,
+                rgb_mode,
+                rgb_mul,
+                saturate,
+                setter_mul_alpha,
+            }));
+        }
+
         Self {
-            lit: EnvLitParam {
-                color,
-                ambient,
-                param: [mat.smoothness, metallic, mat.specular_intensity, flags as f32],
-                fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
-                lightmap_st,
-                probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
-                probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
-            },
+            lit,
             color,
             color_light_opt: mat.color_light.and_then(|(light_id, intensity)| get_slot(light_id).map(|slot| (slot, intensity))),
             reflection,
+            emission,
+            emission_light_opt,
+            surface_opt: Cell::new(None),
+        }
+    }
+
+    // Index of the static parameters of the surface (added once, see EnvMeshData).
+    pub fn get_surface(&self, mesh_data: &EnvMeshData) -> u32 {
+        match self.surface_opt.get() {
+            Some(surface) => surface,
+            None => {
+                let surface = mesh_data.add_surface(&self.lit);
+                self.surface_opt.set(Some(surface));
+                surface
+            },
+        }
+    }
+
+    // Color before the first update.
+    pub fn get_initial_color(&self) -> [f32; 3] {
+        self.color
+    }
+
+    // Emission color (Beat Saber: _EmissionColor or _EmissionTexColor): linear, alpha.
+    pub fn emission(&self, states: &[Rgba]) -> [f32; 4] {
+        match &self.emission_light_opt {
+            Some(light) => light.eval(states),
+            None => self.emission,
         }
     }
 
@@ -463,11 +609,18 @@ impl FogEnv {
         }
     }
 
-    pub fn update(&mut self, states: &[Rgba], palette: &EnvPalette, boost: bool) {
+    // ts: time of the song [s]
+    // Points of the signed distance field of the emission (Beat Saber: SDFArrayManager).
+    pub fn set_sdf_points(&self, points: &[[f32; 4]; 3]) {
+        self.fog.frame_mut().sdf_points = *points;
+    }
+
+    pub fn update(&mut self, states: &[Rgba], palette: &EnvPalette, boost: bool, ts: f32) {
         let mut frame = self.fog.frame_mut();
 
         frame.enabled = self.enabled;
         frame.param = self.param;
+        frame.time = ts;
 
         // Baked lighting.
 
