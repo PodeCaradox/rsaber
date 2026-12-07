@@ -1416,10 +1416,10 @@ impl InstShaderType {
             InstShaderType::Grid => false,
             InstShaderType::Window => true, // Windows can be transparent (e.g. HUD).
             InstShaderType::Obstacle => true,
-            InstShaderType::Glow => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::Glow => false, // See is_late().
             InstShaderType::Trail => true,
             InstShaderType::Mirror => true, // Drawn after the reflections, see EnvMesh.
-            InstShaderType::Additive => true, // Must be drawn after opaque objects (no depth write).
+            InstShaderType::Additive => false, // See is_late().
             InstShaderType::EnvLit => false,
             InstShaderType::Note => false,
             InstShaderType::Particle => false, // See is_late().
@@ -1433,9 +1433,12 @@ impl InstShaderType {
         }
     }
 
-    // Drawn after the opaque objects without sorting (additive, no depth write).
+    // Drawn after the opaque objects without sorting (additive, no depth write). Additive
+    // blending is order independent, so these are instanced (one draw call per mesh) instead
+    // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
+    // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc)
+        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {

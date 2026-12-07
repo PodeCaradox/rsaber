@@ -858,10 +858,16 @@ impl RenderNodeExec for ModelRenderer {
         let mut uni_buf_sl = buf_view.slice(mem::size_of::<Uni>()..mem::size_of::<Uni>() + view_m_size);
         uni_buf_sl.copy_from_slice(view_m_bytes);
 
+        // Inverse view matrices, written view by view (no allocation per frame).
+
         let view_ms: &[ViewMat] = bytemuck::cast_slice(view_m_bytes);
-        let inv_view_ms: Box<[ViewMat]> = view_ms.iter().map(|view_m| Matrix4::from(*view_m).invert().unwrap_or(Matrix4::identity()).into()).collect();
-        let mut uni_buf_sl = buf_view.slice(mem::size_of::<Uni>() + view_m_size..self.uni_size as usize);
-        uni_buf_sl.copy_from_slice(bytemuck::cast_slice(&inv_view_ms[..]));
+        let view_mat_size = mem::size_of::<ViewMat>();
+        let inv_start = mem::size_of::<Uni>() + view_m_size;
+        for (i, view_m) in view_ms.iter().enumerate() {
+            let inv_view_m: ViewMat = Matrix4::from(*view_m).invert().unwrap_or(Matrix4::identity()).into();
+            let mut uni_buf_sl = buf_view.slice(inv_start + i * view_mat_size..inv_start + (i + 1) * view_mat_size);
+            uni_buf_sl.copy_from_slice(bytemuck::cast_slice(&[inv_view_m]));
+        }
 
         render_pass.set_bind_group(0, &self.uni_bg, &[]); // See OutputPipelineLayoutDescriptor->bind_group_layouts.
 
