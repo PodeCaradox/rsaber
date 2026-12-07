@@ -23,7 +23,7 @@ use super::flyingtext::FlyingTexts;
 use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, LINK_SMALL_BOX, NOTE_BIG_BOX, NOTE_SMALL_BOX, NoteBoxDef, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
-use crate::ui::{ComboHud, EnergyHud, PauseWindow, ScoreHud, UILoop, UIManagerRc};
+use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ScoreHud, UILoop, UIManagerRc};
 use crate::ui::slintimpl;
 use crate::util::StatsRc;
 
@@ -140,6 +140,7 @@ pub struct Game {
     combo_hud_weak: slintimpl::Weak<ComboHud>,
     score_hud_weak: slintimpl::Weak<ScoreHud>,
     energy_hud_weak: slintimpl::Weak<EnergyHud>,
+    perf_hud_weak: slintimpl::Weak<PerfHud>,
     song_duration: f32,
     stats: StatsRc,
     song_title: String, // For the results (like in Beat Saber).
@@ -894,6 +895,15 @@ impl Game {
         energy_hud.set_pos(&Vector3::new(0.0, 6.0, 0.25));
         energy_hud.set_rot(&Quaternion::from_angle_x(Deg(-35.0)));
 
+        // Performance display above the frame rate (see Settings::show_perf).
+
+        let perf_hud = model_reg.create(WindowParam::new(400, 100, || PerfHud::new().unwrap()));
+        perf_hud.set_visible(Settings::get().show_perf);
+        perf_hud.set_scale(1.2, 0.3);
+        perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 0.17)));
+        perf_hud.set_rot(&combo_rot);
+        let perf_hud_weak = perf_hud.as_weak::<PerfHud>();
+
         let combo_hud_weak = combo_hud.as_weak::<ComboHud>();
         let score_hud_weak = score_hud.as_weak::<ScoreHud>();
         let energy_hud_weak = energy_hud.as_weak::<EnergyHud>();
@@ -1094,6 +1104,7 @@ impl Game {
             combo_hud_weak,
             score_hud_weak,
             energy_hud_weak,
+            perf_hud_weak,
             song_duration,
             stats,
             song_title: song_info.get_title().to_string(),
@@ -1574,6 +1585,24 @@ impl Scene for Game {
 
         if fps != inner.hud_fps {
             inner.hud_fps = fps;
+
+            // Performance display: CPU (update, recording of the render commands), GPU per pass,
+            // draw calls and pipeline changes (of the last completed frame).
+
+            let stats = self.stats.get_inner();
+            let ms = |us: u32| format!("{:.1}", us as f32 / 1000.0).replace('.', ",");
+            let passes = stats.gpu_passes.iter().zip(stats.gpu_pass_names.iter()).filter(|(_, name)| !name.is_empty()).map(|(us, name)| format!("{} {}", name, ms(*us))).collect::<Vec<_>>().join(" · ");
+            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} · {} Draws · {} Pipel.", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), passes, stats.draw_calls, stats.pipeline_changes);
+
+            self.ui_loop.add_callback({
+                let perf_hud_weak = self.perf_hud_weak.clone();
+
+                move || {
+                    if let Some(window) = perf_hud_weak.upgrade() {
+                        window.set_perf(perf.into());
+                    }
+                }
+            });
 
             self.ui_loop.add_callback({
                 let combo_hud_weak = self.combo_hud_weak.clone();

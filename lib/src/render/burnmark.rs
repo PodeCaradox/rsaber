@@ -169,6 +169,10 @@ impl RenderNodeBuildWithParam for BurnMarkRenderer {
 }
 
 impl RenderNodeExec for BurnMarkRenderer {
+    fn get_name(&self) -> &'static str {
+        "Brand"
+    }
+
     fn configure(&self, _width: u32, _height: u32) {
         // The texture of the burn marks doesn't depend on the size of the frame.
 

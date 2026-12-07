@@ -397,6 +397,8 @@ impl ModelRenderer {
 
         let mut sort_infos_len = 0;
 
+        let mut shared_bgs: HashMap<usize, BindGroup> = HashMap::new();
+
         let render_infos: Box<[RenderInfo]> = model_infos.into_values().map(|model_info| {
             let mesh = model_info.mesh;
             let vertex_sh_type = mesh.get_vertex_sh_type();
@@ -426,7 +428,12 @@ impl ModelRenderer {
                 let mut bg_opt = None;
                 if let Some(bg_layout) = &bg_layout_opt {
                     bg_layouts.push(Some(bg_layout));
-                    bg_opt = Some(inst_sh_impl.create_bind_group(Rc::clone(&output_device), bg_layout));
+
+                    // Shared bind group, if the resources are the same (e.g. all environment surfaces).
+                    bg_opt = Some(match inst_sh_impl.get_bind_group_key() {
+                        Some(key) => shared_bgs.entry(key).or_insert_with(|| inst_sh_impl.create_bind_group(Rc::clone(&output_device), bg_layout)).clone(),
+                        None => inst_sh_impl.create_bind_group(Rc::clone(&output_device), bg_layout),
+                    });
                 }
 
                 let pipeline_layout = output_device.create_pipeline_layout(&OutputPipelineLayoutDesc {
@@ -612,7 +619,7 @@ impl ModelRenderer {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn fill_and_draw<T: Iterator<Item = u32>>(render_pass: &mut RenderPass, buf: &Buffer, buf_view: &mut QueueWriteBufferView, render_infos: &[RenderInfo], offsets: &mut [Box<[u64]>], current_render_info_index_opt: &mut Option<u16>, render_info_index: u16, inst_index: u16, model_index_it: T, model_index_it_len: u32, stat_draw_calls: &mut u32) {
+    fn fill_and_draw<T: Iterator<Item = u32>>(render_pass: &mut RenderPass, buf: &Buffer, buf_view: &mut QueueWriteBufferView, render_infos: &[RenderInfo], offsets: &mut [Box<[u64]>], state: &mut DrawState, render_info_index: u16, inst_index: u16, model_index_it: T, model_index_it_len: u32, stat_draw_calls: &mut u32) {
         let render_info = &render_infos[render_info_index as usize];
         let mesh = &render_info.mesh;
         let submesh = &mesh.get_submeshes()[inst_index as usize];
@@ -664,18 +671,29 @@ impl ModelRenderer {
             (Arc, fill_arc)
         );
 
-        if current_render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
+        // Performance: state changes only if needed.
+
+        if state.render_info_index_opt.is_none_or(|current_render_info_index| current_render_info_index != render_info_index) {
             render_pass.set_vertex_buffer(0, mesh.get_vertex_buf().slice(..)); // See VertexState->buffers[0].
             render_pass.set_index_buffer(mesh.get_index_buf().slice(..), IndexFormat::Uint16);
 
-            current_render_info_index_opt.replace(render_info_index);
+            state.render_info_index_opt.replace(render_info_index);
         }
 
-        render_pass.set_pipeline(&inst_sh_info.pipeline);
+        if state.pipeline_opt.as_ref() != Some(&inst_sh_info.pipeline) {
+            render_pass.set_pipeline(&inst_sh_info.pipeline);
+            state.pipeline_opt = Some(inst_sh_info.pipeline.clone());
+            state.pipeline_changes += 1;
+
+            // A pipeline with another layout may invalidate the bind group.
+            state.bg_opt = None;
+        }
+
         render_pass.set_vertex_buffer(1, buf.slice(*offset..end)); // See VertexState->buffers[1].
 
-        if let Some(bg) = &inst_sh_info.bg_opt {
+        if let Some(bg) = &inst_sh_info.bg_opt && state.bg_opt.as_ref() != Some(bg) {
             render_pass.set_bind_group(1, bg, &[]); // See OutputPipelineLayoutDescriptor->bind_group_layouts.
+            state.bg_opt = Some(bg.clone());
         }
 
         render_pass.draw_indexed(submesh.get_indices(), submesh.get_base_vertex(), 0..model_index_it_len);
@@ -696,6 +714,10 @@ impl RenderNodeBuildWithParam for ModelRenderer {
 }
 
 impl RenderNodeExec for ModelRenderer {
+    fn get_name(&self) -> &'static str {
+        "Szene"
+    }
+
     fn configure(&self, width: u32, height: u32) {
         // Setup multisample buffer.
 
@@ -855,7 +877,7 @@ impl RenderNodeExec for ModelRenderer {
         // TODO: implement dirty flag: only upload what is changed.
 
         let mut stat_draw_calls = 0;
-        let mut current_render_info_index_opt = None;
+        let mut current_render_info_index_opt = DrawState::default();
 
         let sort_infos = &mut inner.sort_infos;
         let mut sort_infos_len = 0;
@@ -949,6 +971,7 @@ impl RenderNodeExec for ModelRenderer {
         {
             let mut stats_inner = self.stats.get_inner_mut();
             stats_inner.draw_calls += stat_draw_calls;
+            stats_inner.pipeline_changes += current_render_info_index_opt.pipeline_changes;
             stats_inner.inst_num += stat_inst_num;
             stats_inner.buf_upload += current_offset as u32;
         }
@@ -972,4 +995,13 @@ impl SortInfo {
             d,
         }
     }
+}
+
+// Current state of the render pass (to avoid redundant state changes).
+#[derive(Default)]
+struct DrawState {
+    render_info_index_opt: Option<u16>,
+    pipeline_opt: Option<RenderPipeline>,
+    bg_opt: Option<BindGroup>,
+    pipeline_changes: u32,
 }

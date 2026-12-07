@@ -149,7 +149,7 @@ impl SceneManager {
         rg.configure(width, height);
     }
 
-    pub fn render(&self, scene_input: &SceneInput, encoder: &mut CommandEncoder, frame: &dyn Frame) {
+    pub fn render(&self, scene_input: &SceneInput, encoder: &mut CommandEncoder, frame: &dyn Frame, node_done: &mut dyn FnMut(&mut CommandEncoder, usize, &'static str)) {
         // Frame is received as a trait object, so we don't have to
         // utilize type parameters.
 
@@ -159,7 +159,9 @@ impl SceneManager {
             let scene = inner.scene_opt.as_ref().unwrap();
             
             self.in_render.set(true); // Prevent immediate scene change, see load().
+            let instant = std::time::Instant::now();
             scene.update(self, scene_input);
+            self.stats.get_inner_mut().cpu_update = instant.elapsed().as_micros().try_into().unwrap_or(u32::MAX);
             self.in_render.set(false);
         }
 
@@ -171,7 +173,9 @@ impl SceneManager {
             let inner = self.inner.borrow();
             let scene = inner.scene_opt.as_ref().unwrap();
             let rg = scene.get_rg();
-            rg.render(encoder, frame);
+            let instant = std::time::Instant::now();
+            rg.render(encoder, frame, node_done);
+            self.stats.get_inner_mut().cpu_record = instant.elapsed().as_micros().try_into().unwrap_or(u32::MAX);
         }
     }
 

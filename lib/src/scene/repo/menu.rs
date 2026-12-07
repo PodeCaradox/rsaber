@@ -316,6 +316,7 @@ impl Menu {
             window.set_bs_environment(settings.bs_environment);
             window.set_env_colors(settings.env_colors_from_environment);
             window.set_no_fail(settings.no_fail);
+            window.set_show_perf(settings.show_perf);
             window.set_env_info(env_info.into());
 
             window.on_changed({
@@ -330,6 +331,7 @@ impl Menu {
                         settings.bs_environment = window.get_bs_environment();
                         settings.env_colors_from_environment = window.get_env_colors();
                         settings.no_fail = window.get_no_fail();
+                        settings.show_perf = window.get_show_perf();
                     });
                 }
             });

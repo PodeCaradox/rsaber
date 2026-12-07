@@ -1626,6 +1626,15 @@ impl InstShaderImplType {
         }
     }
 
+    // Instance shaders with the same key use the same resources, so they can share one bind
+    // group (performance: fewer bind group changes while drawing).
+    pub fn get_bind_group_key(&self) -> Option<usize> {
+        match self {
+            InstShaderImplType::EnvLit(inst_sh_impl) => inst_sh_impl.source_opt.as_ref().map(|source| Rc::as_ptr(source) as *const () as usize),
+            _ => None,
+        }
+    }
+
     pub fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
         // Since BindGroupEntry->BindingResource contains references, we need to create
         // bind group here.

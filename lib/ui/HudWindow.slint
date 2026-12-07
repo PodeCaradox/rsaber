@@ -16,6 +16,23 @@ component FullComboLine {
     }
 }
 
+// Performance display above the frame rate (CPU/GPU times, can be switched off in the settings).
+export component PerfHud inherits WindowBase {
+    default-font-family: Const.bs-font;
+    background: #00000000;
+
+    in property<string> perf;
+
+    Text {
+        text: root.perf;
+        color: Const.bs-hud-dim;
+        font-size: 26px;
+        horizontal-alignment: center;
+        vertical-alignment: bottom;
+        wrap: word-wrap;
+    }
+}
+
 export component ComboHud inherits WindowBase {
     default-font-family: Const.bs-font;
     background: #00000000;

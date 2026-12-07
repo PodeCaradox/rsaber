@@ -72,7 +72,16 @@ pub struct StatsInner {
     pub draw_calls: u32,
     pub inst_num: u32,
     pub buf_upload: u32,
+    // Profiling (shown in the HUD): CPU time of the scene update and of recording the render
+    // commands, GPU time of each render pass (see RenderNodeExec::get_name), pipeline changes.
+    pub cpu_update: u32, // [us]
+    pub cpu_record: u32, // [us]
+    pub gpu_passes: [u32; MAX_GPU_PASSES], // [us]
+    pub gpu_pass_names: [&'static str; MAX_GPU_PASSES],
+    pub pipeline_changes: u32,
 }
+
+pub const MAX_GPU_PASSES: usize = 4;
 
 impl Stats {
     pub fn new(comment: &'static str) -> Self {
@@ -83,6 +92,11 @@ impl Stats {
             draw_calls: 0,
             inst_num: 0,
             buf_upload: 0,
+            cpu_update: 0,
+            cpu_record: 0,
+            gpu_passes: [0; MAX_GPU_PASSES],
+            gpu_pass_names: [""; MAX_GPU_PASSES],
+            pipeline_changes: 0,
         };
 
         Self {

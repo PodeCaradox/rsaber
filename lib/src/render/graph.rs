@@ -34,6 +34,11 @@ pub trait RenderNodeBuildWithParam: RenderNodeInOut {
 pub trait RenderNodeExec {
     fn configure(&self, width: u32, height: u32);
     fn render(&self, encoder: &mut CommandEncoder, frame: &dyn Frame);
+
+    // Short name for the profiling display.
+    fn get_name(&self) -> &'static str {
+        "?"
+    }
 }
 
 type RenderTextureInner = Rc<RefCell<Option<TextureView>>>;
@@ -208,12 +213,15 @@ impl RenderGraph {
         }
     }
 
-    pub fn render(&self, encoder: &mut CommandEncoder, frame: &dyn Frame) {
+    // node_done: called after each node (e.g. for GPU timestamps), with the index and the name of
+    // the node.
+    pub fn render(&self, encoder: &mut CommandEncoder, frame: &dyn Frame, node_done: &mut dyn FnMut(&mut CommandEncoder, usize, &'static str)) {
         let color_view = frame.get_color_view();
         self.out_color.set_final_view(color_view.clone());
 
-        for node in &self.nodes {
+        for (index, node) in self.nodes.iter().enumerate() {
             node.render(encoder, frame);
+            node_done(encoder, index, node.get_name());
         }
     }
 }

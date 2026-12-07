@@ -155,6 +155,7 @@ export component SettingsWindow inherits WindowBase {
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
     in-out property<bool> no-fail: false;
+    in-out property<bool> show-perf: true;
     in property<string> env-info;
 
     property<int> tab: 0;
@@ -230,6 +231,16 @@ export component SettingsWindow inherits WindowBase {
 
         if (root.tab == 1) : VerticalLayout {
             spacing: 10px;
+
+            ModifierRow {
+                label: "Leistungsanzeige";
+                hint: "CPU- und GPU-Zeiten unter den FPS im Spiel";
+                checked <=> root.show-perf;
+
+                toggled => {
+                    root.changed();
+                }
+            }
 
             ModifierRow {
                 label: "Rückstände reduzieren";

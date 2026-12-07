@@ -524,6 +524,10 @@ impl RenderNodeBuildWithParam for FogRenderer {
 }
 
 impl RenderNodeExec for FogRenderer {
+    fn get_name(&self) -> &'static str {
+        "Nebel"
+    }
+
     fn configure(&self, _width: u32, _height: u32) {
         // The fog texture doesn't depend on the size of the frame.
 

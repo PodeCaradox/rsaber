@@ -154,20 +154,34 @@ const FX_GRADIENT_INTENSITY: u32 = 8u;
 const FX_SDF_POINT_INTENSITY: u32 = 9u;
 const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
 
-fn apply_fx(surf: ptr<function, Surface>, slots: u32, values: vec4<f32>) {
+// Surface fields that float FX events can set (all are emission parameters).
+struct FxFields {
+    emission_brightness: f32,
+    time_offset: f32,
+    gradient_position: f32,
+    noise_scale: f32,
+    noise_intensity: f32,
+    mask_intensity: f32,
+    mask2_intensity: f32,
+    gradient_intensity: f32,
+    sdf_point_intensity: f32,
+    sdf_negative_intensity: f32,
+}
+
+fn apply_fx(fx: ptr<function, FxFields>, slots: u32, values: vec4<f32>) {
     for (var i = 0u; i < 4u; i++) {
         let value = values[i];
         switch (slots >> (i * 8u)) & 0xffu {
-            case FX_EMISSION_BRIGHTNESS: { (*surf).emission.z = value; }
-            case FX_TIME_OFFSET: { (*surf).emission5.w = value; }
-            case FX_GRADIENT_POSITION: { (*surf).gradient.y = value; }
-            case FX_NOISE_SCALE: { (*surf).emission4.w = value; }
-            case FX_NOISE_INTENSITY: { (*surf).emission3.w = value; }
-            case FX_MASK_INTENSITY: { (*surf).mask.y = value; }
-            case FX_MASK2_INTENSITY: { (*surf).mask2.y = value; }
-            case FX_GRADIENT_INTENSITY: { (*surf).gradient.w = value; }
-            case FX_SDF_POINT_INTENSITY: { (*surf).sdf.x = value; }
-            case FX_SDF_NEGATIVE_INTENSITY: { (*surf).sdf.y = value; }
+            case FX_EMISSION_BRIGHTNESS: { (*fx).emission_brightness = value; }
+            case FX_TIME_OFFSET: { (*fx).time_offset = value; }
+            case FX_GRADIENT_POSITION: { (*fx).gradient_position = value; }
+            case FX_NOISE_SCALE: { (*fx).noise_scale = value; }
+            case FX_NOISE_INTENSITY: { (*fx).noise_intensity = value; }
+            case FX_MASK_INTENSITY: { (*fx).mask_intensity = value; }
+            case FX_MASK2_INTENSITY: { (*fx).mask2_intensity = value; }
+            case FX_GRADIENT_INTENSITY: { (*fx).gradient_intensity = value; }
+            case FX_SDF_POINT_INTENSITY: { (*fx).sdf_point_intensity = value; }
+            case FX_SDF_NEGATIVE_INTENSITY: { (*fx).sdf_negative_intensity = value; }
             default: {}
         }
     }
@@ -230,10 +244,8 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    var surf = surfaces[in.surface];
-    if in.fx_slots != 0u {
-        apply_fx(&surf, in.fx_slots, in.fx);
-    }
+    // Performance: only the needed fields of the surface are read from the storage buffer.
+    let surf = &surfaces[in.surface];
 
     // Derivatives of the texture coordinates (in uniform control flow), the textures are only
     // sampled if needed.
@@ -248,18 +260,18 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let n_dx = dpdx(in.normal);
     let n_dy = dpdy(in.normal);
 
-    let flags = u32(surf.param.w + 0.5);
+    let flags = u32((*surf).param.w + 0.5);
     let ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
-    var smoothness = surf.param.x * ms.y;
-    let metallic = surf.param.y * ms.x;
-    let specular_intensity = surf.param.z;
+    var smoothness = (*surf).param.x * ms.y;
+    let metallic = (*surf).param.y * ms.x;
+    let specular_intensity = (*surf).param.z;
 
     let to_frag = in.world_pos - uni.cam_pos;
 
     // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
     // camera).
-    if surf.antiflicker.z > 0.0 {
-        let amount = clamp((surf.antiflicker.x - length(to_frag)) * surf.antiflicker.y, 0.0, 1.0) * surf.antiflicker.z;
+    if (*surf).antiflicker.z > 0.0 {
+        let amount = clamp(((*surf).antiflicker.x - length(to_frag)) * (*surf).antiflicker.y, 0.0, 1.0) * (*surf).antiflicker.z;
         let change = min(max(dot(n_dx, n_dx), dot(n_dy, n_dy)), 1.0);
         smoothness += amount * (min(1.0 - pow(change, 0.333), smoothness) - smoothness);
     }
@@ -272,6 +284,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     var diffuse = vec3<f32>(0.0);
     var specular = vec3<f32>(0.0);
 
+    if (flags & (DIFFUSE | SPECULAR)) != 0u {
     for (var i = 0u; i < 5u; i++) {
         let dir = uni.dir_light_dir[i];
         let light_color = uni.dir_light_color[i].rgb;
@@ -289,20 +302,21 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     }
 
     specular *= k;
+    }
 
     let lit = diffuse * in.color;
-    var color = in.color * surf.ambient.rgb + in.reflection;
+    var color = in.color * (*surf).ambient.rgb + in.reflection;
 
     if (flags & LIGHTMAP) != 0u {
-        let uv = in.uv1 * surf.lightmap_st.xy + surf.lightmap_st.zw;
-        let lightmap1 = textureSampleGrad(lightmap1_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
-        let lightmap2 = textureSampleGrad(lightmap2_tex, baked_smp, uv, uv1_dx * surf.lightmap_st.xy, uv1_dy * surf.lightmap_st.xy).rgb;
+        let uv = in.uv1 * (*surf).lightmap_st.xy + (*surf).lightmap_st.zw;
+        let lightmap1 = textureSampleGrad(lightmap1_tex, baked_smp, uv, uv1_dx * (*surf).lightmap_st.xy, uv1_dy * (*surf).lightmap_st.xy).rgb;
+        let lightmap2 = textureSampleGrad(lightmap2_tex, baked_smp, uv, uv1_dx * (*surf).lightmap_st.xy, uv1_dy * (*surf).lightmap_st.xy).rgb;
         color += bake_sum(lightmap1, lightmap2, uni.bake_lightmap) * LIGHTMAP_SCALE * (1.0 - metallic) * in.color;
     }
 
     if (flags & PROBE) != 0u {
-        let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, surf.probe.xyz, surf.probe2.xyz, smoothness);
-        color += probe * surf.probe.w * mix(vec3<f32>(1.0), in.color, metallic) * 2.0 * (0.2 + 0.8 * metallic) * smoothness;
+        let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, (*surf).probe.xyz, (*surf).probe2.xyz, smoothness);
+        color += probe * (*surf).probe.w * mix(vec3<f32>(1.0), in.color, metallic) * 2.0 * (0.2 + 0.8 * metallic) * smoothness;
     }
 
     if (flags & DIFFUSE) != 0u {
@@ -318,80 +332,85 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     // texture or 3D noise), distorted, masked and times the brightness, gives the color (or the
     // coordinate in a gradient texture), times _EmissionTexColor (premultiplied by its alpha).
 
-    let emission_mode = u32(surf.emission.x + 0.5);
+    let emission_mode = u32((*surf).emission.x + 0.5);
     var fog_suppression = 0.0;
 
     if emission_mode == EMISSION_TEXTURE || emission_mode == EMISSION_NOISE {
+        var fx = FxFields((*surf).emission.z, (*surf).emission5.w, (*surf).gradient.y, (*surf).emission4.w, (*surf).emission3.w, (*surf).mask.y, (*surf).mask2.y, (*surf).gradient.w, (*surf).sdf.x, (*surf).sdf.y);
+        if in.fx_slots != 0u {
+            apply_fx(&fx, in.fx_slots, in.fx);
+        }
+
         // Beat Saber: _Time.y (s) + _TimeOffset, frozen (_CUSTOM_TIME_FREEZE): only _TimeOffset.
-        let t = select(uni.time, 0.0, surf.emission5.z > 0.5) + surf.emission5.w;
+        let t = select(uni.time, 0.0, (*surf).emission5.z > 0.5) + fx.time_offset;
         let t20 = t * 0.05; // _Time.x
 
-        let uv = in.uv0 * surf.emission5.xy;
-        let uv_dx = uv0_dx * surf.emission5.xy;
-        let uv_dy = uv0_dy * surf.emission5.xy;
-        let emission_flags = u32(surf.distortion2.z + 0.5);
+        let uv = in.uv0 * (*surf).emission5.xy;
+        let uv_dx = uv0_dx * (*surf).emission5.xy;
+        let uv_dy = uv0_dy * (*surf).emission5.xy;
+        let emission_flags = u32((*surf).distortion2.z + 0.5);
 
         var value: vec2<f32>;
         if emission_mode == EMISSION_TEXTURE {
             var uv_e = uv;
-            if surf.distortion.x >= 0.0 {
-                let st = surf.distortion_st;
-                let uv_d = uv * st.xy + st.zw + t * 0.1 * surf.distortion2.xy * st.xy;
-                let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32(surf.distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
-                uv_e = uv + 0.2 * surf.distortion.y * surf.distortion.zw * d - 1.0;
+            if (*surf).distortion.x >= 0.0 {
+                let st = (*surf).distortion_st;
+                let uv_d = uv * st.xy + st.zw + t * 0.1 * (*surf).distortion2.xy * st.xy;
+                let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32((*surf).distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+                uv_e = uv + 0.2 * (*surf).distortion.y * (*surf).distortion.zw * d - 1.0;
             }
 
-            let st = surf.emission_st;
-            let uv_t = uv_e * st.xy + st.zw + t20 * surf.emission2.xy * st.xy;
-            value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32(surf.emission.y + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            let st = (*surf).emission_st;
+            let uv_t = uv_e * st.xy + st.zw + t20 * (*surf).emission2.xy * st.xy;
+            value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32((*surf).emission.y + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
         } else {
-            let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * surf.emission4.w + surf.emission3.xyz + t * surf.emission4.xyz; // Unity axes
-            let sdf = sdf_emission(in.world_pos, surf.sdf.x, surf.sdf.y);
-            value = vec2<f32>(sdf.x * sdf.y + textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * surf.emission3.w);
+            let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * fx.noise_scale + (*surf).emission3.xyz + t * (*surf).emission4.xyz; // Unity axes
+            let sdf = sdf_emission(in.world_pos, fx.sdf_point_intensity, fx.sdf_negative_intensity);
+            value = vec2<f32>(sdf.x * sdf.y + textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * fx.noise_intensity);
         }
 
-        if surf.mask.x >= 0.0 {
-            let st = surf.mask_st;
-            let uv_m = uv * st.xy + st.zw + t20 * surf.mask.zw * st.xy;
-            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32(surf.mask.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
-            value = select(value * (1.0 + surf.mask.y * (m - 1.0)), value + surf.mask.y * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
+        if (*surf).mask.x >= 0.0 {
+            let st = (*surf).mask_st;
+            let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            value = select(value * (1.0 + fx.mask_intensity * (m - 1.0)), value + fx.mask_intensity * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
         }
-        if surf.mask2.x >= 0.0 {
-            let st = surf.mask2_st;
-            let uv_m = uv * st.xy + st.zw + t20 * surf.mask2.zw * st.xy;
-            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32(surf.mask2.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
-            value = select(value * (1.0 + surf.mask2.y * (m - 1.0)), value + surf.mask2.y * m, (emission_flags & EMISSION_MASK2_ADD) != 0u);
+        if (*surf).mask2.x >= 0.0 {
+            let st = (*surf).mask2_st;
+            let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask2.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask2.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            value = select(value * (1.0 + fx.mask2_intensity * (m - 1.0)), value + fx.mask2_intensity * m, (emission_flags & EMISSION_MASK2_ADD) != 0u);
         }
-        value *= surf.emission.z;
+        value *= fx.emission_brightness;
 
         var e = value.x;
         var rgb = vec3<f32>(e);
-        if surf.gradient.x >= 0.0 {
-            let pos = fract(surf.gradient.y + surf.gradient.z * t20);
-            let gradient = textureSampleLevel(surface_tex, repeat_smp, vec2<f32>(value.y, pos) * surf.gradient_st.xy, i32(surf.gradient.x + 0.5), 0.0);
+        if (*surf).gradient.x >= 0.0 {
+            let pos = fract(fx.gradient_position + (*surf).gradient.z * t20);
+            let gradient = textureSampleLevel(surface_tex, repeat_smp, vec2<f32>(value.y, pos) * (*surf).gradient_st.xy, i32((*surf).gradient.x + 0.5), 0.0);
             e = select(value.x, gradient.a, (emission_flags & EMISSION_GRADIENT_ALPHA) != 0u);
-            rgb = clamp(e * gradient.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * surf.gradient.w;
+            rgb = clamp(e * gradient.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * fx.gradient_intensity;
         }
 
         color += rgb * in.emission.rgb * in.emission.a;
-        fog_suppression = e * surf.emission.w * in.emission.a;
+        fog_suppression = e * (*surf).emission.w * in.emission.a;
     } else if emission_mode == EMISSION_VERTEX {
-        let x = clamp((in.vertex_color.g - surf.emission2.z) / max(1.0 - surf.emission2.z, 0.0001), 0.0, 1.0);
-        let e = x * x * (3.0 - 2.0 * x) * surf.emission2.w;
+        let x = clamp((in.vertex_color.g - (*surf).emission2.z) / max(1.0 - (*surf).emission2.z, 0.0001), 0.0, 1.0);
+        let e = x * x * (3.0 - 2.0 * x) * (*surf).emission2.w;
         color += e * in.emission.rgb * in.emission.a;
-        fog_suppression = e * surf.emission.w * in.emission.a * in.emission.a;
+        fog_suppression = e * (*surf).emission.w * in.emission.a * in.emission.a;
     }
 
     // Dirt texture.
 
-    if surf.dirt.x >= 0.0 {
-        let uv = in.uv0 * surf.dirt_st.xy + surf.dirt_st.zw;
-        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32(surf.dirt.x + 0.5), uv0_dx * surf.dirt_st.xy, uv0_dy * surf.dirt_st.xy).r;
-        color *= 1.0 + surf.dirt.y * (dirt - 1.0);
+    if (*surf).dirt.x >= 0.0 {
+        let uv = in.uv0 * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
+        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), uv0_dx * (*surf).dirt_st.xy, uv0_dy * (*surf).dirt_st.xy).r;
+        color *= 1.0 + (*surf).dirt.y * (dirt - 1.0);
     }
 
     let fog_rgb = fog_color(in.fog_clip);
-    let fog = vec4<f32>(surf.fog.x, surf.fog.y * (1.0 - fog_suppression), surf.fog.z, surf.fog.w);
+    let fog = vec4<f32>((*surf).fog.x, (*surf).fog.y * (1.0 - fog_suppression), (*surf).fog.z, (*surf).fog.w);
     let amount = select(0.0, fog_amount(in.world_pos, fog, (flags & HEIGHT_FOG) != 0u), (flags & FOG) != 0u);
 
     return vec4<f32>(mix(color, fog_rgb, amount), 1.0);

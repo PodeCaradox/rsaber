@@ -46,6 +46,7 @@ pub struct Settings {
     pub env_colors_from_environment: bool, // Use the default color scheme of the environment, if the map doesn't have its own.
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
     pub favorites: Vec<String>, // Favorite levels (URLs of the local songs), like the favorites of Beat Saber.
+    pub show_perf: bool, // Performance display (CPU/GPU times) below the frame rate in the HUD.
 }
 
 impl Default for Settings {
@@ -57,6 +58,7 @@ impl Default for Settings {
             env_colors_from_environment: true,
             no_fail: false,
             favorites: Vec::new(),
+            show_perf: true,
         }
     }
 }
