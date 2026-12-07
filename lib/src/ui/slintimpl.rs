@@ -10,7 +10,7 @@ use crate::ui::WindowBaseConfig;
 //   UI framework, and it is much easier to locate code which
 //   needs a change.
 
-pub use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
+pub use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 pub trait WindowUtil {
     // This trait contains useful functions to avoid bringing in too much slint

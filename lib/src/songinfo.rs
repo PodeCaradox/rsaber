@@ -240,6 +240,11 @@ impl ColorScheme {
         Self::new(color_l, color_r, obstacle)
     }
 
+    pub fn with_env_colors(mut self, env_colors: EnvColors) -> Self {
+        self.env_colors = env_colors;
+        self
+    }
+
     pub fn get_env_colors(&self) -> &EnvColors {
         &self.env_colors
     }

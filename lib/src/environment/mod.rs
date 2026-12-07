@@ -84,6 +84,53 @@ pub fn list_packs() -> Vec<(String, PathBuf)> {
     packs
 }
 
+// Color schemes of the imported environments (their default colors), like the color scheme
+// presets of Beat Saber: (display name, colors). Only the start of env.json is read (the colors
+// come before the meshes, see the importer).
+pub fn list_color_presets() -> &'static [(String, String, crate::settings::UserColorScheme)] {
+    static PRESETS: std::sync::OnceLock<Vec<(String, String, crate::settings::UserColorScheme)>> = std::sync::OnceLock::new();
+
+    PRESETS.get_or_init(|| {
+        list_packs().into_iter().filter_map(|(name, path)| {
+            let colors = read_pack_colors(&path.join(PACK_FILE))?;
+            let display = name.strip_suffix("Environment").unwrap_or(&name).to_string();
+
+            Some((name, display, crate::settings::UserColorScheme {
+                saber_a: colors.saber_a,
+                saber_b: colors.saber_b,
+                env0: colors.env0,
+                env1: colors.env1,
+                obstacle: colors.obstacle,
+                env0_boost: if colors.supports_boost { colors.env0_boost } else { colors.env0 },
+                env1_boost: if colors.supports_boost { colors.env1_boost } else { colors.env1 },
+            }))
+        }).collect()
+    })
+}
+
+fn read_pack_colors(path: &std::path::Path) -> Option<pack::PackColors> {
+    use std::io::Read;
+
+    let mut buf = vec![0u8; 16384];
+    let len = fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..len]);
+
+    // The object after "colors": (no nested braces inside).
+    let start = text.find("\"colors\"")?;
+    let open = start + text[start..].find('{')?;
+    let close = open + text[open..].find('}')?;
+    serde_json::from_str(&text[open..=close]).ok()
+}
+
+// Colors of the selected color scheme ("user0".."user3" or the name of an environment).
+pub fn resolve_color_scheme(settings: &crate::settings::Settings) -> Option<crate::settings::UserColorScheme> {
+    if let Some(index) = settings.color_scheme.strip_prefix("user").and_then(|index| index.parse::<usize>().ok()) {
+        return settings.user_color_schemes.get(index).copied();
+    }
+
+    list_color_presets().iter().find(|(name, _, _)| name.eq_ignore_ascii_case(&settings.color_scheme)).map(|(_, _, colors)| *colors)
+}
+
 pub fn find_pack(name: &str) -> Option<PathBuf> {
     list_packs().into_iter().find(|(pack_name, _)| pack_name.eq_ignore_ascii_case(name)).map(|(_, path)| path)
 }

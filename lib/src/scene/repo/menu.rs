@@ -337,6 +337,8 @@ impl Menu {
                 window.set_env_colors(settings.env_colors_from_environment);
                 window.set_no_fail(settings.no_fail);
                 window.set_show_perf(settings.show_perf);
+                window.set_override_colors(settings.override_colors);
+                window.set_bloom(settings.bloom);
                 window.set_left_handed(settings.left_handed);
                 window.set_auto_height(settings.auto_player_height);
                 window.set_no_huds(settings.no_texts_and_huds);
@@ -358,6 +360,8 @@ impl Menu {
                             settings.env_colors_from_environment = window.get_env_colors();
                             settings.no_fail = window.get_no_fail();
                             settings.show_perf = window.get_show_perf();
+                            settings.override_colors = window.get_override_colors();
+                            settings.bloom = window.get_bloom();
                             settings.left_handed = window.get_left_handed();
                             settings.auto_player_height = window.get_auto_height();
                             settings.no_texts_and_huds = window.get_no_huds();
@@ -385,6 +389,34 @@ impl Menu {
                                 "room-y" => settings.room_center[1] = Self::step_room(settings.room_center[1], dir),
                                 "room-z" => settings.room_center[2] = Self::step_room(settings.room_center[2], dir),
                                 "room-rot" => settings.room_rotation = (settings.room_rotation + dir * 5.0).rem_euclid(360.0),
+                                "scheme" => {
+                                    // User schemes first, then the presets (default colors of the environments).
+                                    let mut ids: Vec<String> = (0..crate::settings::USER_COLOR_SCHEMES).map(|index| format!("user{}", index)).collect();
+                                    ids.extend(crate::environment::list_color_presets().iter().map(|(name, _, _)| name.clone()));
+
+                                    let current = ids.iter().position(|id| id.eq_ignore_ascii_case(&settings.color_scheme)).unwrap_or(0) as i32;
+                                    let next = (current + dir as i32).rem_euclid(ids.len() as i32) as usize;
+                                    settings.color_scheme = ids[next].clone();
+                                },
+                                "slot" => {
+                                    let slot = (window.get_color_slot() + dir as i32).rem_euclid(crate::settings::COLOR_SLOT_NAMES.len() as i32);
+                                    window.set_color_slot(slot);
+                                },
+                                "hue" | "sat" | "val" => {
+                                    if let Some(index) = settings.color_scheme.strip_prefix("user").and_then(|index| index.parse::<usize>().ok()) && index < crate::settings::USER_COLOR_SCHEMES {
+                                        let slot = window.get_color_slot().max(0) as usize;
+                                        let scheme = &mut settings.user_color_schemes[index];
+                                        let (mut h, mut s, mut v) = rgb_to_hsv(scheme.get(slot));
+
+                                        match id.as_str() {
+                                            "hue" => h = (h + dir * 5.0).rem_euclid(360.0),
+                                            "sat" => s = (s + dir * 0.05).clamp(0.0, 1.0),
+                                            _ => v = (v + dir * 0.05).clamp(0.0, 1.0),
+                                        }
+
+                                        scheme.set(slot, hsv_to_rgb(h, s, v));
+                                    }
+                                },
                                 _ => {}
                             }
                         });
@@ -1529,6 +1561,28 @@ impl Menu {
         window.set_room_y_text(meters(settings.room_center[1]).into());
         window.set_room_z_text(meters(settings.room_center[2]).into());
         window.set_room_rot_text(format!("{}°", settings.room_rotation.round() as i32).into());
+
+        // Color scheme (FARBEN).
+
+        let user_index_opt = settings.color_scheme.strip_prefix("user").and_then(|index| index.parse::<usize>().ok()).filter(|index| *index < crate::settings::USER_COLOR_SCHEMES);
+        let scheme_text = match user_index_opt {
+            Some(index) => format!("Benutzerdefiniert {}", index + 1),
+            None => crate::environment::list_color_presets().iter().find(|(name, _, _)| name.eq_ignore_ascii_case(&settings.color_scheme)).map_or_else(|| settings.color_scheme.clone(), |(_, display, _)| display.clone()),
+        };
+        window.set_scheme_text(scheme_text.into());
+        window.set_scheme_editable(user_index_opt.is_some());
+
+        let colors = crate::environment::resolve_color_scheme(settings).unwrap_or_default();
+        let to_slint = |c: [f32; 3]| slintimpl::Color::from_rgb_u8((c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        let swatches: Vec<slintimpl::Color> = (0..crate::settings::COLOR_SLOT_NAMES.len()).map(|slot| to_slint(colors.get(slot))).collect();
+        window.set_scheme_colors(slintimpl::ModelRc::new(slintimpl::VecModel::from(swatches)));
+
+        let slot = (window.get_color_slot().max(0) as usize).min(crate::settings::COLOR_SLOT_NAMES.len() - 1);
+        let (h, s, v) = rgb_to_hsv(colors.get(slot));
+        window.set_slot_text(crate::settings::COLOR_SLOT_NAMES[slot].into());
+        window.set_hue_text(format!("{}°", h.round() as i32).into());
+        window.set_sat_text(format!("{} %", (s * 100.0).round() as i32).into());
+        window.set_val_text(format!("{} %", (v * 100.0).round() as i32).into());
     }
 
     fn update_packs(window: &SearchWindow, entries: &[PackEntry]) -> Vec<(usize, Url, String)> {
@@ -2106,4 +2160,41 @@ impl Scene for Menu {
     fn get_rg(&self) -> &RenderGraph {
         &self.rg
     }
+}
+
+// sRGB color <-> hue [deg], saturation, value (0..1), for the color scheme editor.
+fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+    let [r, g, b] = c.map(|x| x.clamp(0.0, 1.0));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+
+    let h = if d <= 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+
+    (h, if max > 0.0 { d / max } else { 0.0 }, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+
+    let (r, g, b) = match (h.rem_euclid(360.0) / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+
+    [r + m, g + m, b + m]
 }
