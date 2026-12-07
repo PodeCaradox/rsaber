@@ -450,6 +450,7 @@ impl Menu {
             let net_manager_exec = net_manager.create_executor(ui_loop.clone());
             let vkbd_window_weak = vkbd_window.as_weak::<VirtualKeyboardWindow>();
             let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
+            let main_menu_tx = main_menu_tx.clone();
 
             move || {
                 let window = SearchWindow::new().unwrap();
