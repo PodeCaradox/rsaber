@@ -1284,6 +1284,8 @@ impl Bomb {
 
 #[derive(Deserialize)]
 struct Beatmap_V2 {
+    #[serde(rename = "_version", default)]
+    version: String, // Empty for very old beatmaps.
     #[serde(rename = "_notes", default)]
     notes: Vec<Lenient<Beatmap_V2_Note>>,
     #[serde(rename = "_obstacles", default)]
@@ -1405,8 +1407,18 @@ impl Beatmap_V2 {
             obstacles.push(obstacle);
         }
 
-        let (events, boost_events) = parse_events(&self.events, ("_time", "_type", "_value", "_floatValue"));
-        let bpm_events = parse_bpm_events_v2(&self.events);
+        let (mut events, boost_events) = parse_events(&self.events, ("_time", "_type", "_value", "_floatValue"));
+
+        // Beat Saber (ConvertBeatmapSaveDataPreV2_5_0Inline): before v2.5.0, the events had no
+        // float value (1) and type 10 was a BPM change.
+
+        let pre_v2_5 = version_before(&self.version, 2, 5);
+        if pre_v2_5 {
+            events.retain(|event| event.event_type != 10);
+            events.iter_mut().for_each(|event| event.float_value = 1.0);
+        }
+
+        let bpm_events = parse_bpm_events_v2(&self.events, pre_v2_5);
 
         Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events))
     }
@@ -1940,19 +1952,34 @@ fn json_bool(value: &Value, key: &str) -> Option<bool> {
     }
 }
 
+// True if the version string (e.g. "2.0.0") is lower than major.minor. An empty or invalid
+// version counts as very old.
+fn version_before(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version.trim().split('.').map(|part| part.trim().parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten().or(Some(0))) {
+        (Some(v_major), Some(v_minor)) => (v_major, v_minor) < (major, minor),
+        _ => true,
+    }
+}
+
 fn json_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
 }
 
 // BPM changes of v2 beatmaps: events with type 100, the BPM is the float value (Beat Saber:
-// BpmTimeProcessor). Returns (beat, bpm).
-fn parse_bpm_events_v2(raw_events: &[Value]) -> Vec<(f32, f32)> {
+// BpmTimeProcessor). Before v2.5.0 (Beat Saber: ConvertBeatmapSaveDataPreV2_5_0Inline), type 10
+// is a BPM change too and a value other than 0 is the BPM. Returns (beat, bpm).
+fn parse_bpm_events_v2(raw_events: &[Value], pre_v2_5: bool) -> Vec<(f32, f32)> {
     raw_events.iter().filter_map(|raw_event| {
-        if json_f32(raw_event, "_type")? as i32 != 100 {
+        let event_type = json_f32(raw_event, "_type")? as i32;
+        if !(event_type == 100 || pre_v2_5 && event_type == 10) {
             return None;
         }
 
-        Some((json_f32(raw_event, "_time").unwrap_or(0.0), json_f32(raw_event, "_floatValue")?))
+        let value = json_f32(raw_event, "_value").unwrap_or(0.0) as i32;
+        let bpm = if pre_v2_5 && value != 0 { value as f32 } else { json_f32(raw_event, "_floatValue")? };
+
+        Some((json_f32(raw_event, "_time").unwrap_or(0.0), bpm))
     }).collect()
 }
 
