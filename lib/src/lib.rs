@@ -18,6 +18,8 @@ use audio::{AudioEngine, AudioEngineRc};
 
 mod circbuf;
 
+mod ease;
+
 mod environment;
 
 mod lightbox;

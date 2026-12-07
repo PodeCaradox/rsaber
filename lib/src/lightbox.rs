@@ -206,3 +206,123 @@ pub fn parse_v4(value: &Value) -> Vec<EventBoxGroup> {
 
     groups
 }
+
+fn parse_filter(raw_filter: &Value) -> IndexFilterData {
+    IndexFilterData {
+        kind: int(raw_filter, "f"),
+        param0: int(raw_filter, "p"),
+        param1: int(raw_filter, "t"),
+        reversed: int(raw_filter, "r") == 1,
+        chunks: int(raw_filter, "c"),
+        random: int(raw_filter, "n"),
+        seed: int(raw_filter, "s"),
+        limit: float(raw_filter, "l"),
+        limit_affects: int(raw_filter, "d"),
+    }
+}
+
+fn ease_v3(value: &Value, key: &str) -> i32 {
+    // Missing ease (versions before 3.2) means linear, -1 means none.
+    match value.get(key).and_then(|v| v.as_f64()) {
+        Some(v) => convert_ease_type(v as i32),
+        None => 1,
+    }
+}
+
+// Beatmap v3: the boxes contain the events directly. VFX boxes reference float events of
+// "_fxEventsCollection" by index.
+pub fn parse_v3(value: &Value) -> Vec<EventBoxGroup> {
+    let mut groups = Vec::new();
+
+    let mut parse_groups = |key: &str, box_type: BoxType| {
+        for raw_group in array(value, key) {
+            let boxes = array(raw_group, "e").iter().map(|raw_box| {
+                let filter = raw_box.get("f").map(parse_filter).unwrap_or_default();
+
+                let (param_key, flip_key, events_key) = match box_type {
+                    BoxType::Color => ("r", "", "e"),
+                    BoxType::Rotation | BoxType::Translation => ("s", "r", "l"),
+                    BoxType::FloatFx => ("s", "", "l"),
+                };
+
+                let events = array(raw_box, events_key).iter().filter_map(|raw_event| {
+                    match box_type {
+                        BoxType::Color => {
+                            // Transition: 0 = instant, 1 = transition, 2 = extend.
+                            let transition = int(raw_event, "i");
+                            Some(BoxEvent {
+                                beat: float(raw_event, "b"),
+                                use_previous: transition == 2,
+                                ease: if transition == 1 { 1 } else { 0 },
+                                color_type: int(raw_event, "c").clamp(0, 2),
+                                brightness: float(raw_event, "s"),
+                                strobe_frequency: int(raw_event, "f"),
+                                strobe_brightness: float(raw_event, "sb"),
+                                strobe_fade: int(raw_event, "sf") == 1,
+                                ..BoxEvent::default()
+                            })
+                        },
+                        BoxType::Rotation => Some(BoxEvent {
+                            beat: float(raw_event, "b"),
+                            use_previous: int(raw_event, "p") == 1,
+                            ease: convert_ease_type(int(raw_event, "e")),
+                            rotation: float(raw_event, "r"),
+                            loops: int(raw_event, "l"),
+                            direction: int(raw_event, "o"),
+                            ..BoxEvent::default()
+                        }),
+                        BoxType::Translation => Some(BoxEvent {
+                            beat: float(raw_event, "b"),
+                            use_previous: int(raw_event, "p") == 1,
+                            ease: convert_ease_type(int(raw_event, "e")),
+                            translation: float(raw_event, "t"),
+                            ..BoxEvent::default()
+                        }),
+                        BoxType::FloatFx => {
+                            let index = raw_event.as_u64()? as usize;
+                            let data = value.get("_fxEventsCollection")
+                                .map(|c| array(c, "_fl"))
+                                .unwrap_or(&[])
+                                .get(index)?;
+                            Some(BoxEvent {
+                                beat: float(data, "b"),
+                                use_previous: int(data, "p") == 1,
+                                ease: convert_ease_type(int(data, "i")),
+                                value: float(data, "v"),
+                                ..BoxEvent::default()
+                            })
+                        },
+                    }
+                }).collect();
+
+                EventBox {
+                    filter,
+                    beat_param: float(raw_box, "w"),
+                    beat_type: convert_distribution_type(int(raw_box, "d")),
+                    param: float(raw_box, param_key),
+                    param_type: convert_distribution_type(int(raw_box, "t")),
+                    affect_first: int(raw_box, "b") == 1,
+                    ease: ease_v3(raw_box, "i"),
+                    axis: int(raw_box, "a"),
+                    flip: !flip_key.is_empty() && int(raw_box, flip_key) == 1,
+                    events,
+                }
+            }).collect();
+
+            groups.push(EventBoxGroup {
+                beat: float(raw_group, "b"),
+                group_id: int(raw_group, "g"),
+                box_type,
+                boxes,
+            });
+        }
+    };
+
+    parse_groups("lightColorEventBoxGroups", BoxType::Color);
+    parse_groups("lightRotationEventBoxGroups", BoxType::Rotation);
+    parse_groups("lightTranslationEventBoxGroups", BoxType::Translation);
+    parse_groups("vfxEventBoxGroups", BoxType::FloatFx);
+
+    groups.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    groups
+}

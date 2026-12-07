@@ -897,7 +897,7 @@ impl NjsTimeline {
         match self.events.get(index) {
             Some((ts1, value1, ease_type)) if *ease_type != 0 => {
                 let t = if *ts1 > ts0 { ((ts - ts0) / (ts1 - ts0)).clamp(0.0, 1.0) } else { 1.0 };
-                value0 + (value1 - value0) * crate::environment::ease(t, *ease_type)
+                value0 + (value1 - value0) * crate::ease::ease(t, *ease_type)
             },
             _ => value0,
         }
@@ -1635,6 +1635,17 @@ struct Beatmap_V3 {
     boost_events: Vec<Value>,
     #[serde(rename = "bpmEvents", default)]
     bpm_events: Vec<Value>,
+    // Event boxes (parsed leniently, see lightbox::parse_v3()).
+    #[serde(rename = "lightColorEventBoxGroups", default)]
+    color_box_groups: Value,
+    #[serde(rename = "lightRotationEventBoxGroups", default)]
+    rotation_box_groups: Value,
+    #[serde(rename = "lightTranslationEventBoxGroups", default)]
+    translation_box_groups: Value,
+    #[serde(rename = "vfxEventBoxGroups", default)]
+    vfx_box_groups: Value,
+    #[serde(rename = "_fxEventsCollection", default)]
+    fx_events: Value,
 }
 
 impl Beatmap_V3 {
@@ -1742,7 +1753,16 @@ impl Beatmap_V3 {
         let chains = parse_v3_chains(&self.chains, &notes);
         let sliders = parse_v3_sliders(&self.sliders, &notes);
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders))
+        let box_value = serde_json::json!({
+            "lightColorEventBoxGroups": self.color_box_groups,
+            "lightRotationEventBoxGroups": self.rotation_box_groups,
+            "lightTranslationEventBoxGroups": self.translation_box_groups,
+            "vfxEventBoxGroups": self.vfx_box_groups,
+            "_fxEventsCollection": self.fx_events,
+        });
+        let event_box_groups = crate::lightbox::parse_v3(&box_value);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders).with_event_box_groups(event_box_groups))
     }
 }
 
@@ -2534,7 +2554,7 @@ fn parse_noodle_color(values_opt: Option<&[f32]>) -> Result<Option<Color>> {
     match values_opt {
         Some(values) => {
             if values.len() < 3 {
-                return Err(Error::Build("Color requires at least 3 (rgb) components".to_string()));
+                return Ok(None); // Modded data (not used by vanilla Beat Saber): ignored if malformed.
             }
 
             Ok(Some(Color::from_srgb_float(values[0], values[1], values[2])))
@@ -2547,7 +2567,7 @@ fn parse_noodle_scale(values_opt: Option<&[f32]>) -> Result<Option<(f32, f32, Op
     match values_opt {
         Some(values) => {
             if values.len() < 2 {
-                return Err(Error::Build("Scale requires at least 2 (xy) components".to_string()));
+                return Ok(None); // Modded data (not used by vanilla Beat Saber): ignored if malformed.
             }
 
             Ok(Some((values[0], values[1], values.get(2).copied())))
@@ -2560,7 +2580,7 @@ fn parse_noodle_rot(values_opt: Option<&[f32]>) -> Result<Option<Quaternion<f32>
     match values_opt {
         Some(values) => {
             if values.len() < 3 {
-                return Err(Error::Build("Rotation requires at least 3 (xyz) components".to_string()));
+                return Ok(None); // Modded data (not used by vanilla Beat Saber): ignored if malformed.
             }
 
             // Implementation notes:
@@ -2582,7 +2602,7 @@ fn parse_noodle_pos(values_opt: Option<&[f32]>) -> Result<Option<(f32, f32)>> {
     match values_opt {
         Some(values) => {
             if values.len() < 2 {
-                return Err(Error::Build("Position requires at least 2 (xy) components".to_string()));
+                return Ok(None); // Modded data (not used by vanilla Beat Saber): ignored if malformed.
             }
 
             Ok(Some((values[0], values[1])))

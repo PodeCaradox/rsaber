@@ -9,6 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+pub use crate::ease::ease;
+
 use crate::environment::lightshow::Rgba;
 use crate::environment::pack::PackLightGroup;
 use crate::lightbox::{BoxType, EventBox, EventBoxGroup, IndexFilterData};
@@ -731,95 +733,7 @@ fn delta_angle(current: f32, target: f32) -> f32 {
     if delta > 180.0 { delta - 360.0 } else { delta }
 }
 
-fn out_bounce(mut t: f32) -> f32 {
-    if t < 0.363_636_37 {
-        7.5625 * t * t
-    } else if t < 0.727_272_75 {
-        t -= 0.545_454_56;
-        7.5625 * t * t + 0.75
-    } else if t < 0.909_090_9 {
-        t -= 0.818_181_8;
-        7.5625 * t * t + 0.9375
-    } else {
-        t -= 0.954_545_44;
-        7.5625 * t * t + 0.984_375
-    }
-}
 
-// Beat Saber easing functions (Tweening.Interpolation, EaseType).
-pub fn ease(t: f32, ease_type: i32) -> f32 {
-    use std::f32::consts::PI;
-
-    match ease_type {
-        2 => 1.0 - (t * PI / 2.0).cos(),
-        3 => (t * PI / 2.0).sin(),
-        4 => -((PI * t).cos() - 1.0) / 2.0,
-        5 => t * t,
-        6 => 1.0 - (1.0 - t) * (1.0 - t),
-        7 => if t < 0.5 { 2.0 * t * t } else { -1.0 + (4.0 - 2.0 * t) * t },
-        8 => t * t * t,
-        9 => 1.0 - (1.0 - t).powf(3.0),
-        10 => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powf(3.0) / 2.0 },
-        11 => t * t * t * t,
-        12 => 1.0 - (1.0 - t).powf(4.0),
-        13 => if t < 0.5 { 8.0 * t * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powf(4.0) * 0.5 },
-        14 => t * t * t * t * t,
-        15 => 1.0 - (1.0 - t).powf(5.0),
-        16 => if t < 0.5 { 16.0 * t * t * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powf(5.0) / 2.0 },
-        17 => if t == 0.0 { 0.0 } else { 2f32.powf(10.0 * t - 10.0) },
-        18 => if t == 1.0 { 1.0 } else { 1.0 - 2f32.powf(-10.0 * t) },
-        19 => {
-            if t == 0.0 {
-                0.0
-            } else if t == 1.0 {
-                1.0
-            } else if t < 0.5 {
-                2f32.powf(20.0 * t - 10.0) / 2.0
-            } else {
-                (2.0 - 2f32.powf(-20.0 * t + 10.0)) / 2.0
-            }
-        },
-        20 => 1.0 - (1.0 - t.powf(2.0)).sqrt(),
-        21 => (1.0 - (t - 1.0).powf(2.0)).sqrt(),
-        22 => if t < 0.5 { (1.0 - (1.0 - (2.0 * t).powf(2.0)).sqrt()) / 2.0 } else { ((1.0 - (-2.0 * t + 2.0).powf(2.0)).sqrt() + 1.0) / 2.0 },
-        23 => 2.701_58 * t * t * t - 1.701_58 * t * t,
-        24 => 1.0 + 2.701_58 * (t - 1.0).powf(3.0) + 1.701_58 * (t - 1.0).powf(2.0),
-        25 => {
-            if t < 0.5 {
-                (2.0 * t).powf(2.0) * (7.189_819 * t - 2.594_909_4) / 2.0
-            } else {
-                ((2.0 * t - 2.0).powf(2.0) * (3.594_909_4 * (t * 2.0 - 2.0) + 2.594_909_4) + 2.0) / 2.0
-            }
-        },
-        26 => if t == 0.0 { 0.0 } else if t == 1.0 { 1.0 } else { -2f32.powf(10.0 * t - 10.0) * ((t * 10.0 - 10.75) * 2.094_395_2).sin() },
-        27 => if t == 0.0 { 0.0 } else if t == 1.0 { 1.0 } else { 2f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * 2.094_395_2).sin() + 1.0 },
-        28 => {
-            if t == 0.0 {
-                0.0
-            } else if t == 1.0 {
-                1.0
-            } else if t < 0.5 {
-                -(2f32.powf(20.0 * t - 10.0) * ((20.0 * t - 11.125) * 1.396_263_5).sin()) / 2.0
-            } else {
-                2f32.powf(-20.0 * t + 10.0) * ((20.0 * t - 11.125) * 1.396_263_5).sin() / 2.0 + 1.0
-            }
-        },
-        29 => 1.0 - out_bounce(1.0 - t),
-        30 => out_bounce(t),
-        31 => if t < 0.5 { (1.0 - out_bounce(1.0 - 2.0 * t)) / 2.0 } else { (1.0 + out_bounce(2.0 * t - 1.0)) / 2.0 },
-        32 => {
-            if t < 0.517 {
-                5.014 * t * t * t
-            } else {
-                let x = 1.665 * (t - 0.4) - 1.0;
-                1.0 + 2.701_58 * x.powf(3.0) + 1.701_58 * x.powf(2.0)
-            }
-        },
-        33 => if t < 0.3 { 37.037 * t * t * t } else { 2f32.powf(-10.0 * (t - 0.2)) * (t * 10.0 * 2.094_395_2).sin() + 1.0 },
-        34 => if t < 0.363_636_37 { 20.796 * t * t * t } else { out_bounce(t) },
-        _ => t, // Linear (also None)
-    }
-}
 
 #[cfg(test)]
 mod tests {
