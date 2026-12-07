@@ -128,6 +128,12 @@ fn v4_gzip_lightshow_loudness() {
     let gain = song_info.get_music_gain();
     assert!((gain - 10f32.powf(-4.1 / 20.0)).abs() < 1e-4, "{}", gain);
 
+    // Color scheme without overrides: lights and notes keep the colors of the environment.
+    let color_scheme = song_info.get_color_scheme(0).expect("color scheme");
+    assert!(!color_scheme.overrides_notes());
+    assert!(color_scheme.get_env_colors().env0_opt.is_none());
+    assert_eq!(song_info.get_beatmap_infos()[0].get_color_scheme_index_opt(), Some(0));
+
     let infos = song_info.get_beatmap_infos();
     assert_eq!(infos.len(), 2);
     assert_eq!(infos[0].get_environment_name(), "WeaveEnvironment");

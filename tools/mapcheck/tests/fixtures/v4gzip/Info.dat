@@ -5,7 +5,11 @@
   "songPreviewFilename": "song.ogg",
   "coverImageFilename": "cover.jpg",
   "environmentNames": ["WeaveEnvironment", "GlassDesertEnvironment"],
-  "colorSchemes": [],
+  "colorSchemes": [
+    {"useOverride": true, "overrideNotes": false, "overrideLights": false, "colorSchemeName": "Fixture",
+     "saberAColor": "FF0000FF", "saberBColor": "0000FFFF", "obstaclesColor": "FFFFFFFF",
+     "environmentColor0": "FF0000FF", "environmentColor1": "0000FFFF", "environmentColor0Boost": "FF0000FF", "environmentColor1Boost": "0000FFFF"}
+  ],
   "difficultyBeatmaps": [
     {"characteristic": "Standard", "difficulty": "Expert", "beatmapAuthors": {"mappers": [], "lighters": []}, "environmentNameIdx": 0, "beatmapColorSchemeIdx": 0,
      "noteJumpMovementSpeed": 16, "noteJumpStartBeatOffset": 0, "beatmapDataFilename": "Expert.dat", "lightshowDataFilename": "ExpertLightshow.dat"},

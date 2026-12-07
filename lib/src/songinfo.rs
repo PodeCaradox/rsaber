@@ -236,6 +236,7 @@ pub struct ColorScheme {
     color_r: Color, // TODO: rename to note_r
     obstacle: Color,
     env_colors: EnvColors,
+    override_notes: bool, // v4: false = note/saber/obstacle colors of the environment are used
 }
 
 // Light colors of the environment, if specified by the map.
@@ -255,6 +256,24 @@ impl ColorScheme {
             color_r,
             obstacle,
             env_colors: EnvColors::default(),
+            override_notes: true,
+        }
+    }
+
+    // Beat Saber v4 colorSchemes: "overrideNotes": false keeps the colors of the notes, sabers
+    // and obstacles from the default scheme (e.g. of the environment).
+    pub fn overrides_notes(&self) -> bool {
+        self.override_notes
+    }
+
+    // This scheme with the note/obstacle colors of another scheme.
+    pub fn with_notes_of(&self, other: &ColorScheme) -> ColorScheme {
+        ColorScheme {
+            color_l: other.color_l,
+            color_r: other.color_r,
+            obstacle: other.obstacle,
+            env_colors: self.env_colors,
+            override_notes: true,
         }
     }
 
@@ -635,6 +654,13 @@ impl SongInfo_V4 {
                     env0_boost_opt: raw_color_scheme.env0_boost_opt,
                     env1_boost_opt: raw_color_scheme.env1_boost_opt,
                 };
+
+                // Beat Saber: without override, the colors of the environment are used.
+                if !raw_color_scheme.override_lights {
+                    color_scheme.env_colors = EnvColors::default();
+                }
+                color_scheme.override_notes = raw_color_scheme.override_notes;
+
                 color_schemes.push(color_scheme);
             }
         }
@@ -698,6 +724,14 @@ struct SongInfo_V4_ColorScheme {
     env0_boost_opt: Option<Color>,
     #[serde(rename = "environmentColor1Boost")]
     env1_boost_opt: Option<Color>,
+    #[serde(rename = "overrideNotes", default = "default_true")]
+    override_notes: bool,
+    #[serde(rename = "overrideLights", default = "default_true")]
+    override_lights: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]

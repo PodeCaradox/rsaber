@@ -415,6 +415,20 @@ impl Game {
 
         let color_scheme = env_color_scheme_opt.as_ref().or(map_color_scheme_opt).unwrap_or_else(|| beatmap_info.get_def_color_scheme());
 
+        // v4 color scheme with "overrideNotes": false: only the lights of the map, notes/sabers/
+        // obstacles in the colors of the environment (or the default colors).
+        let notes_from_env_opt = map_color_scheme_opt.filter(|color_scheme| !color_scheme.overrides_notes()).map(|map_color_scheme| {
+            let env_notes_opt = pack_data_opt.as_ref().filter(|_| settings.env_colors_from_environment).map(|pack_data| {
+                let colors = &pack_data.pack.colors;
+                let to_color = |c: &[f32; 3]| Color::from_srgb_float(c[0], c[1], c[2]);
+
+                ColorScheme::from_colors(to_color(&colors.saber_a), to_color(&colors.saber_b), to_color(&colors.obstacle))
+            });
+
+            map_color_scheme.with_notes_of(env_notes_opt.as_ref().unwrap_or_else(|| beatmap_info.get_def_color_scheme()))
+        });
+        let color_scheme = notes_from_env_opt.as_ref().unwrap_or(color_scheme);
+
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
 
