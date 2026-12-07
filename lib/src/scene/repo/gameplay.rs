@@ -88,7 +88,6 @@ const MOVEMENT_SAMPLES: usize = 500;
 const SWING_RATING_TIME: f32 = 0.4; // [s]
 
 const MAX_CENTER_DIST: f32 = 0.3; // [m]
-pub const MAX_CUT_SCORE: u32 = 115; // Normal note, see ScoreDef.
 
 // Beat Saber: GameEnergyCounter.
 const ENERGY_START: f32 = 0.5;
@@ -789,10 +788,6 @@ impl Scoring {
         (id, score)
     }
 
-    pub fn bad_cut(&mut self) {
-        self.bad_cut_def(&ScoreDef::NORMAL);
-    }
-
     pub fn bad_cut_def(&mut self, def: &ScoreDef) {
         self.add_max_score(def.max());
         self.dec_multiplier();
@@ -800,10 +795,6 @@ impl Scoring {
         self.bad_cuts += 1;
         self.combo = 0;
         self.change_energy(if def.link { ENERGY_LINK_BAD_CUT } else { ENERGY_BAD_CUT });
-    }
-
-    pub fn miss(&mut self) {
-        self.miss_def(&ScoreDef::NORMAL);
     }
 
     pub fn miss_def(&mut self, def: &ScoreDef) {
