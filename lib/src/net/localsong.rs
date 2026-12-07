@@ -37,6 +37,8 @@ const INFO_FILENAME: &str = "info.dat"; // Lowercase, see MapSource.
 const ZIP_EXTENSION: &str = "zip";
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static HASH_CACHE: LazyLock<Mutex<HashMap<PathBuf, (SystemTime, Option<String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const PLAYLISTS_DIR: &str = "playlists";
 
 #[derive(Clone)]
 pub struct LocalSong {
@@ -50,6 +52,7 @@ pub struct LocalSong {
     cover_filename_opt: Option<String>,
     difficulties: Box<[SongDifficulty]>, // Standard characteristic, sorted.
     pack_opt: Option<LocalPack>,
+    key_opt: Option<String>, // BeatSaver key from the filename (like Beat Saber's CustomLevels: "key (song - mapper)").
 }
 
 // Music pack of a song (e.g. the imported Beat Saber DLC, see tools/bs_env_import).
@@ -161,6 +164,52 @@ impl LocalSong {
         self.pack_opt.as_ref()
     }
 
+    pub fn get_key_opt(&self) -> Option<&str> {
+        self.key_opt.as_deref()
+    }
+
+    // BeatSaver hash of the map (SHA-1 of Info.dat and the difficulty files, lowercase hex),
+    // cached until the map changes.
+    pub fn get_hash_opt(&self) -> Option<String> {
+        let path = get_path(&self.url).ok()?;
+        let modified = fs::metadata(&path).and_then(|metadata| metadata.modified()).ok()?;
+
+        let mut cache = HASH_CACHE.lock().unwrap();
+
+        if let Some((cached_modified, hash_opt)) = cache.get(&path) && *cached_modified == modified {
+            return hash_opt.clone();
+        }
+
+        let hash_opt = compute_hash(&path).ok();
+        cache.insert(path, (modified, hash_opt.clone()));
+        hash_opt
+    }
+
+    // Deletes the map (zip file or folder). Music packs (imported from Beat Saber) can't be deleted.
+    pub fn delete(&self) -> Result<(), LocalSongError> {
+        if self.pack_opt.is_some() {
+            return Err(LocalSongError::InvalidPath);
+        }
+
+        let path = get_path(&self.url)?;
+
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+
+        CACHE.lock().unwrap().remove(&path);
+        HASH_CACHE.lock().unwrap().remove(&path);
+
+        Ok(())
+    }
+
+    // Song of a file URL (e.g. of a level of the list).
+    pub fn find(url: &Url) -> Option<Self> {
+        Self::scan("").into_iter().find(|local_song| local_song.get_url() == url)
+    }
+
     fn load(path: &Path) -> Result<Self, LocalSongError> {
         let url = Url::from_file_path(path).map_err(|_| LocalSongError::InvalidPath)?;
         let info = MapSource::open(path)?.read(INFO_FILENAME)?;
@@ -224,6 +273,7 @@ impl LocalSong {
             cover_filename_opt,
             difficulties: difficulties.into_boxed_slice(),
             pack_opt,
+            key_opt: get_key_from_path(path),
         })
     }
 
@@ -364,6 +414,70 @@ impl From<image_Error> for LocalSongError {
     fn from(value: image_Error) -> Self {
         LocalSongError::Image(value)
     }
+}
+
+// BeatSaver key of a map from its filename: "1a2b (Song - Mapper).zip", "1a2b.zip" or a folder.
+fn get_key_from_path(path: &Path) -> Option<String> {
+    let filename = path.file_name()?.to_str()?;
+    let stem = if path.is_dir() { filename } else { filename.rsplit_once('.').map_or(filename, |(stem, _)| stem) };
+    let key = stem.split_once(" (").map_or(stem, |(key, _)| key).trim();
+
+    (!key.is_empty() && key.len() <= 8 && key.chars().all(|c| c.is_ascii_hexdigit())).then(|| key.to_lowercase())
+}
+
+// Hash like BeatSaver: SHA-1 of Info.dat followed by the difficulty files in the order of Info.dat.
+fn compute_hash(path: &Path) -> Result<String, LocalSongError> {
+    let mut source = MapSource::open(path)?;
+    let info = source.read(INFO_FILENAME)?;
+    let value: Value = serde_json::from_slice(info.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&info))?;
+
+    let mut filenames: Vec<String> = Vec::new();
+
+    if let Some(sets) = value.get("_difficultyBeatmapSets").and_then(Value::as_array) {
+        // v2
+        for set in sets {
+            for beatmap in set.get("_difficultyBeatmaps").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(filename) = beatmap.get("_beatmapFilename").and_then(Value::as_str) {
+                    filenames.push(filename.to_string());
+                }
+            }
+        }
+    } else if let Some(beatmaps) = value.get("difficultyBeatmaps").and_then(Value::as_array) {
+        // v4 (beatmap and lightshow files).
+        for beatmap in beatmaps {
+            for key in ["beatmapDataFilename", "lightshowDataFilename"] {
+                if let Some(filename) = beatmap.get(key).and_then(Value::as_str) && !filenames.iter().any(|other| other == filename) {
+                    filenames.push(filename.to_string());
+                }
+            }
+        }
+    }
+
+    let mut data = info;
+    for filename in filenames {
+        data.extend(source.read(&filename)?);
+    }
+
+    Ok(super::playlist::sha1_hex(&data))
+}
+
+// Folder for downloaded maps: the first maps folder which exists (otherwise the first one,
+// created).
+pub(crate) fn get_download_dir() -> Option<PathBuf> {
+    let dirs = get_dirs();
+    let dir = dirs.iter().find(|dir| dir.is_dir()).or_else(|| dirs.first())?.clone();
+
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+// Folder of the playlists (.bplist like the PlaylistManager mod of Beat Saber): next to the
+// maps folder for downloads.
+pub(crate) fn get_playlists_dir() -> Option<PathBuf> {
+    let dirs = get_dirs();
+    let dir = dirs.iter().find(|dir| dir.is_dir()).or_else(|| dirs.first())?;
+
+    Some(dir.parent().map_or_else(|| dir.join(PLAYLISTS_DIR), |parent| parent.join(PLAYLISTS_DIR)))
 }
 
 pub(super) fn get_path(url: &Url) -> Result<PathBuf, LocalSongError> {

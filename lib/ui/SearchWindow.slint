@@ -11,7 +11,7 @@ import { WindowBase } from "WindowBase.slint";
 
 global LocalConst {
     out property<length> spacing: 14px;
-    out property<length> tabs-width: 300px;
+    out property<length> tabs-width: 374px;
     out property<length> list-width: 780px;
     out property<length> tile: 118px;
     out property<length> tile-step: 126px;
@@ -59,6 +59,20 @@ export struct SearchWindowItem {
     favorite: bool,
     active: bool,
     preview-active: bool,
+    key: string, // BeatSaver key ("" if unknown).
+    hash: string, // BeatSaver hash ("" if unknown).
+    beatsaver: bool, // Map of BeatSaver which is not downloaded (yet).
+    downloaded: bool, // Map of BeatSaver which is in the maps folder.
+    can-delete: bool, // Own map (not of a music pack).
+    can-playlist: bool,
+    info: string, // E.g. ranked, curated, votes.
+    modes: string, // Characteristics of the map (only Standard is playable for now).
+}
+
+// Playlist of the playlist chooser ("ZUR PLAYLIST").
+export struct SearchWindowPlaylist {
+    name: string,
+    contains: bool,
 }
 
 // Music pack (like the pack selection of Beat Saber).
@@ -248,6 +262,20 @@ component Song {
                 image-fit: contain;
             }
 
+            if (root.item.downloaded) : Image {
+                width: 24px;
+                source: @image-url("image/bs-check.svg");
+                colorize: root.item.active ? #ffffff : #7dff9a;
+                image-fit: contain;
+            }
+
+            if (root.item.beatsaver && !root.item.downloaded) : Image {
+                width: 24px;
+                source: @image-url("image/bs-download.svg");
+                colorize: root.item.active ? #ffffff : Const.bs-text-dim;
+                image-fit: contain;
+            }
+
             VerticalLayout {
                 width: 78px;
                 alignment: center;
@@ -405,6 +433,49 @@ component ActionButton {
     }
 }
 
+component SmallButton {
+    in property<string> text;
+    in property<image> icon;
+    in property<bool> has-icon: false;
+    in property<bool> warn: false;
+
+    callback clicked();
+
+    height: 54px;
+    width: 260px;
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.warn ? (touch.has-hover ? #d0404ad0 : #a0303ab0) : (touch.has-hover ? #ffffff26 : #ffffff12);
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: center;
+
+            if (root.has-icon) : Image {
+                width: 24px;
+                source: root.icon;
+                colorize: #ffffff;
+                image-fit: contain;
+            }
+
+            BsText {
+                text: root.text;
+                font-size: 26px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component SearchField {
     in property<string> query;
 
@@ -450,9 +521,21 @@ export component SearchWindow inherits WindowBase {
     background: #050a18a8;
 
     in-out property<string> query;
-    out property<string> order <=> order.current-value;
+    out property<int> order-index <=> order.current-index; // Sort of the BeatSaver search.
     property<int> orig-order-index;
     out property<bool> ascending <=> ascending.checked;
+    out property<bool> ranked-only <=> ranked.checked;
+    out property<int> nps-index <=> nps.current-index;
+    out property<int> duration-index <=> duration.current-index;
+    in-out property<int> page; // Page of the BeatSaver search.
+    in property<bool> has-more;
+    in property<float> download-progress: -1; // [0..1], negative: no download.
+    in property<[SearchWindowPlaylist]> playlists;
+    in-out property<bool> show-playlists: false; // Playlist chooser.
+    in property<bool> in-playlist; // The selected pack is a playlist.
+    in property<string> playlist-info;
+    in-out property<bool> confirm-delete: false;
+    in-out property<bool> confirm-delete-playlist: false;
     in property<bool> test-visible: false;
     in property<SearchWindowMode> mode;
     in-out property<bool> show-detail: false;
@@ -467,7 +550,7 @@ export component SearchWindow inherits WindowBase {
     in-out property<int> pack-index; // Index into packs.
     in property<int> pack-count; // Number of packs in the current tab.
     in property<string> list-title;
-    in-out property<int> tab; // 0: music packs, 1: own maps, 2: favorites, 3: search
+    in-out property<int> tab; // 0: music packs, 1: own maps and playlists, 2: favorites, 3: search, 4: BeatSaver
     in-out property<int> tab0-pack: -1; // Last selected pack of the tabs.
     in-out property<int> tab1-pack: -1;
     in property<int> scroll-item: -1; // Level to scroll into view (e.g. the level played before) ...
@@ -499,6 +582,7 @@ export component SearchWindow inherits WindowBase {
     callback selection-changed(); // Level, characteristic or difficulty (for the leaderboard).
 
     changed detail-item => {
+        root.confirm-delete = false;
         root.selection-changed();
     }
 
@@ -517,6 +601,20 @@ export component SearchWindow inherits WindowBase {
     callback practice();
     callback toggle-favorite();
     callback back();
+    callback download();
+    callback delete-song();
+    callback open-playlists();
+    callback toggle-playlist(int);
+    callback new-playlist(); // In the playlist chooser: new playlist with the level.
+    callback remove-from-playlist();
+    callback set-playlist-cover();
+    callback rename-playlist();
+    callback delete-playlist();
+    callback download-missing();
+
+    changed pack-index => {
+        root.confirm-delete-playlist = false;
+    }
 
     // Height of the level list (for the letter index), see list.
     in-out property<length> letter-area-height: 600px;
@@ -590,7 +688,7 @@ export component SearchWindow inherits WindowBase {
         // Tabs and pack grid (or the search).
 
         Rectangle {
-            height: root.has-grid ? LocalConst.tile-step - 8px : 70px;
+            height: root.has-grid ? LocalConst.tile-step - 8px : (root.tab == 4 ? 132px : 70px);
 
             Rectangle {
                 x: 0px;
@@ -639,6 +737,15 @@ export component SearchWindow inherits WindowBase {
                             root.select-tab(3);
                         }
                     }
+
+                    IconButton {
+                        icon: @image-url("image/bs-beatsaver.svg");
+                        active: root.tab == 4;
+
+                        clicked => {
+                            root.select-tab(4);
+                        }
+                    }
                 }
             }
 
@@ -649,7 +756,7 @@ export component SearchWindow inherits WindowBase {
                 height: parent.height;
 
                 Rectangle {
-                    visible: root.tab == 3;
+                    visible: root.tab == 3 || root.tab == 4;
                     y: 7px;
                     height: 56px;
 
@@ -666,24 +773,28 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         order := ComboBox {
-                            model: ["Latest", "Relevance", "Rating", "Curated", "Duration"];
-                            current-index: 1;
-                            width: 170px;
+                            visible: root.tab == 4;
+                            model: ["Neueste", "Relevanz", "Bewertung", "Kuratiert", "Dauer"];
+                            current-index: 0;
+                            width: root.tab == 4 ? 190px : 0px;
 
                             selected => {
                                 if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
                                     root.orig-order-index = self.current-index;
+                                    root.page = 0;
                                     root.change-other();
                                 }
                             }
                         }
 
                         ascending := Switch {
+                            visible: root.tab == 4;
                             text: self.checked ? "Aufsteigend" : "Absteigend";
                             checked: false;
-                            width: 170px;
+                            width: root.tab == 4 ? 170px : 0px;
 
                             toggled => {
+                                root.page = 0;
                                 root.change-other();
                             }
                         }
@@ -703,6 +814,108 @@ export component SearchWindow inherits WindowBase {
                             refresh-touch := TouchArea {
                                 clicked => {
                                     root.refresh();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Filters of the BeatSaver browser and the pages of the results.
+
+                Rectangle {
+                    visible: root.tab == 4;
+                    y: 72px;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        ranked := Switch {
+                            text: "Nur Ranked";
+                            checked: false;
+                            width: 170px;
+
+                            toggled => {
+                                root.page = 0;
+                                root.change-other();
+                            }
+                        }
+
+                        nps := ComboBox {
+                            model: ["Alle NPS", "NPS < 4", "NPS 4 - 7", "NPS > 7"];
+                            current-index: 0;
+                            width: 180px;
+
+                            selected => {
+                                root.page = 0;
+                                root.change-other();
+                            }
+                        }
+
+                        duration := ComboBox {
+                            model: ["Alle Längen", "< 2 min", "2 - 4 min", "> 4 min"];
+                            current-index: 0;
+                            width: 180px;
+
+                            selected => {
+                                root.page = 0;
+                                root.change-other();
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Rectangle {
+                            width: 56px;
+                            border-radius: 6px;
+                            background: prev-touch.has-hover && root.page > 0 ? #ffffff26 : #ffffff12;
+
+                            Image {
+                                width: 26px;
+                                source: @image-url("image/chevron-left.svg");
+                                colorize: root.page > 0 ? #ffffff : #ffffff40;
+                                image-fit: contain;
+                            }
+
+                            prev-touch := TouchArea {
+                                clicked => {
+                                    if (root.page > 0) {
+                                        root.page -= 1;
+                                        root.change-other();
+                                    }
+                                }
+                            }
+                        }
+
+                        BsText {
+                            width: 120px;
+                            text: "Seite " + (root.page + 1);
+                            font-size: 28px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 56px;
+                            border-radius: 6px;
+                            background: next-touch.has-hover && root.has-more ? #ffffff26 : #ffffff12;
+
+                            Image {
+                                width: 26px;
+                                source: @image-url("image/chevron-left.svg");
+                                rotation-angle: 180deg;
+                                colorize: root.has-more ? #ffffff : #ffffff40;
+                                image-fit: contain;
+                            }
+
+                            next-touch := TouchArea {
+                                clicked => {
+                                    if (root.has-more) {
+                                        root.page += 1;
+                                        root.change-other();
+                                    }
                                 }
                             }
                         }
@@ -928,6 +1141,12 @@ export component SearchWindow inherits WindowBase {
                             color: Const.bs-mapper;
                             font-size: 26px;
                         }
+
+                        if (root.detail-item.info != "") : BsText {
+                            text: root.detail-item.info;
+                            color: Const.bs-text-dim;
+                            font-size: 24px;
+                        }
                     }
 
                     if (root.detail-item.can-favorite) : Rectangle {
@@ -1047,10 +1266,100 @@ export component SearchWindow inherits WindowBase {
                 }
 
                 if (root.characteristic.difficulty-strs.length == 0) : BsText {
-                    text: "Dieses Level hat keine spielbare Charakteristik.";
+                    text: root.detail-item.beatsaver && root.detail-item.download-url == "" ? "Dieses Level ist nicht verfügbar (nicht auf BeatSaver)." : "Dieses Level hat keine spielbare Charakteristik.";
                     color: Const.bs-text-dim;
                     font-size: 30px;
                     wrap: word-wrap;
+                }
+
+                if (root.detail-item.modes != "") : BsText {
+                    text: "Modi: " + root.detail-item.modes;
+                    color: Const.bs-text-dim;
+                    font-size: 22px;
+                    wrap: word-wrap;
+                }
+
+                // Download, delete and playlists (like the BeatSaver downloader and the
+                // PlaylistManager mod of Beat Saber).
+
+                if (root.download-progress >= 0) : Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: #ffffff12;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        width: parent.width * Math.min(1, root.download-progress);
+                        background: @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%);
+                    }
+
+                    BsText {
+                        text: "Download " + Math.round(root.download-progress * 100) + " %";
+                        font-size: 24px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    if (root.detail-item.beatsaver && !root.detail-item.downloaded && root.detail-item.download-url != "" && root.download-progress < 0) : SmallButton {
+                        text: "HERUNTERLADEN";
+                        icon: @image-url("image/bs-download.svg");
+                        has-icon: true;
+
+                        clicked => {
+                            root.download();
+                        }
+                    }
+
+                    if (root.detail-item.can-playlist) : SmallButton {
+                        text: "ZUR PLAYLIST";
+                        icon: @image-url("image/bs-playlist.svg");
+                        has-icon: true;
+
+                        clicked => {
+                            root.open-playlists();
+                        }
+                    }
+
+                    if (root.detail-item.can-delete) : SmallButton {
+                        text: root.confirm-delete ? "WIRKLICH LÖSCHEN?" : "LÖSCHEN";
+                        warn: root.confirm-delete;
+
+                        clicked => {
+                            if (root.confirm-delete) {
+                                root.confirm-delete = false;
+                                root.delete-song();
+                            } else {
+                                root.confirm-delete = true;
+                            }
+                        }
+                    }
+                }
+
+                if (root.in-playlist) : HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    SmallButton {
+                        text: "AUS PLAYLIST";
+
+                        clicked => {
+                            root.remove-from-playlist();
+                        }
+                    }
+
+                    if (!root.detail-item.beatsaver) : SmallButton {
+                        text: "ALS COVER";
+
+                        clicked => {
+                            root.set-playlist-cover();
+                        }
+                    }
                 }
 
                 if (root.detail-message != "") : BsText {
@@ -1063,16 +1372,17 @@ export component SearchWindow inherits WindowBase {
 
             // Cover of the selected pack (no level selected).
 
-            if (!root.show-detail && root.has-grid && root.selected-pack.has-cover) : VerticalLayout {
+            if (!root.show-detail && root.has-grid && (root.selected-pack.has-cover || root.in-playlist)) : VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: start;
+                spacing: 14px;
 
-                HorizontalLayout {
+                if (root.selected-pack.has-cover) : HorizontalLayout {
                     alignment: center;
 
                     Rectangle {
-                        width: LocalConst.pack-cover-wh;
-                        height: LocalConst.pack-cover-wh;
+                        width: root.in-playlist ? 300px : LocalConst.pack-cover-wh;
+                        height: root.in-playlist ? 300px : LocalConst.pack-cover-wh;
                         border-radius: 14px;
                         clip: true;
 
@@ -1084,9 +1394,87 @@ export component SearchWindow inherits WindowBase {
                         }
                     }
                 }
+
+                // Playlist: rename, delete, download the missing songs.
+
+                if (root.in-playlist) : BsText {
+                    text: root.selected-pack.name;
+                    font-size: 44px;
+                    horizontal-alignment: center;
+                }
+
+                if (root.in-playlist) : BsText {
+                    text: root.playlist-info;
+                    color: Const.bs-text-dim;
+                    font-size: 26px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                if (root.in-playlist && root.download-progress >= 0) : Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: #ffffff12;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        width: parent.width * Math.min(1, root.download-progress);
+                        background: @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%);
+                    }
+
+                    BsText {
+                        text: "Download " + Math.round(root.download-progress * 100) + " %";
+                        font-size: 24px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if (root.in-playlist) : HorizontalLayout {
+                    spacing: 10px;
+                    alignment: center;
+
+                    SmallButton {
+                        text: "UMBENENNEN";
+
+                        clicked => {
+                            root.rename-playlist();
+                        }
+                    }
+
+                    SmallButton {
+                        text: "FEHLENDE LADEN";
+                        icon: @image-url("image/bs-download.svg");
+                        has-icon: true;
+
+                        clicked => {
+                            root.download-missing();
+                        }
+                    }
+
+                }
+
+                if (root.in-playlist) : HorizontalLayout {
+                    alignment: center;
+
+                    SmallButton {
+                        text: root.confirm-delete-playlist ? "WIRKLICH LÖSCHEN?" : "LÖSCHEN";
+                        warn: root.confirm-delete-playlist;
+
+                        clicked => {
+                            if (root.confirm-delete-playlist) {
+                                root.confirm-delete-playlist = false;
+                                root.delete-playlist();
+                            } else {
+                                root.confirm-delete-playlist = true;
+                            }
+                        }
+                    }
+                }
             }
 
-            if (!root.show-detail && !(root.has-grid && root.selected-pack.has-cover)) : Rectangle {
+            if (!root.show-detail && !(root.has-grid && (root.selected-pack.has-cover || root.in-playlist))) : Rectangle {
                 horizontal-stretch: 1;
             }
         }
@@ -1155,6 +1543,99 @@ export component SearchWindow inherits WindowBase {
                     clicked => {
                         root.grid-closed-by-select = true;
                         root.select-pack(index);
+                    }
+                }
+            }
+        }
+    }
+
+    // Playlist chooser ("ZUR PLAYLIST") over the details.
+
+    if (root.show-playlists && root.show-detail) : Rectangle {
+        x: 18px + LocalConst.list-width + 22px;
+        y: root.grid-y;
+        width: root.width - self.x - 18px;
+        height: root.height - self.y - 18px;
+        border-radius: 8px;
+        background: #0d1428f8;
+
+        TouchArea {} // Block the details below.
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            BsText {
+                height: 56px;
+                text: "Zur Playlist hinzufügen";
+                font-size: 40px;
+                vertical-alignment: center;
+            }
+
+            BsText {
+                text: root.detail-item.title;
+                color: Const.bs-text-dim;
+                font-size: 26px;
+            }
+
+            playlist-list := Flickable {
+                vertical-stretch: 1;
+                content-height: root.playlists.length * 62px;
+
+                for playlist[index] in root.playlists : Rectangle {
+                    y: index * 62px;
+                    height: 56px;
+                    width: playlist-list.width;
+                    border-radius: 6px;
+                    background: playlist-touch.has-hover ? Const.bs-row-hover : #ffffff0a;
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+
+                        BsText {
+                            horizontal-stretch: 1;
+                            text: playlist.name;
+                            font-size: 30px;
+                            vertical-alignment: center;
+                        }
+
+                        Image {
+                            width: 28px;
+                            source: @image-url("image/bs-check.svg");
+                            colorize: playlist.contains ? #7dff9a : #ffffff20;
+                            image-fit: contain;
+                        }
+                    }
+
+                    playlist-touch := TouchArea {
+                        clicked => {
+                            root.toggle-playlist(index);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: end;
+
+                SmallButton {
+                    text: "NEUE PLAYLIST";
+                    icon: @image-url("image/bs-playlist.svg");
+                    has-icon: true;
+
+                    clicked => {
+                        root.new-playlist();
+                    }
+                }
+
+                SmallButton {
+                    text: "FERTIG";
+
+                    clicked => {
+                        root.show-playlists = false;
                     }
                 }
             }

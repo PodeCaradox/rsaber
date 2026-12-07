@@ -13,5 +13,8 @@ pub use localsong::*;
 mod netmanager;
 pub use netmanager::*;
 
+mod playlist;
+pub use playlist::*;
+
 mod songzip;
 pub use songzip::*;
