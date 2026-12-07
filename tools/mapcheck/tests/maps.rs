@@ -116,3 +116,34 @@ fn v4_lightshow() {
     }
     assert!(found);
 }
+
+// v4: gzip compressed beatmap (Legacy characteristic of Beat Saber's own levels), separate
+// lightshow file, environment per difficulty and loudness.
+#[test]
+fn v4_gzip_lightshow_loudness() {
+    let song_info = load_fixture("v4gzip");
+
+    // Beat Saber: min(0, -11 - (-8.9)) - 2 = -4.1 dB.
+    let gain = song_info.get_music_gain();
+    assert!((gain - 10f32.powf(-4.1 / 20.0)).abs() < 1e-4, "{}", gain);
+
+    let infos = song_info.get_beatmap_infos();
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0].get_environment_name(), "WeaveEnvironment");
+    assert_eq!(infos[1].get_environment_name(), "GlassDesertEnvironment");
+
+    for info in infos {
+        let beatmap = info.load().expect("beatmap");
+        assert_eq!(beatmap.get_notes().len(), 2);
+        assert_eq!(beatmap.get_events().len(), 2); // Including special event 40.
+        assert_eq!(beatmap.get_boost_events().len(), 1);
+        assert_eq!(beatmap.get_event_box_groups().len(), 1);
+    }
+}
+
+#[test]
+fn default_loudness() {
+    // v2 maps don't have a loudness: Beat Saber's default -6 LUFS -> -7 dB.
+    let song_info = load_fixture("v2arcs");
+    assert!((song_info.get_music_gain() - 10f32.powf(-7.0 / 20.0)).abs() < 1e-4);
+}

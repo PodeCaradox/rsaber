@@ -17,6 +17,7 @@
 #![expect(non_camel_case_types)]
 
 use std::fmt::{Formatter, Result as fmt_Result};
+use std::io::Read;
 use std::ops::Range;
 use std::result::{Result as result_Result};
 use std::sync::Arc;
@@ -69,6 +70,7 @@ pub struct SongInfo {
     song_filename: String,
     bpm_selector: BPMSelector,
     song_time_offset: f32, // [s], v2 Info "_songTimeOffset", see get_bpm_info()
+    loudness_opt: Option<f32>, // [LUFS] Integrated loudness of the song (v4 Info: audio.lufs), see get_music_gain()
     color_schemes: Box<[ColorScheme]>,
     beatmap_infos: Box<[BeatmapInfo]>,
 }
@@ -108,6 +110,7 @@ impl SongInfo {
             song_filename: "song_filename".to_string(),
             bpm_selector: BPMSelector::Fixed(1.0),
             song_time_offset: 0.0,
+            loudness_opt: None,
             color_schemes: Box::from([]),
             beatmap_infos: Box::from([beatmap_info]),
         }
@@ -128,6 +131,7 @@ impl SongInfo {
             song_filename: format!("/{}", song_filename),
             bpm_selector,
             song_time_offset: 0.0,
+            loudness_opt: None,
             color_schemes: color_schemes.into_boxed_slice(),
             beatmap_infos: beatmap_infos.into_boxed_slice(),
         }
@@ -139,6 +143,24 @@ impl SongInfo {
 
     pub fn get_title(&self) -> &str {
         &self.title
+    }
+
+    // Volume factor of the song, like Beat Saber's loudness normalization: loud songs are turned
+    // down, quiet songs are not amplified. Beat Saber: music volume [dB] = min(0, -11 - loudness) - 2,
+    // with a default loudness of -6 LUFS if the map doesn't provide it (v2 maps, lufs = 0).
+    pub fn get_music_gain(&self) -> f32 {
+        const DEFAULT_LOUDNESS: f32 = -6.0; // [LUFS]
+        const TARGET: f32 = -11.0; // [LUFS]
+        const OFFSET: f32 = -2.0; // [dB]
+
+        let loudness = self.loudness_opt.unwrap_or(DEFAULT_LOUDNESS);
+        let db = (TARGET - loudness).min(0.0) + OFFSET;
+
+        10.0f32.powf(db / 20.0)
+    }
+
+    pub fn get_loudness_opt(&self) -> Option<f32> {
+        self.loudness_opt
     }
 
     pub fn get_song_filename(&self) -> &str {
@@ -629,7 +651,10 @@ impl SongInfo_V4 {
             beatmap_infos.push(beatmap_info);
         }
 
-        Ok(SongInfo::new(asset_mgr, self.song.author, self.song.title, self.song.sub_title, self.audio.song_filename, bpm_selector, color_schemes, beatmap_infos))
+        let mut song_info = SongInfo::new(asset_mgr, self.song.author, self.song.title, self.song.sub_title, self.audio.song_filename, bpm_selector, color_schemes, beatmap_infos);
+        song_info.loudness_opt = self.audio.lufs_opt.filter(|lufs| lufs.is_finite() && *lufs != 0.0);
+
+        Ok(song_info)
     }
 }
 
@@ -651,6 +676,8 @@ struct SongInfo_V4_Audio {
     bpm_opt: Option<f32>, // TODO: validate > 0
     #[serde(rename = "audioDataFilename")]
     bpmmap_filename_opt: Option<String>,
+    #[serde(rename = "lufs", default)]
+    lufs_opt: Option<f32>, // 0: unknown
 }
 
 #[derive(Deserialize)]
@@ -699,8 +726,7 @@ pub struct BPMMap {
 
 impl BPMMap {
     fn load<S: AsRef<str>>(asset_mgr: AssetManagerRc, filename: S) -> Result<Self> {
-        let asset_file = asset_mgr.open(&format!("/{}", filename.as_ref()))?;
-        let buf = asset_file.read_str()?;
+        let buf = read_dat(&asset_mgr, filename.as_ref())?;
         let value = parse_json(&buf)?;
 
         let version = get_version(&value)?;
@@ -990,8 +1016,7 @@ impl Beatmap {
     }
 
     fn load<S: AsRef<str>>(asset_mgr: AssetManagerRc, filename: S) -> Result<Self> {
-        let asset_file = asset_mgr.open(&format!("/{}", filename.as_ref()))?;
-        let buf = asset_file.read_str()?;
+        let buf = read_dat(&asset_mgr, filename.as_ref())?;
         let value = parse_json(&buf)?;
 
         // Like Beat Saber: all minor versions of a major version are loaded, beatmaps without
@@ -2366,10 +2391,24 @@ fn parse_boost_events(raw_events: &[Value], time_key: &str, on_key: &str) -> Vec
     }).collect()
 }
 
+// Reads a beatmap/lightshow/audio data file. Beat Saber stores some beatmaps of its own levels
+// gzip compressed (e.g. the Legacy characteristic), these are decompressed.
+fn read_dat(asset_mgr: &AssetManagerRc, filename: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    asset_mgr.open(&format!("/{}", filename))?.read()?.read_to_end(&mut buf).map_err(|_| AssetError::Decode)?;
+
+    if buf.starts_with(&[0x1f, 0x8b]) {
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(buf.as_slice()).read_to_end(&mut decoded).map_err(|_| AssetError::Decode)?;
+        buf = decoded;
+    }
+
+    Ok(String::from_utf8(buf).map_err(|_| AssetError::Decode)?)
+}
+
 // Beatmap v4 lightshow file.
 fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>)> {
-    let asset_file = asset_mgr.open(&format!("/{}", filename))?;
-    let buf = asset_file.read_str()?;
+    let buf = read_dat(&asset_mgr, filename)?;
     let value = parse_json(&buf)?;
 
     let mut events = Vec::new();

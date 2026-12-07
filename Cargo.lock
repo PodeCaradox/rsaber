@@ -4813,6 +4813,7 @@ dependencies = [
  "atomic",
  "bytemuck",
  "cgmath",
+ "flate2",
  "hashbrown 0.17.1",
  "image",
  "num_enum",

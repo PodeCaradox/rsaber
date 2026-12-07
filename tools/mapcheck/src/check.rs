@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
+#[cfg(feature = "zip")]
 use zip::ZipArchive;
 
 use crate::asset::{AssetManagerRc, MemAssetManager};
@@ -113,6 +114,20 @@ pub fn read_map(path: &Path) -> Result<HashMap<String, Arc<[u8]>>, String> {
             }
         }
     } else {
+        read_zip(path, &mut content)?;
+    }
+
+    Ok(content)
+}
+
+#[cfg(not(feature = "zip"))]
+fn read_zip(_path: &Path, _content: &mut HashMap<String, Arc<[u8]>>) -> Result<(), String> {
+    Err("built without zip support".to_string())
+}
+
+#[cfg(feature = "zip")]
+fn read_zip(path: &Path, content: &mut HashMap<String, Arc<[u8]>>) -> Result<(), String> {
+    {
         let mut zip = ZipArchive::new(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let names: Vec<String> = zip.file_names().map(|n| n.map(|n| n.to_string())).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
 
@@ -135,7 +150,7 @@ pub fn read_map(path: &Path) -> Result<HashMap<String, Arc<[u8]>>, String> {
         }
     }
 
-    Ok(content)
+    Ok(())
 }
 
 fn len(value: &Value, key: &str) -> usize {

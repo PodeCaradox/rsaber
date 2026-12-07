@@ -1061,7 +1061,7 @@ impl Game {
             let asset_file = param.asset_mgr.open(song_info.get_song_filename()).map_err(|e| format!("Unable to open audio file: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
 
             let (input, handle) = AudioFile::new(asset_file);
-            let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume);
+            let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume * song_info.get_music_gain());
             let ts = audio_engine.add(input);
 
             let audio_info = AudioInfo {

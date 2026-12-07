@@ -1,0 +1,16 @@
+{
+  "version": "4.0.1",
+  "song": {"title": "Fixture v4", "subTitle": "", "author": "rsaber"},
+  "audio": {"songFilename": "song.ogg", "songDuration": 60.0, "bpm": 120.0, "lufs": -8.9, "previewStartTime": 0, "previewDuration": 10},
+  "songPreviewFilename": "song.ogg",
+  "coverImageFilename": "cover.jpg",
+  "environmentNames": ["WeaveEnvironment", "GlassDesertEnvironment"],
+  "colorSchemes": [],
+  "difficultyBeatmaps": [
+    {"characteristic": "Standard", "difficulty": "Expert", "beatmapAuthors": {"mappers": [], "lighters": []}, "environmentNameIdx": 0, "beatmapColorSchemeIdx": 0,
+     "noteJumpMovementSpeed": 16, "noteJumpStartBeatOffset": 0, "beatmapDataFilename": "Expert.dat", "lightshowDataFilename": "ExpertLightshow.dat"},
+    {"characteristic": "Legacy", "difficulty": "Expert", "beatmapAuthors": {"mappers": [], "lighters": []}, "environmentNameIdx": 1, "beatmapColorSchemeIdx": 0,
+     "noteJumpMovementSpeed": 16, "noteJumpStartBeatOffset": 0, "beatmapDataFilename": "LegacyExpert.dat", "lightshowDataFilename": "ExpertLightshow.dat"}
+  ],
+  "customData": {}
+}

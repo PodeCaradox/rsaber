@@ -21,6 +21,7 @@ atomic = "0.6.1"
 bytemuck = {version = "1.23.1", features = ["aarch64_simd", "avx512_simd", "derive"]} # TODO: must_cast feature
 cgmath = "0.18.0" # TODO: seems to be unmaintained, look for alternative
 cpal = {package = "rsaber_hackedcpal", version = "0.2.0", features = ["pipewire", "realtime"]} # TODO: on linux, would be nice if we can turn off alsa dependency
+flate2 = "1.1.10"
 hashbrown = "0.17.1"
 image = "0.25.9"
 num_enum = "0.7.5"

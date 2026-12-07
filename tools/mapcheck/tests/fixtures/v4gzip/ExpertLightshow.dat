@@ -1,0 +1,11 @@
+{"version": "4.0.0",
+ "basicEvents": [{"b": 0, "i": 0}, {"b": 4, "i": 1}], "basicEventsData": [{"t": 1, "i": 1, "f": 1}, {"t": 40, "i": 1, "f": 1}],
+ "colorBoostEvents": [{"b": 8, "i": 0}], "colorBoostEventsData": [{"b": 1}],
+ "eventBoxGroups": [{"t": 1, "b": 2, "g": 0, "e": [{"f": 0, "e": 0, "l": [{"b": 0, "i": 0}]}]}],
+ "indexFilters": [{"f": 1, "p": 1}],
+ "lightColorEventBoxes": [{"w": 1, "d": 1, "s": 0, "t": 1, "b": 0, "e": 0}],
+ "lightColorEvents": [{"p": 0, "c": 1, "e": 0, "b": 1}],
+ "lightRotationEventBoxes": [], "lightRotationEvents": [], "lightTranslationEventBoxes": [], "lightTranslationEvents": [],
+ "fxEventBoxes": [], "floatFxEvents": [],
+ "basicEventTypesWithKeywords": {"d": [{"k": "BTS", "e": [40]}]},
+ "useNormalEventsAsCompatibleEvents": true, "waypoints": [], "waypointsData": []}
