@@ -1697,6 +1697,13 @@ impl Menu {
         let window_param = WindowParam::new(1400, 700, move || {
             let window = MainMenuWindow::new().unwrap();
 
+            if let Some((pixels, width, height)) = crate::environment::load_logo() {
+                let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+                buf.make_mut_bytes().copy_from_slice(&pixels);
+                window.set_logo(slintimpl::Image::from_rgba8(buf));
+                window.set_has_logo(true);
+            }
+
             window.on_solo_clicked({
                 let main_menu_tx = main_menu_tx.clone();
 

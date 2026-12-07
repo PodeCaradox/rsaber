@@ -104,6 +104,7 @@ CLASS_MESHFILTER = 33
 CLASS_CUBEMAP = 89
 CLASS_MONOBEHAVIOUR = 114
 CLASS_PARTICLESYSTEMRENDERER = 199
+CLASS_SPRITERENDERER = 212
 CLASS_CANVAS = 223
 CLASS_RECTTRANSFORM = 224
 CLASS_ASSETBUNDLE = 142
@@ -2830,6 +2831,97 @@ def export_models(shared_bundles, bundle_dir, out_dir):
     print("  Models: {}".format(", ".join(names)))
 
 
+def _sprite_logo_parts(go, ox=0.0, oy=0.0, parts=None):
+    """Sprites (SpriteRenderer) below go: (texture, sRGB color, center x, center y in units, pixels per unit)."""
+    if parts is None:
+        parts = []
+    tr = _transform_of(go)
+    x = ox + tr["m_LocalPosition"]["x"]
+    y = oy + tr["m_LocalPosition"]["y"]
+    for c in go["m_Component"]:
+        comp = go["__file"].deref(c["component"])
+        if comp is None or comp["__class_id"] != CLASS_SPRITERENDERER:
+            continue
+        sprite = comp["__file"].deref(comp.get("m_Sprite"))
+        if sprite is None:
+            continue
+        tex = sprite["__file"].deref(sprite["m_RD"]["texture"])
+        col = comp.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+        parts.append((tex, (col["r"], col["g"], col["b"], col["a"]), x, y, sprite.get("m_PixelsToUnits", 100.0)))
+    for ch in tr["m_Children"]:
+        ctr = tr["__file"].deref(ch)
+        cgo = ctr["__file"].deref(ctr["m_GameObject"]) if ctr is not None else None
+        if cgo is not None and cgo.get("m_IsActive", True):
+            _sprite_logo_parts(cgo, x, y, parts)
+    return parts
+
+
+def export_logo(shared_bundles, bundle_dir, out_dir):
+    """Main menu logo (DefaultMenuEnvironment/Logo: the BAT, E and SABER sprites, tinted like in the
+    menu) as one PNG: out_dir/ui/logo.png. Personal use only, never commit it."""
+    try:
+        from PIL import Image
+    except ImportError:
+        print("  Logo skipped: Pillow is not installed")
+        return
+    env = Environment()
+    for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
+        env.load_bundle(path)
+
+    logo = None
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_GAMEOBJECT:
+                continue
+            try:
+                go = sf.read(path_id)
+            except Exception:
+                continue
+            if go.get("m_Name") == "Logo" and any(_child(go, n) is not None for n in ("BatLogo", "SaberLogo")):
+                logo = go
+                break
+        if logo is not None:
+            break
+    if logo is None:
+        print("  Logo not found")
+        return
+
+    parts = []
+    tr = _transform_of(logo)
+    for ch in tr["m_Children"]:
+        ctr = tr["__file"].deref(ch)
+        cgo = ctr["__file"].deref(ctr["m_GameObject"]) if ctr is not None else None
+        if cgo is not None:
+            _sprite_logo_parts(cgo, 0.0, 0.0, parts)
+    imgs = []
+    for tex, col, x, y, ppu in parts:
+        img = _texture_rgba_image(env, tex) if tex is not None else None
+        if img is None:
+            continue
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)  # Unity rows start at the bottom.
+        r, g, b, a = img.split()
+        lum = img.convert("L")
+        tinted = Image.merge("RGBA", tuple(lum.point(lambda v, m=m: int(v * m + 0.5)) for m in col[:3]) + (a.point(lambda v: int(v * col[3] + 0.5)),))
+        imgs.append((tinted, x * ppu, y * ppu))
+    if not imgs:
+        print("  Logo sprites not readable")
+        return
+
+    min_x = min(px - im.width / 2 for im, px, py in imgs)
+    max_x = max(px + im.width / 2 for im, px, py in imgs)
+    min_y = min(py - im.height / 2 for im, px, py in imgs)
+    max_y = max(py + im.height / 2 for im, px, py in imgs)
+    canvas = Image.new("RGBA", (int(round(max_x - min_x)), int(round(max_y - min_y))), (0, 0, 0, 0))
+    for im, px, py in imgs:
+        canvas.alpha_composite(im, (int(round(px - im.width / 2 - min_x)), int(round(max_y - (py + im.height / 2)))))
+    canvas = canvas.crop(canvas.getbbox() or (0, 0, canvas.width, canvas.height))
+
+    ui_dir = os.path.join(out_dir, "ui")
+    os.makedirs(ui_dir, exist_ok=True)
+    canvas.save(os.path.join(ui_dir, "logo.png"))
+    print("  Logo: {}x{}".format(canvas.width, canvas.height))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -2867,6 +2959,11 @@ def main():
         export_sounds(shared, args.out_dir)
     except Exception as e:
         print("  Hit sounds failed: {}".format(e))
+
+    try:
+        export_logo(shared, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  Logo failed: {}".format(e))
 
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 

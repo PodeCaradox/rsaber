@@ -27,6 +27,10 @@ rsaber looks for packs in (first match wins):
 - `environments` next to the rsaber executable,
 - `~/.local/share/rsaber/environments` (Linux) or `%APPDATA%\rsaber\environments` (Windows).
 
+Besides the environments the tool writes the note/saber models (`models/`), the
+hit sounds (`sounds/`) and the main menu logo (`ui/logo.png`, from the menu scene
+`maincore_scenes_all_*.bundle`) to the output directory.
+
 A pack is used, if its name matches the environment of the map (`_environmentName`
 in Info.dat). In the player options of the menu, the environment and the
 environment colors can be switched off.

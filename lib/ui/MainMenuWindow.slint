@@ -73,6 +73,8 @@ export component MainMenuWindow inherits WindowBase {
     background: #00000000;
 
     in property<bool> settings-open; // Settings window shown next to the main menu.
+    in property<image> logo; // Imported from the own Beat Saber installation (BYO).
+    in property<bool> has-logo;
 
     callback solo-clicked();
     callback settings-clicked();
@@ -81,10 +83,17 @@ export component MainMenuWindow inherits WindowBase {
         padding: 12px;
         spacing: 24px;
 
-        // Space for the logo (Beat Saber's logo is not part of rsaber).
+        // Logo: imported from the own Beat Saber installation, not part of rsaber.
 
         Rectangle {
             height: 120px;
+
+            Image {
+                visible: root.has-logo;
+                source: root.logo;
+                height: parent.height;
+                image-fit: contain;
+            }
         }
 
         HorizontalLayout {

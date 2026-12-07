@@ -165,6 +165,14 @@ pub fn find_sounds_dir() -> Option<PathBuf> {
     get_dirs().into_iter().map(|dir| dir.join("sounds")).find(|dir| dir.join("HitShortLeft1.wav").is_file())
 }
 
+// Main menu logo imported from Beat Saber (see tools/bs_env_import): RGBA pixels, width, height.
+pub fn load_logo() -> Option<(Vec<u8>, u32, u32)> {
+    let path = get_dirs().into_iter().map(|dir| dir.join("ui").join("logo.png")).find(|path| path.is_file())?;
+    let img = image::open(path).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    (width > 0 && height > 0).then(|| (img.into_raw(), width, height))
+}
+
 // Note, bomb and saber models imported from Beat Saber (see tools/bs_env_import).
 pub fn load_models() -> Option<std::rc::Rc<crate::render::model::BsModels>> {
     #[derive(serde::Deserialize)]
