@@ -256,6 +256,9 @@ impl ZoneInfo {
     }
 }
 
+// Strength of the cheap bloom (added blurred light of the bloom fog prepass).
+const BLOOM_INTENSITY: f32 = 0.5;
+
 struct CubeInfo {
     ts: f32,
     ts_spawn: f32,
@@ -965,6 +968,13 @@ impl Game {
 
         if let Some(fog) = &fog_opt {
             model_reg.set_fog(Rc::clone(fog));
+
+            // Cheap bloom (setting "Bloom"): the blurred lights of the bloom fog prepass are
+            // added to the frame.
+            if settings.bloom {
+                let bloom = model_reg.create(crate::render::model::BloomParam::new());
+                bloom.set(BLOOM_INTENSITY);
+            }
         } else {
             create_floor(&mut model_reg, div_x, div_y);
             create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);

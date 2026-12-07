@@ -660,6 +660,7 @@ impl ModelRenderer {
             (EnvLit, fill_env_lit),
             (Note, fill_note),
             (Particle, fill_particle),
+            (Bloom, fill_particle),
             (NoteArrow, fill_note_glow),
             (NoteGlowAdd, fill_note_glow),
             (NoteGlowDot, fill_note_glow),

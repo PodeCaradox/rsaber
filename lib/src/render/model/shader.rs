@@ -1316,6 +1316,7 @@ pub mod InstShaderSize {
     pub static EnvLit: usize = mem::size_of::<super::InstEnvLitBuf>();
     pub static Note: usize = mem::size_of::<super::InstNoteBuf>();
     pub static Particle: usize = mem::size_of::<super::InstParticleBuf>();
+    pub static Bloom: usize = mem::size_of::<super::InstParticleBuf>();
     pub static NoteArrow: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowAdd: usize = mem::size_of::<super::InstNoteGlowBuf>();
     pub static NoteGlowDot: usize = mem::size_of::<super::InstNoteGlowBuf>();
@@ -1350,6 +1351,7 @@ pub enum InstShaderType {
     SaberGlow, // Added to the frame.
     ObstacleGlow, // Added to the frame.
     Arc, // Added to the frame.
+    Bloom, // Full-screen, the blurred lights added to the frame (cheap bloom).
 }
 
 impl InstShaderType {
@@ -1367,6 +1369,7 @@ impl InstShaderType {
             InstShaderType::EnvLit => "envlit",
             InstShaderType::Note => "note",
             InstShaderType::Particle => "particle",
+            InstShaderType::Bloom => "bloom",
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => "noteglow",
             InstShaderType::NoteDebris => "notedebris",
             InstShaderType::BurnMark => "burnmark",
@@ -1390,7 +1393,7 @@ impl InstShaderType {
             InstShaderType::Additive => (InstShaderSize::Additive, INST_PHONGCOLOR_ATTRS.as_slice()),
             InstShaderType::EnvLit => (InstShaderSize::EnvLit, INST_ENVLIT_ATTRS.as_slice()),
             InstShaderType::Note => (InstShaderSize::Note, INST_NOTE_ATTRS.as_slice()),
-            InstShaderType::Particle => (InstShaderSize::Particle, INST_PARTICLE_ATTRS.as_slice()),
+            InstShaderType::Particle | InstShaderType::Bloom => (InstShaderSize::Particle, INST_PARTICLE_ATTRS.as_slice()),
             InstShaderType::NoteArrow => (InstShaderSize::NoteArrow, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowAdd => (InstShaderSize::NoteGlowAdd, INST_NOTEGLOW_ATTRS.as_slice()),
             InstShaderType::NoteGlowDot => (InstShaderSize::NoteGlowDot, INST_NOTEGLOW_ATTRS.as_slice()),
@@ -1422,7 +1425,7 @@ impl InstShaderType {
             InstShaderType::Additive => false, // See is_late().
             InstShaderType::EnvLit => false,
             InstShaderType::Note => false,
-            InstShaderType::Particle => false, // See is_late().
+            InstShaderType::Particle | InstShaderType::Bloom => false, // See is_late().
             InstShaderType::NoteArrow => false,
             InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => false, // See is_late().
             InstShaderType::NoteDebris => false,
@@ -1438,7 +1441,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive)
+        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1454,7 +1457,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1502,7 +1505,7 @@ impl InstShaderType {
             InstShaderType::Additive => InstShaderImplType::PhongColor(InstPhongColor::new()),
             InstShaderType::EnvLit => InstShaderImplType::EnvLit(InstEnvLit::new()),
             InstShaderType::Note => InstShaderImplType::Note(InstNote::new()),
-            InstShaderType::Particle => InstShaderImplType::Particle(InstParticle::new()),
+            InstShaderType::Particle | InstShaderType::Bloom => InstShaderImplType::Particle(InstParticle::new()),
             InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot => InstShaderImplType::NoteGlow(InstNoteGlow::new()),
             InstShaderType::NoteDebris => InstShaderImplType::NoteDebris(InstNoteDebris::new()),
             InstShaderType::BurnMark => InstShaderImplType::BurnMark(InstBurnMark::new()),

@@ -3,6 +3,8 @@ pub use arc::*;
 
 mod billboard;
 pub use billboard::*;
+mod bloom;
+pub use bloom::*;
 
 mod bomb;
 pub use bomb::*;
