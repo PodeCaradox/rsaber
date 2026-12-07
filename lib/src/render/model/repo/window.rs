@@ -135,6 +135,10 @@ impl Window {
         self.handle.set_visible(0, visible);
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.handle.get_visible(0)
+    }
+
     pub fn set_scale(&self, scale_x: f32, scale_z: f32) {
         self.inner.borrow_mut().scale = (scale_x, scale_z);
     }

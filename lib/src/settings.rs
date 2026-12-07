@@ -166,3 +166,45 @@ fn get_platform_path() -> Option<PathBuf> {
 
     std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".config").join("rsaber").join("settings.json"))
 }
+
+// Highscores of the levels (like Beat Saber's player data), stored as JSON next to the settings
+// (highscores.json): level key -> best score.
+
+static HIGHSCORES: LazyLock<Mutex<std::collections::HashMap<String, u32>>> = LazyLock::new(|| {
+    Mutex::new(get_highscores_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|buf| serde_json::from_str(&buf).ok())
+        .unwrap_or_default())
+});
+
+fn get_highscores_path() -> Option<PathBuf> {
+    get_path().map(|path| path.with_file_name("highscores.json"))
+}
+
+// Stores the score if it is higher than the best score of the level. Returns the previous best
+// score (None: first result of the level).
+pub fn update_highscore(key: &str, score: u32) -> Option<u32> {
+    let mut highscores = HIGHSCORES.lock().unwrap();
+    let prev_opt = highscores.get(key).copied();
+
+    if prev_opt.is_none_or(|prev| score > prev) {
+        highscores.insert(key.to_string(), score);
+
+        if let Some(path) = get_highscores_path() {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+
+            if let Ok(buf) = serde_json::to_string_pretty(&*highscores) {
+                let _ = fs::write(path, buf);
+            }
+        }
+    }
+
+    prev_opt
+}
+
+#[allow(dead_code)]
+pub fn get_highscore(key: &str) -> Option<u32> {
+    HIGHSCORES.lock().unwrap().get(key).copied()
+}

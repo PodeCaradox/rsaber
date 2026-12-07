@@ -1,0 +1,147 @@
+import { Const } from "Const.slint";
+import { WindowBase } from "WindowBase.slint";
+
+// Main menu like in Beat Saber: the big mode buttons (SOLO, ONLINE, PARTY, KAMPAGNE) and below
+// them the small buttons (EINSTELLUNGEN, HILFE, BEENDEN). Modes rsaber doesn't have are shown
+// greyed out like disabled buttons in Beat Saber.
+
+component ModeButton inherits Rectangle {
+    in property<string> label;
+    in property<bool> enabled: true;
+
+    callback clicked();
+
+    border-radius: 8px;
+    background: !root.enabled ? #ffffff08 : touch.pressed ? Const.bs-blue : touch.has-hover ? Const.bs-cyan : #ffffff14;
+    border-width: root.enabled && touch.has-hover ? 3px : 0px;
+    border-color: Const.bs-cyan-light;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-family: Const.bs-font-slanted;
+            font-size: 64px;
+            color: root.enabled ? #ffffff : #ffffff40;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SmallButton inherits Rectangle {
+    in property<string> label;
+    in property<bool> enabled: true;
+    in property<bool> active;
+
+    callback clicked();
+
+    height: 76px;
+    border-radius: 6px;
+    background: !root.enabled ? #ffffff08 : root.active || touch.pressed ? Const.bs-blue : touch.has-hover ? Const.bs-cyan : #ffffff14;
+
+    Text {
+        text: root.label;
+        font-family: Const.bs-font-slanted;
+        font-size: 44px;
+        color: root.enabled ? #ffffff : #ffffff40;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component MainMenuWindow inherits WindowBase {
+    default-font-family: Const.bs-font-slanted;
+    background: #00000000;
+
+    in property<bool> settings-open; // Settings window shown next to the main menu.
+
+    callback solo-clicked();
+    callback settings-clicked();
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 24px;
+
+        // Space for the logo (Beat Saber's logo is not part of rsaber).
+
+        Rectangle {
+            height: 120px;
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            vertical-stretch: 1;
+
+            ModeButton {
+                horizontal-stretch: 1;
+                label: "SOLO";
+                clicked => {
+                    root.solo-clicked();
+                }
+            }
+
+            ModeButton {
+                horizontal-stretch: 1;
+                label: "ONLINE";
+                enabled: false;
+            }
+
+            ModeButton {
+                horizontal-stretch: 1;
+                label: "PARTY";
+                enabled: false;
+            }
+
+            ModeButton {
+                horizontal-stretch: 1;
+                label: "KAMPAGNE";
+                enabled: false;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            alignment: center;
+
+            SmallButton {
+                width: 300px;
+                label: "EINSTELLUNGEN";
+                active: root.settings-open;
+                clicked => {
+                    root.settings-clicked();
+                }
+            }
+
+            SmallButton {
+                width: 300px;
+                label: "HILFE";
+                enabled: false;
+            }
+
+            SmallButton {
+                width: 300px;
+                label: "BEENDEN";
+                enabled: false;
+            }
+        }
+    }
+}

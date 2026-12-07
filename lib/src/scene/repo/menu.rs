@@ -16,8 +16,8 @@ use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_floor, create_saber, create_stats_window};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
-use crate::settings::{EnvEffects, Settings};
-use crate::ui::{AboutWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::settings::{EnvEffects, Settings, update_highscore};
+use crate::ui::{AboutWindow, MainMenuWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -114,6 +114,8 @@ pub struct Menu {
     restart_opt: Option<RestartInfo>,
     poweredby_window: Rc<Window>,
     settings_window: Rc<Window>,
+    main_menu_window: Rc<Window>,
+    main_menu_rx: Receiver<MainMenuMessage>,
     head_height_mutex: Arc<Mutex<Option<f32>>>,
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
@@ -140,6 +142,13 @@ enum SearchMessage {
 struct SearchState {
     active_info_opt: Option<ActiveInfo>,
     preview_serial: usize,
+}
+
+// Main menu like in Beat Saber (SOLO shows the level selection, its back button the main menu).
+enum MainMenuMessage {
+    Solo,
+    Settings,
+    Back,
 }
 
 enum ResultsMessage {
@@ -423,6 +432,11 @@ impl Menu {
         settings_window.set_scale(1.5, 2.1);
         settings_window.set_pos(&Vector3::new(-2.3, 1.9, 1.5));
         settings_window.set_rot(&Quaternion::from_angle_z(Deg(50.0)));
+
+        // Main menu like in Beat Saber: shown at the start, the level selection after a level.
+
+        let (main_menu_tx, main_menu_rx) = mailbox::mailbox::<MainMenuMessage>();
+        let in_solo = param.results_opt.is_some() || LAST_LEVEL.lock().unwrap().is_some();
 
         // Setup search window.
 
@@ -1124,11 +1138,19 @@ impl Menu {
                     let search_window_tx = search_window_tx.clone();
                     let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                     let window_weak = window.as_weak();
+                    let main_menu_tx = main_menu_tx.clone();
 
                     move || {
-                        // Deselect the level (stops the preview).
+                        // Deselect the level (stops the preview), without a selected level back to
+                        // the main menu like in Beat Saber.
 
                         let window = window_weak.unwrap();
+
+                        if !window.get_show_detail() {
+                            main_menu_tx.send(MainMenuMessage::Back).unwrap();
+                            return;
+                        }
+
                         let mut search_window_state = search_window_state_mutex.lock().unwrap();
 
                         search_window_state.preview_serial += 1;
@@ -1227,7 +1249,7 @@ impl Menu {
         let has_results = results_opt.is_some();
 
         let search_window = model_reg.create(window_param);
-        search_window.set_visible(!has_results); // Results first (see below).
+        search_window.set_visible(in_solo && !has_results); // Results first (see below).
         search_window.set_scale(3.6, 2.04);
         search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
 
@@ -1242,8 +1264,20 @@ impl Menu {
             practice: results.practice,
         });
 
+        // Highscore of the level (like Beat Saber: only cleared levels, not in practice mode).
+
+        let new_highscore = results_opt.as_ref().is_some_and(|results| {
+            if !results.cleared || results.practice || results.score == 0 {
+                return false;
+            }
+
+            let key = format!("{}|{}|{}", results.artist, results.title, Self::get_difficulty_str(results.difficulty));
+            update_highscore(&key, results.score).is_none_or(|prev| results.score > prev)
+        });
+
         let window_param = WindowParam::new(1000, 760, move || {
             let window = ResultsWindow::new().unwrap();
+            window.set_new_highscore(new_highscore);
 
             if let Some(results) = results_opt {
                 window.set_cleared(results.cleared);
@@ -1292,6 +1326,39 @@ impl Menu {
         results_window.set_visible(has_results);
         results_window.set_scale(2.4, 1.824); // 2.4 mm per px like the level selection.
         results_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+
+        // Setup main menu window.
+
+        let window_param = WindowParam::new(1400, 700, move || {
+            let window = MainMenuWindow::new().unwrap();
+
+            window.on_solo_clicked({
+                let main_menu_tx = main_menu_tx.clone();
+
+                move || {
+                    main_menu_tx.send(MainMenuMessage::Solo).unwrap();
+                }
+            });
+
+            window.on_settings_clicked({
+                let main_menu_tx = main_menu_tx.clone();
+
+                move || {
+                    main_menu_tx.send(MainMenuMessage::Settings).unwrap();
+                }
+            });
+
+            window
+        });
+
+        let main_menu_window = model_reg.create(window_param);
+        main_menu_window.set_visible(!in_solo);
+        main_menu_window.set_scale(3.36, 1.68); // 2.4 mm per px like the level selection.
+        main_menu_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+
+        if !in_solo {
+            settings_window.set_visible(false);
+        }
 
         // Setup powered by window.
 
@@ -1367,6 +1434,8 @@ impl Menu {
             restart_opt,
             poweredby_window,
             settings_window,
+            main_menu_window,
+            main_menu_rx,
             head_height_mutex,
             saber_l,
             saber_r,
@@ -1796,7 +1865,7 @@ impl Scene for Menu {
 
         // Handle UI events.
 
-        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.results_window, &self.poweredby_window, &self.settings_window];
+        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.results_window, &self.poweredby_window, &self.settings_window, &self.main_menu_window];
         scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
 
         // Handle virtual keyboard.
@@ -1881,6 +1950,54 @@ impl Scene for Menu {
 
                         let song_info = SongInfo::test(Arc::clone(&self.asset_mgr));
                         scene_mgr.load(GameParam::new(Arc::clone(&self.asset_mgr), song_info, 0, true)).expect("Unable to load scene");
+                    },
+                }
+            },
+            Err(e) => {
+                assert!(matches!(e, TryRecvError::Empty));
+            },
+        }
+
+        // Main menu: SOLO shows the level selection with the player settings, EINSTELLUNGEN
+        // shows/hides the settings next to the main menu, the back button of the level selection
+        // returns to the main menu.
+
+        match self.main_menu_rx.try_recv() {
+            Ok(msg) => {
+                match msg {
+                    MainMenuMessage::Solo => {
+                        self.main_menu_window.set_visible(false);
+                        self.search_window.set_visible(true);
+                        self.settings_window.set_visible(true);
+                    },
+                    MainMenuMessage::Settings => {
+                        let open = !self.settings_window.is_visible();
+                        self.settings_window.set_visible(open);
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.set_settings_open(open);
+                                }
+                            }
+                        });
+                    },
+                    MainMenuMessage::Back => {
+                        self.search_window.set_visible(false);
+                        self.settings_window.set_visible(false);
+                        self.main_menu_window.set_visible(true);
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.set_settings_open(false);
+                                }
+                            }
+                        });
                     },
                 }
             },

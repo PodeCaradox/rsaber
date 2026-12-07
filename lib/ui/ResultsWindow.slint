@@ -28,6 +28,7 @@ export component ResultsWindow inherits WindowBase {
     in property<string> notes: "0"; // Good cuts, bad cuts and misses.
     in property<bool> full-combo;
     in property<string> max-combo: "0";
+    in property<bool> new-highscore; // Like Beat Saber's "NEUER HIGHSCORE!" above the score.
 
     callback restart-clicked();
     callback continue-clicked();
@@ -131,7 +132,8 @@ export component ResultsWindow inherits WindowBase {
                     alignment: start;
 
                     ResultLabel {
-                        text: "PUNKTE";
+                        text: root.new-highscore ? "NEUER HIGHSCORE!" : "PUNKTE";
+                        color: root.new-highscore ? Const.bs-cyan-light : Const.bs-text-dim;
                     }
 
                     Text {
