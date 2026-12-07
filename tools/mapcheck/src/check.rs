@@ -21,7 +21,7 @@ const INFO_FILENAME: &str = "info.dat";
 // Keys of difficulty/lightshow files that rsaber reads.
 const USED_KEYS: &[&str] = &[
     // v2
-    "_version", "_notes", "_obstacles", "_events", "_customData",
+    "_version", "_notes", "_obstacles", "_events", "_sliders", "_customData",
     // v3
     "version", "colorNotes", "bombNotes", "obstacles", "burstSliders", "sliders", "basicBeatmapEvents",
     "colorBoostBeatmapEvents", "bpmEvents", "lightColorEventBoxGroups", "lightRotationEventBoxGroups",
@@ -43,8 +43,11 @@ const IGNORED_KEYS: &[(&str, &str)] = &[
     ("spawnRotationsData", "90/360 degree mode"),
     ("waypoints", "editor/compatibility data"),
     ("_waypoints", "editor/compatibility data"),
-    ("basicEventTypesWithKeywords", "event keyword filters (not used by vanilla environments)"),
-    ("_specialEventsKeywordFilters", "event keyword filters (not used by vanilla environments)"),
+    ("basicEventTypesWithKeywords", "keywords of special events 40-43 (events are loaded, environment effects for them are not imported)"),
+    ("_specialEventsKeywordFilters", "keywords of special events 40-43 (events are loaded, environment effects for them are not imported)"),
+    ("_BPMChanges", "editor data (Beat Saber uses BPM events)"),
+    ("_bookmarks", "editor data"),
+    ("Stats", "editor data"),
     ("useNormalEventsAsCompatibleEvents", "compatibility flag"),
     ("_fxEventsCollection", ""),
 ];
@@ -243,7 +246,7 @@ pub fn check_map(path: &Path, report: &mut Report) {
             count_boxes(groups, BoxType::Translation), count_boxes(groups, BoxType::FloatFx),
             beatmap.get_bpm_events().len(), beatmap.get_njs_events().len());
 
-        if notes + bombs + obstacles == 0 {
+        if notes + bombs + obstacles == 0 && beatmap_info.get_characteristic() != "Lightshow" {
             report.lost.push((name.clone(), format!("{}: empty beatmap", label)));
         }
     }

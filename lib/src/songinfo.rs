@@ -1450,6 +1450,8 @@ struct Beatmap_V2 {
     obstacles: Vec<Lenient<Beatmap_V2_Obstacle>>,
     #[serde(rename = "_events", default)]
     events: Vec<Value>, // Parsed leniently, see parse_events().
+    #[serde(rename = "_sliders", default)]
+    sliders: Vec<Value>, // v2.6 arcs, see parse_v2_sliders().
 }
 
 impl Beatmap_V2 {
@@ -1578,7 +1580,9 @@ impl Beatmap_V2 {
 
         let bpm_events = parse_bpm_events_v2(&self.events, pre_v2_5);
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events))
+        let sliders = parse_v2_sliders(&self.sliders, &notes);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(Vec::new(), sliders))
     }
 }
 
@@ -2253,6 +2257,23 @@ fn parse_v3_chains(raw_chains: &[Value], notes: &[Note]) -> Vec<Chain> {
 }
 
 // Map version 3: sliders (b, c, x, y, d, mu, tb, tx, ty, tc, tmu, m).
+// Map version 2.6: arcs ("_sliders"), same fields as in v3 with other names.
+fn parse_v2_sliders(raw_sliders: &[Value], notes: &[Note]) -> Vec<Slider> {
+    const KEYS: [(&str, &str); 12] = [
+        ("_colorType", "c"), ("_headTime", "b"), ("_headLineIndex", "x"), ("_headLineLayer", "y"),
+        ("_headControlPointLengthMultiplier", "mu"), ("_headCutDirection", "d"), ("_tailTime", "tb"),
+        ("_tailLineIndex", "tx"), ("_tailLineLayer", "ty"), ("_tailControlPointLengthMultiplier", "tmu"),
+        ("_tailCutDirection", "tc"), ("_sliderMidAnchorMode", "m"),
+    ];
+
+    let converted: Vec<Value> = raw_sliders.iter().filter_map(|raw| {
+        let raw = raw.as_object()?;
+        Some(Value::Object(KEYS.iter().filter_map(|(v2, v3)| Some((v3.to_string(), raw.get(*v2)?.clone()))).collect()))
+    }).collect();
+
+    parse_v3_sliders(&converted, notes)
+}
+
 fn parse_v3_sliders(raw_sliders: &[Value], notes: &[Note]) -> Vec<Slider> {
     raw_sliders.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
         let bpm_pos = json_f32_or(raw, "b", 0.0);

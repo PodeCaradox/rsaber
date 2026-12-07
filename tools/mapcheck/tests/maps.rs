@@ -95,6 +95,7 @@ fn v2_content() {
     assert_eq!(beatmap.get_bombs().len(), 1);
     assert_eq!(beatmap.get_obstacles().len(), 1);
     assert_eq!(beatmap.get_boost_events().len(), 1);
+    assert_eq!(beatmap.get_sliders().len(), 1); // v2.6 _sliders.
 }
 
 #[test]
