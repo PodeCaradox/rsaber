@@ -211,7 +211,7 @@ enum UpdateItemOp {
 }
 
 impl Menu {
-    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, _stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
+    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
         // Prepare.
 
         let mut model_reg = ModelRegistry::new(Arc::clone(&asset_mgr), Rc::clone(&output_device), Rc::clone(&ui_manager));
