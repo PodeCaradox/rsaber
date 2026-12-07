@@ -1,0 +1,104 @@
+import { Const } from "Const.slint";
+import { WindowBase } from "WindowBase.slint";
+
+// Screen right of the level selection like the leaderboard of Beat Saber. rsaber has no
+// online leaderboards, it shows the local best score of the selected level and difficulty.
+
+export component LeaderboardWindow inherits WindowBase {
+    default-font-family: Const.bs-font-slanted;
+    default-font-size: 28px;
+    background: #00000000;
+
+    in property<bool> has-level: false;
+    in property<string> level-title;
+    in property<string> difficulty;
+    in property<string> score; // Empty: no score yet.
+
+    Rectangle {
+        border-radius: 10px;
+        background: Const.bs-panel;
+    }
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        alignment: start;
+
+        Text {
+            text: "BESTENLISTE";
+            color: #ffffff;
+            font-size: 40px;
+            horizontal-alignment: center;
+        }
+
+        Rectangle {
+            height: 4px;
+            background: Const.bs-cyan-light;
+        }
+
+        if (!root.has-level) : Text {
+            text: "Wähle ein Level aus";
+            color: Const.bs-text-dim;
+            horizontal-alignment: center;
+        }
+
+        if (root.has-level) : VerticalLayout {
+            spacing: 10px;
+
+            Text {
+                text: root.level-title;
+                color: #ffffff;
+                font-size: 32px;
+                overflow: elide;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: root.difficulty;
+                color: Const.bs-cyan-light;
+                horizontal-alignment: center;
+            }
+
+            Rectangle {
+                height: 70px;
+                border-radius: 6px;
+                background: root.score != "" ? Const.bs-panel-light : #00000000;
+
+                if (root.score != "") : HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 16px;
+
+                    Text {
+                        text: "1";
+                        color: Const.bs-text-dim;
+                        font-size: 36px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Du";
+                        color: #ffffff;
+                        font-size: 32px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.score;
+                        color: #ffffff;
+                        font-size: 36px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if (root.score == "") : Text {
+                    text: "Noch keine Punkte";
+                    color: Const.bs-text-dim;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

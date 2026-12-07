@@ -496,6 +496,23 @@ export component SearchWindow inherits WindowBase {
     callback test();
     callback select(int);
     callback select-characteristic(int);
+    callback selection-changed(); // Level, characteristic or difficulty (for the leaderboard).
+
+    changed detail-item => {
+        root.selection-changed();
+    }
+
+    changed characteristic-index => {
+        root.selection-changed();
+    }
+
+    changed difficulty-index => {
+        root.selection-changed();
+    }
+
+    changed show-detail => {
+        root.selection-changed();
+    }
     callback play();
     callback practice();
     callback toggle-favorite();

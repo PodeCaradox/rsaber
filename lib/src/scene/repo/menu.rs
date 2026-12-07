@@ -13,11 +13,11 @@ use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageRe
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
-use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_floor, create_saber, create_stats_window};
+use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_floor, create_saber};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
-use crate::settings::{EnvEffects, Settings, update_highscore};
-use crate::ui::{AboutWindow, MainMenuWindow, PoweredByWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
+use crate::ui::{LeaderboardWindow, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -57,6 +57,9 @@ pub struct LevelResults {
     pub notes: u32, // Good cuts, bad cuts and misses.
     pub max_combo: u32,
     pub full_combo: bool,
+    pub accuracy: f32, // Relative score [0..1]
+    pub bad_cuts: u32,
+    pub misses: u32,
     pub asset_mgr: AssetManagerRc, // For the restart of the level.
     pub beatmap_info_index: usize,
 }
@@ -105,14 +108,13 @@ pub struct Menu {
     ui_loop: UILoop,
     vkbd_window: Rc<Window>,
     vkbd_window_rx: Receiver<VirtualKeyboardMessage>,
-    about_window: Rc<Window>,
+    leaderboard_window: Rc<Window>,
     search_window_rx: Receiver<SearchMessage>,
     search_window_state_mutex: Arc<Mutex<SearchState>>,
     search_window: Rc<Window>,
     results_window: Rc<Window>,
     results_window_rx: Receiver<ResultsMessage>,
     restart_opt: Option<RestartInfo>,
-    poweredby_window: Rc<Window>,
     settings_window: Rc<Window>,
     main_menu_window: Rc<Window>,
     main_menu_rx: Receiver<MainMenuMessage>,
@@ -209,7 +211,7 @@ enum UpdateItemOp {
 }
 
 impl Menu {
-    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
+    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, _stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
         // Prepare.
 
         let mut model_reg = ModelRegistry::new(Arc::clone(&asset_mgr), Rc::clone(&output_device), Rc::clone(&ui_manager));
@@ -289,29 +291,32 @@ impl Menu {
         vkbd_window.set_pos(&Vector3::new(0.0, 1.75, 0.8));
         vkbd_window.set_rot(&Quaternion::from_angle_x(Deg(-27.0)));
 
-        // Setup about by window. On some platforms, the diagnostic information is
-        // a multiline string, so put it into one single line.
+        // Version and diagnostic information (the about window of rsaber), shown in the
+        // settings. On some platforms, the diagnostic information is a multiline string.
 
         let output_info = output_device.get_output_info();
-        let diags: Vec<_> = output_info.get_diags().iter().map(|diag| diag.replace("\n", ", ").into()).collect();
+        let info_text = format!("rsaber {} · {}", APP_VERSION.as_str(), output_info.get_diags().iter().map(|diag| diag.replace("\n", ", ")).collect::<Vec<_>>().join(" · "));
 
-        let window_param = WindowParam::new(500, 500, move || {
-            let window = AboutWindow::new().unwrap();
-            window.set_version(APP_VERSION.clone().into());
-    
-            let diags_model = slintimpl::VecModel::default();
-            diags_model.set_vec(diags);
+        // Screen right of the level selection like the leaderboard of Beat Saber (local best
+        // scores). The level selection updates it.
 
-            window.set_diags(slintimpl::ModelRc::new(diags_model));
+        let leaderboard_weak: Arc<Mutex<Option<slintimpl::Weak<LeaderboardWindow>>>> = Arc::new(Mutex::new(None));
 
-            window
+        let window_param = WindowParam::new(640, 900, {
+            let leaderboard_weak = Arc::clone(&leaderboard_weak);
+
+            move || {
+                let window = LeaderboardWindow::new().unwrap();
+                *leaderboard_weak.lock().unwrap() = Some(window.as_weak());
+                window
+            }
         });
 
-        let about_window = model_reg.create(window_param);
-        about_window.set_visible(true);
-        about_window.set_scale(1.0, 1.0);
-        about_window.set_pos(&Vector3::new(2.3, 1.9, 2.05));
-        about_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
+        let leaderboard_window = model_reg.create(window_param);
+        leaderboard_window.set_visible(true);
+        leaderboard_window.set_scale(1.5, 2.1);
+        leaderboard_window.set_pos(&Vector3::new(2.3, 1.9, 1.5));
+        leaderboard_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
 
         // Setup settings window (player options, like in Beat Saber).
 
@@ -337,6 +342,7 @@ impl Menu {
                 window.set_no_huds(settings.no_texts_and_huds);
                 window.set_advanced_hud(settings.advanced_hud);
                 window.set_env_info(env_info.into());
+                window.set_info_text(info_text.as_str().into());
                 Self::update_settings_texts(&window, &settings);
 
                 window.on_changed({
@@ -1109,6 +1115,36 @@ impl Menu {
                     }
                 });
 
+                window.on_selection_changed({
+                    let window_weak = window.as_weak();
+                    let leaderboard_weak = Arc::clone(&leaderboard_weak);
+
+                    move || {
+                        // Leaderboard like in Beat Saber: the local best score of the selection.
+
+                        let window = window_weak.unwrap();
+                        let Some(leaderboard) = leaderboard_weak.lock().unwrap().as_ref().and_then(|weak| weak.upgrade()) else {
+                            return;
+                        };
+
+                        let item = window.get_detail_item();
+                        let difficulty_opt = usize::try_from(window.get_characteristic_index()).ok()
+                            .and_then(|index| item.characteristics.row_data(index))
+                            .and_then(|characteristic| usize::try_from(window.get_difficulty_index()).ok().and_then(|index| characteristic.difficulty_strs.row_data(index)));
+
+                        match (window.get_show_detail(), difficulty_opt) {
+                            (true, Some(difficulty)) => {
+                                let key = format!("{}|{}|{}", item.artist, item.title, difficulty);
+                                leaderboard.set_has_level(true);
+                                leaderboard.set_level_title(item.title.clone());
+                                leaderboard.set_difficulty(difficulty);
+                                leaderboard.set_score(get_highscore(&key).map(|score| format_score(score)).unwrap_or_default().into());
+                            },
+                            _ => leaderboard.set_has_level(false),
+                        }
+                    }
+                });
+
                 window.on_select_characteristic({
                     let window_weak = window.as_weak();
 
@@ -1251,6 +1287,7 @@ impl Menu {
 
         let search_window = model_reg.create(window_param);
         search_window.set_visible(in_solo && !has_results); // Results first (see below).
+        leaderboard_window.set_visible(in_solo && !has_results);
         search_window.set_scale(3.6, 2.04);
         search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
 
@@ -1292,6 +1329,9 @@ impl Menu {
                 window.set_notes(results.notes.to_string().into());
                 window.set_full_combo(results.full_combo);
                 window.set_max_combo(results.max_combo.to_string().into());
+                window.set_accuracy(format!("{:.1} %", results.accuracy * 100.0).replace('.', ",").into());
+                window.set_bad_cuts(results.bad_cuts.to_string().into());
+                window.set_misses(results.misses.to_string().into());
 
                 if let Some(cover) = LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone()) {
                     window.set_cover_img(slintimpl::Image::from_rgba8(cover));
@@ -1336,22 +1376,9 @@ impl Menu {
             settings_window.set_visible(false);
         }
 
-        // Setup powered by window.
-
-        let window_param = WindowParam::new(500, 500, || {
-            PoweredByWindow::new().unwrap()
-        });
-
-        let poweredby_window = model_reg.create(window_param);
-        poweredby_window.set_visible(true);
-        poweredby_window.set_scale(1.0, 1.0);
-        poweredby_window.set_pos(&Vector3::new(2.3, 1.9, 0.95));
-        poweredby_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
-
         // Setup floor.
 
         create_floor(&mut model_reg, 30, 30);
-        create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
 
         // Background like the menu of Beat Saber: dark blue with stars.
 
@@ -1401,14 +1428,13 @@ impl Menu {
             ui_loop: ui_loop.clone(),
             vkbd_window,
             vkbd_window_rx,
-            about_window,
+            leaderboard_window,
             search_window_rx,
             search_window_state_mutex,
             search_window,
             results_window,
             results_window_rx,
             restart_opt,
-            poweredby_window,
             settings_window,
             main_menu_window,
             main_menu_rx,
@@ -1654,6 +1680,7 @@ impl Menu {
                     MainMenuMessage::Solo => {
                         self.main_menu_window.set_visible(false);
                         self.search_window.set_visible(true);
+                        self.leaderboard_window.set_visible(true);
                         self.settings_window.set_visible(true);
                     },
                     MainMenuMessage::Settings => {
@@ -1672,6 +1699,7 @@ impl Menu {
                     },
                     MainMenuMessage::Back => {
                         self.search_window.set_visible(false);
+                        self.leaderboard_window.set_visible(false);
                         self.settings_window.set_visible(false);
                         self.main_menu_window.set_visible(true);
 
@@ -1923,7 +1951,7 @@ impl Scene for Menu {
 
         // Handle UI events.
 
-        let windows = &[&self.vkbd_window, &self.about_window, &self.search_window, &self.results_window, &self.poweredby_window, &self.settings_window, &self.main_menu_window];
+        let windows = &[&self.vkbd_window, &self.leaderboard_window, &self.search_window, &self.results_window, &self.settings_window, &self.main_menu_window];
         scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
 
         // Handle virtual keyboard.
@@ -2038,6 +2066,7 @@ impl Scene for Menu {
                     _ => {
                         self.results_window.set_visible(false);
                         self.search_window.set_visible(true);
+                        self.leaderboard_window.set_visible(true);
                     },
                 }
             },

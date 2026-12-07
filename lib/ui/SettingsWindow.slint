@@ -295,6 +295,7 @@ export component SettingsWindow inherits WindowBase {
     in-out property<bool> env-colors: true;
     in-out property<bool> show-perf: true;
     in property<string> env-info;
+    in property<string> info-text; // Version and diagnostics of rsaber.
 
     property<int> tab: 1;
 
@@ -627,6 +628,13 @@ export component SettingsWindow inherits WindowBase {
                         text: root.env-info;
                         color: Const.bs-text-dim;
                         font-size: 22px;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.info-text;
+                        color: Const.bs-text-dim;
+                        font-size: 18px;
                         wrap: word-wrap;
                     }
                 }

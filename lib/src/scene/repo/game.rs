@@ -1400,7 +1400,7 @@ impl Game {
     // Results of the level for the menu (like in Beat Saber).
     fn create_results(&self, inner: &Inner) -> LevelResults {
         let scoring = inner.game_stats.get_scoring();
-        let (_, rank) = scoring.get_rank(self.no_fail);
+        let (accuracy, rank) = scoring.get_rank(self.no_fail);
 
         LevelResults {
             cleared: !inner.failed,
@@ -1414,6 +1414,9 @@ impl Game {
             notes: scoring.good_cuts + scoring.bad_cuts + scoring.misses,
             max_combo: scoring.max_combo,
             full_combo: scoring.bad_cuts == 0 && scoring.misses == 0,
+            accuracy,
+            bad_cuts: scoring.bad_cuts,
+            misses: scoring.misses,
             asset_mgr: Arc::clone(&self.song_asset_mgr),
             beatmap_info_index: self.beatmap_info_index,
         }

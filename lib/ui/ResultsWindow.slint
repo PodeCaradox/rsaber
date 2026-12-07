@@ -28,6 +28,9 @@ export component ResultsWindow inherits WindowBase {
     in property<string> notes: "0"; // Good cuts, bad cuts and misses.
     in property<bool> full-combo;
     in property<string> max-combo: "0";
+    in property<string> accuracy: ""; // e.g. "93,2 %"
+    in property<string> bad-cuts: "0";
+    in property<string> misses: "0";
     in property<bool> new-highscore; // Like Beat Saber's "NEUER HIGHSCORE!" above the score.
 
     callback restart-clicked();
@@ -125,6 +128,13 @@ export component ResultsWindow inherits WindowBase {
                         font-size: 120px;
                         horizontal-alignment: center;
                     }
+
+                    Text {
+                        text: root.accuracy;
+                        color: Const.bs-text-dim;
+                        font-size: 34px;
+                        horizontal-alignment: center;
+                    }
                 }
 
                 VerticalLayout {
@@ -182,6 +192,13 @@ export component ResultsWindow inherits WindowBase {
                 text: root.full-combo ? "VOLLE COMBO" : "MAX. COMBO " + root.max-combo;
                 color: root.full-combo ? Const.bs-cyan-light : #ffffff;
                 font-size: 40px;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "FEHLSCHLÄGE " + root.bad-cuts + "   ·   VERPASST " + root.misses;
+                color: Const.bs-text-dim;
+                font-size: 30px;
                 horizontal-alignment: center;
             }
         }
