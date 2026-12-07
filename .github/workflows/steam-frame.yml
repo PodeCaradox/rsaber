@@ -39,6 +39,17 @@ jobs:
         key: steam-frame-${{ hashFiles('Cargo.lock') }}
         restore-keys: steam-frame-
 
+    # The fat-LTO release build of rsaber_lib (large Slint codegen) can exceed the
+    # runner's RAM and get killed (exit 143); extra swap keeps it alive.
+    - name: Add swap
+      run: |
+        sudo swapoff -a || true
+        sudo fallocate -l 8G /swapfile_ci
+        sudo chmod 600 /swapfile_ci
+        sudo mkswap /swapfile_ci
+        sudo swapon /swapfile_ci
+        free -h
+
     - name: Build pcvr
       run: |
         cd pcvr
