@@ -9,7 +9,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc};
 use crate::audio::{AudioEngineRc, AudioFader, AudioFaderHandle, AudioFile, AudioFileHandle};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, SongZipRequest};
+use crate::net::{AssetFileRequest, BeatSaverSearchRequest, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, PreviewSegment, SongZipRequest};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -134,7 +134,7 @@ struct Inner {
 }
 
 enum SearchMessage {
-    PreviewStart(AssetFileBox, usize),
+    PreviewStart(AssetFileBox, Option<PreviewSegment>, usize),
     PreviewStop,
     GameStart(AssetManagerRc, SongInfo, usize, bool), // (.., practice)
     #[cfg(feature = "test")]
@@ -922,9 +922,9 @@ impl Menu {
                             let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                             let window_weak = window_weak.clone();
 
-                            move |asset_file_opt: Option<AssetFileBox>| {
-                                if let Some(asset_file) = asset_file_opt {
-                                    search_window_tx.send(SearchMessage::PreviewStart(asset_file, preview_serial)).unwrap();
+                            move |asset_file_opt: Option<(AssetFileBox, Option<PreviewSegment>)>| {
+                                if let Some((asset_file, segment_opt)) = asset_file_opt {
+                                    search_window_tx.send(SearchMessage::PreviewStart(asset_file, segment_opt, preview_serial)).unwrap();
                                 } else {
                                     let mut search_window_state = search_window_state_mutex.lock().unwrap();
 
@@ -993,7 +993,7 @@ impl Menu {
                         let handle = if url.scheme() == "file" {
                             net_manager_exec.submit(LocalSongAudioRequest::new(url), move |r| preview_done(r.ok()))
                         } else {
-                            net_manager_exec.submit(AssetFileRequest::new(url), move |r| preview_done(r.ok())) // TODO: cache?
+                            net_manager_exec.submit(AssetFileRequest::new(url), move |r| preview_done(r.ok().map(|asset_file| (asset_file, None)))) // TODO: cache?
                         };
 
                         *handle_opt_ref = Some(handle);
@@ -1981,14 +1981,18 @@ impl Scene for Menu {
         match self.search_window_rx.try_recv() {
             Ok(msg) => {
                 match msg {
-                    SearchMessage::PreviewStart(asset_file, serial) => {
+                    SearchMessage::PreviewStart(asset_file, segment_opt, serial) => {
                         fader_handle.fade_out(FADE_RATE);
 
                         // TODO: At the moment we can't start preview directly on the UI thread,
                         // as the AudioEngineRc is Rc and not Arc. 
                         // TODO: Use Content-Type from response to avoid format guess?
 
-                        let (input, file_handle) = AudioFile::new(asset_file);
+                        // Local songs: the preview part like Beat Saber, else the whole file.
+                        let (input, file_handle) = match segment_opt {
+                            Some((start, duration)) => AudioFile::new_segment(asset_file, start, duration),
+                            None => AudioFile::new(asset_file),
+                        };
                         self.audio_engine.add(input);
 
                         file_handle.play();

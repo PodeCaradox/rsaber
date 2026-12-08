@@ -22,6 +22,57 @@ const RATE_CONV_CHUNK: usize = 1024;
 pub struct AudioFile {
     asset_file: AssetFileBox,
     inner: InnerRc,
+    segment_opt: Option<(f32, f32)>, // (start, duration) [s]: only this part is played (song preview).
+}
+
+// Song preview (Beat Saber: previewStartTime, previewDuration of Info.dat): faded in and out.
+const SEGMENT_FADE_IN: f32 = 0.5; // [s]
+const SEGMENT_FADE_OUT: f32 = 1.0; // [s]
+
+// Cuts the output to a segment and fades it in and out. Returns false, when the segment is done.
+struct Segment {
+    start: usize, // [frames]
+    end: usize,
+    fade_in: usize,
+    fade_out: usize,
+    pos: usize,
+    channels: usize,
+}
+
+impl Segment {
+    fn new(start: f32, duration: f32, channels: usize, sample_rate: u32) -> Self {
+        let sr = sample_rate as f32;
+        let start = (start.max(0.0) * sr) as usize;
+        let len = (duration.max(0.0) * sr) as usize;
+
+        Self {
+            start,
+            end: start + len,
+            fade_in: ((SEGMENT_FADE_IN * sr) as usize).min(len / 2).max(1),
+            fade_out: ((SEGMENT_FADE_OUT * sr) as usize).min(len / 2).max(1),
+            pos: 0,
+            channels,
+        }
+    }
+
+    // Keeps the samples of buf in the segment (faded) in out.
+    fn process(&mut self, buf: &[f32], out: &mut Vec<f32>) -> bool {
+        out.clear();
+        let frames = buf.len() / self.channels;
+
+        for frame in 0..frames {
+            let pos = self.pos + frame;
+            if pos < self.start || pos >= self.end {
+                continue;
+            }
+
+            let gain = ((pos - self.start) as f32 / self.fade_in as f32).min(1.0).min((self.end - pos) as f32 / self.fade_out as f32);
+            out.extend(buf[frame * self.channels..(frame + 1) * self.channels].iter().map(|sample| sample * gain));
+        }
+
+        self.pos += frames;
+        self.pos < self.end
+    }
 }
 
 impl AudioFile {
@@ -35,6 +86,7 @@ impl AudioFile {
         let input = Self {
             asset_file,
             inner: Arc::clone(&inner_rc),
+            segment_opt: None,
         };
 
         let handle = AudioFileHandle::new(inner_rc);
@@ -42,13 +94,22 @@ impl AudioFile {
         (input, handle)
     }
 
+    // Only the segment (start, duration) [s] is played, faded in and out.
+    pub fn new_segment(asset_file: AssetFileBox, start: f32, duration: f32) -> (Self, AudioFileHandle) {
+        let (mut input, handle) = Self::new(asset_file);
+        input.segment_opt = Some((start, duration));
+        (input, handle)
+    }
+
     fn build(self, channels: u16, sample_rate: u32) -> AudioFileSource {
-        let rx = Self::build_impl(self.asset_file, channels, sample_rate);
+        let rx = Self::build_impl(self.asset_file, channels, sample_rate, self.segment_opt);
         AudioFileSource::new(self.inner, rx)
     }
 
-    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32) -> Receiver<f32> {
+    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32, segment_opt: Option<(f32, f32)>) -> Receiver<f32> {
         let channels = channels as usize;
+        let mut segment_opt = segment_opt.map(|(start, duration)| Segment::new(start, duration, channels, sample_rate));
+        let mut segment_buf = Vec::new();
 
         // Setup circular buffer.
 
@@ -234,16 +295,37 @@ impl AudioFile {
 
                     // Send output.
 
-                    if !tx.send(&out_buf[..(out_wr * channels)]) {
-                        break;
+                    let out = &out_buf[..(out_wr * channels)];
+                    match segment_opt.as_mut() {
+                        Some(segment) => {
+                            let more = segment.process(out, &mut segment_buf);
+                            if (!segment_buf.is_empty() && !tx.send(&segment_buf)) || !more {
+                                break;
+                            }
+                        },
+                        None => {
+                            if !tx.send(out) {
+                                break;
+                            }
+                        },
                     }
                 }
             } else {
                 // Rate conversion is not needed.
 
                 while let Some((buf, _)) = do_decode() {
-                    if !tx.send(&buf) {
-                        break;
+                    match segment_opt.as_mut() {
+                        Some(segment) => {
+                            let more = segment.process(&buf, &mut segment_buf);
+                            if (!segment_buf.is_empty() && !tx.send(&segment_buf)) || !more {
+                                break;
+                            }
+                        },
+                        None => {
+                            if !tx.send(&buf) {
+                                break;
+                            }
+                        },
                     }
                 }
             }

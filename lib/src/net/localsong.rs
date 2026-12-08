@@ -250,17 +250,31 @@ impl LocalSongAudioRequest {
     }
 }
 
+// Part of the song played as preview in the level selection (Beat Saber: previewStartTime,
+// previewDuration of Info.dat), (start, duration) [s].
+pub type PreviewSegment = (f32, f32);
+
 impl Request for LocalSongAudioRequest {
-    type Response = AssetFileBox;
+    type Response = (AssetFileBox, Option<PreviewSegment>);
     type Error = LocalSongError;
 
     async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
         // Load the audio file of a local song (e.g. for preview).
 
-        let asset_mgr = load_map(&get_path(&self.url)?)?;
+        let path = get_path(&self.url)?;
+        let asset_mgr = load_map(&path)?;
         let song_info = SongInfo::load(Arc::clone(&asset_mgr))?;
 
-        Ok(asset_mgr.open(song_info.get_song_filename())?)
+        let segment_opt = MapSource::open(&path).ok()
+            .and_then(|source| source.read(INFO_FILENAME).ok())
+            .and_then(|info| serde_json::from_slice::<Value>(info.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&info)).ok())
+            .and_then(|value| {
+                let start = get_f32(&value, "/_previewStartTime").or_else(|| get_f32(&value, "/audio/previewStartTime"))?;
+                let duration = get_f32(&value, "/_previewDuration").or_else(|| get_f32(&value, "/audio/previewDuration"))?;
+                (start >= 0.0 && duration > 0.0).then_some((start, duration))
+            });
+
+        Ok((asset_mgr.open(song_info.get_song_filename())?, segment_opt))
     }
 }
 
