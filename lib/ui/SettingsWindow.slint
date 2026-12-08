@@ -43,7 +43,7 @@ export struct SettingsModifier {
 component SkewRect {
     in property<brush> fill;
 
-    Path {
+    path := Path {
         width: 100%;
         height: 100%;
         viewbox-width: self.width / 1px;
@@ -51,10 +51,10 @@ component SkewRect {
         fill: root.fill;
         stroke-width: 0px;
 
-        MoveTo { x: LocalConst.skew * self.viewbox-height; y: 0; }
-        LineTo { x: self.viewbox-width; y: 0; }
-        LineTo { x: self.viewbox-width - LocalConst.skew * self.viewbox-height; y: self.viewbox-height; }
-        LineTo { x: 0; y: self.viewbox-height; }
+        MoveTo { x: LocalConst.skew * path.viewbox-height; y: 0; }
+        LineTo { x: path.viewbox-width; y: 0; }
+        LineTo { x: path.viewbox-width - LocalConst.skew * path.viewbox-height; y: path.viewbox-height; }
+        LineTo { x: 0; y: path.viewbox-height; }
         Close {}
     }
 }
