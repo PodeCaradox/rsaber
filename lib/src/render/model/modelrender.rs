@@ -486,7 +486,7 @@ impl ModelRenderer {
                         vertex: OutputVertexState {
                             buffers: &[
                                 Some(vertex_sh_type.get_layout()),
-                                Some(inst_sh_layout),
+                                Some(inst_sh_type.get_layout()),
                             ],
                         },
                         primitive: *submesh.get_primitive_state(),

@@ -1703,7 +1703,7 @@ impl Scene for Game {
             let k = |n: u32| if n >= 10_000 { format!("{}k", n / 1000) } else { n.to_string() };
             let categories = crate::util::SCENE_CATEGORIES.iter().enumerate()
                 .filter(|(index, _)| stats.scene_draws[*index] > 0)
-                .map(|(index, name)| format!("{} {}/{}", name, stats.scene_draws[*index], k(stats.scene_tris[*index])))
+                .map(|(index, name)| format!("{} {}/{}", name, stats.scene_draws[index], k(stats.scene_tris[index])))
                 .collect::<Vec<_>>().join(" · ");
             let [width, height, samples] = stats.render_size;
             let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, width, height, samples, passes, categories);
