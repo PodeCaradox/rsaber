@@ -565,6 +565,9 @@ export component SearchWindow inherits WindowBase {
     property<int> grid-cols: Math.max(1, Math.floor((root.grid-width + 8px) / LocalConst.tile-step));
     property<int> grid-rows: Math.max(1, Math.ceil(root.pack-count / root.grid-cols));
     property<int> selected-row: Math.floor(root.selected-pack.pos / root.grid-cols);
+    // Beat Saber opens the whole grid (AnnotatedBeatmapLevelCollectionsGridViewAnimator.AnimateOpen:
+    // all rows); here as many rows as fit below the tabs (5 with 8 columns of the 150 units wide screen).
+    property<int> grid-max-rows: Math.max(1, Math.floor((root.height - root.grid-y - 18px + 8px) / LocalConst.tile-step));
     property<bool> grid-closed-by-select; // Selecting a pack closes the grid until the pointer leaves it.
     property<bool> grid-open: grid-hover.has-hover && !root.grid-closed-by-select && root.pack-count > root.grid-cols;
     property<SearchWindowPack> selected-pack: root.packs[root.pack-index];
@@ -1487,7 +1490,7 @@ export component SearchWindow inherits WindowBase {
         x: root.grid-x;
         y: root.grid-y;
         width: root.grid-width;
-        height: (root.grid-open ? Math.min(root.grid-rows, 3) * LocalConst.tile-step : LocalConst.tile-step) - 8px;
+        height: (root.grid-open ? Math.min(root.grid-rows, root.grid-max-rows) * LocalConst.tile-step : LocalConst.tile-step) - 8px;
         clip: true;
         border-radius: 8px;
         background: root.grid-open ? #0d1428f0 : transparent;
@@ -1511,7 +1514,7 @@ export component SearchWindow inherits WindowBase {
                 // Closed: the row of the selected pack. Open: the selected row in view.
                 function scroll-to-row() {
                     if (self.open) {
-                        self.content-y = Math.max(Math.min(0px, self.height - self.content-height + 8px), -Math.max(0, Math.min(root.selected-row - 1, root.grid-rows - 3)) * LocalConst.tile-step);
+                        self.content-y = Math.max(Math.min(0px, self.height - self.content-height + 8px), -Math.max(0, Math.min(root.selected-row - 2, root.grid-rows - root.grid-max-rows)) * LocalConst.tile-step);
                     } else {
                         self.content-y = -root.selected-row * LocalConst.tile-step;
                     }

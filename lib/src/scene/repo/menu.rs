@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak as ArcWeak};
 
-use cgmath::{Deg, Quaternion, Rotation3, Vector3};
+use cgmath::{Deg, Quaternion, Rotation3, Vector3, Zero};
 use url::Url;
 
 use crate::APP_VERSION;
@@ -15,11 +15,11 @@ use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsReques
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
-use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_floor, create_saber};
+use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_saber};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty};
 use crate::songinfo::{SongInfo, ColorScheme};
 use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
-use crate::ui::{LeaderboardWindow, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -371,7 +371,9 @@ impl Menu {
 
         let head_height_mutex: Arc<Mutex<Option<f32>>> = Arc::new(Mutex::new(None));
 
-        let window_param = WindowParam::new(640, 900, {
+        // Beat Saber's left screen: 120 x 80 UI units (MenuCore/UI/ScreenSystem/ScreenContainer/
+        // LeftScreen), 10 px per unit like the level selection.
+        let window_param = WindowParam::new(1200, 800, {
             let head_height_mutex = Arc::clone(&head_height_mutex);
 
             move || {
@@ -382,7 +384,6 @@ impl Menu {
                 window.set_env_effects(settings.env_effects.to_index());
                 window.set_bs_environment(settings.bs_environment);
                 window.set_env_colors(settings.env_colors_from_environment);
-                window.set_no_fail(settings.no_fail);
                 window.set_show_perf(settings.show_perf);
                 window.set_override_colors(settings.override_colors);
                 window.set_bloom(settings.bloom);
@@ -393,6 +394,24 @@ impl Menu {
                 window.set_env_info(env_info.into());
                 window.set_info_text(info_text.as_str().into());
                 Self::update_settings_texts(&window, &settings);
+                Self::init_modifiers(&window, &settings);
+
+                window.on_toggle_modifier({
+                    let window_weak = window.as_weak();
+
+                    move |index| {
+                        let window = window_weak.unwrap();
+
+                        Settings::update(|settings| {
+                            let mut modifiers = settings.get_modifiers();
+                            modifiers.toggle(index.max(0) as usize);
+                            settings.no_fail = modifiers.is_on(crate::modifiers::Modifier::NoFail);
+                            settings.modifiers = modifiers.to_keys();
+                        });
+
+                        Self::update_modifiers(&window, &Settings::get());
+                    }
+                });
 
                 window.on_changed({
                     let window_weak = window.as_weak();
@@ -405,7 +424,6 @@ impl Menu {
                             settings.env_effects = EnvEffects::from_index(window.get_env_effects());
                             settings.bs_environment = window.get_bs_environment();
                             settings.env_colors_from_environment = window.get_env_colors();
-                            settings.no_fail = window.get_no_fail();
                             settings.show_perf = window.get_show_perf();
                             settings.override_colors = window.get_override_colors();
                             settings.bloom = window.get_bloom();
@@ -514,9 +532,15 @@ impl Menu {
 
         let settings_window = model_reg.create(window_param);
         settings_window.set_visible(true);
-        settings_window.set_scale(1.5, 2.1);
-        settings_window.set_pos(&Vector3::new(-2.3, 1.9, 1.5));
-        settings_window.set_rot(&Quaternion::from_angle_z(Deg(50.0)));
+        // Same 2.4 mm per px as the level selection (Beat Saber: all screens share the scale of the
+        // ScreenContainer). Beat Saber places the left screen right next to the main screen on the
+        // curved screen system (anchored x -140 = main half width 80 + left half width 60), so the
+        // flat window is turned to the player with its inner edge at the edge of the level selection.
+        let settings_angle = 62.6_f32;
+        let settings_dist = 2.7_f32;
+        settings_window.set_scale(2.88, 1.92);
+        settings_window.set_pos(&Vector3::new(-settings_dist * settings_angle.to_radians().sin(), settings_dist * settings_angle.to_radians().cos(), 1.55));
+        settings_window.set_rot(&Quaternion::from_angle_z(Deg(settings_angle)));
 
         // Main menu like in Beat Saber: shown at the start, the level selection after a level.
 
@@ -1559,13 +1583,15 @@ impl Menu {
             settings_window.set_visible(false);
         }
 
-        // Setup floor.
-
-        create_floor(&mut model_reg, 30, 30);
-
-        // Background like the menu of Beat Saber: dark blue with stars.
+        // Background like the menu of Beat Saber: dark blue with stars, the floor lit by the menu
+        // light and fading into the fog (BasicMenuGround), no grid.
 
         model_reg.set_clear_color(MENU_BACKGROUND);
+
+        let floor = model_reg.create(FloorParam::new(&Color([MENU_BACKGROUND[0] as f32, MENU_BACKGROUND[1] as f32, MENU_BACKGROUND[2] as f32]), 0, 0));
+        floor.set_visible(true);
+        floor.set_scale(200.0, 200.0);
+        floor.set_pos(&Vector3::zero());
         Self::create_stars(&mut model_reg);
 
         // Setup sabers.
@@ -1721,6 +1747,57 @@ impl Menu {
 
     fn step_room(value: f32, dir: f32) -> f32 {
         (((value * 20.0).round() + dir) / 20.0).clamp(-2.0, 2.0)
+    }
+
+    // Menu sprite imported from the own Beat Saber installation (see tools/bs_env_import).
+    pub(crate) fn ui_icon(name: &str) -> Option<slintimpl::Image> {
+        let (pixels, width, height) = crate::environment::load_ui_icon(name)?;
+        let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+        buf.make_mut_bytes().copy_from_slice(&pixels);
+        Some(slintimpl::Image::from_rgba8(buf))
+    }
+
+    // Modifier grid like Beat Saber's GameplayModifiersPanelController.
+    fn init_modifiers(window: &SettingsWindow, settings: &Settings) {
+        let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1));
+        let set = settings.get_modifiers();
+
+        let items: Vec<SettingsModifier> = crate::modifiers::MODIFIERS.iter().enumerate().map(|(index, info)| {
+            let icon_opt = Self::ui_icon(info.icon);
+
+            SettingsModifier {
+                name: crate::modifiers::display_name(info).into(),
+                value: crate::modifiers::multiplier_text(info).into(),
+                positive: info.multiplier > 0.0,
+                harder: info.harder,
+                on: set.is_on_index(index),
+                supported: info.supported,
+                has_icon: icon_opt.is_some(),
+                icon: icon_opt.unwrap_or_else(|| empty_img.clone()),
+            }
+        }).collect();
+
+        window.set_modifiers(slintimpl::ModelRc::new(slintimpl::VecModel::from(items)));
+        Self::update_modifiers(window, settings);
+    }
+
+    fn update_modifiers(window: &SettingsWindow, settings: &Settings) {
+        let set = settings.get_modifiers();
+        let model = window.get_modifiers();
+
+        for index in 0..model.row_count() {
+            if let Some(mut item) = model.row_data(index) && item.on != set.is_on_index(index) {
+                item.on = set.is_on_index(index);
+                model.set_row_data(index, item);
+            }
+        }
+
+        // "Punkte insgesamt" and "Max. Rang" (GameplayModifiersPanelController.RefreshTotalMultiplierAndRankUI:
+        // multiplier at energy 1, so No Fail doesn't count; positive color if it is at least 1).
+        let total = set.total_multiplier(false);
+        window.set_total_text(crate::modifiers::format_percent(total).into());
+        window.set_total_positive(total >= 1.0);
+        window.set_rank_text(set.max_rank().into());
     }
 
     fn update_settings_texts(window: &SettingsWindow, settings: &Settings) {
@@ -2568,7 +2645,8 @@ impl Menu {
     // Main menu window like in Beat Saber (own function: keeps Menu::new small for the compiler).
     #[inline(never)]
     fn create_main_menu_window(model_reg: &mut ModelRegistry, main_menu_tx: mailbox::Sender<MainMenuMessage>, in_solo: bool) -> Rc<Window> {
-        let window_param = WindowParam::new(1400, 700, move || {
+        // Beat Saber's main screen: 160 x 80 UI units (MenuCore/UI/ScreenSystem/ScreenContainer/MainScreen).
+        let window_param = WindowParam::new(1600, 800, move || {
             let window = MainMenuWindow::new().unwrap();
 
             if let Some((pixels, width, height)) = crate::environment::load_logo() {
@@ -2576,6 +2654,24 @@ impl Menu {
                 buf.make_mut_bytes().copy_from_slice(&pixels);
                 window.set_logo(slintimpl::Image::from_rgba8(buf));
                 window.set_has_logo(true);
+            }
+
+            // Cards and round buttons of Beat Saber's main menu (sprites of the own installation).
+            let icon = |name: &str| Self::ui_icon(name);
+            let sprites_opt = (|| Some(MainMenuSprites {
+                solo: icon("SoloButton")?, solo_hl: icon("SoloHighlightButton")?, solo_overlay: icon("SoloButtonOverlay")?,
+                online: icon("OnlineButton")?, online_hl: icon("OnlineHighlightButton")?, online_overlay: icon("OnlineButtonOverlay")?,
+                campaign: icon("CampaignButton")?, campaign_hl: icon("CampaignHighlightButton")?, campaign_overlay: icon("CampaignButtonOverlay")?,
+                party: icon("LocalPartyButton")?, party_hl: icon("LocalPartyHighlightButton")?, party_overlay: icon("LocalPartyButtonOverlay")?,
+                options: icon("OptionsButton")?, options_hl: icon("OptionsHighlightButton")?,
+                help: icon("HelpButton")?, help_hl: icon("HelpHighlightButton")?,
+                editor: icon("EditorButton")?, editor_hl: icon("EditorHighlightButton")?,
+                exit: icon("ExitButton")?, exit_hl: icon("ExitHighlightButton")?,
+            }))();
+
+            if let Some(sprites) = sprites_opt {
+                window.set_sprites(sprites);
+                window.set_has_sprites(true);
             }
 
             window.on_solo_clicked({
@@ -2599,9 +2695,22 @@ impl Menu {
 
         let main_menu_window = model_reg.create(window_param);
         main_menu_window.set_visible(!in_solo);
-        main_menu_window.set_scale(3.36, 1.68); // 2.4 mm per px like the level selection.
+        main_menu_window.set_scale(3.84, 1.92); // 2.4 mm per px like the level selection.
         main_menu_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
         main_menu_window
+    }
+
+    // Left screen: gameplay setup of the level selection (0) or the settings of the main menu (1).
+    fn set_settings_mode(&self, mode: i32) {
+        self.ui_loop.add_callback({
+            let window_weak = self.settings_window.as_weak::<SettingsWindow>();
+
+            move || {
+                if let Some(window) = window_weak.upgrade() {
+                    window.set_mode(mode);
+                }
+            }
+        });
     }
 
     // Main menu: SOLO shows the level selection with the player settings, EINSTELLUNGEN
@@ -2617,10 +2726,12 @@ impl Menu {
                         self.search_window.set_visible(true);
                         self.leaderboard_window.set_visible(true);
                         self.settings_window.set_visible(true);
+                        self.set_settings_mode(0);
                     },
                     MainMenuMessage::Settings => {
                         let open = !self.settings_window.is_visible();
                         self.settings_window.set_visible(open);
+                        self.set_settings_mode(1);
 
                         self.ui_loop.add_callback({
                             let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();

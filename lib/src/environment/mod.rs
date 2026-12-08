@@ -167,7 +167,17 @@ pub fn find_sounds_dir() -> Option<PathBuf> {
 
 // Main menu logo imported from Beat Saber (see tools/bs_env_import): RGBA pixels, width, height.
 pub fn load_logo() -> Option<(Vec<u8>, u32, u32)> {
-    let path = get_dirs().into_iter().map(|dir| dir.join("ui").join("logo.png")).find(|path| path.is_file())?;
+    load_ui_png(&PathBuf::from("logo.png"))
+}
+
+// Menu sprite imported from Beat Saber (modifier icons, main menu cards and buttons, see
+// tools/bs_env_import UI_SPRITES): RGBA pixels, width, height.
+pub fn load_ui_icon(name: &str) -> Option<(Vec<u8>, u32, u32)> {
+    load_ui_png(&PathBuf::from("icons").join(format!("{}.png", name)))
+}
+
+fn load_ui_png(rel: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
+    let path = get_dirs().into_iter().map(|dir| dir.join("ui").join(rel)).find(|path| path.is_file())?;
     let img = image::open(path).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     (width > 0 && height > 0).then(|| (img.into_raw(), width, height))

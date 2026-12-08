@@ -477,6 +477,11 @@ impl Game {
 
         let beatmap = beatmap_info.load().map_err(|e| format!("Unable to load beatmap: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
         let beatmap = if Settings::get().left_handed { beatmap.mirrored() } else { beatmap }; // Beat Saber "Linkshänder"
+        let modifiers = settings.get_modifiers();
+        let beatmap = {
+            use crate::modifiers::Modifier;
+            beatmap.with_modifiers(modifiers.is_on(Modifier::NoBombs), modifiers.is_on(Modifier::NoObstacles), modifiers.is_on(Modifier::ZenMode))
+        };
         let bpm_info = song_info.get_bpm_info().map_err(|e| format!("Unable to load bpm info: {:?}", e))?.with_bpm_events(beatmap.get_bpm_events()); // TODO: instead of debug, use display trait for formatting error msg?
 
         // Note jump speed changes of the map (v4.1): the speed of each object is the one at its
@@ -1126,6 +1131,9 @@ impl Game {
             None
         };
 
+        let mut game_stats = GameStats::new(hit_sounds_opt, cut_fx, flying_texts);
+        game_stats.scoring.set_modifiers(modifiers.clone());
+
         let inner = Inner {
             start: true,
             #[cfg(feature = "test")]
@@ -1142,7 +1150,7 @@ impl Game {
             failed: false,
             env_opt,
             saber_fxs,
-            game_stats: GameStats::new(hit_sounds_opt, cut_fx, flying_texts),
+            game_stats,
             hud_fps: 0,
         };
         
