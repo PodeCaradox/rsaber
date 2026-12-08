@@ -372,7 +372,7 @@ component CharacteristicButton {
             : root.name == "Lightshow" ? @image-url("image/bs-char-lightshow.svg")
             : root.name == "Lawless" ? @image-url("image/bs-char-lawless.svg")
             : @image-url("image/bs-char-standard.svg");
-        colorize: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffa0);
+        colorize: root.active ? (touch.has-hover ? Const.bs-cell-selected-highlighted : Const.bs-cell-selected) : (touch.has-hover ? Const.bs-cell-highlighted : Const.bs-cell-normal);
         image-fit: contain;
     }
 
@@ -393,8 +393,10 @@ component DifficultyButton {
 
     BsText {
         text: root.text;
+        // Beat Saber: BeatmapDifficultySegmentedControl (TextSegmentedControl _fontSize 3, no cell
+        // background), text colors of the SelectableTextCell clips.
         font-size: 30px;
-        color: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffc0);
+        color: root.active ? (touch.has-hover ? Const.bs-cell-selected-highlighted : Const.bs-cell-selected) : (touch.has-hover ? Const.bs-cell-highlighted : Const.bs-cell-normal);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
