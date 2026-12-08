@@ -256,6 +256,9 @@ impl ZoneInfo {
     }
 }
 
+// Strength of the cheap bloom (added blurred light of the bloom fog prepass).
+const BLOOM_INTENSITY: f32 = 0.5;
+
 struct CubeInfo {
     ts: f32,
     ts_spawn: f32,
@@ -268,6 +271,7 @@ struct CubeInfo {
     reduce_debris: bool,
     long_sound: Cell<bool>, // Beat Saber uses the long hit sound, if the next note of the same color is far away.
     time_to_next: Cell<f32>, // Time to the next note [s] (lifetime of the cut effects).
+    sound_mul: Cell<f32>, // Beat Saber: notes of both colors at the same time are cut a little quieter (0.9).
     color: Color,
     score_def: ScoreDef, // Chain heads and notes with arcs score differently.
     cube: Rc<Cube>,
@@ -413,7 +417,22 @@ impl Game {
             ColorScheme::from_colors(to_color(&colors.saber_a), to_color(&colors.saber_b), to_color(&colors.obstacle))
         });
 
-        let color_scheme = env_color_scheme_opt.as_ref().or(map_color_scheme_opt).unwrap_or_else(|| beatmap_info.get_def_color_scheme());
+        // Beat Saber "Farben überschreiben": the selected color scheme replaces the default colors
+        // (of the environment), maps with their own colors keep them.
+
+        let override_color_scheme_opt = (settings.override_colors && map_color_scheme_opt.is_none() && !beatmap_info.has_custom_colors()).then(|| crate::environment::resolve_color_scheme(&settings)).flatten().map(|colors| {
+            let to_color = |c: &[f32; 3]| Color::from_srgb_float(c[0], c[1], c[2]);
+
+            ColorScheme::from_colors(to_color(&colors.saber_a), to_color(&colors.saber_b), to_color(&colors.obstacle)).with_env_colors(crate::songinfo::EnvColors {
+                env0_opt: Some(to_color(&colors.env0)),
+                env1_opt: Some(to_color(&colors.env1)),
+                envw_opt: None,
+                env0_boost_opt: Some(to_color(&colors.env0_boost)),
+                env1_boost_opt: Some(to_color(&colors.env1_boost)),
+            })
+        });
+
+        let color_scheme = override_color_scheme_opt.as_ref().or(env_color_scheme_opt.as_ref()).or(map_color_scheme_opt).unwrap_or_else(|| beatmap_info.get_def_color_scheme());
 
         // v4 color scheme with "overrideNotes": false: only the lights of the map, notes/sabers/
         // obstacles in the colors of the environment (or the default colors).
@@ -554,6 +573,7 @@ impl Game {
                 any,
                 reduce_debris: settings.reduce_debris,
                 long_sound: Cell::new(false),
+                sound_mul: Cell::new(1.0),
                 time_to_next: Cell::new(2.0),
                 color: *color,
                 score_def,
@@ -574,6 +594,16 @@ impl Game {
             for i in 0..tss.len() {
                 let gap = tss.get(i + 1).map_or(f32::INFINITY, |(next_ts, _)| next_ts - tss[i].0);
                 tss[i].1.long_sound.set(gap > 0.6);
+            }
+        }
+
+        // Notes of both colors at the same time (Beat Saber: NoteCutSoundEffectManager, volume
+        // multiplier 0.9 for both).
+
+        for cube_info in cube_infos.iter() {
+            let other_color = cube_infos.iter().any(|other| other.note_type != cube_info.note_type && (other.ts - cube_info.ts).abs() < 0.001);
+            if other_color {
+                cube_info.sound_mul.set(0.9);
             }
         }
 
@@ -952,6 +982,13 @@ impl Game {
 
         if let Some(fog) = &fog_opt {
             model_reg.set_fog(Rc::clone(fog));
+
+            // Cheap bloom (setting "Bloom"): the blurred lights of the bloom fog prepass are
+            // added to the frame.
+            if settings.bloom {
+                let bloom = model_reg.create(crate::render::model::BloomParam::new());
+                bloom.set(BLOOM_INTENSITY);
+            }
         } else {
             create_floor(&mut model_reg, div_x, div_y);
             create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
@@ -2565,7 +2602,7 @@ impl GameStats {
             return voice;
         };
 
-        let volume = speed_to_volume(self.movements[saber_index].get_blade_speed()) * SFX_GAIN;
+        let volume = speed_to_volume(self.movements[saber_index].get_blade_speed()) * SFX_GAIN * cube_info.sound_mul.get();
 
         match voice {
             HitVoice::NotStarted if audio_ts >= cube_info.ts - HIT_SOUND_BEAT_OFFSET => {
@@ -2585,7 +2622,7 @@ impl GameStats {
         let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, &cube_info.score_def);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
-            let volume = GOOD_CUT_VOLUME;
+            let volume = GOOD_CUT_VOLUME * cube_info.sound_mul.get();
 
             match voice {
                 HitVoice::Playing(id) => handle.set_volume(id, volume),

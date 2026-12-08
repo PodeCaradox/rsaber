@@ -73,6 +73,9 @@ export component MainMenuWindow inherits WindowBase {
     background: #00000000;
 
     in property<bool> settings-open; // Settings window shown next to the main menu.
+    in property<image> logo; // Imported from the own Beat Saber installation (BYO).
+    in property<bool> has-logo;
+    property<bool> help-open; // HILFE: short help instead of the mode buttons.
 
     callback solo-clicked();
     callback settings-clicked();
@@ -81,13 +84,45 @@ export component MainMenuWindow inherits WindowBase {
         padding: 12px;
         spacing: 24px;
 
-        // Space for the logo (Beat Saber's logo is not part of rsaber).
+        // Logo: imported from the own Beat Saber installation, not part of rsaber.
 
         Rectangle {
             height: 120px;
+
+            Image {
+                visible: root.has-logo;
+                source: root.logo;
+                height: parent.height;
+                image-fit: contain;
+            }
         }
 
-        HorizontalLayout {
+        if root.help-open: Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            background: #ffffff14;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+
+                Text {
+                    text: "HILFE";
+                    font-size: 48px;
+                    color: Const.bs-cyan-light;
+                }
+
+                Text {
+                    text: "Zerschneide die Blöcke mit dem Schwert ihrer Farbe in Pfeilrichtung (Punkt: beliebige Richtung).\nWeiche Bomben und Wänden aus. Ketten: den Kopf schneiden und der Kette folgen.\nSOLO: Lied, Charakteristik und Schwierigkeit wählen, dann SPIELEN.\nPause: fester Klick auf den Trigger. EINSTELLUNGEN: Farben, Umgebung, Bloom, Audio und mehr.";
+                    font-family: Const.bs-font;
+                    font-size: 30px;
+                    color: #ffffff;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if !root.help-open: HorizontalLayout {
             spacing: 24px;
             vertical-stretch: 1;
 
@@ -134,7 +169,10 @@ export component MainMenuWindow inherits WindowBase {
             SmallButton {
                 width: 300px;
                 label: "HILFE";
-                enabled: false;
+                active: root.help-open;
+                clicked => {
+                    root.help-open = !root.help-open;
+                }
             }
 
             SmallButton {

@@ -37,6 +37,68 @@ impl EnvEffects {
     }
 }
 
+// Colors of a color scheme (sRGB), like Beat Saber's ColorScheme: sabers, lights (with boost)
+// and walls.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserColorScheme {
+    pub saber_a: [f32; 3],
+    pub saber_b: [f32; 3],
+    pub env0: [f32; 3],
+    pub env1: [f32; 3],
+    pub obstacle: [f32; 3],
+    pub env0_boost: [f32; 3],
+    pub env1_boost: [f32; 3],
+}
+
+// Slots of the color scheme editor (Beat Saber's order).
+pub const COLOR_SLOT_NAMES: [&str; 7] = ["Linker Säbel", "Rechter Säbel", "Linke Lichter", "Rechte Lichter", "Wände", "Linker Boost", "Rechter Boost"];
+
+impl UserColorScheme {
+    pub fn get(&self, slot: usize) -> [f32; 3] {
+        match slot {
+            0 => self.saber_a,
+            1 => self.saber_b,
+            2 => self.env0,
+            3 => self.env1,
+            4 => self.obstacle,
+            5 => self.env0_boost,
+            _ => self.env1_boost,
+        }
+    }
+
+    pub fn set(&mut self, slot: usize, color: [f32; 3]) {
+        match slot {
+            0 => self.saber_a = color,
+            1 => self.saber_b = color,
+            2 => self.env0 = color,
+            3 => self.env1 = color,
+            4 => self.obstacle = color,
+            5 => self.env0_boost = color,
+            _ => self.env1_boost = color,
+        }
+    }
+}
+
+impl Default for UserColorScheme {
+    // Beat Saber: the user color schemes start with the colors of "The First".
+    fn default() -> Self {
+        let env0 = [0.85, 0.085_294_12, 0.085_294_12];
+        let env1 = [0.188_235_3, 0.675_294_1, 1.0];
+
+        Self {
+            saber_a: [0.784_313_7, 0.078_431_38, 0.078_431_38],
+            saber_b: [0.156_862_7, 0.556_862_7, 0.823_529_4],
+            env0,
+            env1,
+            obstacle: [1.0, 0.188_235_3, 0.188_235_3],
+            env0_boost: env0,
+            env1_boost: env1,
+        }
+    }
+}
+
+pub const USER_COLOR_SCHEMES: usize = 4;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -58,6 +120,12 @@ pub struct Settings {
     pub advanced_hud: bool, // Beat Saber "Erweitertes HUD".
     pub room_center: [f32; 3], // Beat Saber "Raum anpassen": position of the play space [m] (x: right, y: forward, z: up).
     pub room_rotation: f32, // Beat Saber "Raum anpassen": rotation of the play space [deg].
+    // Beat Saber "Farben überschreiben": the selected color scheme replaces the default colors
+    // (maps with their own colors keep them).
+    pub override_colors: bool,
+    pub color_scheme: String, // "user0".."user3" or the name of an environment (its default colors)
+    pub user_color_schemes: [UserColorScheme; USER_COLOR_SCHEMES],
+    pub bloom: bool, // Cheap bloom (glow of the bright lights over the image).
 }
 
 // Values needed every frame (room adjustment), without cloning all settings.
@@ -87,6 +155,10 @@ impl Default for Settings {
             advanced_hud: false,
             room_center: [0.0; 3],
             room_rotation: 0.0,
+            override_colors: false,
+            color_scheme: "user0".to_string(),
+            user_color_schemes: [UserColorScheme::default(); USER_COLOR_SCHEMES],
+            bloom: true,
         }
     }
 }

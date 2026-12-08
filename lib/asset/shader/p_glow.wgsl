@@ -34,7 +34,9 @@ struct VertexOut {
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
-    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(apply_all(in.pos, in.model_scale, in.model_rot, in.model_pos), 1);
+    // Scale x: glow radius at the start, y: at the end (equal for a uniform tube).
+    let radius = mix(in.model_scale.x, in.model_scale.y, in.pos.z);
+    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(apply_all(in.pos, vec3(radius, radius, in.model_scale.z), in.model_rot, in.model_pos), 1);
     out.color = in.color;
     out.glow_param = in.glow_param;
     out.local_pos = in.pos;

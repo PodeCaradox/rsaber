@@ -293,6 +293,17 @@ export component SettingsWindow inherits WindowBase {
     in property<string> volume-text: "100 %";
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
+    // Colors (Beat Saber: color scheme selection and editor)
+    in-out property<bool> override-colors: false;
+    in property<string> scheme-text: "Benutzerdefiniert 1";
+    in property<bool> scheme-editable: true;
+    in-out property<int> color-slot: 0;
+    in property<string> slot-text: "Linker Säbel";
+    in property<string> hue-text: "0°";
+    in property<string> sat-text: "100 %";
+    in property<string> val-text: "100 %";
+    in property<[color]> scheme-colors: [];
+    in-out property<bool> bloom: true;
     in-out property<bool> show-perf: true;
     in property<string> env-info;
     in property<string> info-text; // Version and diagnostics of rsaber.
@@ -614,6 +625,16 @@ export component SettingsWindow inherits WindowBase {
                     }
 
                     ModifierRow {
+                        label: "Bloom";
+                        hint: "Helle Lichter und Schwerter leuchten über das Bild";
+                        checked <=> root.bloom;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    ModifierRow {
                         label: "Leistungsanzeige";
                         hint: "CPU- und GPU-Zeiten über den FPS im Spiel";
                         checked <=> root.show-perf;
@@ -640,6 +661,85 @@ export component SettingsWindow inherits WindowBase {
 
                 if (root.tab == 3) : VerticalLayout {
                     spacing: 10px;
+
+                    ModifierRow {
+                        label: "Farben überschreiben";
+                        hint: "Das gewählte Farbschema ersetzt die Standardfarben";
+                        checked <=> root.override-colors;
+
+                        toggled => {
+                            root.changed();
+                        }
+                    }
+
+                    StepperRow {
+                        label: "Farbschema";
+                        value: root.scheme-text;
+
+                        step(dir) => {
+                            root.step("scheme", dir);
+                        }
+                    }
+
+                    // Colors of the scheme (the selected one is framed).
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 56px;
+
+                        for c[i] in root.scheme-colors : Rectangle {
+                            border-radius: 6px;
+                            background: c;
+                            border-width: i == root.color-slot ? 4px : 1px;
+                            border-color: i == root.color-slot ? #ffffff : #ffffff40;
+
+                            TouchArea {
+                                clicked => {
+                                    root.color-slot = i;
+                                    root.step("slot", 0);
+                                }
+                            }
+                        }
+                    }
+
+                    if (root.scheme-editable) : VerticalLayout {
+                        spacing: 10px;
+
+                        StepperRow {
+                            label: "Farbe";
+                            value: root.slot-text;
+
+                            step(dir) => {
+                                root.step("slot", dir);
+                            }
+                        }
+
+                        StepperRow {
+                            label: "Farbton";
+                            value: root.hue-text;
+
+                            step(dir) => {
+                                root.step("hue", dir);
+                            }
+                        }
+
+                        StepperRow {
+                            label: "Sättigung";
+                            value: root.sat-text;
+
+                            step(dir) => {
+                                root.step("sat", dir);
+                            }
+                        }
+
+                        StepperRow {
+                            label: "Helligkeit";
+                            value: root.val-text;
+
+                            step(dir) => {
+                                root.step("val", dir);
+                            }
+                        }
+                    }
 
                     ModifierRow {
                         label: "Farben der Umgebung";
