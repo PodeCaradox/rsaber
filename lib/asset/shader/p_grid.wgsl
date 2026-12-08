@@ -6,6 +6,10 @@
 
 #UNI#
 
+// Dirt of the menu floor (Beat Saber: MenuFloor _DirtTex, linear R8, repeated).
+@group(1) @binding(0) var dirt_smp: sampler;
+@group(1) @binding(1) var dirt_tex: texture_2d<f32>;
+
 struct VertexIn {
     #VIEW_INDEX_DEF#
     // Per-vertex
@@ -51,23 +55,27 @@ struct VertexOut {
 //   MaterialLightWithId (light id 1, _colorMultiplier 5.5) from DefaultMenuLightsPreset (light id 1:
 //   MenuEnvLight3 (0.204, 0.333, 0.416), intensity 1), converted to linear by Unity
 //   (Color.linear: pow(x, 2.2) for values above 1),
-// - occlusion: 1 - _OcclusionIntensity (0.5) + 0.5 * dirt texture (average 0.5 here: 0.75),
+// - occlusion: 1 - _OcclusionIntensity (0.5) + _OcclusionIntensity * dirt (shader: mad/add of
+//   _OcclusionIntensity), dirt = red of _DirtTex (Concrete) with _DirtTex_ST tiling 100 on the ground
+//   mesh (100 m, uv 0.25..0.75): one repetition per 2 m,
 // - fog: MenuFogParams (attenuation 0.01, offset 10, height fog start -1, height 0.75):
 //   fog = 1 - smoothstep(height) / (1 + max(d^2 - offset, 0) * attenuation).
 const MENU_FLOOR_ALBEDO: f32 = 0.547;
 const MENU_LIGHT_POS: vec3<f32> = vec3<f32>(0.0, 4.0, 2.35);
 const MENU_LIGHT_COLOR: vec3<f32> = vec3<f32>(1.2868, 3.7935, 6.1676);
-const MENU_OCCLUSION: f32 = 0.75;
+const MENU_OCCLUSION_INTENSITY: f32 = 0.5;
+const MENU_DIRT_REPEAT: f32 = 2.0; // m
 const MENU_FOG_ATTENUATION: f32 = 0.01;
 const MENU_FOG_OFFSET: f32 = 10.0;
 const MENU_FOG_HEIGHT_START: f32 = -1.0;
 const MENU_FOG_HEIGHT: f32 = 0.75;
 
-fn menu_floor(world_pos: vec3<f32>, fog_color: vec3<f32>) -> vec3<f32> {
+fn menu_floor(world_pos: vec3<f32>, fog_color: vec3<f32>, dirt: f32) -> vec3<f32> {
     let to_light = MENU_LIGHT_POS - world_pos;
     let d2 = max(dot(to_light, to_light), 1.0e-5);
     let n_dot_l = max(to_light.z / sqrt(d2), 0.0);
-    let lit = MENU_FLOOR_ALBEDO * n_dot_l / d2 * MENU_LIGHT_COLOR * MENU_OCCLUSION;
+    let occlusion = 1.0 - MENU_OCCLUSION_INTENSITY + MENU_OCCLUSION_INTENSITY * dirt;
+    let lit = MENU_FLOOR_ALBEDO * n_dot_l / d2 * MENU_LIGHT_COLOR * occlusion;
 
     let to_cam = world_pos - uni.cam_pos;
     let dist_fog = 1.0 / (1.0 + max(dot(to_cam, to_cam) - MENU_FOG_OFFSET, 0.0) * MENU_FOG_ATTENUATION);
@@ -78,8 +86,11 @@ fn menu_floor(world_pos: vec3<f32>, fog_color: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Sampled in uniform control flow (the grid of the game binds a 1x1 texture).
+    let dirt = textureSample(dirt_tex, dirt_smp, in.world_pos.xy / MENU_DIRT_REPEAT).r;
+
     if (in.menu == 1u) {
-        return vec4(menu_floor(in.world_pos, in.color), 1);
+        return vec4(menu_floor(in.world_pos, in.color, dirt), 1);
     }
 
     // Compute anti-aliased grid lines. This excellent shader is

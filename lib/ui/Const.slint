@@ -30,6 +30,19 @@ export global Const {
     out property<color> bs-row-hover: #ffffff16;
     out property<color> bs-text-dim: #aab4cc;
     out property<color> bs-mapper: #ff52a8;
+    // Level list rows (LevelListTableCell): _highlightBackgroundColor (1, 1, 1, 0.2),
+    // _selectedBackgroundColor (0, 0.753, 1, 1), _selectedAndHighlightedBackgroundColor
+    // (0, 0.753, 1, 0.749); secondary texts (author, BPM): white, alpha 0.749.
+    out property<color> bs-row-highlight: #ffffff33;
+    out property<color> bs-row-selected: #00c0ff;
+    out property<color> bs-row-selected-hover: #00c0ffbf;
+    out property<color> bs-text-secondary: #ffffffbf;
+    // Text of selectable cells (SelectableTextCellNormal/Highlighted/Selected/SelectedAndHighlighted
+    // clips): white 75 %, white, (0, 0.753, 1), (0.5, 0.876, 1).
+    out property<color> bs-cell-normal: #ffffffbf;
+    out property<color> bs-cell-highlighted: #ffffff;
+    out property<color> bs-cell-selected: #00c0ff;
+    out property<color> bs-cell-selected-highlighted: #80dfff;
     out property<color> bs-hud-dim: #ffffffa8;
 
     // The fonts are embedded with the characters of the texts in the .slint files: these

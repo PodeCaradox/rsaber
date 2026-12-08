@@ -12,6 +12,7 @@ use crate::ui::{UIEvent, UIManagerRc, UIWindow};
 use crate::ui::slintimpl;
 
 const SIZE: f32 = 0.5;
+const SEGMENTS: usize = 32;
 
 pub struct WindowParam<F> {
     width: u32,
@@ -37,21 +38,20 @@ impl<F: FnOnce() -> C + Send + 'static, C: slintimpl::ComponentHandle + 'static>
     fn get_mesh(_asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
         // We don't have .obj file for window, calculate mesh.
 
-        let vertexes = [
-            VertexPos { pos: [-SIZE, 0.0, -SIZE] },
-            VertexPos { pos: [SIZE, 0.0, -SIZE] },
-            VertexPos { pos: [-SIZE, 0.0, SIZE] },
-            VertexPos { pos: [SIZE, 0.0, SIZE] },
-        ];
+        // A strip of columns, so that curved windows (see p_window.wgsl) can be bent.
 
-        let indexes: [u16; 6] = [
-            0,
-            1,
-            2,
-            1,
-            3,
-            2,
-        ];
+        let mut vertexes = Vec::with_capacity((SEGMENTS + 1) * 2);
+        for i in 0..=SEGMENTS {
+            let x = -SIZE + 2.0 * SIZE * i as f32 / SEGMENTS as f32;
+            vertexes.push(VertexPos { pos: [x, 0.0, -SIZE] });
+            vertexes.push(VertexPos { pos: [x, 0.0, SIZE] });
+        }
+
+        let mut indexes: Vec<u16> = Vec::with_capacity(SEGMENTS * 6);
+        for i in 0..SEGMENTS as u16 {
+            let b = i * 2;
+            indexes.extend_from_slice(&[b, b + 2, b + 1, b + 2, b + 3, b + 1]);
+        }
 
         let submesh = Submesh::new(0, indexes.len() as u32, 0, get_default_primitive_state(), InstShaderType::Window); // 0
 
@@ -92,6 +92,7 @@ struct Inner {
     opacity: f32,
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
+    curve_radius: f32,
 }
 
 impl Window {
@@ -127,6 +128,7 @@ impl Window {
                 opacity: 1.0,
                 pos: Vector3::zero(),
                 rot: Quaternion::one(),
+                curve_radius: 0.0,
             }),
         }
     }
@@ -156,6 +158,12 @@ impl Window {
         self.inner.borrow_mut().rot = *rot;
     }
 
+    // Bends the window on a cylinder of the radius (m) like Beat Saber's curved screens; the
+    // edges come toward the viewer. 0: flat.
+    pub fn set_curve_radius(&self, radius: f32) {
+        self.inner.borrow_mut().curve_radius = radius.max(0.0);
+    }
+
     pub fn intersect(&self, pose: &dyn ScenePose) -> Option<(f32, f32, f32)> { // TODO: introduce struct for return type?
         // Test for visibility.
 
@@ -173,7 +181,53 @@ impl Window {
         let n = inner.rot * Vector3::new(0.0, -1.0, 0.0);
 
         let ln_dot = cgmath::dot(l, n);
-        if ln_dot >= 0.0 {
+        if ln_dot >= 0.0 && inner.curve_radius <= 0.0 {
+            return None;
+        }
+
+        let (scale_x, scale_z) = inner.scale;
+        let r = inner.curve_radius;
+
+        if r > 0.0 {
+            // Curved window: intersect with the cylinder (axis Z through (0, -r) in window
+            // space, see p_window.wgsl).
+
+            let inv = inner.rot.conjugate();
+            let o = inv * (pose.get_pos() - inner.pos);
+            let dir = inv * l;
+
+            let (cx, cy) = (0.0_f32, -r);
+            let (ox, oy) = (o.x - cx, o.y - cy);
+            let a = dir.x * dir.x + dir.y * dir.y;
+            if a <= 1e-8 {
+                return None;
+            }
+            let b = 2.0 * (ox * dir.x + oy * dir.y);
+            let c = ox * ox + oy * oy - r * r;
+            let disc = b * b - 4.0 * a * c;
+            if disc < 0.0 {
+                return None;
+            }
+            let sq = disc.sqrt();
+
+            // The window is the part of the cylinder in front (cos > 0); from inside the
+            // cylinder that is the far intersection.
+            for d in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
+                if d <= 0.0 {
+                    continue;
+                }
+                let p = o + dir * d;
+                let (px, py) = (p.x - cx, p.y - cy);
+                if py <= 0.0 {
+                    continue;
+                }
+                let s = px.atan2(py) * r + scale_x / 2.0;
+                let z = p.z + scale_z / 2.0;
+                if (0.0..scale_x).contains(&s) && (0.0..scale_z).contains(&z) {
+                    return Some((d, s / scale_x, 1.0 - z / scale_z));
+                }
+            }
+
             return None;
         }
 
@@ -188,8 +242,6 @@ impl Window {
         }
 
         // 3) Calculate intersection point on XZ plane.
-
-        let (scale_x, scale_z) = inner.scale;
 
         let p = l0 + l * d;
         let p = inner.rot.conjugate() * (p - p0) + Vector3::new(scale_x / 2.0, 0.0, scale_z / 2.0); // p - p0: apply inverse transformation of p0 to p.
@@ -226,6 +278,6 @@ impl Model for Window {
         let inner = self.inner.borrow();
         // The window is flat (y = 0), so the y scale carries the opacity to the shader.
 
-        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, inner.opacity, inner.scale.1), &inner.rot, &inner.pos)
+        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, inner.opacity, inner.scale.1), &inner.rot, &inner.pos, inner.curve_radius)
     }
 }

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak as ArcWeak};
 
-use cgmath::{Deg, Quaternion, Rotation3, Vector3, Zero};
+use cgmath::{Deg, Quaternion, Rad, Rotation3, Vector3, Zero};
 use url::Url;
 
 use crate::APP_VERSION;
@@ -170,6 +170,10 @@ struct RestartInfo {
 // Level selection like in Beat Saber: tabs with the music packs (imported from Beat Saber),
 // the own maps, the favorites and the search (local songs and BeatSaver).
 const PACK_ID_CUSTOM: &str = "rsaber:custom";
+// _Color of the menu's fog ring, set by InstancedMaterialLightWithId (light id 1 of
+// DefaultMenuLightsPreset: MenuEnvLight3 (0.204, 0.333, 0.416), alpha 1; _intensity 3, not HDR):
+// rgb converted to linear by Unity, alpha = 1 * 3.
+const MENU_FOG_RING_COLOR: [f32; 4] = [0.0343, 0.0908, 0.1441, 3.0];
 const MENU_BACKGROUND: [f64; 3] = [0.006, 0.010, 0.022]; // Linear, dark blue like Beat Saber's menu.
 const MENU_STARS: usize = 300;
 const TAB_PACKS: i32 = 0;
@@ -362,8 +366,8 @@ impl Menu {
         let leaderboard_window = model_reg.create(window_param);
         leaderboard_window.set_visible(true);
         leaderboard_window.set_scale(1.5, 2.1);
-        leaderboard_window.set_pos(&Vector3::new(2.3, 1.9, 1.5));
-        leaderboard_window.set_rot(&Quaternion::from_angle_z(Deg(-50.0)));
+        // Right of the level selection (3.6 m wide) on the curved screen system.
+        place_on_screen_cylinder(&leaderboard_window, -(3.6 / 2.0 + 1.5 / 2.0) / SCREEN_CURVE_RADIUS, 1.5);
 
         // Setup settings window (player options, like in Beat Saber).
 
@@ -542,13 +546,10 @@ impl Menu {
         settings_window.set_visible(true);
         // Same 2.4 mm per px as the level selection (Beat Saber: all screens share the scale of the
         // ScreenContainer). Beat Saber places the left screen right next to the main screen on the
-        // curved screen system (anchored x -140 = main half width 80 + left half width 60), so the
-        // flat window is turned to the player with its inner edge at the edge of the level selection.
-        let settings_angle = 62.6_f32;
-        let settings_dist = 2.7_f32;
+        // curved screen system (anchored x -140 = main half width 80 + left half width 60): here
+        // next to the main menu (3.84 m) on the same cylinder.
         settings_window.set_scale(2.88, 1.92);
-        settings_window.set_pos(&Vector3::new(-settings_dist * settings_angle.to_radians().sin(), settings_dist * settings_angle.to_radians().cos(), 1.55));
-        settings_window.set_rot(&Quaternion::from_angle_z(Deg(settings_angle)));
+        place_on_screen_cylinder(&settings_window, (3.84 / 2.0 + 2.88 / 2.0) / SCREEN_CURVE_RADIUS, 1.55);
 
         // Main menu like in Beat Saber: shown at the start, the level selection after a level.
 
@@ -1504,7 +1505,7 @@ impl Menu {
         search_window.set_visible(in_solo && !has_results); // Results first (see below).
         leaderboard_window.set_visible(in_solo && !has_results);
         search_window.set_scale(3.6, 2.04);
-        search_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+        place_on_screen_cylinder(&search_window, 0.0, 1.55);
 
         // Setup results window: after a level like in Beat Saber, in place of the level
         // selection ("FORTFAHREN" shows the level selection, the restart button plays the
@@ -1581,7 +1582,7 @@ impl Menu {
         let results_window = model_reg.create(window_param);
         results_window.set_visible(has_results);
         results_window.set_scale(2.4, 1.824); // 2.4 mm per px like the level selection.
-        results_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+        place_on_screen_cylinder(&results_window, 0.0, 1.55);
 
         // Setup main menu window.
 
@@ -1596,23 +1597,31 @@ impl Menu {
 
         model_reg.set_clear_color(MENU_BACKGROUND);
 
-        let floor = model_reg.create(FloorParam::new(&Color([MENU_BACKGROUND[0] as f32, MENU_BACKGROUND[1] as f32, MENU_BACKGROUND[2] as f32]), 0, 0));
+        let models_opt = if Settings::get().bs_environment {
+            crate::environment::load_models()
+        } else {
+            None
+        };
+
+        let dirt_opt = models_opt.as_ref().and_then(|models| models.get_texture_repeat(MENU_FLOOR_DIRT_TEXTURE, &output_device));
+        let floor = model_reg.create(FloorParam::new(&Color([MENU_BACKGROUND[0] as f32, MENU_BACKGROUND[1] as f32, MENU_BACKGROUND[2] as f32]), 0, 0).with_dirt(dirt_opt));
         floor.set_visible(true);
         floor.set_scale(200.0, 200.0);
         floor.set_pos(&Vector3::zero());
         Self::create_stars(&mut model_reg);
+
+        // Glowing ring around the menu (Beat Saber: MenuFogRing).
+
+        let ring_tex_opt = models_opt.as_ref().and_then(|models| models.get_texture_repeat(MENU_FOG_RING_TEXTURE, &output_device));
+        let fog_ring = model_reg.create(FogRingParam::new(ring_tex_opt));
+        fog_ring.set_color(MENU_FOG_RING_COLOR);
+        fog_ring.set_visible(true);
 
         // Setup sabers.
 
         let color_scheme = ColorScheme::default();
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
-
-        let models_opt = if Settings::get().bs_environment {
-            crate::environment::load_models()
-        } else {
-            None
-        };
 
         let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt);
 
@@ -2708,7 +2717,7 @@ impl Menu {
         let main_menu_window = model_reg.create(window_param);
         main_menu_window.set_visible(!in_solo);
         main_menu_window.set_scale(3.84, 1.92); // 2.4 mm per px like the level selection.
-        main_menu_window.set_pos(&Vector3::new(0.0, 2.7, 1.55));
+        place_on_screen_cylinder(&main_menu_window, 0.0, 1.55);
         main_menu_window
     }
 
@@ -3213,4 +3222,19 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     };
 
     [r + m, g + m, b + m]
+}
+
+// Beat Saber's screens (MenuCore ScreenSystem/ScreenContainer) are curved canvases
+// (CurvedCanvasSettings._radius 140 UI units) at 2.9 / 0.02 = 145 units in front of the player:
+// the cylinder axis is just in front of the player. Same ratio here for the screens 2.7 m away.
+const SCREEN_DIST: f32 = 2.7;
+const SCREEN_CURVE_RADIUS: f32 = SCREEN_DIST * 140.0 / 145.0;
+
+// Places a window at the angle (rad, positive: left) on the curved screen system.
+fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {
+    let r = SCREEN_CURVE_RADIUS;
+    let center_y = SCREEN_DIST - r;
+    window.set_curve_radius(r);
+    window.set_pos(&Vector3::new(-r * angle.sin(), center_y + r * angle.cos(), height));
+    window.set_rot(&Quaternion::from_angle_z(Rad(angle)));
 }

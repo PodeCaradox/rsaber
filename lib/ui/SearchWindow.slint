@@ -16,7 +16,7 @@ global LocalConst {
     out property<length> tile: 118px;
     out property<length> tile-step: 126px;
     out property<length> row-height: 80px;
-    out property<length> cover-wh: 66px;
+    out property<length> cover-wh: 77px; // Beat Saber: CoverImage 7.7 units of the 8 units high cell.
     out property<length> detail-cover-wh: 132px;
     out property<length> pack-cover-wh: 430px;
 }
@@ -187,11 +187,17 @@ component Song {
 
     Rectangle {
         border-radius: 6px;
-        background: root.item.active ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? Const.bs-row-hover : #00000000);
+        // Beat Saber (LevelListTableCell.RefreshVisuals): the background (ImageView with a
+        // horizontal gradient color0 (alpha 0) -> color1 (alpha 1)) is only shown when selected or
+        // highlighted, tinted with _selectedBackgroundColor, _highlightBackgroundColor or
+        // _selectedAndHighlightedBackgroundColor.
+        background: root.item.active
+            ? (touch.has-hover ? @linear-gradient(90deg, #00c0ff00 0%, Const.bs-row-selected-hover 100%) : @linear-gradient(90deg, #00c0ff00 0%, Const.bs-row-selected 100%))
+            : (touch.has-hover ? @linear-gradient(90deg, #ffffff00 0%, Const.bs-row-highlight 100%) : #00000000);
 
         HorizontalLayout {
-            padding-left: 6px;
-            padding-right: 12px;
+            padding-left: 8px; // Beat Saber: cover at x 0.8 units.
+            padding-right: 20px; // Beat Saber: time at 2 units from the right.
             spacing: 12px;
             alignment: stretch;
 
@@ -227,10 +233,11 @@ component Song {
                 horizontal-stretch: 1;
                 alignment: center;
 
+                // Beat Saber: SongName 4 units (40 px), white, italic; SongAuthor 3 units, white 75 %.
                 BsText {
-                    height: 42px;
+                    height: 44px;
                     text: root.item.title;
-                    font-size: 36px;
+                    font-size: 40px;
                     vertical-alignment: center;
                 }
 
@@ -241,15 +248,15 @@ component Song {
 
                     BsText {
                         text: root.item.artist;
-                        color: root.item.active ? #ffffffd8 : Const.bs-text-dim;
-                        font-size: 25px;
+                        color: Const.bs-text-secondary;
+                        font-size: 30px;
                         horizontal-stretch: 0;
                     }
 
                     if (root.item.uploader-name != "") : BsText {
                         text: "[" + root.item.uploader-name + "]";
                         color: root.item.active ? #ffd0ea : Const.bs-mapper;
-                        font-size: 25px;
+                        font-size: 30px;
                         horizontal-stretch: 1;
                     }
                 }
@@ -280,10 +287,12 @@ component Song {
                 width: 78px;
                 alignment: center;
 
+                // Beat Saber: SongTime 4 units, white; SongBpm 3 units and MetronomeIcon 2 units,
+                // white 75 %.
                 BsText {
-                    height: 40px;
+                    height: 44px;
                     text: root.item.duration;
-                    font-size: 34px;
+                    font-size: 40px;
                     horizontal-alignment: right;
                     vertical-alignment: center;
                 }
@@ -295,15 +304,15 @@ component Song {
 
                     BsText {
                         text: root.item.bpm;
-                        color: root.item.active ? #ffffffd8 : Const.bs-text-dim;
-                        font-size: 24px;
+                        color: Const.bs-text-secondary;
+                        font-size: 30px;
                         horizontal-alignment: right;
                     }
 
                     Image {
-                        width: 16px;
+                        width: 20px;
                         source: @image-url("image/bs-metronome.svg");
-                        colorize: root.item.active ? #ffffffd8 : Const.bs-text-dim;
+                        colorize: Const.bs-text-secondary;
                         image-fit: contain;
                     }
                 }
@@ -363,7 +372,7 @@ component CharacteristicButton {
             : root.name == "Lightshow" ? @image-url("image/bs-char-lightshow.svg")
             : root.name == "Lawless" ? @image-url("image/bs-char-lawless.svg")
             : @image-url("image/bs-char-standard.svg");
-        colorize: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffa0);
+        colorize: root.active ? (touch.has-hover ? Const.bs-cell-selected-highlighted : Const.bs-cell-selected) : (touch.has-hover ? Const.bs-cell-highlighted : Const.bs-cell-normal);
         image-fit: contain;
     }
 
@@ -384,8 +393,10 @@ component DifficultyButton {
 
     BsText {
         text: root.text;
+        // Beat Saber: BeatmapDifficultySegmentedControl (TextSegmentedControl _fontSize 3, no cell
+        // background), text colors of the SelectableTextCell clips.
         font-size: 30px;
-        color: root.active ? Const.bs-cyan-light : (touch.has-hover ? #ffffff : #ffffffc0);
+        color: root.active ? (touch.has-hover ? Const.bs-cell-selected-highlighted : Const.bs-cell-selected) : (touch.has-hover ? Const.bs-cell-highlighted : Const.bs-cell-normal);
         horizontal-alignment: center;
         vertical-alignment: center;
     }
