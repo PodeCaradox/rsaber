@@ -3,13 +3,14 @@
 // note. The path is evaluated in the vertex shader (see p_arc.wgsl), the mesh only has the
 // parameter along the path, the side and the strip.
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use wgpu::BufferUsages;
 use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{InstArcBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{ARC_NOISE_TEXTURE, BsModels, InstArcBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, TexData, VertexPos, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Beat Saber: the slider prefabs for short (< 5 m), medium (< 15 m) and long arcs
@@ -17,12 +18,32 @@ use crate::ui::UIManagerRc;
 pub const ARC_SEGMENTS: [u32; 3] = [50, 150, 300];
 
 #[derive(Default)]
-pub struct ArcRibbonParam;
+pub struct ArcRibbonParam {
+    models_opt: Option<Rc<BsModels>>,
+}
 
 impl ArcRibbonParam {
     pub fn new() -> Self {
-        Self
+        Self {
+            models_opt: None,
+        }
     }
+
+    // Imported Beat Saber models with the noise texture of the arcs (arc_noise.tex), if available.
+    pub fn with_models(mut self, models_opt: Option<Rc<BsModels>>) -> Self {
+        self.models_opt = models_opt;
+        self
+    }
+}
+
+// Without the imported texture: streaks along the arc, like Beat Saber's MistNoise (average 0.4).
+fn generate_noise() -> TexData {
+    TexData::generate(64, 64, |u, v| {
+        let tau = std::f32::consts::TAU;
+        let a = (tau * (v * 5.0 + 0.3 * (tau * u).sin())).sin();
+        let b = (tau * (v * 11.0 + u * 2.0 + 0.5 * (tau * 2.0 * u).cos())).sin();
+        (0.4 + 0.35 * a + 0.2 * b).clamp(0.0, 1.0)
+    })
 }
 
 impl ModelFactory for ArcRibbonParam {
@@ -78,7 +99,19 @@ impl ModelFactory for ArcRibbonParam {
         Mesh::new(vertex_buf, index_buf, VertexShaderType::Pos, submeshes.into_boxed_slice())
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        // The noise texture is repeated along and across the strips.
+
+        for inst_sh_impl in inst_sh_impls.iter_mut() {
+            if let InstShaderImplType::Texture(texture) = inst_sh_impl && !texture.has_texture() {
+                let (sampler, view) = self.models_opt.as_ref().and_then(|models| models.get_texture_repeat(ARC_NOISE_TEXTURE, &output_device)).unwrap_or_else(|| {
+                    generate_noise().upload_repeat(&output_device)
+                });
+
+                texture.set_texture(&sampler, &view);
+            }
+        }
+
         ArcRibbon::new(handle)
     }
 }
@@ -93,7 +126,7 @@ impl ArcRibbon {
         Self {
             handle,
             buf: RefCell::new(InstArcBuf {
-                data: [[0.0; 4]; 9],
+                data: [[0.0; 4]; 10],
             }),
         }
     }

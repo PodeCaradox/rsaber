@@ -3,7 +3,9 @@
 // the color of the notes. The path is given in the space of the arc (x: right, h: height of the
 // final note positions, z: distance along the track from the head), every vertex moves like a
 // note that arrives at its time (including the rise of the notes in zone 2).
-// The noise texture of Beat Saber's material has no alpha (DXT1), so the strips are solid.
+// Fragment like Beat Saber's (material SliderCrossedStrips with _ALPHACHANNEL_RED, EDGE_FADE): the
+// alpha is the red channel of the noise texture (MistNoise, imported as arc_noise.tex) scrolled
+// along the arc, times a fade across each strip; the color is multiplied with the alpha and added.
 
 #COMMON#
 
@@ -24,8 +26,16 @@ struct VertexIn {
     @location(6) p5: vec4<f32>, // w: distance of zone 3 [m]
     @location(7) p6: vec4<f32>, // w: 1 = two segments (p0..p3, p3..p6), 0 = one (p0..p3)
     @location(8) color: vec4<f32>, // rgb times intensity, width [m]
-    @location(9) param: vec4<f32>, // y offset of the notes, height of the rise, unused, unused
+    @location(9) param: vec4<f32>, // y offset of the notes, height of the rise, random (_Random), length of the path [m] (_SliderLength)
+    @location(10) fade: vec4<f32>, // head fade length [m] (0: none), tail fade length [m] (0: none)
 }
+
+@group(1) @binding(0) var noise_smp: sampler;
+@group(1) @binding(1) var noise_tex: texture_2d<f32>;
+
+// Beat Saber: material SliderCrossedStrips (_MainTex_ST.xy, _UvPanning.xy).
+const UV_SCALE: vec2<f32> = vec2<f32>(0.1, 3.0);
+const UV_PANNING: vec2<f32> = vec2<f32>(1.8, 0.17);
 
 // Implementation
 
@@ -43,7 +53,9 @@ struct Arc {
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec3<f32>,
+    @location(0) color: vec4<f32>, // rgb, alpha of the vertex
+    @location(1) uv: vec2<f32>, // Noise texture
+    @location(2) side: f32, // 0..1 across the strip
 }
 
 fn bezier(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
@@ -127,13 +139,37 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
 
     let pos = m.pos + normal * ((in.pos.y - 0.5) * 2.0 * width);
 
+    // Beat Saber: fades at the head and the tail of the arc (_FadeoutMode, _HeadFadeLength,
+    // _TailFadeLength), along the path.
+    let len = in.param.w;
+    var ends = 1.0;
+    if in.fade.x > 0.0 {
+        let f = clamp(t * len / in.fade.x, 0.0, 1.0);
+        ends *= f * f;
+    }
+    if in.fade.y > 0.0 {
+        let f = clamp((1.0 - t) * len / in.fade.y, 0.0, 1.0);
+        ends *= f * f;
+    }
+
+    // Noise coordinates: along the path (scaled with its length) and across the strip (scaled
+    // with the width), both scrolling with the time.
+    let uv = vec2<f32>(t * len, (1.0 - in.pos.y) * 2.0 * width) * UV_SCALE + uni.time * UV_PANNING + vec2<f32>(in.param.z, 0.0);
+
     var out: VertexOut;
     out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4<f32>(pos, 1.0);
-    out.color = in.color.rgb * (fade_in * fade_out);
+    out.color = vec4<f32>(in.color.rgb, fade_in * fade_out * ends);
+    out.uv = uv;
+    out.side = 1.0 - in.pos.y;
 
     return out;
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 0.0);
+    // Fade across the strip: (1 - |2x - 1|)^2 (EDGE_FADE).
+    let edge = 1.0 - abs(in.side - 0.5) * 2.0;
+    let noise = textureSample(noise_tex, noise_smp, in.uv).r;
+    let alpha = edge * edge * noise * in.color.a;
+
+    return vec4<f32>(clamp(in.color.rgb * alpha, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
 }

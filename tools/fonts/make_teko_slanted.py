@@ -48,9 +48,12 @@ def main():
     font["post"].italicAngle = -SLANT_DEG
     font["hhea"].caretSlopeRise = 1000
     font["hhea"].caretSlopeRun = round(1000 * k)
-    font["head"].macStyle |= 0x02
+    # Marked as an upright regular face (weight 400): the font matching of the UI (Slint, which
+    # asks for normal style and weight) then always takes it, the slant is in the outlines.
+    font["head"].macStyle &= ~0x03
     os2 = font["OS/2"]
-    os2.fsSelection = (os2.fsSelection | 0x01) & ~0x40  # Italic, not regular.
+    os2.usWeightClass = 400
+    os2.fsSelection = (os2.fsSelection & ~0x21) | 0x40  # Regular, not italic/bold.
 
     name_table = font["name"]
     for rec in list(name_table.names):

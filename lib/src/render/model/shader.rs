@@ -1213,7 +1213,7 @@ const INST_FAKEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See ver
 
 // Arc like Beat Saber's sliders (Custom/SliderNoteCrossedStrips): two crossed additive strips
 // along a Bezier path, which is evaluated and moved in the vertex shader (see p_arc.wgsl).
-const INST_ARC_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ARC_ATTRS: [VertexAttribute; 10] = vertex_attr_array![ // See vertex shader->@location().
     1 => Float32x4, // p0, w: time until the head arrives
     2 => Float32x4, // p1, w: speed
     3 => Float32x4, // p2, w: duration of zone 3
@@ -1222,7 +1222,8 @@ const INST_ARC_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex s
     6 => Float32x4, // p5, w: distance of zone 3
     7 => Float32x4, // p6, w: two segments
     8 => Float32x4, // color (rgb times intensity), width
-    9 => Float32x4, // y offset of the notes, height of the rise
+    9 => Float32x4, // y offset of the notes, height of the rise, random, length of the path
+    10 => Float32x4, // head and tail fade lengths
 ];
 
 #[repr(C)]
@@ -1296,7 +1297,7 @@ impl InstTexture {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstArcBuf {
-    pub data: [[f32; 4]; 9],
+    pub data: [[f32; 4]; 10],
 }
 
 #[expect(non_snake_case)]
@@ -1511,7 +1512,7 @@ impl InstShaderType {
             InstShaderType::BurnMark => InstShaderImplType::BurnMark(InstBurnMark::new()),
             InstShaderType::Saber => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bind group.
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => InstShaderImplType::Texture(InstTexture::new()),
-            InstShaderType::Arc => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bindings.
+            InstShaderType::Arc => InstShaderImplType::Texture(InstTexture::new()), // Noise texture.
         }
     }
 }

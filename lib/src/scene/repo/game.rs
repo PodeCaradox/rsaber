@@ -66,10 +66,16 @@ const ARC_MID_MOD_Z: f32 = 0.15;
 const ARC_MID_MOD_Y: f32 = 0.25;
 const ARC_MID_MOD_X: f32 = 0.25;
 const ARC_WIDTH: f32 = 0.15; // [m]
-const ARC_SHORT_HEAD_INTENSITY: f32 = 1.2;
-const ARC_LONG_HEAD_INTENSITY: f32 = 0.8;
+// Beat Saber: SliderIntensityEffect of the slider prefabs (_shortSliderHeadIntensity,
+// _longSliderHeadIntensity, _tailIntensity); an arc is long if it lasts at least the half jump
+// duration (SliderIntensityEffect.Init).
+const ARC_SHORT_HEAD_INTENSITY: f32 = 1.0;
+const ARC_LONG_HEAD_INTENSITY: f32 = 0.5;
 const ARC_TAIL_INTENSITY: f32 = 1.5;
-const ARC_LONG_DURATION: f32 = 1.0; // [s] TODO: Beat Saber passes it to SliderIntensityEffect.Init, the value is estimated.
+// Beat Saber: SliderShaderHelper.SetInitialProperties, fade at an end of the arc [m] (with a note
+// there / without), only at ends without a connected arc (_FadeoutMode).
+const ARC_FADE_WITH_NOTE: f32 = 0.4;
+const ARC_FADE_WITHOUT_NOTE: f32 = 1.0;
 const ARC_ATTRACT_DIST: f32 = 0.5; // [m] Saber near the arc (vibration), estimated like the attractor fade length.
 const ARC_MAX_SEGMENT_LEN: [f32; 2] = [5.0, 15.0]; // [m] Short and medium arcs (see ARC_SEGMENTS).
 
@@ -305,6 +311,9 @@ struct ArcInfo {
     points: [[f32; 3]; 7], // Control points in the space of the arc (x, height, distance from the head).
     two_segments: bool,
     segments_index: u16,
+    len: f32, // Length of the path [m]
+    fade: [f32; 2], // Fade lengths at the head and the tail [m] (0: none)
+    random: f32, // Offset of the noise texture
     arc: Rc<ArcRibbon>,
 }
 
@@ -726,13 +735,28 @@ impl Game {
                 NoteType::Right => (1, color_r),
             };
 
-            let head_intensity = if tail_ts - head_ts < ARC_LONG_DURATION {
+            let head_intensity = if tail_ts - head_ts < zone_info.in23_t {
                 ARC_SHORT_HEAD_INTENSITY
             } else {
                 ARC_LONG_HEAD_INTENSITY
             };
 
-            let arc = model_reg.create(ArcRibbonParam::new());
+            let arc = model_reg.create(ArcRibbonParam::new().with_models(models_opt.clone()));
+
+            // Ends: fade only where no other arc continues (Beat Saber: hasHeadSlider, hasTailSlider),
+            // shorter with a note at the end.
+            let same_point = |bpm_pos: f32, x: f32, y: f32, bpm_pos2: f32, x2: f32, y2: f32| (bpm_pos - bpm_pos2).abs() < 1.0e-3 && x == x2 && y == y2;
+            let has_head_slider = sliders.iter().any(|other| other.note_type == slider.note_type && same_point(other.tail_bpm_pos, other.tail_x, other.tail_y, slider.bpm_pos, slider.x, slider.y));
+            let has_tail_slider = sliders.iter().any(|other| other.note_type == slider.note_type && same_point(other.bpm_pos, other.x, other.y, slider.tail_bpm_pos, slider.tail_x, slider.tail_y));
+            let tail_note = beatmap.get_notes().iter().any(|note_data| note_at(note_data, slider.tail_bpm_pos, slider.tail_x, slider.tail_y, slider.note_type));
+            let fade_len = |note: bool| if note { ARC_FADE_WITH_NOTE } else { ARC_FADE_WITHOUT_NOTE };
+            let fade = [
+                if has_head_slider { 0.0 } else { fade_len(head_note) },
+                if has_tail_slider { 0.0 } else { fade_len(tail_note) },
+            ];
+
+            // Beat Saber: SliderController.randomValue (offset of the noise), deterministic here.
+            let random = ((slider.bpm_pos * 12.9898 + slider.x * 78.233 + slider.y * 37.719).sin() * 43758.547).fract().abs();
 
             arc_infos.push(Rc::new(ArcInfo {
                 head_ts,
@@ -745,6 +769,9 @@ impl Game {
                 points,
                 two_segments,
                 segments_index,
+                len,
+                fade,
+                random,
                 arc,
             }));
         }
@@ -951,10 +978,12 @@ impl Game {
 
         // Performance display above the frame rate (see Settings::show_perf).
 
-        let perf_hud = model_reg.create(WindowParam::new(400, 100, || PerfHud::new().unwrap()));
+        // Large enough to be read in screenshots and recordings of the headset (text as large as
+        // the song time): 800 x 400 px at 3 mm per px, its bottom edge above the frame rate.
+        let perf_hud = model_reg.create(WindowParam::new(800, 400, || PerfHud::new().unwrap()));
         perf_hud.set_visible(show_huds && hud_settings.show_perf);
-        perf_hud.set_scale(1.2, 0.3);
-        perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 0.17)));
+        perf_hud.set_scale(2.4, 1.2);
+        perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 0.6)));
         perf_hud.set_rot(&combo_rot);
         let perf_hud_weak = perf_hud.as_weak::<PerfHud>();
 
@@ -1656,8 +1685,11 @@ impl Scene for Game {
 
             let stats = self.stats.get_inner();
             let ms = |us: u32| format!("{:.1}", us as f32 / 1000.0).replace('.', ",");
-            let passes = stats.gpu_passes.iter().zip(stats.gpu_pass_names.iter()).filter(|(_, name)| !name.is_empty()).map(|(us, name)| format!("{} {}", name, ms(*us))).collect::<Vec<_>>().join(" · ");
-            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} · {} Draws · {} Pipel.", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), passes, stats.draw_calls, stats.pipeline_changes);
+            // One line per GPU pass (most expensive first), so the user can read what costs the most.
+            let mut passes = stats.gpu_passes.iter().zip(stats.gpu_pass_names.iter()).filter(|(_, name)| !name.is_empty()).map(|(us, name)| (*us, name.clone())).collect::<Vec<_>>();
+            passes.sort_by(|a, b| b.0.cmp(&a.0));
+            let passes = passes.iter().map(|(us, name)| format!("{} {} ms", name, ms(*us))).collect::<Vec<_>>().join("\n");
+            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel.\n{}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, passes);
 
             self.ui_loop.add_callback({
                 let perf_hud_weak = self.perf_hud_weak.clone();
@@ -2184,7 +2216,8 @@ impl Obj for ArcObj {
                 [p[5][0], p[5][1], p[5][2], zone_info.in3_dist],
                 [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
                 [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
-                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR + jump_offset_y, 0.0, 0.0],
+                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR + jump_offset_y, arc_info.random, arc_info.len],
+                [arc_info.fade[0], arc_info.fade[1], 0.0, 0.0],
             ],
         });
 

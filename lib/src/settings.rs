@@ -126,7 +126,12 @@ pub struct Settings {
     pub color_scheme: String, // "user0".."user3" or the name of an environment (its default colors)
     pub user_color_schemes: [UserColorScheme; USER_COLOR_SCHEMES],
     pub bloom: bool, // Cheap bloom (glow of the bright lights over the image).
+    // Version of the stored settings (missing in older files: 0), see migrate().
+    #[serde(default)]
+    pub version: u32,
 }
+
+const SETTINGS_VERSION: u32 = 1;
 
 // Values needed every frame (room adjustment), without cloning all settings.
 #[derive(Clone, Copy, Debug)]
@@ -152,13 +157,16 @@ impl Default for Settings {
             volume: 1.0,
             saber_trail_intensity: 0.5,
             no_texts_and_huds: false,
-            advanced_hud: false,
+            advanced_hud: true, // Like the Beat Saber reference of the user (score, % and rank shown).
             room_center: [0.0; 3],
             room_rotation: 0.0,
             override_colors: false,
             color_scheme: "user0".to_string(),
             user_color_schemes: [UserColorScheme::default(); USER_COLOR_SCHEMES],
-            bloom: true,
+            // Beat Saber on the Steam Frame draws no glow over the notes (their colors stay
+            // pure in the reference screenshots), so the extra bloom overlay is off.
+            bloom: false,
+            version: SETTINGS_VERSION,
         }
     }
 }
@@ -193,8 +201,20 @@ impl Settings {
     fn load() -> Settings {
         get_path()
             .and_then(|path| fs::read_to_string(path).ok())
-            .and_then(|buf| serde_json::from_str(&buf).ok())
+            .and_then(|buf| serde_json::from_str::<Settings>(&buf).ok())
+            .map(Settings::migrate)
             .unwrap_or_default()
+    }
+
+    // Settings stored by older versions get the new defaults of changed settings.
+    fn migrate(mut self) -> Settings {
+        if self.version < 1 {
+            self.bloom = false;
+            self.advanced_hud = true;
+        }
+
+        self.version = SETTINGS_VERSION;
+        self
     }
 
     fn save(&self) {

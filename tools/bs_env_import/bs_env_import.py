@@ -2641,9 +2641,30 @@ def export_chain_arc_models(env, store, model_dir):
     """Chain links and arcs (Beat Saber: BurstSliderNote, the slider prefabs):
     - note_slice_l, note_slice_r: halves of the link (CubeNoteSliceHD) in the space of the notes.
     - link_circle: quad of the dot on the link (NoteCircleGlow, the texture of the note dot).
-    The arcs need no data: the noise texture of SliderCrossedStrips is DXT1 without alpha
-    and therefore has no visible effect."""
+    - arc_noise.tex: the noise of the arcs (SliderCrossedStrips: _MainTex MistNoise, DXT1). The
+      material has _ALPHACHANNEL_RED: the red channel is the alpha of the strips."""
     done = []
+
+    for go_name in ("ShortSlider", "LongSlider", "MediumSlider"):
+        slider = _node_of(env, go_name)
+        renderer = _child(slider, "Slider_MeshRenderer") if slider is not None else None
+        tex = _main_tex(_renderer_material(renderer)) if renderer is not None else None
+        if tex is None:
+            continue
+        w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+        data = _texture_data(env, tex)
+        if data is None or fmt not in (3, 4, 10):
+            print("  Models: arc noise texture unsupported (format {})".format(fmt))
+            break
+        if fmt == 10:
+            rgba = _decode_dxt1(data[:((w + 3) // 4) * ((h + 3) // 4) * 8], w, h)
+            red = bytes(rgba[0::4])
+        else:
+            step = 3 if fmt == 3 else 4
+            red = bytes(data[0:w * h * step:step])
+        _write_tex_r8(os.path.join(model_dir, "arc_noise.tex"), w, h, red)
+        done.append("arc noise")
+        break
 
     link = _node_of(env, "BurstSliderNote")
     cube = _child(link, "NoteCube") if link is not None else None

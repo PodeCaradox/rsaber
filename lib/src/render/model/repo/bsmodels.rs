@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use hashbrown::HashMap;
-use wgpu::{BufferUsages, FilterMode, MipmapFilterMode, Sampler, TextureFormat, TextureView};
+use wgpu::{AddressMode, BufferUsages, FilterMode, MipmapFilterMode, Sampler, TextureFormat, TextureView};
 use wgpu::util::BufferInitDescriptor;
 
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
@@ -25,7 +25,9 @@ pub struct BsModels {
 // bloom post-processing (sabers: Custom/Parametric3SliceSprite, walls: Custom/ParametricBoxFakeGlow).
 pub const SABER_GLOW_TEXTURE: &str = "saber_glow";
 pub const OBSTACLE_GLOW_TEXTURE: &str = "obstacle_glow";
-pub const BS_TEXTURES: [&str; 2] = [SABER_GLOW_TEXTURE, OBSTACLE_GLOW_TEXTURE];
+// Noise of the arcs (SliderCrossedStrips: red channel of MistNoise, repeated).
+pub const ARC_NOISE_TEXTURE: &str = "arc_noise";
+pub const BS_TEXTURES: [&str; 3] = [SABER_GLOW_TEXTURE, OBSTACLE_GLOW_TEXTURE, ARC_NOISE_TEXTURE];
 
 // 8-bit texture (alpha) with all mip levels, rows as stored by Unity (starting at the bottom).
 pub struct TexData {
@@ -80,8 +82,19 @@ impl TexData {
 
     // Sampler (linear, clamp to edge) and texture (R8).
     pub fn upload(&self, output_device: &OutputDeviceRc) -> (Sampler, TextureView) {
+        self.upload_with(output_device, AddressMode::ClampToEdge)
+    }
+
+    // Like upload(), but the texture is repeated.
+    pub fn upload_repeat(&self, output_device: &OutputDeviceRc) -> (Sampler, TextureView) {
+        self.upload_with(output_device, AddressMode::Repeat)
+    }
+
+    fn upload_with(&self, output_device: &OutputDeviceRc, address_mode: AddressMode) -> (Sampler, TextureView) {
         let view = output_device.create_texture_2d_mips(self.width, self.height, self.mip_count, TextureFormat::R8Unorm, 1, &self.data);
         let sampler = output_device.create_sampler(&OutputSamplerDesc {
+            address_mode_u: address_mode,
+            address_mode_v: address_mode,
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             mipmap_filter: MipmapFilterMode::Linear,
@@ -123,6 +136,15 @@ impl BsModels {
 
     pub fn set_texture(&mut self, name: &str, tex: TexData) {
         self.textures.insert(name.to_string(), tex);
+    }
+
+    // Like get_texture(), but repeated (a separate upload with its own sampler).
+    pub fn get_texture_repeat(&self, name: &str, output_device: &OutputDeviceRc) -> Option<(Sampler, TextureView)> {
+        let tex = self.textures.get(name)?;
+        let key = format!("{name}#repeat");
+        let mut gpu = self.textures_gpu.borrow_mut();
+
+        Some(gpu.entry(key).or_insert_with(|| tex.upload_repeat(output_device)).clone())
     }
 
     // Sampler and texture of an imported texture (see BS_TEXTURES), uploaded once.
