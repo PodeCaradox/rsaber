@@ -3161,6 +3161,83 @@ def export_ui_sprites(shared_bundles, bundle_dir, out_dir):
     print("  UI sprites: {} of {}{}".format(len(done), len(UI_SPRITES), " (missing: {})".format(", ".join(missing)) if missing else ""))
 
 
+def _tex_env(mat, name):
+    """Texture of a material property or None."""
+    if mat is None:
+        return None
+    for entry in mat["m_SavedProperties"]["m_TexEnvs"]:
+        if entry["first"] == name and entry["second"]["m_Texture"].get("m_PathID"):
+            return mat["__file"].deref(entry["second"]["m_Texture"])
+    return None
+
+
+def export_menu_textures(shared_bundles, bundle_dir, out_dir):
+    """Textures of Beat Saber's menu environment (DefaultMenuEnvironment) as out_dir/models/*.tex:
+    - menu_fog_ring.tex: MenuFogRing (material MenuFogRing, Custom/CustomParticles with SQUARE_ALPHA,
+      _AlphaMultiplier 2; InstancedMaterialLightWithId _intensity 3, light alpha 1). The alpha is
+      stored squared like the shader does it before the bloom pre-pass blurs it:
+      a = 6 * tex.a, saturate(a) * a, stored / 6, so that the mip levels are the blurred values.
+    - menu_floor_dirt.tex: _DirtTex (Concrete, red, linear) of the MenuFloor material
+      (Custom/SimpleLit, occlusion = 1 - _OcclusionIntensity + _OcclusionIntensity * dirt).
+    Personal use only, never commit them."""
+    try:
+        from PIL import Image
+    except ImportError:
+        print("  Menu textures skipped: Pillow is not installed")
+        return
+    env = Environment()
+    for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
+        env.load_bundle(path)
+
+    ring_mat = floor_mat = None
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_GAMEOBJECT:
+                continue
+            try:
+                go = sf.read(path_id)
+            except Exception:
+                continue
+            name = go.get("m_Name")
+            if ring_mat is None and name == "MenuFogRing (1)" and _script_of(go, "InstancedMaterialLightWithId") is not None:
+                ring_mat = _renderer_material(go)
+            elif floor_mat is None and name == "BasicMenuGround":
+                mat = _renderer_material(go)
+                if mat is not None and mat.get("m_Name") == "MenuFloor":
+                    floor_mat = mat
+        if ring_mat is not None and floor_mat is not None:
+            break
+
+    model_dir = os.path.join(out_dir, "models")
+    os.makedirs(model_dir, exist_ok=True)
+    done = []
+
+    tex = _main_tex(ring_mat)
+    alpha = _texture_alpha(env, tex) if tex is not None else None
+    if alpha is not None:
+        w, h, px = alpha
+        mult = 2.0 * 3.0  # _AlphaMultiplier * light alpha * _intensity
+        def sq(v):
+            a = mult * v / 255.0
+            return int(round(255.0 * min(a, 1.0) * a / mult))
+        lut = bytes(sq(i) for i in range(256))
+        _write_tex_r8(os.path.join(model_dir, "menu_fog_ring.tex"), w, h, bytes(px).translate(lut))
+        done.append("fog ring")
+
+    tex = _tex_env(floor_mat, "_DirtTex")
+    img = _texture_rgba_image(env, tex) if tex is not None else None
+    if img is not None:
+        r = img.split()[0].tobytes()
+        if tex.get("m_ColorSpace", 1) == 1:  # sRGB: stored linear
+            def to_linear(v):
+                return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            r = r.translate(bytes(max(0, min(255, int(round(255.0 * to_linear(i / 255.0))))) for i in range(256)))
+        _write_tex_r8(os.path.join(model_dir, "menu_floor_dirt.tex"), img.width, img.height, r)
+        done.append("floor dirt")
+
+    print("  Menu textures: {}".format(", ".join(done) if done else "not found"))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -3208,6 +3285,11 @@ def main():
         export_ui_sprites(shared, bundle_dir, args.out_dir)
     except Exception as e:
         print("  UI sprites failed: {}".format(e))
+
+    try:
+        export_menu_textures(shared, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  Menu textures failed: {}".format(e))
 
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 

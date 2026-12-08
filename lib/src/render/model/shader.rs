@@ -314,11 +314,12 @@ impl InstGridBuf {
     }
 }
 
-const INST_WINDOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See vertex shader->@location().
+const INST_WINDOW_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
     12 => Uint32x2, // bind_id
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
+    11 => Float32, // curve_radius (0: flat)
 ];
 
 pub struct InstWindow {
@@ -376,13 +377,17 @@ impl InstWindow {
 pub struct InstWindowBuf {
     bind_id: [u32; 2],
     model_buf: ModelBuf,
+    curve_radius: f32,
 }
 
 impl InstWindowBuf {
-    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    // curve_radius: radius (m) of the cylinder the window is bent on (like Beat Saber's
+    // CurvedCanvasSettings), the edges bend toward the viewer; 0 for a flat window.
+    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, curve_radius: f32) -> Self {
         Self {
             bind_id: [sampler_id.0, texture_id.0],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+            curve_radius,
         }
     }
 }
@@ -1269,6 +1274,17 @@ pub struct InstEnvGlowBuf {
     pub pos: [f32; 3],
 }
 
+// Glowing ring of the menu (Beat Saber's MenuFogRing, see p_fogring.wgsl).
+const INST_FOGRING_ATTRS: [VertexAttribute; 1] = vertex_attr_array![ // See vertex shader->@location().
+    15 => Float32x4, // color: rgb (linear), alpha
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstFogRingBuf {
+    pub color: [f32; 4],
+}
+
 // A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.
 pub struct InstTexture {
     texture_opt: Option<(Sampler, TextureView)>,
@@ -1351,6 +1367,7 @@ pub mod InstShaderSize {
     pub static ObstacleGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
     pub static Arc: usize = mem::size_of::<super::InstArcBuf>();
     pub static EnvGlow: usize = mem::size_of::<super::InstEnvGlowBuf>();
+    pub static FogRing: usize = mem::size_of::<super::InstFogRingBuf>();
 }
 
 #[derive(Clone)]
@@ -1378,6 +1395,7 @@ pub enum InstShaderType {
     Arc, // Added to the frame.
     Bloom, // Full-screen, the blurred lights added to the frame (cheap bloom).
     EnvGlow, // Added to the frame.
+    FogRing, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -1404,6 +1422,7 @@ impl InstShaderType {
             InstShaderType::ObstacleGlow => "obstacleglow",
             InstShaderType::Arc => "arc",
             InstShaderType::EnvGlow => "envglow",
+            InstShaderType::FogRing => "fogring",
         }
     }
 
@@ -1431,6 +1450,7 @@ impl InstShaderType {
             InstShaderType::ObstacleGlow => (InstShaderSize::ObstacleGlow, INST_FAKEGLOW_ATTRS.as_slice()),
             InstShaderType::Arc => (InstShaderSize::Arc, INST_ARC_ATTRS.as_slice()),
             InstShaderType::EnvGlow => (InstShaderSize::EnvGlow, INST_ENVGLOW_ATTRS.as_slice()),
+            InstShaderType::FogRing => (InstShaderSize::FogRing, INST_FOGRING_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1462,6 +1482,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
+            InstShaderType::FogRing => false, // See is_late().
         }
     }
 
@@ -1470,7 +1491,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow)
+        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1486,7 +1507,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1525,7 +1546,7 @@ impl InstShaderType {
         match self { // TODO: Refactor match.
             InstShaderType::SimpleColor => InstShaderImplType::SimpleColor(InstSimpleColor::new()),
             InstShaderType::PhongColor => InstShaderImplType::PhongColor(InstPhongColor::new()),
-            InstShaderType::Grid => InstShaderImplType::Grid(InstGrid::new()),
+            InstShaderType::Grid => InstShaderImplType::Texture(InstTexture::new()), // Dirt of the menu floor (1x1 average without).
             InstShaderType::Window => InstShaderImplType::Window(InstWindow::new()),
             InstShaderType::Obstacle => InstShaderImplType::Obstacle(InstObstacle::new()),
             InstShaderType::Glow => InstShaderImplType::Glow(InstGlow::new()),
@@ -1542,6 +1563,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => InstShaderImplType::Texture(InstTexture::new()),
             InstShaderType::Arc => InstShaderImplType::Texture(InstTexture::new()), // Noise texture.
             InstShaderType::EnvGlow => InstShaderImplType::Texture(InstTexture::new()), // Glow textures of the environment.
+            InstShaderType::FogRing => InstShaderImplType::Texture(InstTexture::new()), // MenuFogRing texture.
         }
     }
 }

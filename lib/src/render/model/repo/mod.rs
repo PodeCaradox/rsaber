@@ -36,6 +36,9 @@ pub use envmesh::*;
 mod floor;
 pub use floor::*;
 
+mod fogring;
+pub use fogring::*;
+
 mod obstacle;
 pub use obstacle::*;
 

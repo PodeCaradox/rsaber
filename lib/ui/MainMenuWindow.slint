@@ -4,8 +4,10 @@ import { WindowBase } from "WindowBase.slint";
 // Main menu like in Beat Saber (MainMenuViewController, 160 x 80 UI units, 10 px per unit):
 // - cards SOLO, ONLINE, KAMPAGNE, GRUPPE (29 x 51 units, spacing 1, HorizontalLayoutGroup of
 //   MainContent): sprite <X>Button, highlighted <X>HighlightButton (ButtonSpriteSwap), overlay
-//   <X>ButtonOverlay with alpha 0.49 (additive), label font size 5.5 at the bottom (23 x 14,
-//   y -2.06),
+//   <X>ButtonOverlay, label font size 5.5 at the top (23 x 14, anchored top center at (-0.5, -2.1)),
+//   states by ButtonStaticAnimations (no scaling): BigMenuButtonNormal (overlay alpha 0.5, label
+//   alpha 1), BigMenuButtonHighlighted (overlay alpha 1, label alpha 1), BigMenuButtonPressed
+//   (overlay alpha 1, label alpha 0.749),
 // - small round buttons (SmallButtons: 10 x 10 units, spacing 3): options, help, editor, exit,
 //   sprite <X>Button, highlighted <X>HighlightButton, with a hover hint.
 // The sprites are imported from the own Beat Saber installation (tools/bs_env_import), without
@@ -61,18 +63,18 @@ component Card {
         height: 100%;
         source: root.overlay;
         image-fit: fill;
-        opacity: 0.49;
+        opacity: root.hl ? 1.0 : 0.5;
     }
 
     Text {
-        x: (parent.width - self.width) / 2;
-        y: parent.height - 2.06 * Unit.u - self.height;
+        x: (parent.width - self.width) / 2 - 0.5 * Unit.u;
+        y: 2.1 * Unit.u;
         width: 23 * Unit.u;
         height: 14 * Unit.u;
         text: root.label;
         font-family: Const.bs-font-slanted;
         font-size: 55px;
-        color: root.enabled ? #ffffff : #ffffff60;
+        color: !root.enabled ? #ffffff60 : (touch.pressed ? #ffffffbf : #ffffff);
         horizontal-alignment: center;
         vertical-alignment: center;
     }

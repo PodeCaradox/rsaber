@@ -20,6 +20,7 @@ struct VertexIn {
     @location(13) model_scale: vec3<f32>,
     @location(14) model_rot: vec4<f32>,
     @location(15) model_pos: vec3<f32>,
+    @location(11) curve_radius: f32,
 }
 
 // Implementation
@@ -36,8 +37,18 @@ struct VertexOut {
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
     let pos = in.pos;
 
+    // The window lies in the XZ plane and faces -Y. Curved like Beat Saber's curved canvases
+    // (CurvedCanvasSettings): the width is bent on a cylinder (axis Z) of curve_radius, the
+    // edges toward the viewer; the arc length keeps the width.
+    var local = vec3(pos.x * in.model_scale.x, 0.0, pos.z * in.model_scale.z);
+    let r = in.curve_radius;
+    if (r > 0.0) {
+        let a = local.x / r;
+        local = vec3(r * sin(a), -r * (1.0 - cos(a)), local.z);
+    }
+
     var out: VertexOut;
-    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(apply_all(pos, in.model_scale, in.model_rot, in.model_pos), 1);
+    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(apply_pos(apply_rot(local, in.model_rot), in.model_pos), 1);
     out.sampler_id = in.bind_id[0];
     out.texture_id = in.bind_id[1];
     out.orig_pos = pos.xz;

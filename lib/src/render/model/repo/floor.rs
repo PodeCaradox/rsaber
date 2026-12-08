@@ -6,7 +6,7 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{Color, InstGridBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{Color, InstGridBuf, TexData, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 const POS: f32 = 0.5;
@@ -14,6 +14,7 @@ const POS: f32 = 0.5;
 pub struct FloorParam {
     color: Color,
     div: (u32, u32),
+    dirt_opt: Option<(wgpu::Sampler, wgpu::TextureView)>,
 }
 
 impl FloorParam {
@@ -24,8 +25,15 @@ impl FloorParam {
         Self {
             color: *color,
             div: (div_x, div_y),
+            dirt_opt: None,
         }
-    }    
+    }
+
+    // Dirt texture of the menu floor (Beat Saber: MenuFloor _DirtTex, repeated, linear R8).
+    pub fn with_dirt(mut self, dirt_opt: Option<(wgpu::Sampler, wgpu::TextureView)>) -> Self {
+        self.dirt_opt = dirt_opt;
+        self
+    }
 }
 
 impl ModelFactory for FloorParam {
@@ -71,7 +79,13 @@ impl ModelFactory for FloorParam {
         Mesh::new(vertex_buf, index_buf, VertexShaderType::Pos, submeshes)
     }
 
-    fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+    fn create(mut self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
+        if let InstShaderImplType::Texture(texture) = &mut inst_sh_impls[0] && !texture.has_texture() {
+            // Without the imported dirt: its average (Concrete, linear red: 0.636).
+            let (sampler, view) = self.dirt_opt.take().unwrap_or_else(|| TexData::generate(1, 1, |_, _| 0.636).upload_repeat(&output_device));
+            texture.set_texture(&sampler, &view);
+        }
+
         Floor::new(self, handle)
     }
 }
