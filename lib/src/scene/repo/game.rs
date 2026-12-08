@@ -1047,10 +1047,12 @@ impl Game {
 
         // Large enough to be read in screenshots and recordings of the headset (text as large as
         // the song time): 800 x 400 px at 3 mm per px, its bottom edge above the frame rate.
-        let perf_hud = model_reg.create(WindowParam::new(800, 400, || PerfHud::new().unwrap()));
+        // 0.003 m per pixel, up to 15 lines (the measured parts of the scene, see the setting
+        // "Szene aufgeteilt messen"), the text is aligned at the bottom.
+        let perf_hud = model_reg.create(WindowParam::new(1000, 800, || PerfHud::new().unwrap()));
         perf_hud.set_visible(show_huds && hud_settings.show_perf);
-        perf_hud.set_scale(2.4, 1.2);
-        perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 0.6)));
+        perf_hud.set_scale(3.0, 2.4);
+        perf_hud.set_pos(&(Vector3::new(-2.0, 7.0, 0.92) + combo_rot * Vector3::new(0.0, 0.0, 0.105 + 1.02 + 1.2)));
         perf_hud.set_rot(&combo_rot);
         let perf_hud_weak = perf_hud.as_weak::<PerfHud>();
 
@@ -1775,7 +1777,14 @@ impl Scene for Game {
             let mut passes = stats.gpu_passes.iter().zip(stats.gpu_pass_names.iter()).filter(|(_, name)| !name.is_empty()).map(|(us, name)| (*us, name.clone())).collect::<Vec<_>>();
             passes.sort_by(|a, b| b.0.cmp(&a.0));
             let passes = passes.iter().map(|(us, name)| format!("{} {} ms", name, ms(*us))).collect::<Vec<_>>().join("\n");
-            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel.\n{}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, passes);
+            // Scene: draw calls and triangles per category, render size per eye and MSAA.
+            let k = |n: u32| if n >= 10_000 { format!("{}k", n / 1000) } else { n.to_string() };
+            let categories = crate::util::SCENE_CATEGORIES.iter().enumerate()
+                .filter(|(index, _)| stats.scene_draws[*index] > 0)
+                .map(|(index, name)| format!("{} {}/{}", name, stats.scene_draws[index], k(stats.scene_tris[index])))
+                .collect::<Vec<_>>().join(" · ");
+            let [width, height, samples] = stats.render_size;
+            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, width, height, samples, passes, categories);
 
             self.ui_loop.add_callback({
                 let perf_hud_weak = self.perf_hud_weak.clone();

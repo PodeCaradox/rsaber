@@ -83,6 +83,11 @@ impl EnvMeshData {
         surfaces.push(*param);
         (surfaces.len() - 1) as u32
     }
+
+    // Shader variant of a surface (see EnvLitParam::get_variant()).
+    fn get_surface_variant(&self, surface: u32) -> Option<u32> {
+        self.surfaces.borrow().get(surface as usize).map(|param| param.get_variant())
+    }
 }
 
 impl EnvLitSource for EnvMeshData {
@@ -383,6 +388,7 @@ impl ModelFactory for EnvLitMeshParam {
         }
 
         EnvLitMesh {
+            data: self.data,
             submesh: self.submesh,
             surface: self.surface,
             handle,
@@ -401,6 +407,7 @@ impl ModelFactory for EnvLitMeshParam {
 }
 
 pub struct EnvLitMesh {
+    data: Rc<EnvMeshData>,
     submesh: u16,
     surface: u32,
     handle: ModelHandle,
@@ -459,6 +466,18 @@ impl EnvLitMesh {
 }
 
 impl Model for EnvLitMesh {
+    fn get_sort_pos(&self, inst_index: u16) -> Option<Vector3<f32>> {
+        (inst_index == self.submesh).then(|| self.inner.borrow().pos)
+    }
+
+    fn get_variant(&self, inst_index: u16) -> Option<u32> {
+        if inst_index == self.submesh {
+            self.data.get_surface_variant(self.surface)
+        } else {
+            None
+        }
+    }
+
     fn fill_env_lit(&self, inst_index: u16) -> InstEnvLitBuf {
         assert!(inst_index == self.submesh);
 

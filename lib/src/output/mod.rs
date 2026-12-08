@@ -129,7 +129,10 @@ fn get_sample_count(adapter: &Adapter, color_format: TextureFormat) -> u32 {
     // MSAA is cheap on tile based GPUs (e.g. Adreno), since the multisampled attachments are
     // resolved on-chip. Still, it can be lowered with RSABER_MSAA to trade quality for GPU time.
 
-    let max_sample_count = env::var(ENV_MSAA).ok().and_then(|value| value.trim().parse::<u32>().ok()).filter(|count| *count > 0).unwrap_or(MAX_SAMPLE_COUNT);
+    // Upper limit: RSABER_MSAA or the setting "Kantenglättung" (like Beat Saber's
+    // antiAliasingLevel, 4 on standalone headsets).
+    let max_sample_count = env::var(ENV_MSAA).ok().and_then(|value| value.trim().parse::<u32>().ok()).filter(|count| *count > 0)
+        .unwrap_or_else(|| crate::settings::Settings::get().antialiasing.clamp(1, MAX_SAMPLE_COUNT));
 
     let mut sample_counts = adapter.get_texture_format_features(color_format).flags.supported_sample_counts();
     sample_counts.sort_unstable_by_key(|count| Reverse(*count));

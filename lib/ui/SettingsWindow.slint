@@ -419,6 +419,7 @@ export component SettingsWindow inherits WindowBase {
     in property<string> room-z-text: "0,00 m";
     in property<string> room-rot-text: "0°";
     in property<string> volume-text: "100 %";
+    in property<string> antialiasing-text: "4x MSAA";
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
     // Colors (Beat Saber: color scheme selection and editor)
@@ -433,6 +434,7 @@ export component SettingsWindow inherits WindowBase {
     in property<[color]> scheme-colors: [];
     in-out property<bool> bloom: false;
     in-out property<bool> show-perf: true;
+    in-out property<bool> split-scene: false;
     in property<string> env-info;
     in property<string> info-text; // Version and diagnostics of rsaber.
 
@@ -922,9 +924,27 @@ export component SettingsWindow inherits WindowBase {
                     }
                 }
 
+                StepperRow {
+                    label: "Kantenglättung (nach Neustart)";
+                    value: root.antialiasing-text;
+
+                    step(dir) => {
+                        root.step("antialiasing", dir);
+                    }
+                }
+
                 ToggleRow {
                     label: "Leistungsanzeige";
                     checked <=> root.show-perf;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                ToggleRow {
+                    label: "Szene aufgeteilt messen";
+                    checked <=> root.split-scene;
 
                     toggled => {
                         root.changed();

@@ -79,9 +79,19 @@ pub struct StatsInner {
     pub gpu_passes: [u32; MAX_GPU_PASSES], // [us]
     pub gpu_pass_names: [&'static str; MAX_GPU_PASSES],
     pub pipeline_changes: u32,
+    // Scene pass: draw calls and triangles per category (see SCENE_CATEGORIES), render size per
+    // eye and MSAA sample count.
+    pub scene_draws: [u32; SCENE_CATEGORIES.len()],
+    pub scene_tris: [u32; SCENE_CATEGORIES.len()],
+    pub render_size: [u32; 3], // width, height, samples
 }
 
-pub const MAX_GPU_PASSES: usize = 4;
+// Up to 8 measured parts: the scene can be split into several measured passes (setting
+// "Szene aufgeteilt messen").
+pub const MAX_GPU_PASSES: usize = 8;
+
+// Categories of the scene pass for the performance display (see InstShaderType::get_category()).
+pub const SCENE_CATEGORIES: [&str; 6] = ["Umgebung", "Glows", "Noten", "Säbel", "Wände", "UI"];
 
 impl Stats {
     pub fn new(comment: &'static str) -> Self {
@@ -97,6 +107,9 @@ impl Stats {
             gpu_passes: [0; MAX_GPU_PASSES],
             gpu_pass_names: [""; MAX_GPU_PASSES],
             pipeline_changes: 0,
+            scene_draws: [0; SCENE_CATEGORIES.len()],
+            scene_tris: [0; SCENE_CATEGORIES.len()],
+            render_size: [0; 3],
         };
 
         Self {

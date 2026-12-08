@@ -16,9 +16,9 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstArcBuf, InstBurnMarkBuf, InstEnvGlowBuf, InstEnvLitBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{envlit_variant_source, InstArcBuf, InstBurnMarkBuf, InstEnvGlowBuf, InstEnvLitBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
-use crate::util::StatsRc;
+use crate::util::{SCENE_CATEGORIES, StatsRc};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -119,6 +119,17 @@ pub trait ModelFactory {
 pub trait Model {
     fn get_pos(&self, _inst_index: u16) -> Vector3<f32> {
         panic!("Method is not implemented");
+    }
+
+    // Position for drawing opaque objects front to back (performance: hidden pixels are
+    // rejected by the depth test before they are shaded), None if not sorted.
+    fn get_sort_pos(&self, _inst_index: u16) -> Option<Vector3<f32>> {
+        None
+    }
+
+    // Shader variant of the instance (see EnvLitParam::get_variant()), None: generic shader.
+    fn get_variant(&self, _inst_index: u16) -> Option<u32> {
+        None
     }
 
     fn fill_simple_color(&self, _inst_index: u16) -> InstSimpleColorBuf {
@@ -304,6 +315,7 @@ pub struct ModelRenderer {
     fog_opt: Option<FogSharedRc>,
     background_opt: Option<RenderPipeline>, // Fog as background
     clear_color: [f64; 3],
+    split_scene: bool, // Each step of drawing is a measured render pass (setting "Szene aufgeteilt messen").
     render_infos: Box<[RenderInfo]>,
     buf: Buffer,
     inner: RefCell<Inner>,
@@ -312,6 +324,7 @@ pub struct ModelRenderer {
 struct RenderInfo {
     mesh: Mesh,
     models: Box<[Rc<dyn Model>]>, // [model_index]
+    model_variants: Box<[u8]>, // [model_index], see InstShaderInfo->variants
     visibles: Visibles,
     inst_sh_infos: Box<[InstShaderInfo]>, // [inst_index]
 }
@@ -319,12 +332,15 @@ struct RenderInfo {
 struct InstShaderInfo {
     inst_size: u64,
     pipeline: RenderPipeline,
+    variants: Box<[(u32, RenderPipeline)]>, // Shader variants (see EnvLitParam::get_variant())
     bg_opt: Option<BindGroup>,
 }
 
 struct Inner {
     offsets: Box<[Box<[u64]>]>, // [render_info_index][inst_index]
     sort_infos: Box<[SortInfo]>,
+    env_draws: Vec<EnvDraw>, // Reused every frame (no allocation).
+    env_groups: Vec<(usize, usize, f32)>, // Range in env_draws, distance of the nearest
     render_buf_opt: Option<RenderBuf>,
 }
 
@@ -390,11 +406,14 @@ impl ModelRenderer {
             ("@builtin(view_index) view_index: u32,", "in.view_index")
         };
 
+        let generic_variant = envlit_variant_source(0);
+
         let shader_placeholders = [
             ("#COMMON#", common_source.as_str()),
             ("#UNI#", uni.as_str()),
             ("#VIEW_INDEX_DEF#", view_index_def),
             ("#VIEW_INDEX_VAL#", view_index_val),
+            ("#ENVLIT_VARIANT#", generic_variant.as_str()),
         ];
 
         // Setup pipelines.
@@ -410,7 +429,7 @@ impl ModelRenderer {
             let models = model_info.models.into_boxed_slice();
             let models_len = models.len() as u64;
 
-            let inst_sh_infos = mesh.get_submeshes().iter().zip(model_info.inst_sh_impls.iter()).map(|(submesh, inst_sh_impl)| {
+            let inst_sh_infos: Box<[InstShaderInfo]> = mesh.get_submeshes().iter().zip(model_info.inst_sh_impls.iter()).enumerate().map(|(inst_index, (submesh, inst_sh_impl))| {
                 let inst_sh_type = submesh.get_inst_sh_type();
                 let inst_sh_layout = inst_sh_type.get_layout();
                 let inst_size = inst_sh_layout.array_stride;
@@ -445,62 +464,92 @@ impl ModelRenderer {
                     immediate_size: 0,
                 });
 
-                // Create shader.
-
-                let shader_name = format!("/shader/{}_{}.wgsl", vertex_sh_type.get_name(), inst_sh_type.get_name());
-                let shader_module = output_device.create_shader_module(Arc::clone(&asset_mgr), &OutputShaderModuleDesc {
-                    name: &shader_name,
-                    placeholders: &shader_placeholders,
-                });
-
-                // Create pipeline. We are using Reverse-Z to improve depth buffer precision, see
+                // Create shader and pipeline. We are using Reverse-Z to improve depth buffer
+                // precision, see
                 // - https://developer.nvidia.com/content/depth-precision-visualized
                 // - https://iolite-engine.com/blog_posts/reverse_z_cheatsheet
 
+                let shader_name = format!("/shader/{}_{}.wgsl", vertex_sh_type.get_name(), inst_sh_type.get_name());
                 let shader_pipeline_config = inst_sh_type.get_pipeline_config();
 
-                let pipeline = output_device.create_render_pipeline(&OutputRenderPipelineDesc {
-                    layout: Some(&pipeline_layout),
-                    vertex: OutputVertexState {
-                        buffers: &[
-                            Some(vertex_sh_type.get_layout()),
-                            Some(inst_sh_layout),
-                        ],
-                    },
-                    primitive: *submesh.get_primitive_state(),
-                    depth_stencil: Some(DepthStencilState {
-                        format: output_info.get_depth_format(),
-                        depth_write_enabled: Some(shader_pipeline_config.get_depth_write_enabled()),
-                        depth_compare: Some(CompareFunction::Greater),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: MultisampleState {
-                        count: output_info.get_sample_count(),
-                        mask: !0,
-                        alpha_to_coverage_enabled: false,
-                    },
-                    fragment: Some(OutputFragmentState {
-                        targets: &[Some(ColorTargetState { // See fragment shader->@location().
-                            format: output_info.get_color_format(),
-                            blend: Some(*shader_pipeline_config.get_blend_state()),
-                            write_mask: ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: output_info.get_view_mask(),
-                    shader_module,
-                });
+                let create_pipeline = |variant: u32| {
+                    let variant_source = envlit_variant_source(variant);
+                    let placeholders = shader_placeholders.map(|(key, value)| if key == "#ENVLIT_VARIANT#" { (key, variant_source.as_str()) } else { (key, value) });
+
+                    let shader_module = output_device.create_shader_module(Arc::clone(&asset_mgr), &OutputShaderModuleDesc {
+                        name: &shader_name,
+                        placeholders: &placeholders,
+                    });
+
+                    output_device.create_render_pipeline(&OutputRenderPipelineDesc {
+                        layout: Some(&pipeline_layout),
+                        vertex: OutputVertexState {
+                            buffers: &[
+                                Some(vertex_sh_type.get_layout()),
+                                Some(inst_sh_type.get_layout()),
+                            ],
+                        },
+                        primitive: *submesh.get_primitive_state(),
+                        depth_stencil: Some(DepthStencilState {
+                            format: output_info.get_depth_format(),
+                            depth_write_enabled: Some(shader_pipeline_config.get_depth_write_enabled()),
+                            depth_compare: Some(CompareFunction::Greater),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: MultisampleState {
+                            count: output_info.get_sample_count(),
+                            mask: !0,
+                            alpha_to_coverage_enabled: false,
+                        },
+                        fragment: Some(OutputFragmentState {
+                            targets: &[Some(ColorTargetState { // See fragment shader->@location().
+                                format: output_info.get_color_format(),
+                                blend: Some(*shader_pipeline_config.get_blend_state()),
+                                write_mask: ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: output_info.get_view_mask(),
+                        shader_module,
+                    })
+                };
+
+                // Generic pipeline and the shader variants of the instances (environment
+                // surfaces, like the keywords of Beat Saber's materials), see
+                // EnvLitParam::get_variant(). Pipelines and shaders are cached by OutputDevice,
+                // so the surfaces of all meshes with the same variant share one pipeline.
+
+                let pipeline = create_pipeline(0);
+
+                let mut variant_keys: Vec<u32> = models.iter().filter_map(|model| model.get_variant(inst_index as u16)).collect();
+                variant_keys.sort_unstable();
+                variant_keys.dedup();
+                variant_keys.truncate(u8::MAX as usize - 1);
+
+                let variants = variant_keys.into_iter().map(|variant| (variant, create_pipeline(variant))).collect();
 
                 InstShaderInfo {
                     inst_size,
                     pipeline,
+                    variants,
                     bg_opt,
                 }
             }).collect();
 
+            // Shader variant of each model (index into the variants of its submesh plus 1, 0:
+            // generic pipeline).
+
+            let model_variants = Box::from_iter(models.iter().map(|model| {
+                inst_sh_infos.iter().enumerate().find_map(|(inst_index, inst_sh_info)| {
+                    let variant = model.get_variant(inst_index as u16)?;
+                    inst_sh_info.variants.iter().position(|(key, _)| *key == variant).map(|index| index as u8 + 1)
+                }).unwrap_or(0)
+            }));
+
             RenderInfo {
                 mesh,
                 models,
+                model_variants,
                 visibles: model_info.visibles,
                 inst_sh_infos,
             }
@@ -550,7 +599,7 @@ impl ModelRenderer {
             ]
         });
 
-        // Fog as background (Beat Saber: BloomSkyboxQuad), drawn before the models.
+        // Fog as background (Beat Saber: BloomSkyboxQuad), drawn after the opaque models.
 
         let background_opt = fog_opt.as_ref().map(|_| {
             let pipeline_layout = output_device.create_pipeline_layout(&OutputPipelineLayoutDesc {
@@ -572,7 +621,9 @@ impl ModelRenderer {
                 depth_stencil: Some(DepthStencilState {
                     format: output_info.get_depth_format(),
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(CompareFunction::Always),
+                    // Drawn after the opaque objects, only where nothing was drawn (Reverse-Z: the
+                    // background is on the far plane, depth 0, like the cleared depth buffer).
+                    depth_compare: Some(CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -604,6 +655,8 @@ impl ModelRenderer {
         let inner = Inner {
             offsets,
             sort_infos,
+            env_draws: Vec::new(),
+            env_groups: Vec::new(),
             render_buf_opt: None,
         };
 
@@ -615,6 +668,7 @@ impl ModelRenderer {
             fog_opt,
             background_opt,
             clear_color: [0.0; 3],
+            split_scene: crate::settings::Settings::get().split_scene_profile,
             render_infos,
             buf,
             inner: RefCell::new(inner),
@@ -622,8 +676,50 @@ impl ModelRenderer {
         }
     }
 
+    // Render pass of the scene: the first one clears the buffers, the last one resolves the
+    // multisampled color buffer and discards the buffers (they stay in the tile memory of the
+    // GPU), passes in between keep them (see the setting "Szene aufgeteilt messen").
+    fn begin_render_pass(&self, encoder: &mut CommandEncoder, render_buf: &RenderBuf, color_view: &TextureView, first: bool, last: bool) -> RenderPass<'static> {
+        let output_info = self.output_device.get_output_info();
+        let multisample_view_opt = render_buf.multisample_view_opt.as_ref();
+
+        encoder.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(RenderPassColorAttachment { // See fragment shader->@location(0).
+                view: multisample_view_opt.unwrap_or(color_view),
+                depth_slice: None,
+                resolve_target: if last { multisample_view_opt.map(|_| color_view) } else { None },
+                ops: Operations {
+                    load: if first {
+                        LoadOp::Clear(Color {
+                            r: self.clear_color[0],
+                            g: self.clear_color[1],
+                            b: self.clear_color[2],
+                            a: 1.0,
+                        })
+                    } else {
+                        LoadOp::Load
+                    },
+                    // MSAA: Discard MSAA buffer, retain resolve buffer.
+                    store: if last && multisample_view_opt.is_some() { StoreOp::Discard } else { StoreOp::Store },
+                },
+            })],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &render_buf.depth_view,
+                depth_ops: Some(Operations {
+                    load: if first { LoadOp::Clear(0.0) } else { LoadOp::Load },
+                    store: if last { StoreOp::Discard } else { StoreOp::Store },
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: output_info.get_view_mask(),
+        }).forget_lifetime()
+    }
+
     #[expect(clippy::too_many_arguments)]
-    fn fill_and_draw<T: Iterator<Item = u32>>(render_pass: &mut RenderPass, buf: &Buffer, buf_view: &mut QueueWriteBufferView, render_infos: &[RenderInfo], offsets: &mut [Box<[u64]>], state: &mut DrawState, render_info_index: u16, inst_index: u16, model_index_it: T, model_index_it_len: u32, stat_draw_calls: &mut u32) {
+    fn fill_and_draw<T: Iterator<Item = u32>>(render_pass: &mut RenderPass, buf: &Buffer, buf_view: &mut QueueWriteBufferView, render_infos: &[RenderInfo], offsets: &mut [Box<[u64]>], state: &mut DrawState, render_info_index: u16, inst_index: u16, variant: u8, model_index_it: T, model_index_it_len: u32, stats: &mut DrawStats) {
         let render_info = &render_infos[render_info_index as usize];
         let mesh = &render_info.mesh;
         let submesh = &mesh.get_submeshes()[inst_index as usize];
@@ -686,9 +782,15 @@ impl ModelRenderer {
             state.render_info_index_opt.replace(render_info_index);
         }
 
-        if state.pipeline_opt.as_ref() != Some(&inst_sh_info.pipeline) {
-            render_pass.set_pipeline(&inst_sh_info.pipeline);
-            state.pipeline_opt = Some(inst_sh_info.pipeline.clone());
+        // Shader variant (see EnvLitParam::get_variant()), 0: generic pipeline.
+        let pipeline = match variant {
+            0 => &inst_sh_info.pipeline,
+            variant => &inst_sh_info.variants[variant as usize - 1].1,
+        };
+
+        if state.pipeline_opt.as_ref() != Some(pipeline) {
+            render_pass.set_pipeline(pipeline);
+            state.pipeline_opt = Some(pipeline.clone());
             state.pipeline_changes += 1;
 
             // A pipeline with another layout may invalidate the bind group.
@@ -705,7 +807,11 @@ impl ModelRenderer {
         render_pass.draw_indexed(submesh.get_indices(), submesh.get_base_vertex(), 0..model_index_it_len);
 
         *offset = end;
-        *stat_draw_calls += 1;
+
+        let category = submesh.get_inst_sh_type().get_category();
+        stats.draw_calls += 1;
+        stats.category_draws[category] += 1;
+        stats.category_tris[category] += submesh.get_indices().len() as u32 / 3 * model_index_it_len;
     }
 }
 
@@ -753,46 +859,18 @@ impl RenderNodeExec for ModelRenderer {
             multisample_view_opt,
             depth_view,
         });
+
+        self.stats.get_inner_mut().render_size = [width, height, sample_count];
     }
 
     fn render(&self, encoder: &mut CommandEncoder, frame: &dyn Frame) {
+        self.render_profiled(encoder, frame, &mut |_: &mut CommandEncoder, _: &'static str| ());
+    }
+
+    fn render_profiled(&self, encoder: &mut CommandEncoder, frame: &dyn Frame, mark: &mut dyn FnMut(&mut CommandEncoder, &'static str)) {
         let inner = &mut *self.inner.borrow_mut();
-
-        // Setup render pass.
-
         let render_buf = inner.render_buf_opt.as_ref().unwrap();
-        let output_info = self.output_device.get_output_info();
-        let multisample_view_opt = render_buf.multisample_view_opt.as_ref();
-        let color_view = &self.in_out.out_color.get_view();
-
-        let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(RenderPassColorAttachment { // See fragment shader->@location(0).
-                view: multisample_view_opt.unwrap_or(color_view),
-                depth_slice: None,
-                resolve_target: multisample_view_opt.map(|_| color_view),
-                ops: Operations {
-                    load: LoadOp::Clear(Color {
-                        r: self.clear_color[0],
-                        g: self.clear_color[1],
-                        b: self.clear_color[2],
-                        a: 1.0,
-                    }),
-                    store: multisample_view_opt.map_or(StoreOp::Store, |_| StoreOp::Discard), // MSAA: Discard MSAA buffer, retain resolve buffer.
-                },
-            })],
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &render_buf.depth_view,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Clear(0.0),
-                    store: StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: output_info.get_view_mask(),
-        });
+        let color_view = self.in_out.out_color.get_view();
 
         // Count number of visible instances to be rendered.
 
@@ -875,119 +953,248 @@ impl RenderNodeExec for ModelRenderer {
             uni_buf_sl.copy_from_slice(bytemuck::cast_slice(&[inv_view_m]));
         }
 
-        render_pass.set_bind_group(0, &self.uni_bg, &[]); // See OutputPipelineLayoutDescriptor->bind_group_layouts.
+        // Order of drawing (performance on tile based GPUs: the depth test rejects hidden pixels
+        // before they are shaded, if the nearer objects are drawn first):
+        // 1. Opaque objects (notes, sabers, ...), which are near the player.
+        // 2. Opaque environment surfaces, front to back, grouped by mesh and shader variant.
+        // 3. Background (fog), only where nothing was drawn (depth test).
+        // 4. Additive objects without sorting (glows, particles).
+        // 5. Sorted (transparent) objects, back to front.
+        // With the setting "Szene aufgeteilt messen", each step is a render pass of its own with a
+        // GPU timestamp (costs extra GPU time for storing and loading the buffers).
 
-        // Background: fog.
+        const PHASE_NAMES: [&str; 5] = ["Objekte", "Umgebung", "Hintergrund", "Glows", "Transparent"];
+        let split = self.split_scene;
 
-        if let Some(background) = &self.background_opt && self.fog_opt.as_ref().is_some_and(|fog| fog.frame().enabled) {
-            render_pass.set_pipeline(background);
-            render_pass.draw(0..3, 0..1);
-        }
-
-        // Do render.
-        // TODO: implement frustum culling: don't submit objects to GPU which are outside the view frustum.
-        // TODO: implement dirty flag: only upload what is changed.
-
-        let mut stat_draw_calls = 0;
-        let mut current_render_info_index_opt = DrawState::default();
+        let mut stats = DrawStats::default();
+        let mut state = DrawState::default();
+        let mut render_pass_opt: Option<RenderPass<'static>> = None;
 
         let sort_infos = &mut inner.sort_infos;
-        let mut sort_infos_len = 0;
+        let env_draws = &mut inner.env_draws;
+        let env_groups = &mut inner.env_groups;
+        let offsets = &mut inner.offsets;
 
-        for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
-            let render_info_index = render_info_index as u16;
-            let visibles = render_info.visibles.borrow();
+        for (phase, &phase_name) in PHASE_NAMES.iter().enumerate() {
+            if render_pass_opt.is_none() {
+                let first = phase == 0;
+                let last = !split || phase == PHASE_NAMES.len() - 1;
+                let mut render_pass = self.begin_render_pass(encoder, render_buf, &color_view, first, last);
+                render_pass.set_bind_group(0, &self.uni_bg, &[]); // See OutputPipelineLayoutDescriptor->bind_group_layouts.
+                render_pass_opt = Some(render_pass);
+                state = DrawState {
+                    pipeline_changes: state.pipeline_changes,
+                    ..DrawState::default()
+                };
+            }
 
-            for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
-                let model_index_it_len = model_indexes.len() as u32;
-                if model_index_it_len > 0 {
-                    let inst_index = inst_index as u16;
+            let render_pass = render_pass_opt.as_mut().unwrap();
 
-                    if submesh.get_inst_sh_type().is_late() {
-                        // Drawn after the opaque objects, see below.
-                    } else if !submesh.get_inst_sh_type().is_sorted() {
-                        // Sorting is not needed (e.g. opaque objects), draw them.
+            match phase {
+                0 => {
+                    // Opaque objects (not the environment surfaces).
 
-                        let model_index_it = model_indexes.iter().copied();
-                        Self::fill_and_draw(&mut render_pass, &self.buf, &mut buf_view, &self.render_infos, &mut inner.offsets, &mut current_render_info_index_opt, render_info_index, inst_index, model_index_it, model_index_it_len, &mut stat_draw_calls);
-                    } else {
-                        // Sorting is needed (e.g. transparent objects), collect them.
+                    for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
+                        let visibles = render_info.visibles.borrow();
 
-                        let end = sort_infos_len + model_index_it_len as usize;
+                        for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
+                            let inst_sh_type = submesh.get_inst_sh_type();
+                            let model_index_it_len = model_indexes.len() as u32;
 
-                        for (model_index, sort_info) in model_indexes.iter().zip(sort_infos[sort_infos_len..end].iter_mut()) {
-                            let model = &render_info.models[*model_index as usize];
-                            let pos = model.get_pos(inst_index);
-                            let d = (pos - cam_pos).magnitude2(); // It is faster than magnitude().
-
-                            *sort_info = SortInfo::new(render_info_index, inst_index, *model_index, d);
+                            if model_index_it_len > 0 && !inst_sh_type.is_late() && !inst_sh_type.is_sorted() && !matches!(inst_sh_type, InstShaderType::EnvLit) {
+                                let model_index_it = model_indexes.iter().copied();
+                                Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, model_index_it, model_index_it_len, &mut stats);
+                            }
                         }
-
-                        sort_infos_len = end;
                     }
-                }
+                },
+                1 => {
+                    // Environment surfaces: grouped by mesh and shader variant (instanced draw
+                    // calls), the instances of a group front to back, the groups by their
+                    // nearest instance.
+
+                    env_draws.clear();
+
+                    for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
+                        let visibles = render_info.visibles.borrow();
+
+                        for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
+                            if !model_indexes.is_empty() && matches!(submesh.get_inst_sh_type(), InstShaderType::EnvLit) {
+                                for model_index in model_indexes {
+                                    let model = &render_info.models[*model_index as usize];
+                                    let d = model.get_sort_pos(inst_index as u16).map_or(0.0, |pos| (pos - cam_pos).magnitude2());
+
+                                    env_draws.push(EnvDraw {
+                                        render_info_index: render_info_index as u16,
+                                        inst_index: inst_index as u16,
+                                        variant: render_info.model_variants[*model_index as usize],
+                                        model_index: *model_index,
+                                        d,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    env_draws.sort_unstable_by(|a, b| a.group_key().cmp(&b.group_key()).then_with(|| a.d.total_cmp(&b.d)).then_with(|| a.model_index.cmp(&b.model_index)));
+
+                    env_groups.clear();
+                    let mut start = 0;
+                    while start < env_draws.len() {
+                        let key = env_draws[start].group_key();
+                        let end = env_draws[start..].iter().take_while(|draw| draw.group_key() == key).count() + start;
+                        env_groups.push((start, end, env_draws[start].d));
+                        start = end;
+                    }
+
+                    env_groups.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+                    for (start, end, _) in env_groups.iter() {
+                        let first = &env_draws[*start];
+                        let model_index_it = env_draws[*start..*end].iter().map(|draw| draw.model_index);
+                        Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, first.render_info_index, first.inst_index, first.variant, model_index_it, (*end - *start) as u32, &mut stats);
+                    }
+                },
+                2 => {
+                    // Background: fog, where no opaque object was drawn.
+
+                    if let Some(background) = &self.background_opt && self.fog_opt.as_ref().is_some_and(|fog| fog.frame().enabled) {
+                        render_pass.set_pipeline(background);
+                        render_pass.draw(0..3, 0..1);
+                        state.pipeline_opt = None;
+                        state.bg_opt = None;
+                    }
+                },
+                3 => {
+                    // Additive objects which don't need sorting (e.g. particles): after the
+                    // opaque objects, one draw call per mesh.
+
+                    for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
+                        let visibles = render_info.visibles.borrow();
+
+                        for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
+                            let model_index_it_len = model_indexes.len() as u32;
+                            if model_index_it_len > 0 && submesh.get_inst_sh_type().is_late() {
+                                let model_index_it = model_indexes.iter().copied();
+                                Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, model_index_it, model_index_it_len, &mut stats);
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    // Sorting is needed (e.g. transparent objects), collect them.
+
+                    let mut sort_infos_len = 0;
+
+                    for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
+                        let render_info_index = render_info_index as u16;
+                        let visibles = render_info.visibles.borrow();
+
+                        for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
+                            let model_index_it_len = model_indexes.len() as u32;
+                            if model_index_it_len > 0 && !submesh.get_inst_sh_type().is_late() && submesh.get_inst_sh_type().is_sorted() {
+                                let inst_index = inst_index as u16;
+                                let end = sort_infos_len + model_index_it_len as usize;
+
+                                for (model_index, sort_info) in model_indexes.iter().zip(sort_infos[sort_infos_len..end].iter_mut()) {
+                                    let model = &render_info.models[*model_index as usize];
+                                    let pos = model.get_pos(inst_index);
+                                    let d = (pos - cam_pos).magnitude2(); // It is faster than magnitude().
+
+                                    *sort_info = SortInfo::new(render_info_index, inst_index, *model_index, d);
+                                }
+
+                                sort_infos_len = end;
+                            }
+                        }
+                    }
+
+                    // Sort back-to-front. If distance is equal, then sort by render_info_index, inst_index
+                    // and model_index, so equal distance models are rendered in the same order, reducing flicker.
+
+                    let sort_infos = &mut sort_infos[..sort_infos_len];
+                    sort_infos.sort_unstable_by(|sort_info1, sort_info2|
+                        sort_info1.d.total_cmp(&sort_info2.d).reverse()
+                        .then_with(|| sort_info1.render_info_index.cmp(&sort_info2.render_info_index))
+                        .then_with(|| sort_info1.inst_index.cmp(&sort_info2.inst_index))
+                        .then_with(|| sort_info1.model_index.cmp(&sort_info2.model_index))
+                    );
+
+                    // Draw.
+
+                    let mut sort_infos_index = 0;
+
+                    while sort_infos_index < sort_infos_len {
+                        let sort_info = &sort_infos[sort_infos_index];
+                        let render_info_index = sort_info.render_info_index;
+                        let inst_index = sort_info.inst_index;
+
+                        // As long as render_info_index and inst_index are the same, we can do
+                        // instancing.
+
+                        let start = sort_infos_index + 1;
+                        let end = sort_infos[start..].iter().take_while(|sort_info_cmp| render_info_index == sort_info_cmp.render_info_index && inst_index == sort_info_cmp.inst_index).count() + start;
+
+                        let model_index_it = sort_infos[sort_infos_index..end].iter().map(|sort_info| sort_info.model_index);
+                        let model_index_it_len = (end - sort_infos_index) as u32;
+
+                        Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index, inst_index, 0, model_index_it, model_index_it_len, &mut stats);
+                        sort_infos_index = end;
+                    }
+                },
+            }
+
+            if split {
+                // End of the measured part.
+                drop(render_pass_opt.take());
+                mark(encoder, phase_name);
             }
         }
 
-        // Sort back-to-front. If distance is equal, then sort by render_info_index, inst_index
-        // and model_index, so equal distance models are rendered in the same order, reducing flicker.
-
-        // Additive objects which don't need sorting (e.g. particles): after the opaque objects,
-        // one draw call per mesh.
-
-        for (render_info_index, render_info) in self.render_infos.iter().enumerate() {
-            let render_info_index = render_info_index as u16;
-            let visibles = render_info.visibles.borrow();
-
-            for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
-                let model_index_it_len = model_indexes.len() as u32;
-                if model_index_it_len > 0 && submesh.get_inst_sh_type().is_late() {
-                    let model_index_it = model_indexes.iter().copied();
-                    Self::fill_and_draw(&mut render_pass, &self.buf, &mut buf_view, &self.render_infos, &mut inner.offsets, &mut current_render_info_index_opt, render_info_index, inst_index as u16, model_index_it, model_index_it_len, &mut stat_draw_calls);
-                }
-            }
-        }
-
-        let sort_infos = &mut sort_infos[..sort_infos_len];
-        sort_infos.sort_unstable_by(|sort_info1, sort_info2|
-            sort_info1.d.total_cmp(&sort_info2.d).reverse()
-            .then_with(|| sort_info1.render_info_index.cmp(&sort_info2.render_info_index))
-            .then_with(|| sort_info1.inst_index.cmp(&sort_info2.inst_index))
-            .then_with(|| sort_info1.model_index.cmp(&sort_info2.model_index))
-        );
-
-        // Draw.
-
-        let mut sort_infos_index = 0;
-
-        while sort_infos_index < sort_infos_len {
-            let sort_info = &sort_infos[sort_infos_index];
-            let render_info_index = sort_info.render_info_index;
-            let inst_index = sort_info.inst_index;
-
-            // As long as render_info_index and inst_index are the same, we can do
-            // instancing.
-
-            let start = sort_infos_index + 1;
-            let end = sort_infos[start..].iter().take_while(|sort_info_cmp| render_info_index == sort_info_cmp.render_info_index && inst_index == sort_info_cmp.inst_index).count() + start;
-
-            let model_index_it = sort_infos[sort_infos_index..end].iter().map(|sort_info| sort_info.model_index);
-            let model_index_it_len = (end - sort_infos_index) as u32;
-
-            Self::fill_and_draw(&mut render_pass, &self.buf, &mut buf_view, &self.render_infos, &mut inner.offsets, &mut current_render_info_index_opt, render_info_index, inst_index, model_index_it, model_index_it_len, &mut stat_draw_calls);
-            sort_infos_index = end;
+        if let Some(render_pass) = render_pass_opt.take() {
+            drop(render_pass);
+            mark(encoder, self.get_name());
         }
 
         // Update stats.
 
         {
             let mut stats_inner = self.stats.get_inner_mut();
-            stats_inner.draw_calls += stat_draw_calls;
-            stats_inner.pipeline_changes += current_render_info_index_opt.pipeline_changes;
+            stats_inner.draw_calls += stats.draw_calls;
+            stats_inner.pipeline_changes += state.pipeline_changes;
             stats_inner.inst_num += stat_inst_num;
             stats_inner.buf_upload += current_offset as u32;
+
+            for (category, (draws, tris)) in stats.category_draws.iter().zip(stats.category_tris.iter()).enumerate() {
+                stats_inner.scene_draws[category] += draws;
+                stats_inner.scene_tris[category] += tris;
+            }
         }
     }
+}
+
+// Opaque environment surface to be drawn (see ModelRenderer::render_profiled()).
+#[derive(Clone, Copy)]
+struct EnvDraw {
+    render_info_index: u16,
+    inst_index: u16,
+    variant: u8,
+    model_index: u32,
+    d: f32,
+}
+
+impl EnvDraw {
+    fn group_key(&self) -> (u16, u16, u8) {
+        (self.render_info_index, self.inst_index, self.variant)
+    }
+}
+
+// Statistics of the drawn objects.
+#[derive(Default)]
+struct DrawStats {
+    draw_calls: u32,
+    category_draws: [u32; SCENE_CATEGORIES.len()],
+    category_tris: [u32; SCENE_CATEGORIES.len()],
 }
 
 #[derive(Clone, Default)]

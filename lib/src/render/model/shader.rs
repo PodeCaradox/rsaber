@@ -730,6 +730,43 @@ pub struct EnvLitParam {
     pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
 }
 
+impl EnvLitParam {
+    // Shader variant of the surface (like the keywords of Beat Saber's Custom/SimpleLit
+    // materials): the features the surface uses are compile-time constants of its pipeline, so
+    // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
+    // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
+    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 31: specialized.
+    pub fn get_variant(&self) -> u32 {
+        let flags = ((self.param[3] + 0.5) as u32) & 0xff;
+        let emission_mode = (self.emission[0] + 0.5) as u32;
+        let emission_mode = if emission_mode <= 3 { emission_mode } else { 0 };
+
+        let mut variant = ENVLIT_VARIANT_SPECIALIZED | flags | (emission_mode << 8);
+        for (bit, used) in [
+            (10, self.dirt[0] >= 0.0),
+            (11, self.antiflicker[2] > 0.0),
+            (12, self.distortion[0] >= 0.0),
+            (13, self.mask[0] >= 0.0),
+            (14, self.mask2[0] >= 0.0),
+            (15, self.gradient[0] >= 0.0),
+        ] {
+            if used {
+                variant |= 1 << bit;
+            }
+        }
+
+        variant
+    }
+}
+
+pub const ENVLIT_VARIANT_SPECIALIZED: u32 = 0x8000_0000;
+
+// Source of the constant VARIANT of pn_envlit.wgsl (0: generic shader, the features are read
+// from the surface).
+pub fn envlit_variant_source(variant: u32) -> String {
+    format!("const VARIANT: u32 = {variant}u;")
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstEnvLitBuf {
@@ -1383,6 +1420,18 @@ pub enum InstShaderType {
 }
 
 impl InstShaderType {
+    // Category for the performance display, index into util::SCENE_CATEGORIES.
+    pub fn get_category(&self) -> usize {
+        match self {
+            InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
+            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom => 1,
+            InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
+            InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow => 3,
+            InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
+            InstShaderType::Window | InstShaderType::SimpleColor => 5,
+        }
+    }
+
     pub fn get_name(&self) -> &str {
         match self {
             InstShaderType::SimpleColor => "simplec",
