@@ -39,6 +39,13 @@ pub trait RenderNodeExec {
     fn get_name(&self) -> &'static str {
         "?"
     }
+
+    // Like render(), mark is called after each measured part (GPU timestamp) with its name. A
+    // node can split its work into several measured render passes (see ModelRenderer).
+    fn render_profiled(&self, encoder: &mut CommandEncoder, frame: &dyn Frame, mark: &mut dyn FnMut(&mut CommandEncoder, &'static str)) {
+        self.render(encoder, frame);
+        mark(encoder, self.get_name());
+    }
 }
 
 type RenderTextureInner = Rc<RefCell<Option<TextureView>>>;
@@ -213,15 +220,18 @@ impl RenderGraph {
         }
     }
 
-    // node_done: called after each node (e.g. for GPU timestamps), with the index and the name of
-    // the node.
+    // node_done: called after each measured part (e.g. for GPU timestamps), with its index and
+    // name (a node can have several parts, see RenderNodeExec::render_profiled()).
     pub fn render(&self, encoder: &mut CommandEncoder, frame: &dyn Frame, node_done: &mut dyn FnMut(&mut CommandEncoder, usize, &'static str)) {
         let color_view = frame.get_color_view();
         self.out_color.set_final_view(color_view.clone());
 
-        for (index, node) in self.nodes.iter().enumerate() {
-            node.render(encoder, frame);
-            node_done(encoder, index, node.get_name());
+        let mut index = 0;
+        for node in self.nodes.iter() {
+            node.render_profiled(encoder, frame, &mut |encoder: &mut CommandEncoder, name: &'static str| {
+                node_done(encoder, index, name);
+                index += 1;
+            });
         }
     }
 }

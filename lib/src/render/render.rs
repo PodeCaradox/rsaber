@@ -126,6 +126,8 @@ impl Render {
             stats_inner.inst_num = 0;
             stats_inner.buf_upload = 0;
             stats_inner.pipeline_changes = 0;
+            stats_inner.scene_draws = Default::default();
+            stats_inner.scene_tris = Default::default();
         }
 
         // Do render.

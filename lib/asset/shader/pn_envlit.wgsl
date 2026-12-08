@@ -13,8 +13,47 @@
 // - Material properties set by float FX events per instance (see apply_fx()).
 // - Bloom fog: the surface fades into the color of the blurred lights.
 // The static parameters of a surface are in the storage buffer surfaces (EnvLitParam).
+//
+// Shader variants (like the keywords of Beat Saber's materials): VARIANT holds the features of
+// the surfaces of the pipeline as compile-time constants (see EnvLitParam::get_variant()), so the
+// unused paths are removed and the shader is small (fewer registers, more pixels in flight on
+// the GPU). VARIANT 0: generic shader, the features are read from the surface.
 
 #COMMON#
+
+#ENVLIT_VARIANT#
+
+const VARIANT_SPECIALIZED: bool = (VARIANT & 0x80000000u) != 0u;
+
+// Flags (DIFFUSE, ...) of the surface.
+fn variant_flags(surface_flags: u32) -> u32 {
+    if VARIANT_SPECIALIZED {
+        return VARIANT & 0xffu;
+    }
+    return surface_flags;
+}
+
+fn variant_emission_mode(surface_mode: u32) -> u32 {
+    if VARIANT_SPECIALIZED {
+        return (VARIANT >> 8u) & 3u;
+    }
+    return surface_mode;
+}
+
+// Feature bit of the variant (VARIANT_DIRT, ...) or the value of the surface.
+fn variant_has(bit: u32, surface_value: bool) -> bool {
+    if VARIANT_SPECIALIZED {
+        return (VARIANT & bit) != 0u;
+    }
+    return surface_value;
+}
+
+const VARIANT_DIRT: u32 = 0x400u;
+const VARIANT_ANTIFLICKER: u32 = 0x800u;
+const VARIANT_DISTORTION: u32 = 0x1000u;
+const VARIANT_MASK: u32 = 0x2000u;
+const VARIANT_MASK2: u32 = 0x4000u;
+const VARIANT_GRADIENT: u32 = 0x8000u;
 
 // Input
 
@@ -260,7 +299,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let n_dx = dpdx(in.normal);
     let n_dy = dpdy(in.normal);
 
-    let flags = u32((*surf).param.w + 0.5);
+    let flags = variant_flags(u32((*surf).param.w + 0.5));
     let ms = select(vec2<f32>(1.0), vec2<f32>(in.vertex_color.r, in.vertex_color.a), (flags & VERTEX_MS) != 0u);
     var smoothness = (*surf).param.x * ms.y;
     let metallic = (*surf).param.y * ms.x;
@@ -270,7 +309,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
     // camera).
-    if (*surf).antiflicker.z > 0.0 {
+    if variant_has(VARIANT_ANTIFLICKER, (*surf).antiflicker.z > 0.0) {
         let amount = clamp(((*surf).antiflicker.x - length(to_frag)) * (*surf).antiflicker.y, 0.0, 1.0) * (*surf).antiflicker.z;
         let change = min(max(dot(n_dx, n_dx), dot(n_dy, n_dy)), 1.0);
         smoothness += amount * (min(1.0 - pow(change, 0.333), smoothness) - smoothness);
@@ -336,7 +375,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     // texture or 3D noise), distorted, masked and times the brightness, gives the color (or the
     // coordinate in a gradient texture), times _EmissionTexColor (premultiplied by its alpha).
 
-    let emission_mode = u32((*surf).emission.x + 0.5);
+    let emission_mode = variant_emission_mode(u32((*surf).emission.x + 0.5));
     var fog_suppression = 0.0;
 
     if emission_mode == EMISSION_TEXTURE || emission_mode == EMISSION_NOISE {
@@ -357,7 +396,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         var value: vec2<f32>;
         if emission_mode == EMISSION_TEXTURE {
             var uv_e = uv;
-            if (*surf).distortion.x >= 0.0 {
+            if variant_has(VARIANT_DISTORTION, (*surf).distortion.x >= 0.0) {
                 let st = (*surf).distortion_st;
                 let uv_d = uv * st.xy + st.zw + t * 0.1 * (*surf).distortion2.xy * st.xy;
                 let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32((*surf).distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
@@ -373,13 +412,13 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
             value = vec2<f32>(sdf.x * sdf.y + textureSampleLevel(noise_tex, repeat_smp, p, 0.0).r * fx.noise_intensity);
         }
 
-        if (*surf).mask.x >= 0.0 {
+        if variant_has(VARIANT_MASK, (*surf).mask.x >= 0.0) {
             let st = (*surf).mask_st;
             let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask.zw * st.xy;
             let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
             value = select(value * (1.0 + fx.mask_intensity * (m - 1.0)), value + fx.mask_intensity * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
         }
-        if (*surf).mask2.x >= 0.0 {
+        if variant_has(VARIANT_MASK2, (*surf).mask2.x >= 0.0) {
             let st = (*surf).mask2_st;
             let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask2.zw * st.xy;
             let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask2.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
@@ -389,7 +428,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
         var e = value.x;
         var rgb = vec3<f32>(e);
-        if (*surf).gradient.x >= 0.0 {
+        if variant_has(VARIANT_GRADIENT, (*surf).gradient.x >= 0.0) {
             let pos = fract(fx.gradient_position + (*surf).gradient.z * t20);
             let gradient = textureSampleLevel(surface_tex, repeat_smp, vec2<f32>(value.y, pos) * (*surf).gradient_st.xy, i32((*surf).gradient.x + 0.5), 0.0);
             e = select(value.x, gradient.a, (emission_flags & EMISSION_GRADIENT_ALPHA) != 0u);
@@ -407,7 +446,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     // Dirt texture.
 
-    if (*surf).dirt.x >= 0.0 {
+    if variant_has(VARIANT_DIRT, (*surf).dirt.x >= 0.0) {
         let uv = in.uv0 * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
         let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), uv0_dx * (*surf).dirt_st.xy, uv0_dy * (*surf).dirt_st.xy).r;
         color *= 1.0 + (*surf).dirt.y * (dirt - 1.0);

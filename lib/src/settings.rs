@@ -127,6 +127,13 @@ pub struct Settings {
     pub color_scheme: String, // "user0".."user3" or the name of an environment (its default colors)
     pub user_color_schemes: [UserColorScheme; USER_COLOR_SCHEMES],
     pub bloom: bool, // Cheap bloom (glow of the bright lights over the image).
+    // Beat Saber "Kantenglättung" (QualitySettings.antiAliasingLevel): MSAA samples 1 (off), 2,
+    // 4. Default like Beat Saber on standalone headsets with a mobile GPU (SettingPresets
+    // kStandaloneMobileGPU, kQuest3: 4). Takes effect after a restart.
+    pub antialiasing: u32,
+    // Performance display: the scene is drawn in several measured render passes (objects,
+    // environment, background, glows, transparent), costs extra GPU time.
+    pub split_scene_profile: bool,
     // Version of the stored settings (missing in older files: 0), see migrate().
     #[serde(default)]
     pub version: u32,
@@ -168,6 +175,8 @@ impl Default for Settings {
             // Beat Saber on the Steam Frame draws no glow over the notes (their colors stay
             // pure in the reference screenshots), so the extra bloom overlay is off.
             bloom: false,
+            antialiasing: 4,
+            split_scene_profile: false,
             version: SETTINGS_VERSION,
         }
     }

@@ -387,6 +387,7 @@ impl Menu {
                 window.set_show_perf(settings.show_perf);
                 window.set_override_colors(settings.override_colors);
                 window.set_bloom(settings.bloom);
+                window.set_split_scene(settings.split_scene_profile);
                 window.set_left_handed(settings.left_handed);
                 window.set_auto_height(settings.auto_player_height);
                 window.set_no_huds(settings.no_texts_and_huds);
@@ -427,6 +428,7 @@ impl Menu {
                             settings.show_perf = window.get_show_perf();
                             settings.override_colors = window.get_override_colors();
                             settings.bloom = window.get_bloom();
+                            settings.split_scene_profile = window.get_split_scene();
                             settings.left_handed = window.get_left_handed();
                             settings.auto_player_height = window.get_auto_height();
                             settings.no_texts_and_huds = window.get_no_huds();
@@ -450,6 +452,12 @@ impl Menu {
                                 "sfx" => settings.sfx_volume = Self::step_percent(settings.sfx_volume, dir),
                                 "trail" => settings.saber_trail_intensity = Self::step_percent(settings.saber_trail_intensity, dir),
                                 "volume" => settings.volume = Self::step_percent(settings.volume, dir),
+                                // Beat Saber "Kantenglättung": aus, 2x, 4x (after a restart).
+                                "antialiasing" => {
+                                    const LEVELS: [u32; 3] = [1, 2, 4];
+                                    let current = LEVELS.iter().position(|level| *level == settings.antialiasing).unwrap_or(2) as i32;
+                                    settings.antialiasing = LEVELS[(current + dir as i32).clamp(0, LEVELS.len() as i32 - 1) as usize];
+                                },
                                 "room-x" => settings.room_center[0] = Self::step_room(settings.room_center[0], dir),
                                 "room-y" => settings.room_center[1] = Self::step_room(settings.room_center[1], dir),
                                 "room-z" => settings.room_center[2] = Self::step_room(settings.room_center[2], dir),
@@ -1808,6 +1816,10 @@ impl Menu {
         window.set_sfx_text(percent(settings.sfx_volume).into());
         window.set_trail_text(percent(settings.saber_trail_intensity).into());
         window.set_volume_text(percent(settings.volume).into());
+        window.set_antialiasing_text(match settings.antialiasing {
+            1 => "Aus".to_string(),
+            level => format!("{level}x MSAA"),
+        }.into());
         window.set_room_x_text(meters(settings.room_center[0]).into());
         window.set_room_y_text(meters(settings.room_center[1]).into());
         window.set_room_z_text(meters(settings.room_center[2]).into());

@@ -28,6 +28,10 @@ for arg in sys.argv[2:]:
     key, _, value = arg.partition("=")
     placeholders.append((key, value))
 
+# Generic variant of the environment shader (see EnvLitParam::get_variant()), if not given.
+if not any(key == "#ENVLIT_VARIANT#" for key, _ in placeholders):
+    placeholders.append(("#ENVLIT_VARIANT#", "const VARIANT: u32 = 0u;"))
+
 for key, value in placeholders:
     source = source.replace(key, value)
 

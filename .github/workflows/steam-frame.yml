@@ -137,6 +137,11 @@ jobs:
           python3 tools/ci/preprocess_shader.py "$shader" > "/tmp/$(basename "$shader")"
           naga "/tmp/$(basename "$shader")"
         done
+        for variant in 2147549183 2147483749 2147484262 2147484671; do
+          echo "Validating pn_envlit.wgsl (variant: $variant)"
+          python3 tools/ci/preprocess_shader.py lib/asset/shader/pn_envlit.wgsl "#ENVLIT_VARIANT#=const VARIANT: u32 = ${variant}u;" > /tmp/pn_envlit_variant.wgsl
+          naga /tmp/pn_envlit_variant.wgsl
+        done
         for final in true false; do
           echo "Validating fog_up.wgsl (final: $final)"
           python3 tools/ci/preprocess_shader.py lib/asset/shader/fog_up.wgsl "#FINAL#=$final" > /tmp/fog_up.wgsl
