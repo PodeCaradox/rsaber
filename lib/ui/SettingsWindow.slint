@@ -1,13 +1,62 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
-// Player options like the panel left of the level selection in Beat Saber: modifiers
-// ("MODIFIKATOREN"), player settings ("SPIELEREINSTELLUNGEN") and the settings of Beat
-// Saber's settings menu ("EINSTELLUNGEN": room adjustment, audio, graphics), with the texts
-// of the German Beat Saber.
+// Left screen of Beat Saber's level selection (GameplaySetupViewController) and, opened with the
+// settings button of the main menu, the settings (room adjustment, audio, graphics).
+//
+// Layout and colors are taken from Beat Saber's menu (maincore_scenes, MainMenu scene), with
+// 10 px per Beat Saber UI unit (the left screen is 120 x 80 units):
+// - tabs (TextSegmentedControl, HorizontalTextSegmentedControlCell): height 7, font size 4.5,
+//   upper case, skew 0.18, clips SelectableTextCell*: normal BG #00000080 text #ffffffbf,
+//   highlighted BG #ffffff33 text white, selected BG #ffffff1a text #00c0ff, selected and
+//   highlighted BG #ffffff33 text #80dfff,
+// - modifiers (GameplayModifiersPanelController): "Total Score"/"Max Rank" font size 5, values
+//   7, positive color #00c0ff, negative #ff5f00; grid of 3 columns, cells 30 x 8.3, spacing 1,
+//   icon 5 x 5 (skew 0.18), name and multiplier font size 2.5 right aligned; clips Modifier*,
+//   EasierModifier*, HarderModifier*: normal BG #00000080 (icon 75 %, name 75 %, multiplier
+//   50 %), highlighted gradient #9c96ac 50 % -> 25 %, selected easier gradient #ff5f00 71 % ->
+//   35 %, selected harder gradient #00c0ff 71 % -> 22 % (multiplier white),
+// - toggles (AnimatedSwitchView): 18 x 8, background #00000080, knob #00c0ff (on) or #00000080
+//   (off), highlighted background #ffffff33,
+// - rows of the player options and settings: height 7, font size 4.
 
 global LocalConst {
-    out property<length> row-height: 70px;
+    out property<length> unit: 10px; // Beat Saber UI unit.
+    out property<color> positive: #00c0ff;
+    out property<color> negative: #ff5f00;
+    out property<color> hl-gray: #9c96ac;
+    out property<float> skew: 0.18;
+}
+
+export struct SettingsModifier {
+    name: string,
+    value: string, // Multiplier text (empty: hidden)
+    positive: bool, // Multiplier > 0
+    harder: bool, // Selected color blue (harder) or orange (easier)
+    on: bool,
+    supported: bool, // Not implemented in rsaber yet: greyed out.
+    icon: image,
+    has-icon: bool,
+}
+
+// Parallelogram like Beat Saber's skewed images (x += skew * y).
+component SkewRect {
+    in property<brush> fill;
+
+    path := Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        fill: root.fill;
+        stroke-width: 0px;
+
+        MoveTo { x: LocalConst.skew * path.viewbox-height; y: 0; }
+        LineTo { x: path.viewbox-width; y: 0; }
+        LineTo { x: path.viewbox-width - LocalConst.skew * path.viewbox-height; y: path.viewbox-height; }
+        LineTo { x: 0; y: path.viewbox-height; }
+        Close {}
+    }
 }
 
 component Tab {
@@ -17,25 +66,19 @@ component Tab {
     callback clicked();
 
     horizontal-stretch: 1;
-    height: 60px;
+    height: 7 * LocalConst.unit;
 
-    Rectangle {
-        background: root.active ? #ffffff14 : (touch.has-hover ? #ffffff0c : #00000000);
+    SkewRect {
+        fill: touch.has-hover ? #ffffff33 : root.active ? #ffffff1a : #00000080;
+    }
 
-        Text {
-            text: root.text;
-            color: root.active ? #ffffff : Const.bs-text-dim;
-            font-family: Const.bs-font-slanted;
-            font-size: 30px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        Rectangle {
-            y: parent.height - 4px;
-            height: 4px;
-            background: root.active ? Const.bs-cyan-light : #00000000;
-        }
+    Text {
+        text: root.text;
+        color: root.active ? (touch.has-hover ? #80dfff : LocalConst.positive) : (touch.has-hover ? #ffffff : #ffffffbf);
+        font-family: Const.bs-font-slanted;
+        font-size: 45px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     touch := TouchArea {
@@ -45,67 +88,112 @@ component Tab {
     }
 }
 
-// Toggle like a modifier of Beat Saber: the row is highlighted, if it is active.
-component ModifierRow {
-    in property<string> label;
-    in property<string> value; // e.g. "-50 %"
-    in property<string> hint;
+component ModifierCell {
+    in property<SettingsModifier> item;
+
+    callback toggled();
+
+    width: 30 * LocalConst.unit;
+    height: 8.3 * LocalConst.unit;
+    opacity: root.item.supported ? 1.0 : 0.35;
+
+    property<bool> hover: touch.has-hover && root.item.supported;
+    property<color> sel: root.item.harder ? LocalConst.positive : LocalConst.negative;
+
+    Rectangle {
+        border-radius: 1 * LocalConst.unit;
+        background: root.item.on
+            ? @linear-gradient(90deg, root.sel.with-alpha(0.706) 0%, root.sel.with-alpha(root.item.harder ? 0.221 : (root.hover ? 0.565 : 0.353)) 100%)
+            : root.hover
+                ? @linear-gradient(90deg, LocalConst.hl-gray.with-alpha(0.502) 0%, LocalConst.hl-gray.with-alpha(root.item.harder ? 0.157 : 0.251) 100%)
+                : #00000080;
+    }
+
+    if root.item.has-icon: Image {
+        x: 1.5 * LocalConst.unit;
+        y: (parent.height - self.height) / 2;
+        width: 5 * LocalConst.unit;
+        height: 5 * LocalConst.unit;
+        source: root.item.icon;
+        image-fit: contain;
+        opacity: root.item.on || root.hover ? 1.0 : 0.75;
+    }
+
+    Text {
+        x: 0;
+        y: parent.height / 2 + 1.7 * LocalConst.unit - self.height / 2;
+        width: parent.width - 1.5 * LocalConst.unit;
+        height: 4 * LocalConst.unit;
+        text: root.item.name;
+        font-family: Const.bs-font-slanted;
+        font-size: 25px;
+        horizontal-alignment: right;
+        vertical-alignment: bottom;
+        color: #ffffff.with-alpha(root.item.on || root.hover ? 1.0 : 0.75);
+    }
+
+    if root.item.value != "": Text {
+        x: 0;
+        y: parent.height / 2 - 1.7 * LocalConst.unit - self.height / 2 + 1.0 * LocalConst.unit;
+        width: parent.width - 1.5 * LocalConst.unit;
+        height: 4 * LocalConst.unit;
+        text: root.item.value;
+        font-family: Const.bs-font-slanted;
+        font-size: 25px;
+        horizontal-alignment: right;
+        vertical-alignment: top;
+        color: root.item.on
+            ? (root.item.harder ? #ffffff : (root.item.positive ? LocalConst.positive : #ffffff))
+            : root.hover && root.item.harder
+                ? LocalConst.positive
+                : (root.item.positive ? LocalConst.positive : #ffffff).with-alpha(root.hover ? 1.0 : 0.502);
+    }
+
+    touch := TouchArea {
+        enabled: root.item.supported;
+
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// Toggle like Beat Saber's AnimatedSwitchView.
+component Switch {
     in-out property<bool> checked;
 
     callback toggled();
 
-    min-height: LocalConst.row-height;
+    width: 18 * LocalConst.unit;
+    height: 8 * LocalConst.unit;
 
-    Rectangle {
-        border-radius: 6px;
-        background: root.checked ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? #ffffff1a : #ffffff0c);
+    SkewRect {
+        x: (parent.width - 19 * LocalConst.unit) / 2;
+        y: (parent.height - 6 * LocalConst.unit) / 2;
+        width: 19 * LocalConst.unit;
+        height: 6 * LocalConst.unit;
+        fill: touch.has-hover ? #ffffff33 : #00000080;
+    }
 
-        HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 12px;
+    SkewRect {
+        x: root.checked ? parent.width / 2 + 0.5 * LocalConst.unit : 0.5 * LocalConst.unit;
+        y: (parent.height - 5 * LocalConst.unit) / 2;
+        width: parent.width / 2 - 1 * LocalConst.unit;
+        height: 5 * LocalConst.unit;
+        fill: root.checked ? LocalConst.positive : (touch.has-hover ? #000000a0 : #00000080);
 
-            Rectangle {
-                width: 30px;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
 
-                Rectangle {
-                    width: 26px;
-                    height: 26px;
-                    border-radius: 4px;
-                    border-width: 3px;
-                    border-color: #ffffff;
-                    background: root.checked ? #ffffff : #00000000;
-                }
-            }
-
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-
-                Text {
-                    text: root.label;
-                    color: #ffffff;
-                    font-family: Const.bs-font-slanted;
-                    font-size: 32px;
-                }
-
-                if (root.hint != "") : Text {
-                    text: root.hint;
-                    color: root.checked ? #ffffffc8 : Const.bs-text-dim;
-                    font-family: Const.bs-font-slanted;
-                    font-size: 22px;
-                    wrap: word-wrap;
-                }
-            }
-
-            if (root.value != "") : Text {
-                text: root.value;
-                color: root.checked ? #ffffff : Const.bs-cyan-light;
-                font-family: Const.bs-font-slanted;
-                font-size: 30px;
-                vertical-alignment: center;
-            }
-        }
+    Text {
+        x: root.checked ? 0.5 * LocalConst.unit : parent.width / 2 + 0.5 * LocalConst.unit;
+        width: parent.width / 2 - 1 * LocalConst.unit;
+        text: root.checked ? "AN" : "AUS";
+        font-family: Const.bs-font-slanted;
+        font-size: 30px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: #ffffffbf;
     }
 
     touch := TouchArea {
@@ -116,58 +204,60 @@ component ModifierRow {
     }
 }
 
-component Segment {
-    in property<string> text;
-    in property<bool> active;
+component Separator inherits Rectangle {
+    height: 0.2 * LocalConst.unit;
+    background: @linear-gradient(90deg, #ffffff40 0%, #ffffff00 100%);
+}
 
-    callback clicked();
+// Row with a label and a toggle (Beat Saber: LabelWithToggle, row height 7, font size 4).
+component ToggleRow {
+    in property<string> label;
+    in-out property<bool> checked;
 
-    min-height: 56px;
-    horizontal-stretch: 1;
+    callback toggled();
 
-    Rectangle {
-        border-radius: 6px;
-        background: root.active ? @linear-gradient(90deg, Const.bs-blue 0%, Const.bs-cyan 100%) : (touch.has-hover ? #ffffff1a : #ffffff0c);
+    height: 7 * LocalConst.unit;
 
+    HorizontalLayout {
         Text {
-            text: root.text;
+            horizontal-stretch: 1;
+            text: root.label;
             color: #ffffff;
             font-family: Const.bs-font-slanted;
-            font-size: 28px;
-            horizontal-alignment: center;
+            font-size: 40px;
             vertical-alignment: center;
         }
-    }
 
-    touch := TouchArea {
-        clicked => {
-            root.clicked();
+        Switch {
+            checked <=> root.checked;
+
+            toggled => {
+                root.toggled();
+            }
         }
     }
 }
-
 
 component StepButton {
     in property<string> text;
 
     callback clicked();
 
-    width: 54px;
+    width: 6 * LocalConst.unit;
 
-    Rectangle {
-        y: (parent.height - 46px) / 2;
-        height: 46px;
-        border-radius: 6px;
-        background: touch.has-hover ? #ffffff30 : #ffffff14;
+    SkewRect {
+        y: (parent.height - 6 * LocalConst.unit) / 2;
+        height: 6 * LocalConst.unit;
+        fill: touch.has-hover ? #ffffff33 : #00000080;
+    }
 
-        Text {
-            text: root.text;
-            color: #ffffff;
-            font-family: Const.bs-font-slanted;
-            font-size: 32px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Text {
+        text: root.text;
+        color: #ffffff;
+        font-family: Const.bs-font-slanted;
+        font-size: 40px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     touch := TouchArea {
@@ -177,31 +267,24 @@ component StepButton {
     }
 }
 
-// Value with "<" and ">" like the stepper settings of Beat Saber.
+// Value with "<" and ">" (Beat Saber: increment settings, row height 7, font size 4).
 component StepperRow {
     in property<string> label;
     in property<string> value;
 
     callback step(int); // -1, 1
 
-    min-height: 62px;
-
-    Rectangle {
-        border-radius: 6px;
-        background: #ffffff0c;
-    }
+    height: 7 * LocalConst.unit;
 
     HorizontalLayout {
-        padding-left: 18px;
-        padding-right: 8px;
-        spacing: 8px;
+        spacing: 0.5 * LocalConst.unit;
 
         Text {
             horizontal-stretch: 1;
             text: root.label;
             color: #ffffff;
             font-family: Const.bs-font-slanted;
-            font-size: 30px;
+            font-size: 40px;
             vertical-alignment: center;
         }
 
@@ -213,14 +296,23 @@ component StepperRow {
             }
         }
 
-        Text {
-            width: 150px;
-            text: root.value;
-            color: Const.bs-cyan-light;
-            font-family: Const.bs-font-slanted;
-            font-size: 30px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        Rectangle {
+            width: 24 * LocalConst.unit;
+
+            SkewRect {
+                y: (parent.height - 6 * LocalConst.unit) / 2;
+                height: 6 * LocalConst.unit;
+                fill: #00000080;
+            }
+
+            Text {
+                text: root.value;
+                color: #ffffff;
+                font-family: Const.bs-font-slanted;
+                font-size: 40px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
 
         StepButton {
@@ -233,26 +325,55 @@ component StepperRow {
     }
 }
 
+// Choice of several values (Beat Saber: TextSegmentedControl).
+component Segment {
+    in property<string> text;
+    in property<bool> active;
+
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 6 * LocalConst.unit;
+
+    SkewRect {
+        fill: touch.has-hover ? #ffffff33 : root.active ? #ffffff1a : #00000080;
+    }
+
+    Text {
+        text: root.text;
+        color: root.active ? (touch.has-hover ? #80dfff : LocalConst.positive) : (touch.has-hover ? #ffffff : #ffffffbf);
+        font-family: Const.bs-font-slanted;
+        font-size: 35px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component ActionButton {
     in property<string> text;
 
     callback clicked();
 
-    min-height: 56px;
+    height: 6 * LocalConst.unit;
     horizontal-stretch: 1;
 
-    Rectangle {
-        border-radius: 6px;
-        background: touch.has-hover ? Const.bs-cyan-light : Const.bs-cyan;
+    SkewRect {
+        fill: touch.has-hover ? #4cc6ff : LocalConst.positive;
+    }
 
-        Text {
-            text: root.text;
-            color: #ffffff;
-            font-family: Const.bs-font-slanted;
-            font-size: 28px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Text {
+        text: root.text;
+        color: #ffffff;
+        font-family: Const.bs-font-slanted;
+        font-size: 35px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     touch := TouchArea {
@@ -263,18 +384,25 @@ component ActionButton {
 }
 
 component SectionTitle inherits Text {
-    color: Const.bs-text-dim;
+    color: #ffffffbf;
     font-family: Const.bs-font-slanted;
-    font-size: 28px;
+    font-size: 45px;
+    height: 7 * LocalConst.unit;
+    vertical-alignment: center;
 }
 
 export component SettingsWindow inherits WindowBase {
     default-font-family: Const.bs-font-slanted;
-    default-font-size: 28px;
+    default-font-size: 40px;
     background: #00000000;
 
+    in property<int> mode; // 0: gameplay setup (level selection), 1: settings (main menu)
+
     // Modifiers
-    in-out property<bool> no-fail: false;
+    in property<[SettingsModifier]> modifiers;
+    in property<string> total-text: "100 %";
+    in property<bool> total-positive: true;
+    in property<string> rank-text: "SS";
     // Player settings
     in-out property<bool> left-handed: false;
     in property<string> height-text: "1,80 m";
@@ -308,24 +436,21 @@ export component SettingsWindow inherits WindowBase {
     in property<string> env-info;
     in property<string> info-text; // Version and diagnostics of rsaber.
 
-    property<int> tab: 1;
+    property<int> tab: 0;
 
     callback changed();
+    callback toggle-modifier(int);
     callback step(string, int); // Setting id, direction (-1, 1)
     callback measure-height();
     callback reset-room();
 
-    Rectangle {
-        border-radius: 10px;
-        background: Const.bs-panel;
-    }
-
     VerticalLayout {
-        padding: 18px;
-        spacing: 12px;
+        padding-left: 5 * LocalConst.unit;
+        padding-right: 5 * LocalConst.unit;
+        spacing: 3 * LocalConst.unit;
 
-        HorizontalLayout {
-            spacing: 4px;
+        if root.mode == 0: HorizontalLayout {
+            spacing: 0.2 * LocalConst.unit;
 
             Tab {
                 text: "MODIFIKATOREN";
@@ -337,7 +462,7 @@ export component SettingsWindow inherits WindowBase {
             }
 
             Tab {
-                text: "SPIELER";
+                text: "SPIELEROPTIONEN";
                 active: root.tab == 1;
 
                 clicked => {
@@ -346,7 +471,7 @@ export component SettingsWindow inherits WindowBase {
             }
 
             Tab {
-                text: "EINSTELLUNGEN";
+                text: "UMGEBUNGEN";
                 active: root.tab == 2;
 
                 clicked => {
@@ -364,392 +489,453 @@ export component SettingsWindow inherits WindowBase {
             }
         }
 
-        Flickable {
-            vertical-stretch: 1;
-            content-height: content.preferred-height;
+        if root.mode == 1: Rectangle {
+            height: 8 * LocalConst.unit;
 
-            content := VerticalLayout {
-                spacing: 10px;
+            SkewRect {
+                fill: @linear-gradient(90deg, #ffffff33 0%, #ffffff00 100%);
+            }
+
+            Text {
+                text: "EINSTELLUNGEN";
+                color: #ffffff;
+                font-family: Const.bs-font-slanted;
+                font-size: 60px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // MODIFIKATOREN (GameplayModifiersPanelController).
+
+        if root.mode == 0 && root.tab == 0: VerticalLayout {
+            spacing: 2 * LocalConst.unit;
+            alignment: start;
+
+            HorizontalLayout {
+                height: 10 * LocalConst.unit;
+                alignment: center;
+                spacing: 2 * LocalConst.unit;
+
+                Text {
+                    text: "Punkte insgesamt";
+                    color: #ffffff;
+                    font-size: 50px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.total-text;
+                    color: root.total-positive ? LocalConst.positive : LocalConst.negative;
+                    font-size: 70px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 5 * LocalConst.unit;
+                }
+
+                Text {
+                    text: "Max. Rang";
+                    color: #ffffff;
+                    font-size: 50px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.rank-text;
+                    color: root.total-positive ? LocalConst.positive : LocalConst.negative;
+                    font-size: 70px;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                height: 5 * (8.3 + 1) * LocalConst.unit;
+
+                for item[index] in root.modifiers: ModifierCell {
+                    x: (parent.width - 92 * LocalConst.unit) / 2 + mod(index, 3) * 31 * LocalConst.unit;
+                    y: floor(index / 3) * 9.3 * LocalConst.unit;
+                    item: item;
+
+                    toggled => {
+                        root.toggle-modifier(index);
+                    }
+                }
+            }
+        }
+
+        // SPIELEROPTIONEN (PlayerSettingsPanelController).
+
+        if root.mode == 0 && root.tab == 1: Flickable {
+            vertical-stretch: 1;
+            content-height: player.preferred-height;
+
+            player := VerticalLayout {
                 alignment: start;
 
-                if (root.tab == 0) : VerticalLayout {
-                    spacing: 10px;
+                ToggleRow {
+                    label: "Linkshänder";
+                    checked <=> root.left-handed;
 
-                    HorizontalLayout {
-                        padding-top: 6px;
-                        padding-bottom: 6px;
-                        spacing: 14px;
+                    toggled => {
+                        root.changed();
+                    }
+                }
 
-                        Text {
-                            text: "Max. Rang";
-                            color: #ffffff;
-                            font-size: 40px;
-                            vertical-alignment: center;
-                        }
+                Separator {}
 
-                        Text {
-                            text: "SS";
-                            color: Const.bs-cyan-light;
-                            font-size: 48px;
-                            vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 1 * LocalConst.unit;
+
+                    StepperRow {
+                        horizontal-stretch: 1;
+                        label: "Spielerhöhe";
+                        value: root.height-text;
+
+                        step(dir) => {
+                            root.step("height", dir);
                         }
                     }
 
-                    ModifierRow {
-                        label: "Kein Fehlschlag";
-                        value: "-50 %";
-                        hint: "Bei leerer Energie geht es weiter (halbe Punkte)";
-                        checked <=> root.no-fail;
+                    ActionButton {
+                        y: 0.5 * LocalConst.unit;
+                        horizontal-stretch: 0;
+                        width: 16 * LocalConst.unit;
+                        text: "MESSEN";
 
-                        toggled => {
-                            root.changed();
+                        clicked => {
+                            root.measure-height();
                         }
                     }
                 }
 
-                // Player settings (Beat Saber: PlayerSettingsPanelController).
+                Separator {}
 
-                if (root.tab == 1) : VerticalLayout {
-                    spacing: 10px;
+                ToggleRow {
+                    label: "Automatische Spielerhöhe";
+                    checked <=> root.auto-height;
 
-                    ModifierRow {
-                        label: "Linkshänder";
-                        hint: "Die Map wird gespiegelt";
-                        checked <=> root.left-handed;
+                    toggled => {
+                        root.changed();
+                    }
+                }
 
-                        toggled => {
-                            root.changed();
+                Separator {}
+
+                StepperRow {
+                    label: "Lautstärke der Soundeffekte";
+                    value: root.sfx-text;
+
+                    step(dir) => {
+                        root.step("sfx", dir);
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Rückstände reduzieren";
+                    checked <=> root.reduce-debris;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Kein Text und keine HUDs";
+                    checked <=> root.no-huds;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Erweitertes HUD";
+                    checked <=> root.advanced-hud;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                StepperRow {
+                    label: "Intensität der Säbelspur";
+                    value: root.trail-text;
+
+                    step(dir) => {
+                        root.step("trail", dir);
+                    }
+                }
+            }
+        }
+
+        // UMGEBUNGEN (EnvironmentOverrideSettingsPanelController): what rsaber supports.
+
+        if root.mode == 0 && root.tab == 2: VerticalLayout {
+            alignment: start;
+
+            ToggleRow {
+                label: "Beat-Saber-Umgebungen";
+                checked <=> root.bs-environment;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            Separator {}
+
+            ToggleRow {
+                label: "Farben der Umgebung";
+                checked <=> root.env-colors;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            Separator {}
+
+            SectionTitle {
+                text: "Umgebungseffekte";
+            }
+
+            HorizontalLayout {
+                spacing: 0.2 * LocalConst.unit;
+
+                Segment {
+                    text: "Alle Effekte";
+                    active: root.env-effects == 0;
+
+                    clicked => {
+                        root.env-effects = 0;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Kein Flackern";
+                    active: root.env-effects == 1;
+
+                    clicked => {
+                        root.env-effects = 1;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Keine Effekte";
+                    active: root.env-effects == 2;
+
+                    clicked => {
+                        root.env-effects = 2;
+                        root.changed();
+                    }
+                }
+            }
+
+            Text {
+                text: root.env-info;
+                color: #ffffffbf;
+                font-size: 30px;
+                wrap: word-wrap;
+            }
+        }
+
+        // FARBEN (ColorsOverrideSettingsPanelController).
+
+        if root.mode == 0 && root.tab == 3: VerticalLayout {
+            alignment: start;
+
+            ToggleRow {
+                label: "Farben überschreiben";
+                checked <=> root.override-colors;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            Separator {}
+
+            StepperRow {
+                label: "Farbschema";
+                value: root.scheme-text;
+
+                step(dir) => {
+                    root.step("scheme", dir);
+                }
+            }
+
+            // Colors of the scheme (the selected one is framed).
+            HorizontalLayout {
+                spacing: 1 * LocalConst.unit;
+                height: 6 * LocalConst.unit;
+
+                for c[i] in root.scheme-colors: Rectangle {
+                    border-radius: 1 * LocalConst.unit;
+                    background: c;
+                    border-width: i == root.color-slot ? 4px : 1px;
+                    border-color: i == root.color-slot ? #ffffff : #ffffff40;
+
+                    TouchArea {
+                        clicked => {
+                            root.color-slot = i;
+                            root.step("slot", 0);
                         }
                     }
+                }
+            }
 
-                    HorizontalLayout {
-                        spacing: 8px;
+            if root.scheme-editable: VerticalLayout {
+                StepperRow {
+                    label: "Farbe";
+                    value: root.slot-text;
 
-                        StepperRow {
-                            horizontal-stretch: 1;
-                            label: "Spielerhöhe";
-                            value: root.height-text;
-
-                            step(dir) => {
-                                root.step("height", dir);
-                            }
-                        }
-
-                        ActionButton {
-                            horizontal-stretch: 0;
-                            width: 140px;
-                            text: "MESSEN";
-
-                            clicked => {
-                                root.measure-height();
-                            }
-                        }
+                    step(dir) => {
+                        root.step("slot", dir);
                     }
+                }
 
-                    ModifierRow {
-                        label: "Automatische Spielerhöhe";
-                        hint: "Die Höhe wird während des Spielens gemessen";
-                        checked <=> root.auto-height;
+                StepperRow {
+                    label: "Farbton";
+                    value: root.hue-text;
 
-                        toggled => {
-                            root.changed();
-                        }
+                    step(dir) => {
+                        root.step("hue", dir);
                     }
+                }
 
-                    StepperRow {
-                        label: "Lautstärke der Soundeffekte";
-                        value: root.sfx-text;
+                StepperRow {
+                    label: "Sättigung";
+                    value: root.sat-text;
 
-                        step(dir) => {
-                            root.step("sfx", dir);
-                        }
+                    step(dir) => {
+                        root.step("sat", dir);
                     }
+                }
 
-                    ModifierRow {
-                        label: "Rückstände reduzieren";
-                        hint: "Geschnittene Blöcke verschwinden sofort";
-                        checked <=> root.reduce-debris;
+                StepperRow {
+                    label: "Helligkeit";
+                    value: root.val-text;
 
-                        toggled => {
-                            root.changed();
-                        }
+                    step(dir) => {
+                        root.step("val", dir);
                     }
+                }
+            }
+        }
 
-                    ModifierRow {
-                        label: "Kein Text und keine HUDs";
-                        checked <=> root.no-huds;
+        // Settings of the main menu: room adjustment, audio, graphics.
 
-                        toggled => {
-                            root.changed();
-                        }
+        if root.mode == 1: Flickable {
+            vertical-stretch: 1;
+            content-height: settings.preferred-height;
+
+            settings := VerticalLayout {
+                alignment: start;
+
+                SectionTitle {
+                    text: "Raum anpassen";
+                }
+
+                StepperRow {
+                    label: "Position X";
+                    value: root.room-x-text;
+
+                    step(dir) => {
+                        root.step("room-x", dir);
                     }
+                }
 
-                    ModifierRow {
-                        label: "Erweitertes HUD";
-                        hint: "Prozent und Rang unter der Punktzahl";
-                        checked <=> root.advanced-hud;
+                StepperRow {
+                    label: "Position Y";
+                    value: root.room-y-text;
 
-                        toggled => {
-                            root.changed();
-                        }
+                    step(dir) => {
+                        root.step("room-y", dir);
                     }
+                }
 
-                    StepperRow {
-                        label: "Intensität der Säbelspur";
-                        value: root.trail-text;
+                StepperRow {
+                    label: "Position Z";
+                    value: root.room-z-text;
 
-                        step(dir) => {
-                            root.step("trail", dir);
-                        }
+                    step(dir) => {
+                        root.step("room-z", dir);
                     }
+                }
 
-                    SectionTitle {
-                        text: "Umgebungseffekte";
+                StepperRow {
+                    label: "Drehung";
+                    value: root.room-rot-text;
+
+                    step(dir) => {
+                        root.step("room-rot", dir);
                     }
+                }
 
-                    HorizontalLayout {
-                        spacing: 8px;
+                HorizontalLayout {
+                    height: 7 * LocalConst.unit;
 
-                        Segment {
-                            text: "Alle Effekte";
-                            active: root.env-effects == 0;
+                    ActionButton {
+                        text: "ZURÜCKSETZEN";
 
-                            clicked => {
-                                root.env-effects = 0;
-                                root.changed();
-                            }
-                        }
-
-                        Segment {
-                            text: "Kein Flackern";
-                            active: root.env-effects == 1;
-
-                            clicked => {
-                                root.env-effects = 1;
-                                root.changed();
-                            }
-                        }
-
-                        Segment {
-                            text: "Keine Effekte";
-                            active: root.env-effects == 2;
-
-                            clicked => {
-                                root.env-effects = 2;
-                                root.changed();
-                            }
+                        clicked => {
+                            root.reset-room();
                         }
                     }
                 }
 
-                // Settings menu of Beat Saber: room adjustment, audio, graphics.
+                SectionTitle {
+                    text: "Audio";
+                }
 
-                if (root.tab == 2) : VerticalLayout {
-                    spacing: 10px;
+                StepperRow {
+                    label: "Lautstärke";
+                    value: root.volume-text;
 
-                    SectionTitle {
-                        text: "Raum anpassen";
-                    }
-
-                    StepperRow {
-                        label: "Position X";
-                        value: root.room-x-text;
-
-                        step(dir) => {
-                            root.step("room-x", dir);
-                        }
-                    }
-
-                    StepperRow {
-                        label: "Position Y";
-                        value: root.room-y-text;
-
-                        step(dir) => {
-                            root.step("room-y", dir);
-                        }
-                    }
-
-                    StepperRow {
-                        label: "Position Z";
-                        value: root.room-z-text;
-
-                        step(dir) => {
-                            root.step("room-z", dir);
-                        }
-                    }
-
-                    StepperRow {
-                        label: "Drehung";
-                        value: root.room-rot-text;
-
-                        step(dir) => {
-                            root.step("room-rot", dir);
-                        }
-                    }
-
-                    HorizontalLayout {
-                        ActionButton {
-                            text: "ZURÜCKSETZEN";
-
-                            clicked => {
-                                root.reset-room();
-                            }
-                        }
-                    }
-
-                    SectionTitle {
-                        text: "Audio";
-                    }
-
-                    StepperRow {
-                        label: "Lautstärke";
-                        value: root.volume-text;
-
-                        step(dir) => {
-                            root.step("volume", dir);
-                        }
-                    }
-
-                    SectionTitle {
-                        text: "Grafik";
-                    }
-
-                    ModifierRow {
-                        label: "Beat-Saber-Umgebung";
-                        hint: "Importierte Umgebung der Map verwenden";
-                        checked <=> root.bs-environment;
-
-                        toggled => {
-                            root.changed();
-                        }
-                    }
-
-                    ModifierRow {
-                        label: "Bloom";
-                        hint: "Helle Lichter und Schwerter leuchten über das Bild";
-                        checked <=> root.bloom;
-
-                        toggled => {
-                            root.changed();
-                        }
-                    }
-
-                    ModifierRow {
-                        label: "Leistungsanzeige";
-                        hint: "CPU- und GPU-Zeiten über den FPS im Spiel";
-                        checked <=> root.show-perf;
-
-                        toggled => {
-                            root.changed();
-                        }
-                    }
-
-                    Text {
-                        text: root.env-info;
-                        color: Const.bs-text-dim;
-                        font-size: 22px;
-                        wrap: word-wrap;
-                    }
-
-                    Text {
-                        text: root.info-text;
-                        color: Const.bs-text-dim;
-                        font-size: 18px;
-                        wrap: word-wrap;
+                    step(dir) => {
+                        root.step("volume", dir);
                     }
                 }
 
-                if (root.tab == 3) : VerticalLayout {
-                    spacing: 10px;
+                SectionTitle {
+                    text: "Grafik";
+                }
 
-                    ModifierRow {
-                        label: "Farben überschreiben";
-                        hint: "Das gewählte Farbschema ersetzt die Standardfarben";
-                        checked <=> root.override-colors;
+                ToggleRow {
+                    label: "Bloom";
+                    checked <=> root.bloom;
 
-                        toggled => {
-                            root.changed();
-                        }
+                    toggled => {
+                        root.changed();
                     }
+                }
 
-                    StepperRow {
-                        label: "Farbschema";
-                        value: root.scheme-text;
+                ToggleRow {
+                    label: "Leistungsanzeige";
+                    checked <=> root.show-perf;
 
-                        step(dir) => {
-                            root.step("scheme", dir);
-                        }
+                    toggled => {
+                        root.changed();
                     }
+                }
 
-                    // Colors of the scheme (the selected one is framed).
-                    HorizontalLayout {
-                        spacing: 8px;
-                        height: 56px;
-
-                        for c[i] in root.scheme-colors : Rectangle {
-                            border-radius: 6px;
-                            background: c;
-                            border-width: i == root.color-slot ? 4px : 1px;
-                            border-color: i == root.color-slot ? #ffffff : #ffffff40;
-
-                            TouchArea {
-                                clicked => {
-                                    root.color-slot = i;
-                                    root.step("slot", 0);
-                                }
-                            }
-                        }
-                    }
-
-                    if (root.scheme-editable) : VerticalLayout {
-                        spacing: 10px;
-
-                        StepperRow {
-                            label: "Farbe";
-                            value: root.slot-text;
-
-                            step(dir) => {
-                                root.step("slot", dir);
-                            }
-                        }
-
-                        StepperRow {
-                            label: "Farbton";
-                            value: root.hue-text;
-
-                            step(dir) => {
-                                root.step("hue", dir);
-                            }
-                        }
-
-                        StepperRow {
-                            label: "Sättigung";
-                            value: root.sat-text;
-
-                            step(dir) => {
-                                root.step("sat", dir);
-                            }
-                        }
-
-                        StepperRow {
-                            label: "Helligkeit";
-                            value: root.val-text;
-
-                            step(dir) => {
-                                root.step("val", dir);
-                            }
-                        }
-                    }
-
-                    ModifierRow {
-                        label: "Farben der Umgebung";
-                        hint: "Standardfarben der Umgebung, wenn die Map keine eigenen hat";
-                        checked <=> root.env-colors;
-
-                        toggled => {
-                            root.changed();
-                        }
-                    }
+                Text {
+                    text: root.info-text;
+                    color: #ffffffbf;
+                    font-size: 25px;
+                    wrap: word-wrap;
                 }
             }
         }

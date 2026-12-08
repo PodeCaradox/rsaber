@@ -3053,6 +3053,114 @@ def export_logo(shared_bundles, bundle_dir, out_dir):
     print("  Logo: {}x{}".format(canvas.width, canvas.height))
 
 
+CLASS_SPRITE = 213
+
+# UI sprites of Beat Saber's menu used by rsaber's menu (exported as out_dir/ui/icons/<name>.png):
+# - modifier icons (GameplayModifierParamsSO._icon, GameplayModifiersPanelController),
+# - main menu cards and small round buttons (MainMenuViewController: ButtonSpriteSwap normal and
+#   highlight sprites, ImageOverlay sprites).
+UI_SPRITES = [
+    "NoFailIcon", "OneLifeIcon", "FourLivesIcon", "NoBombsIcon", "NoObstaclesIcon", "NoArrowsIcon",
+    "GhostNotes", "DisappearingArrows", "SmallNotesIcon", "ProModeIcon", "PreciseAnglesIcon", "ZenIcon",
+    "SlowerSongIcon", "FasterSongIcon", "SuperFastSongIcon",
+    "SoloButton", "SoloHighlightButton", "SoloButtonOverlay",
+    "OnlineButton", "OnlineHighlightButton", "OnlineButtonOverlay",
+    "CampaignButton", "CampaignHighlightButton", "CampaignButtonOverlay",
+    "LocalPartyButton", "LocalPartyHighlightButton", "LocalPartyButtonOverlay",
+    "OptionsButton", "OptionsHighlightButton", "HelpButton", "HelpHighlightButton",
+    "EditorButton", "EditorHighlightButton", "ExitButton", "ExitHighlightButton",
+]
+
+
+def _sprite_render_data(sprite):
+    """(texture, rect, settingsRaw) of a sprite, also for sprites packed into a SpriteAtlas
+    (m_RenderDataMap entry of the sprite's m_RenderDataKey)."""
+    sf = sprite["__file"]
+    rd = sprite["m_RD"]
+    tex = sf.deref(rd["texture"]) if rd["texture"].get("m_PathID") else None
+    if tex is not None:
+        return tex, rd["textureRect"], rd.get("settingsRaw", 0)
+    atlas_ref = sprite.get("m_SpriteAtlas")
+    if not atlas_ref or not atlas_ref.get("m_PathID"):
+        return None
+    atlas = sf.deref(atlas_ref)
+    if atlas is None:
+        return None
+    key = sprite["m_RenderDataKey"]
+    for entry in atlas["m_RenderDataMap"]:
+        if entry["first"]["first"] == key["first"] and entry["first"]["second"] == key["second"]:
+            data = entry["second"]
+            atex = atlas["__file"].deref(data["texture"])
+            if atex is None:
+                return None
+            return atex, data["textureRect"], data.get("settingsRaw", 0)
+    return None
+
+
+def export_ui_sprites(shared_bundles, bundle_dir, out_dir):
+    """Menu sprites (UI_SPRITES) as PNGs: out_dir/ui/icons/<name>.png. Personal use only, never
+    commit them."""
+    try:
+        from PIL import Image
+    except ImportError:
+        print("  UI sprites skipped: Pillow is not installed")
+        return
+    env = Environment()
+    for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "core_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
+        env.load_bundle(path)
+
+    wanted = set(UI_SPRITES)
+    found = {}
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_SPRITE:
+                continue
+            try:
+                sprite = sf.read(path_id)
+            except Exception:
+                continue
+            name = sprite.get("m_Name")
+            if name in wanted and name not in found:
+                found[name] = sprite
+
+    icon_dir = os.path.join(out_dir, "ui", "icons")
+    os.makedirs(icon_dir, exist_ok=True)
+    atlas_cache = {}
+    done = []
+    for name in UI_SPRITES:
+        sprite = found.get(name)
+        if sprite is None:
+            continue
+        rd = _sprite_render_data(sprite)
+        if rd is None:
+            continue
+        tex, rect, settings = rd
+        key = id(tex)
+        if key not in atlas_cache:
+            atlas_cache[key] = _texture_rgba_image(env, tex)
+        img = atlas_cache[key]
+        if img is None:
+            continue
+        # Unity rows start at the bottom: rect y counts from the bottom.
+        x0, y0 = int(round(rect["x"])), int(round(rect["y"]))
+        w, h = int(round(rect["width"])), int(round(rect["height"]))
+        part = img.crop((x0, y0, x0 + w, y0 + h)).transpose(Image.FLIP_TOP_BOTTOM)
+        rotation = (settings >> 2) & 0xF if settings & 1 else 0  # SpritePackingRotation of packed sprites.
+        if rotation == 1:
+            part = part.transpose(Image.FLIP_LEFT_RIGHT)
+        elif rotation == 2:
+            part = part.transpose(Image.FLIP_TOP_BOTTOM)
+        elif rotation == 3:
+            part = part.transpose(Image.ROTATE_180)
+        elif rotation == 4:
+            part = part.transpose(Image.ROTATE_270)
+        part.save(os.path.join(icon_dir, name + ".png"))
+        done.append(name)
+
+    missing = [name for name in UI_SPRITES if name not in done]
+    print("  UI sprites: {} of {}{}".format(len(done), len(UI_SPRITES), " (missing: {})".format(", ".join(missing)) if missing else ""))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -3095,6 +3203,11 @@ def main():
         export_logo(shared, bundle_dir, args.out_dir)
     except Exception as e:
         print("  Logo failed: {}".format(e))
+
+    try:
+        export_ui_sprites(shared, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  UI sprites failed: {}".format(e))
 
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 

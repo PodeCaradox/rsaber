@@ -107,6 +107,7 @@ pub struct Settings {
     pub bs_environment: bool, // Use imported Beat Saber environment (if available).
     pub env_colors_from_environment: bool, // Use the default color scheme of the environment, if the map doesn't have its own.
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
+    pub modifiers: Vec<String>, // Other Beat Saber modifiers (keys of crate::modifiers::MODIFIERS).
     pub favorites: Vec<String>, // Favorite levels (URLs of the local songs), like the favorites of Beat Saber.
     pub show_perf: bool, // Performance display (CPU/GPU times) below the frame rate in the HUD.
     // Player settings of Beat Saber (defaults like Beat Saber's).
@@ -148,6 +149,7 @@ impl Default for Settings {
             bs_environment: true,
             env_colors_from_environment: true,
             no_fail: false,
+            modifiers: Vec::new(),
             favorites: Vec::new(),
             show_perf: true,
             player_height: 1.8,
@@ -174,6 +176,10 @@ impl Default for Settings {
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Settings::load()));
 
 impl Settings {
+    pub fn get_modifiers(&self) -> crate::modifiers::ModifierSet {
+        crate::modifiers::ModifierSet::from_keys(&self.modifiers, self.no_fail)
+    }
+
     pub fn get() -> Settings {
         SETTINGS.lock().unwrap().clone()
     }

@@ -673,6 +673,8 @@ pub struct Scoring {
     multiplier_max_progress: u32,
     pub energy: f32,
     pub reached_zero_energy: bool,
+    battery_lives: u32, // Beat Saber energy type "battery" (1 Leben, 4 Leben), 0: energy bar.
+    modifiers: crate::modifiers::ModifierSet,
     pub good_cuts: u32,
     pub bad_cuts: u32,
     pub misses: u32,
@@ -693,6 +695,8 @@ impl Scoring {
             multiplier_max_progress: 2,
             energy: ENERGY_START,
             reached_zero_energy: false,
+            battery_lives: 0,
+            modifiers: crate::modifiers::ModifierSet::default(),
             good_cuts: 0,
             bad_cuts: 0,
             misses: 0,
@@ -749,12 +753,50 @@ impl Scoring {
         }
     }
 
-    fn change_energy(&mut self, delta: f32) {
-        self.energy = (self.energy + delta).clamp(0.0, 1.0);
+    // Modifiers of the level (Beat Saber: GameplayModifiers). "1 Leben" and "4 Leben" use the
+    // battery energy (GameEnergyCounter: energy type battery, start energy 1).
+    pub fn set_modifiers(&mut self, modifiers: crate::modifiers::ModifierSet) {
+        use crate::modifiers::Modifier;
 
-        if self.energy <= 1.0e-5 {
-            self.energy = 0.0;
-            self.reached_zero_energy = true;
+        self.battery_lives = if modifiers.is_on(Modifier::OneLife) {
+            1
+        } else if modifiers.is_on(Modifier::FourLives) {
+            4
+        } else {
+            0
+        };
+
+        if self.battery_lives > 0 {
+            self.energy = 1.0;
+        }
+
+        self.modifiers = modifiers;
+    }
+
+    // Beat Saber: GameEnergyCounter.ProcessEnergyChange. After the energy reached zero, it
+    // doesn't change anymore. Battery: every negative change costs one life, no gain.
+    fn change_energy(&mut self, delta: f32) {
+        if self.reached_zero_energy {
+            return;
+        }
+
+        if delta < 0.0 {
+            if self.energy <= 0.0 {
+                return;
+            }
+
+            if self.battery_lives > 0 {
+                self.energy -= 1.0 / self.battery_lives as f32;
+            } else {
+                self.energy += delta;
+            }
+
+            if self.energy <= 1.0e-5 {
+                self.energy = 0.0;
+                self.reached_zero_energy = true;
+            }
+        } else if self.battery_lives == 0 && self.energy < 1.0 {
+            self.energy = (self.energy + delta).min(1.0);
         }
     }
 
@@ -875,13 +917,11 @@ impl Scoring {
         finished
     }
 
-    // Score with the modifiers (No Fail: half score after the energy reached zero).
+    // Score with the modifiers (Beat Saber: multiplied score * total multiplier of the
+    // modifiers, No Fail counts after the energy reached zero).
     pub fn get_modified_score(&self, no_fail: bool) -> u32 {
-        if no_fail && self.reached_zero_energy {
-            self.score / 2
-        } else {
-            self.score
-        }
+        let total = self.modifiers.total_multiplier(no_fail && self.reached_zero_energy);
+        (self.score as f32 * total).round() as u32
     }
 
     // Relative score [0..1] and rank like in Beat Saber.

@@ -991,6 +991,26 @@ pub struct BoostEvent {
 }
 
 impl Beatmap {
+    // Beat Saber modifiers which remove objects (BeatmapDataZenModeTransform: all objects,
+    // BeatmapDataObstaclesAndBombsTransform: obstacles and/or bombs).
+    pub fn with_modifiers(mut self, no_bombs: bool, no_obstacles: bool, zen: bool) -> Self {
+        if zen {
+            self.notes = Box::new([]);
+            self.chains = Box::new([]);
+            self.sliders = Box::new([]);
+        }
+
+        if zen || no_bombs {
+            self.bombs = Box::new([]);
+        }
+
+        if zen || no_obstacles {
+            self.obstacles = Box::new([]);
+        }
+
+        self
+    }
+
     // Beat Saber "Linkshänder" (BeatmapDataMirrorTransform): the map is mirrored left/right,
     // the colors (saber types) are swapped.
     pub fn mirrored(mut self) -> Self {

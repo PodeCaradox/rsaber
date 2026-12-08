@@ -1,33 +1,80 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
-// Main menu like in Beat Saber: the big mode buttons (SOLO, ONLINE, PARTY, KAMPAGNE) and below
-// them the small buttons (EINSTELLUNGEN, HILFE, BEENDEN). Modes rsaber doesn't have are shown
-// greyed out like disabled buttons in Beat Saber.
+// Main menu like in Beat Saber (MainMenuViewController, 160 x 80 UI units, 10 px per unit):
+// - cards SOLO, ONLINE, KAMPAGNE, GRUPPE (29 x 51 units, spacing 1, HorizontalLayoutGroup of
+//   MainContent): sprite <X>Button, highlighted <X>HighlightButton (ButtonSpriteSwap), overlay
+//   <X>ButtonOverlay with alpha 0.49 (additive), label font size 5.5 at the bottom (23 x 14,
+//   y -2.06),
+// - small round buttons (SmallButtons: 10 x 10 units, spacing 3): options, help, editor, exit,
+//   sprite <X>Button, highlighted <X>HighlightButton, with a hover hint.
+// The sprites are imported from the own Beat Saber installation (tools/bs_env_import), without
+// them plain shapes in the colors of the sprites are shown. Modes rsaber doesn't have are
+// disabled like in Beat Saber (normal sprite, no highlight).
 
-component ModeButton inherits Rectangle {
+export struct MainMenuSprites {
+    solo: image, solo-hl: image, solo-overlay: image,
+    online: image, online-hl: image, online-overlay: image,
+    campaign: image, campaign-hl: image, campaign-overlay: image,
+    party: image, party-hl: image, party-overlay: image,
+    options: image, options-hl: image,
+    help: image, help-hl: image,
+    editor: image, editor-hl: image,
+    exit: image, exit-hl: image,
+}
+
+global Unit {
+    out property<length> u: 10px; // Beat Saber UI unit.
+}
+
+component Card {
     in property<string> label;
     in property<bool> enabled: true;
+    in property<bool> has-sprites;
+    in property<image> normal;
+    in property<image> highlight;
+    in property<image> overlay;
 
     callback clicked();
 
-    border-radius: 8px;
-    background: !root.enabled ? #ffffff08 : touch.pressed ? Const.bs-blue : touch.has-hover ? Const.bs-cyan : #ffffff14;
-    border-width: root.enabled && touch.has-hover ? 3px : 0px;
-    border-color: Const.bs-cyan-light;
+    width: 29 * Unit.u;
+    height: 51 * Unit.u;
 
-    VerticalLayout {
-        padding: 18px;
-        spacing: 6px;
-        alignment: center;
+    property<bool> hl: root.enabled && touch.has-hover;
 
-        Text {
-            text: root.label;
-            font-family: Const.bs-font-slanted;
-            font-size: 64px;
-            color: root.enabled ? #ffffff : #ffffff40;
-            horizontal-alignment: center;
-        }
+    if !root.has-sprites: Rectangle {
+        border-radius: 1 * Unit.u;
+        background: root.hl ? @linear-gradient(180deg, #1679a7 0%, #0c9ae0 100%) : #14141e;
+        border-width: 2px;
+        border-color: #ffffff30;
+    }
+
+    if root.has-sprites: Image {
+        width: 100%;
+        height: 100%;
+        source: root.hl ? root.highlight : root.normal;
+        image-fit: fill;
+    }
+
+    if root.has-sprites: Image {
+        width: 100%;
+        height: 100%;
+        source: root.overlay;
+        image-fit: fill;
+        opacity: 0.49;
+    }
+
+    Text {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 2.06 * Unit.u - self.height;
+        width: 23 * Unit.u;
+        height: 14 * Unit.u;
+        text: root.label;
+        font-family: Const.bs-font-slanted;
+        font-size: 55px;
+        color: root.enabled ? #ffffff : #ffffff60;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
     touch := TouchArea {
@@ -39,24 +86,62 @@ component ModeButton inherits Rectangle {
     }
 }
 
-component SmallButton inherits Rectangle {
-    in property<string> label;
+component RoundButton {
+    in property<string> hint;
     in property<bool> enabled: true;
     in property<bool> active;
+    in property<bool> has-sprites;
+    in property<string> symbol; // Fallback without sprites.
+    in property<image> normal;
+    in property<image> highlight;
 
     callback clicked();
 
-    height: 76px;
-    border-radius: 6px;
-    background: !root.enabled ? #ffffff08 : root.active || touch.pressed ? Const.bs-blue : touch.has-hover ? Const.bs-cyan : #ffffff14;
+    width: 10 * Unit.u;
+    height: 10 * Unit.u;
 
-    Text {
-        text: root.label;
-        font-family: Const.bs-font-slanted;
-        font-size: 44px;
-        color: root.enabled ? #ffffff : #ffffff40;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    property<bool> hl: root.enabled && (touch.has-hover || root.active);
+
+    if !root.has-sprites: Rectangle {
+        border-radius: self.width / 2;
+        background: root.hl ? #0c9ae0 : #14141e;
+        border-width: 3px;
+        border-color: root.hl ? #ffffff : #ffffff50;
+
+        Text {
+            text: root.symbol;
+            font-size: 50px;
+            color: #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.has-sprites: Image {
+        width: 100%;
+        height: 100%;
+        source: root.hl ? root.highlight : root.normal;
+        image-fit: contain;
+        opacity: root.enabled ? 1.0 : 0.4;
+    }
+
+    // Hover hint (Beat Saber: HoverHint above the button).
+    if touch.has-hover && root.hint != "": Rectangle {
+        y: -6 * Unit.u;
+        x: (parent.width - self.width) / 2;
+        width: 30 * Unit.u;
+        height: 5 * Unit.u;
+        border-radius: 1 * Unit.u;
+        background: #000000c0;
+
+        Text {
+            text: root.hint;
+            font-family: Const.bs-font-slanted;
+            font-size: 35px;
+            color: #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     touch := TouchArea {
@@ -75,111 +160,147 @@ export component MainMenuWindow inherits WindowBase {
     in property<bool> settings-open; // Settings window shown next to the main menu.
     in property<image> logo; // Imported from the own Beat Saber installation (BYO).
     in property<bool> has-logo;
+    in property<MainMenuSprites> sprites; // Imported from the own Beat Saber installation (BYO).
+    in property<bool> has-sprites;
     property<bool> help-open; // HILFE: short help instead of the mode buttons.
 
     callback solo-clicked();
     callback settings-clicked();
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 24px;
+    // Logo: imported from the own Beat Saber installation, not part of rsaber (in Beat Saber
+    // it floats above the screens).
 
-        // Logo: imported from the own Beat Saber installation, not part of rsaber.
+    Image {
+        visible: root.has-logo;
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        height: 12 * Unit.u;
+        source: root.logo;
+        image-fit: contain;
+    }
 
-        Rectangle {
-            height: 120px;
+    if root.help-open: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 14 * Unit.u;
+        width: 120 * Unit.u;
+        height: 51 * Unit.u;
+        border-radius: 1 * Unit.u;
+        background: #00000080;
 
-            Image {
-                visible: root.has-logo;
-                source: root.logo;
-                height: parent.height;
-                image-fit: contain;
+        VerticalLayout {
+            padding: 3 * Unit.u;
+            spacing: 1.5 * Unit.u;
+
+            Text {
+                text: "HILFE";
+                font-size: 60px;
+                color: #00c0ff;
+            }
+
+            Text {
+                text: "Zerschneide die Blöcke mit dem Schwert ihrer Farbe in Pfeilrichtung (Punkt: beliebige Richtung).\nWeiche Bomben und Wänden aus. Ketten: den Kopf schneiden und der Kette folgen.\nSOLO: Lied, Charakteristik und Schwierigkeit wählen, dann SPIELEN.\nPause: fester Klick auf den Trigger. EINSTELLUNGEN: Farben, Umgebung, Bloom, Audio und mehr.";
+                font-family: Const.bs-font;
+                font-size: 36px;
+                color: #ffffff;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if !root.help-open: HorizontalLayout {
+        y: 14 * Unit.u;
+        height: 51 * Unit.u;
+        alignment: center;
+        spacing: 1 * Unit.u;
+
+        Card {
+            label: "SOLO";
+            has-sprites: root.has-sprites;
+            normal: root.sprites.solo;
+            highlight: root.sprites.solo-hl;
+            overlay: root.sprites.solo-overlay;
+
+            clicked => {
+                root.solo-clicked();
             }
         }
 
-        if root.help-open: Rectangle {
-            vertical-stretch: 1;
-            border-radius: 8px;
-            background: #ffffff14;
+        Card {
+            label: "ONLINE";
+            enabled: false;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.online;
+            highlight: root.sprites.online-hl;
+            overlay: root.sprites.online-overlay;
+        }
 
-            VerticalLayout {
-                padding: 24px;
-                spacing: 12px;
+        Card {
+            label: "KAMPAGNE";
+            enabled: false;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.campaign;
+            highlight: root.sprites.campaign-hl;
+            overlay: root.sprites.campaign-overlay;
+        }
 
-                Text {
-                    text: "HILFE";
-                    font-size: 48px;
-                    color: Const.bs-cyan-light;
-                }
+        Card {
+            label: "GRUPPE";
+            enabled: false;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.party;
+            highlight: root.sprites.party-hl;
+            overlay: root.sprites.party-overlay;
+        }
+    }
 
-                Text {
-                    text: "Zerschneide die Blöcke mit dem Schwert ihrer Farbe in Pfeilrichtung (Punkt: beliebige Richtung).\nWeiche Bomben und Wänden aus. Ketten: den Kopf schneiden und der Kette folgen.\nSOLO: Lied, Charakteristik und Schwierigkeit wählen, dann SPIELEN.\nPause: fester Klick auf den Trigger. EINSTELLUNGEN: Farben, Umgebung, Bloom, Audio und mehr.";
-                    font-family: Const.bs-font;
-                    font-size: 30px;
-                    color: #ffffff;
-                    wrap: word-wrap;
-                }
+    HorizontalLayout {
+        y: 68 * Unit.u;
+        height: 10 * Unit.u;
+        alignment: center;
+        spacing: 3 * Unit.u;
+
+        RoundButton {
+            hint: "Einstellungen";
+            symbol: "S";
+            active: root.settings-open;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.options;
+            highlight: root.sprites.options-hl;
+
+            clicked => {
+                root.settings-clicked();
             }
         }
 
-        if !root.help-open: HorizontalLayout {
-            spacing: 24px;
-            vertical-stretch: 1;
+        RoundButton {
+            hint: "Hilfe";
+            symbol: "?";
+            active: root.help-open;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.help;
+            highlight: root.sprites.help-hl;
 
-            ModeButton {
-                horizontal-stretch: 1;
-                label: "SOLO";
-                clicked => {
-                    root.solo-clicked();
-                }
-            }
-
-            ModeButton {
-                horizontal-stretch: 1;
-                label: "ONLINE";
-                enabled: false;
-            }
-
-            ModeButton {
-                horizontal-stretch: 1;
-                label: "PARTY";
-                enabled: false;
-            }
-
-            ModeButton {
-                horizontal-stretch: 1;
-                label: "KAMPAGNE";
-                enabled: false;
+            clicked => {
+                root.help-open = !root.help-open;
             }
         }
 
-        HorizontalLayout {
-            spacing: 24px;
-            alignment: center;
+        RoundButton {
+            hint: "Editor";
+            symbol: "E";
+            enabled: false;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.editor;
+            highlight: root.sprites.editor-hl;
+        }
 
-            SmallButton {
-                width: 300px;
-                label: "EINSTELLUNGEN";
-                active: root.settings-open;
-                clicked => {
-                    root.settings-clicked();
-                }
-            }
-
-            SmallButton {
-                width: 300px;
-                label: "HILFE";
-                active: root.help-open;
-                clicked => {
-                    root.help-open = !root.help-open;
-                }
-            }
-
-            SmallButton {
-                width: 300px;
-                label: "BEENDEN";
-                enabled: false;
-            }
+        RoundButton {
+            hint: "Beenden";
+            symbol: "X";
+            enabled: false;
+            has-sprites: root.has-sprites;
+            normal: root.sprites.exit;
+            highlight: root.sprites.exit-hl;
         }
     }
 }

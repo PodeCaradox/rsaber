@@ -24,20 +24,64 @@ struct VertexOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) div_pos: vec2<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) @interpolate(flat) menu: u32,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
     let pos = in.pos;
 
+    let world_pos = apply_all(pos, in.model_scale, in.model_rot, in.model_pos);
+
     var out: VertexOut;
-    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(apply_all(pos, in.model_scale, in.model_rot, in.model_pos), 1);
+    out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4(world_pos, 1);
     out.div_pos = (pos.xy + 0.5) * vec2<f32>(in.div);
     out.color = in.color;
+    out.world_pos = world_pos;
+    out.menu = select(0u, 1u, in.div.x == 0u && in.div.y == 0u);
 
     return out;
 }
 
+// Floor of Beat Saber's menu (BasicMenuGround, material MenuFloor, shader Custom/SimpleLit with
+// PRIVATE_POINT_LIGHT, LIGHT_FALLOFF, OCCLUSION, FOG, HEIGHT_FOG), derived from the shader and the
+// values of the menu (div = 0, the color is the fog color):
+// - diffuse: _Color (0.547) * max(N.L, 0) / d^2 * point light color; point light at
+//   _PrivatePointLightPosition (0, 2.35, 4) (Unity: y up, z forward), its color set by
+//   MaterialLightWithId (light id 1, _colorMultiplier 5.5) from DefaultMenuLightsPreset (light id 1:
+//   MenuEnvLight3 (0.204, 0.333, 0.416), intensity 1), converted to linear by Unity
+//   (Color.linear: pow(x, 2.2) for values above 1),
+// - occlusion: 1 - _OcclusionIntensity (0.5) + 0.5 * dirt texture (average 0.5 here: 0.75),
+// - fog: MenuFogParams (attenuation 0.01, offset 10, height fog start -1, height 0.75):
+//   fog = 1 - smoothstep(height) / (1 + max(d^2 - offset, 0) * attenuation).
+const MENU_FLOOR_ALBEDO: f32 = 0.547;
+const MENU_LIGHT_POS: vec3<f32> = vec3<f32>(0.0, 4.0, 2.35);
+const MENU_LIGHT_COLOR: vec3<f32> = vec3<f32>(1.2868, 3.7935, 6.1676);
+const MENU_OCCLUSION: f32 = 0.75;
+const MENU_FOG_ATTENUATION: f32 = 0.01;
+const MENU_FOG_OFFSET: f32 = 10.0;
+const MENU_FOG_HEIGHT_START: f32 = -1.0;
+const MENU_FOG_HEIGHT: f32 = 0.75;
+
+fn menu_floor(world_pos: vec3<f32>, fog_color: vec3<f32>) -> vec3<f32> {
+    let to_light = MENU_LIGHT_POS - world_pos;
+    let d2 = max(dot(to_light, to_light), 1.0e-5);
+    let n_dot_l = max(to_light.z / sqrt(d2), 0.0);
+    let lit = MENU_FLOOR_ALBEDO * n_dot_l / d2 * MENU_LIGHT_COLOR * MENU_OCCLUSION;
+
+    let to_cam = world_pos - uni.cam_pos;
+    let dist_fog = 1.0 / (1.0 + max(dot(to_cam, to_cam) - MENU_FOG_OFFSET, 0.0) * MENU_FOG_ATTENUATION);
+    let h = clamp((world_pos.z - (MENU_FOG_HEIGHT_START + MENU_FOG_HEIGHT)) / MENU_FOG_HEIGHT, 0.0, 1.0);
+    let fog = 1.0 - h * h * (3.0 - 2.0 * h) * dist_fog;
+
+    return mix(lit, fog_color, fog);
+}
+
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if (in.menu == 1u) {
+        return vec4(menu_floor(in.world_pos, in.color), 1);
+    }
+
     // Compute anti-aliased grid lines. This excellent shader is
     // taken from https://madebyevan.com/shaders/grid/ .
 

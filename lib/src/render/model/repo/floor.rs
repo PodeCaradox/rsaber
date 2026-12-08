@@ -17,8 +17,9 @@ pub struct FloorParam {
 }
 
 impl FloorParam {
+    // div (0, 0): floor of Beat Saber's menu (lit by the menu light, the color is the fog color).
     pub fn new(color: &Color, div_x: u32, div_y: u32) -> Self {
-        assert!(div_x > 0 && div_y > 0);
+        assert!((div_x > 0 && div_y > 0) || (div_x == 0 && div_y == 0));
 
         Self {
             color: *color,
