@@ -316,7 +316,7 @@ impl Request for LocalSongAudioRequest {
         let song_info = SongInfo::load(Arc::clone(&asset_mgr))?;
 
         let segment_opt = MapSource::open(&path).ok()
-            .and_then(|source| source.read(INFO_FILENAME).ok())
+            .and_then(|mut source| source.read(INFO_FILENAME).ok())
             .and_then(|info| serde_json::from_slice::<Value>(info.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&info)).ok())
             .and_then(|value| {
                 let start = get_f32(&value, "/_previewStartTime").or_else(|| get_f32(&value, "/audio/previewStartTime"))?;
