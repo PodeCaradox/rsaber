@@ -20,7 +20,7 @@ use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, Obst
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, LINK_SMALL_BOX, NOTE_BIG_BOX, NOTE_SMALL_BOX, NoteBoxDef, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, speed_to_volume};
+use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ScoreHud, UILoop, UIManagerRc};
@@ -280,7 +280,40 @@ struct CubeInfo {
     sound_mul: Cell<f32>, // Beat Saber: notes of both colors at the same time are cut a little quieter (0.9).
     color: Color,
     score_def: ScoreDef, // Chain heads and notes with arcs score differently.
+    visual: NoteVisual,
     cube: Rc<Cube>,
+}
+
+// Visual modifier of a note (Beat Saber: NoteVisualModifierType, DisappearingArrowControllerBase).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteVisual {
+    Normal,
+    DisappearingArrow,
+    Ghost,
+}
+
+impl NoteVisual {
+    // Transparency of the arrow at the distance to the player [m] (1 visible, 0 gone). The arrow
+    // fades between the max. and min. distance: min(0.8 * jump start distance, 14 m) to
+    // min(0.5 * jump start distance, 8 m) for disappearing arrows, 10 m to 4 m for ghost notes
+    // (DisappearingArrowControllerBase: CalculateMinMaxDistance, _disappearingNormalStart/End,
+    // _disappearingGhostStart/End). Only during the jump (noteDidMoveInJumpPhaseEvent).
+    fn arrow_transparency(self, dist: f32, jump_start_dist: f32) -> f32 {
+        let (start, end) = match self {
+            NoteVisual::Normal => return 1.0,
+            NoteVisual::DisappearingArrow => (14.0, 8.0),
+            NoteVisual::Ghost => (10.0, 4.0),
+        };
+
+        if dist > jump_start_dist {
+            return 1.0; // Not jumping yet.
+        }
+
+        let max_dist = f32::min(jump_start_dist * 0.8, start);
+        let min_dist = f32::min(jump_start_dist * 0.5, end);
+
+        ((dist - min_dist) / (max_dist - min_dist).max(1.0e-3)).clamp(0.0, 1.0)
+    }
 }
 
 // Link of a chain (Beat Saber: burst slider element).
@@ -293,6 +326,7 @@ struct LinkInfo {
     note_type: NoteType,
     angle: f32,
     big_box: NoteBoxDef, // Elongated towards the previous link.
+    visual: NoteVisual,
     reduce_debris: bool,
     time_to_next: f32, // [s] Lifetime of the debris and the cut effects.
     color: Color,
@@ -341,6 +375,7 @@ struct BombInfo {
 
 struct AudioInfo {
     handle: AudioFileHandle,
+    speed: f32, // Song speed modifier: song time = played time * speed.
     ts: AudioTimestamp,
     lowpass: AudioLowPassHandle, // Muffled song while the head is in a wall.
 }
@@ -517,6 +552,24 @@ impl Game {
         let chains = beatmap.get_chains();
         let sliders = beatmap.get_sliders();
 
+        // Gameplay modifiers of the notes (Beat Saber: BasicBeatmapObjectManager.ProcessNoteData):
+        // with Ghost Notes all notes but the first one are ghosts, with Disappearing Arrows the
+        // arrows of all notes disappear. Small Notes scales the notes (notesUniformScale).
+
+        let first_note_ts = beatmap.get_notes().iter().filter_map(|note_data| bpm_info.get_ts(note_data.get_bpm_pos())).fold(f32::INFINITY, f32::min);
+        let note_visual_for = |ts: f32| {
+            use crate::modifiers::Modifier;
+
+            if modifiers.is_on(Modifier::GhostNotes) && ts != first_note_ts {
+                NoteVisual::Ghost
+            } else if modifiers.is_on(Modifier::DisappearingArrows) {
+                NoteVisual::DisappearingArrow
+            } else {
+                NoteVisual::Normal
+            }
+        };
+        let notes_scale = modifiers.notes_uniform_scale();
+
         let mut cube_infos = Box::from_iter(beatmap.get_notes().iter().filter_map(|note_data| {
             let bpm_pos = note_data.get_bpm_pos();
 
@@ -572,7 +625,10 @@ impl Game {
 
             let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
             let cube = model_reg.create(cube_param);
-            cube.set_scale(OBJ_SIZE);
+            cube.set_scale(OBJ_SIZE * notes_scale);
+
+            let visual = note_visual_for(ts);
+            cube.set_hide_body(visual == NoteVisual::Ghost);
 
             let (x, z) = Self::calc_xz_center(note_data.get_x(), note_data.get_y());
 
@@ -591,6 +647,7 @@ impl Game {
                 time_to_next: Cell::new(2.0),
                 color: *color,
                 score_def,
+                visual,
                 cube,
             });
 
@@ -639,6 +696,7 @@ impl Game {
         // from the head to the tail, the links point along the curve and are cut in any direction.
 
         let mut link_infos = Vec::new();
+        let link_box_scale = notes_scale * (2.0 - notes_scale);
 
         for chain in chains {
             let (Some(head_ts), Some(tail_ts), Some(ts_notejump)) = (bpm_info.get_ts(chain.bpm_pos), bpm_info.get_ts(chain.tail_bpm_pos), bpm_info.get_ts(chain.bpm_pos + notejump_bpm_offset)) else {
@@ -682,7 +740,10 @@ impl Game {
 
                 let link_param = ChainLinkParam::new(color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
                 let link = model_reg.create(link_param);
-                link.set_scale(OBJ_SIZE);
+                link.set_scale(OBJ_SIZE * notes_scale);
+
+                let visual = note_visual_for(head_ts); // The links of the first chain are not ghosts.
+                link.set_hide_body(visual == NoteVisual::Ghost);
 
                 link_infos.push(Rc::new(LinkInfo {
                     ts,
@@ -692,7 +753,8 @@ impl Game {
                     z: head_z + pos[1],
                     note_type: chain.note_type,
                     angle: dir_to_angle(&tangent),
-                    big_box: LINK_BIG_BOX.elongated(link_speed * time_to_prev),
+                    big_box: LINK_BIG_BOX.scaled(link_box_scale).elongated(link_speed * time_to_prev),
+                    visual,
                     reduce_debris: settings.reduce_debris,
                     time_to_next: if i == chain.slice_count - 1 { LINK_LAST_TIME_TO_NEXT } else { LINK_TIME_TO_NEXT },
                     color: *color,
@@ -1142,15 +1204,21 @@ impl Game {
             },
         }
 
+        // Song speed modifiers (GameplayModifiers.songSpeedMul): the song time runs faster or
+        // slower, so the notes move faster or slower in real time (same jump distance).
+        let song_speed = modifiers.song_speed();
+
         let audio_info_opt = if !test {
             let asset_file = param.asset_mgr.open(song_info.get_song_filename()).map_err(|e| format!("Unable to open audio file: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
 
             let (input, handle) = AudioFile::new(asset_file);
+            let input = input.with_speed(song_speed);
             let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume * song_info.get_music_gain());
             let ts = audio_engine.add(input);
 
             let audio_info = AudioInfo {
                 handle,
+                speed: song_speed,
                 ts,
                 lowpass,
             };
@@ -1162,6 +1230,12 @@ impl Game {
 
         let mut game_stats = GameStats::new(hit_sounds_opt, cut_fx, flying_texts);
         game_stats.scoring.set_modifiers(modifiers.clone());
+        game_stats.note_mods = NoteMods {
+            scale: modifiers.notes_uniform_scale(),
+            pro_mode: modifiers.is_on(crate::modifiers::Modifier::ProMode),
+            cut_angle_tolerance: modifiers.cut_angle_tolerance(),
+        };
+        game_stats.song_speed = modifiers.song_speed();
 
         let inner = Inner {
             start: true,
@@ -1240,6 +1314,7 @@ impl Game {
                 if cube_info.ts_spawn <= audio_ts {
                     let obj = CubeObj::new(Rc::clone(cube_info), #[cfg(feature = "test")] false);
                     alive_objs.push(Box::new(obj));
+                    inner.game_stats.scoring.note_spawned(cube_info.ts);
 
                     *cube_range_end = i + 1;
                 } else {
@@ -1270,6 +1345,7 @@ impl Game {
                 if bomb_info.ts_spawn <= audio_ts {
                     let obj = BombObj::new(Rc::clone(bomb_info), #[cfg(feature = "test")] false);
                     alive_objs.push(Box::new(obj));
+                    inner.game_stats.scoring.note_spawned(bomb_info.ts);
 
                     *bomb_range_end = i + 1;
                 } else {
@@ -1284,6 +1360,7 @@ impl Game {
 
                 if link_info.ts_spawn <= audio_ts {
                     alive_objs.push(Box::new(LinkObj::new(Rc::clone(link_info))));
+                    inner.game_stats.scoring.note_spawned(link_info.ts);
                     inner.link_range_end = i + 1;
                 } else {
                     break;
@@ -1391,7 +1468,7 @@ impl Game {
 
         // Score (post swing rating), effects and HUD.
 
-        game_stats.update_effects();
+        game_stats.update_effects(audio_ts);
 
         if game_stats.is_changed() {
             let scoring = game_stats.get_scoring();
@@ -1488,7 +1565,8 @@ impl Game {
     // Results of the level for the menu (like in Beat Saber).
     fn create_results(&self, inner: &Inner) -> LevelResults {
         let scoring = inner.game_stats.get_scoring();
-        let (accuracy, rank) = scoring.get_rank(self.no_fail);
+        let (accuracy, _) = scoring.get_rank(self.no_fail);
+        let rank = scoring.get_result_rank(self.no_fail);
 
         LevelResults {
             cleared: !inner.failed,
@@ -1638,7 +1716,7 @@ impl Scene for Game {
                     //   as judder of fast moving objects at high refresh rates.
 
                     let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
-                    let audio_ts = (ts + lead) as f32; // TODO: or use 64 bit ts?
+                    let audio_ts = ((ts + lead) * audio_info.speed as f64) as f32; // TODO: or use 64 bit ts?
 
                     self.update_objs(inner, audio_ts, scene_input);
 
@@ -1741,6 +1819,7 @@ struct CubeObj {
     cube_info: Rc<CubeInfo>,
     voice: HitVoice,
     last_pos: Vector3<f32>,
+    missed: bool, // Passed the missed marker (Beat Saber: NoteJump._missedTime), can't be cut.
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -1761,6 +1840,7 @@ impl CubeObj {
             cube_info,
             voice: HitVoice::NotStarted,
             last_pos: Vector3::new(0.0, 0.0, 0.0),
+            missed: false,
             #[cfg(feature = "test")]
             test,
         }
@@ -1788,8 +1868,21 @@ impl Obj for CubeObj {
 
             if cube_info.ts < ts_out {
                 cube_info.cube.set_visible(false);
-                game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def);
+
+                if !self.missed {
+                    game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def, cube_info.ts);
+                }
+
                 return UpdateResult::Remove;
+            }
+
+            // Like in Beat Saber: 0.15 s after its time the note can't be cut anymore and counts
+            // as missed, it flies on behind the player.
+
+            if !self.missed && cube_info.ts + MISSED_TIME_OFFSET < audio_ts {
+                self.missed = true;
+                game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def, cube_info.ts);
+                self.voice = HitVoice::Done;
             }
         }
 
@@ -1811,7 +1904,16 @@ impl Obj for CubeObj {
 
         let pos = Vector3::new(cube_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, cube_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
         cube_info.cube.set_pos(&pos);
+
+        // Pro Mode: the trailing small colliders cover the distance moved since the previous
+        // frame (ProModeTrailingCollidersController).
+        let frame_move = if self.last_pos.y != 0.0 { (self.last_pos.y - pos.y).max(0.0) } else { 0.0 };
         self.last_pos = pos;
+
+        if cube_info.visual != NoteVisual::Normal {
+            let jump_start_dist = zone_info.get_in2_dist() + zone_info.get_in3_dist();
+            cube_info.cube.set_arrow_transparency(cube_info.visual.arrow_transparency(y, jump_start_dist));
+        }
 
         let rot = Quaternion::from_angle_y(Deg(angle));
         cube_info.cube.set_rot(&rot);
@@ -1829,6 +1931,10 @@ impl Obj for CubeObj {
             self.voice = game_stats.update_hit_sound(self.voice, cube_info, saber_index, audio_ts);
         }
 
+        if self.missed {
+            return UpdateResult::Keep;
+        }
+
         // Cut detection like in Beat Saber: the area swept by the blade since the previous
         // frame against the note boxes. Good cuts count in the big box, bad cuts (wrong
         // saber, wrong direction or too slow) only in the small box in the center.
@@ -1842,14 +1948,16 @@ impl Obj for CubeObj {
                 continue;
             };
 
-            if !rect.overlaps_box(&pos, &rot, &NOTE_BIG_BOX) {
+            let (big_box, small_box) = game_stats.note_mods.note_boxes(frame_move);
+
+            if !rect.overlaps_box(&pos, &rot, &big_box) && !rect.overlaps_box(&pos, &rot, &small_box) {
                 continue;
             }
 
-            let cut_info = rect.calc_cut_info(&pos, &rot, cube_info.any, index == saber_index);
+            let cut_info = rect.calc_cut_info(&pos, &rot, cube_info.any, index == saber_index, game_stats.note_mods.cut_angle_tolerance);
             let good = cut_info.is_good();
 
-            if !good && !rect.overlaps_box(&pos, &rot, &NOTE_SMALL_BOX) {
+            if !good && !rect.overlaps_box(&pos, &rot, &small_box) {
                 continue;
             }
 
@@ -1858,7 +1966,7 @@ impl Obj for CubeObj {
             if good {
                 game_stats.good_cut(index, &cut_info, &pos, &rot, self.voice, cube_info, saber_index);
             } else {
-                game_stats.bad_cut(&cut_info, self.voice, &cube_info.score_def);
+                game_stats.bad_cut(&cut_info, self.voice, &cube_info.score_def, cube_info.ts);
             }
 
             self.voice = HitVoice::Done;
@@ -1997,6 +2105,7 @@ impl Obj for CubeSlicedObj {
 struct LinkObj {
     link_info: Rc<LinkInfo>,
     last_pos: Vector3<f32>,
+    missed: bool,
 }
 
 impl LinkObj {
@@ -2006,6 +2115,7 @@ impl LinkObj {
         Self {
             link_info,
             last_pos: Vector3::new(0.0, 0.0, 0.0),
+            missed: false,
         }
     }
 }
@@ -2017,8 +2127,20 @@ impl Obj for LinkObj {
 
         if link_info.ts < audio_ts - zone_info.get_out_t() {
             link_info.link.set_visible(false);
-            game_stats.link_miss(&self.last_pos);
+
+            if !self.missed {
+                game_stats.link_miss(&self.last_pos, link_info.ts);
+            }
+
             return UpdateResult::Remove;
+        }
+
+        // Missed 0.15 s after its time (Beat Saber: BurstSliderGameNoteController.
+        // NoteDidPassMissedMarker), it flies on and can't be cut anymore.
+
+        if !self.missed && link_info.ts + MISSED_TIME_OFFSET < audio_ts {
+            self.missed = true;
+            game_stats.link_miss(&self.last_pos, link_info.ts);
         }
 
         let jump_offset_y = game_stats.jump_offset_y;
@@ -2035,6 +2157,15 @@ impl Obj for LinkObj {
         link_info.link.set_pos(&pos);
         link_info.link.set_rot(&rot);
         self.last_pos = pos;
+
+        if link_info.visual != NoteVisual::Normal {
+            let jump_start_dist = zone_info.get_in2_dist() + zone_info.get_in3_dist();
+            link_info.link.set_arrow_transparency(link_info.visual.arrow_transparency(y, jump_start_dist));
+        }
+
+        if self.missed {
+            return UpdateResult::Keep;
+        }
 
         let saber_index = match link_info.note_type {
             NoteType::Left => 0,
@@ -2054,10 +2185,10 @@ impl Obj for LinkObj {
                 continue;
             }
 
-            let cut_info = rect.calc_cut_info(&pos, &rot, true, index == saber_index);
+            let cut_info = rect.calc_cut_info(&pos, &rot, true, index == saber_index, game_stats.note_mods.cut_angle_tolerance);
             let good = cut_info.is_good();
 
-            if !good && !rect.overlaps_box(&pos, &rot, &LINK_SMALL_BOX) {
+            if !good && !rect.overlaps_box(&pos, &rot, &LINK_SMALL_BOX.scaled(game_stats.note_mods.box_scale())) {
                 continue;
             }
 
@@ -2066,7 +2197,7 @@ impl Obj for LinkObj {
             if good {
                 game_stats.link_good_cut(index, &cut_info, &pos, &rot, link_info);
             } else {
-                game_stats.link_bad_cut(&cut_info);
+                game_stats.link_bad_cut(&cut_info, link_info.ts);
             }
 
             if link_info.reduce_debris {
@@ -2348,6 +2479,7 @@ impl Obj for ObstacleObj {
 
 struct BombObj {
     bomb_info: Rc<BombInfo>,
+    missed: bool,
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -2358,6 +2490,7 @@ impl BombObj {
 
         Self {
             bomb_info,
+            missed: false,
             #[cfg(feature = "test")]
             test,
         }
@@ -2385,7 +2518,20 @@ impl Obj for BombObj {
 
             if bomb_info.ts < ts_out {
                 bomb_info.bomb.set_visible(false);
+
+                if !self.missed {
+                    game_stats.bomb_missed(bomb_info.ts);
+                }
+
                 return UpdateResult::Remove;
+            }
+
+            // Beat Saber: BombNoteController.NoteDidPassMissedMarker, 0.15 s after its time the
+            // bomb can't be hit anymore.
+
+            if !self.missed && bomb_info.ts + MISSED_TIME_OFFSET < audio_ts {
+                self.missed = true;
+                game_stats.bomb_missed(bomb_info.ts);
             }
         }
 
@@ -2406,6 +2552,10 @@ impl Obj for BombObj {
         let pos = Vector3::new(bomb_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, bomb_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
         bomb_info.bomb.set_pos(&pos);
 
+        if self.missed {
+            return UpdateResult::Keep;
+        }
+
         // Hit detection like in Beat Saber: the area swept by any blade against the bomb
         // sphere. The bomb explodes.
 
@@ -2416,7 +2566,7 @@ impl Obj for BombObj {
 
             if game_stats.get_cut_rect(index).is_some_and(|rect| rect.overlaps_sphere(&pos, BOMB_RADIUS)) {
                 pose.apply_haptic_preset(HAPTIC_CUT.0, HAPTIC_CUT.1);
-                game_stats.bomb_hit(&pos);
+                game_stats.bomb_hit(&pos, bomb_info.ts);
 
                 bomb_info.bomb.set_visible(false);
                 return UpdateResult::Remove;
@@ -2454,6 +2604,8 @@ struct GameStats {
     height_change_weight: f32,
     jump_offset_y: f32, // [m] Beat Saber: PlayerHeightToJumpOffsetYProvider
     room_height: f32, // [m] Height offset of the room adjustment (settings).
+    note_mods: NoteMods, // Small Notes, Pro Mode, Strict Angles.
+    song_speed: f32, // Song speed modifiers: song time per real time.
 }
 
 // Beat Saber: PlayerHeightSettingsController / PlayerHeightDetector (head position to player height).
@@ -2489,6 +2641,8 @@ impl GameStats {
             height_change_weight: 0.0,
             jump_offset_y: Settings::jump_offset_y(settings_height()),
             room_height: Settings::get_play_space().room_center[2],
+            note_mods: NoteMods::default(),
+            song_speed: 1.0,
         }
     }
 
@@ -2533,7 +2687,7 @@ impl GameStats {
     }
 
     fn spawn_note_debris(&mut self, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, move_vec: &Vector3<f32>, time_to_next: f32, color: &Color) -> bool {
-        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE, color, time_to_next, move_vec)
+        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE * self.note_mods.scale, color, time_to_next, move_vec)
     }
 
     // The head is inside an obstacle in this frame.
@@ -2646,7 +2800,9 @@ impl GameStats {
         let volume = speed_to_volume(self.movements[saber_index].get_blade_speed()) * SFX_GAIN * cube_info.sound_mul.get();
 
         match voice {
-            HitVoice::NotStarted if audio_ts >= cube_info.ts - HIT_SOUND_BEAT_OFFSET => {
+            // The offset is the time of the sound until the cut [s real time], in song time it is
+            // scaled by the song speed.
+            HitVoice::NotStarted if audio_ts >= cube_info.ts - HIT_SOUND_BEAT_OFFSET * self.song_speed => {
                 let clip = bank.pick(saber_index == 1, cube_info.long_sound.get(), self.next_random());
                 HitVoice::Playing(handle.start(clip, volume))
             },
@@ -2660,7 +2816,7 @@ impl GameStats {
 
     #[expect(clippy::too_many_arguments)]
     fn good_cut(&mut self, saber: usize, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
-        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, &cube_info.score_def);
+        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, cube_info.ts, &cube_info.score_def);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             let volume = GOOD_CUT_VOLUME * cube_info.sound_mul.get();
@@ -2685,8 +2841,8 @@ impl GameStats {
         self.changed();
     }
 
-    fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice, def: &ScoreDef) {
-        self.scoring.bad_cut_def(def);
+    fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice, def: &ScoreDef, note_time: f32) {
+        self.scoring.bad_cut_def(def, note_time);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             if let HitVoice::Playing(id) = voice {
@@ -2702,8 +2858,8 @@ impl GameStats {
         self.changed();
     }
 
-    fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>, def: &ScoreDef) {
-        self.scoring.miss_def(def);
+    fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>, def: &ScoreDef, note_time: f32) {
+        self.scoring.miss_def(def, note_time);
 
         if let Some((_, handle)) = &self.hit_sounds_opt && let HitVoice::Playing(id) = voice {
             handle.stop(id);
@@ -2715,7 +2871,7 @@ impl GameStats {
 
     // Chain links: a fixed score, no hit sound (Beat Saber plays it only for the head).
     fn link_good_cut(&mut self, saber: usize, cut_info: &CutInfo, link_pos: &Vector3<f32>, link_rot: &Quaternion<f32>, link_info: &LinkInfo) {
-        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], link_pos, link_rot, cut_info.center_dist, self.time, &ScoreDef::CHAIN_LINK);
+        let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], link_pos, link_rot, cut_info.center_dist, self.time, link_info.ts, &ScoreDef::CHAIN_LINK);
 
         let lifetime_mul = (link_info.time_to_next + 0.1).clamp(0.5, 2.0);
         self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &link_info.color, lifetime_mul);
@@ -2724,27 +2880,31 @@ impl GameStats {
         self.changed();
     }
 
-    fn link_bad_cut(&mut self, cut_info: &CutInfo) {
-        self.scoring.bad_cut_def(&ScoreDef::CHAIN_LINK);
+    fn link_bad_cut(&mut self, cut_info: &CutInfo, note_time: f32) {
+        self.scoring.bad_cut_def(&ScoreDef::CHAIN_LINK, note_time);
         self.flying_texts.spawn_bad_cut(&cut_info.point);
         self.changed();
     }
 
-    fn link_miss(&mut self, pos: &Vector3<f32>) {
-        self.scoring.miss_def(&ScoreDef::CHAIN_LINK);
+    fn link_miss(&mut self, pos: &Vector3<f32>, note_time: f32) {
+        self.scoring.miss_def(&ScoreDef::CHAIN_LINK, note_time);
         self.flying_texts.spawn_miss(pos);
         self.changed();
     }
 
-    fn bomb_hit(&mut self, pos: &Vector3<f32>) {
-        self.scoring.bomb();
+    fn bomb_missed(&mut self, note_time: f32) {
+        self.scoring.bomb_missed(note_time);
+    }
+
+    fn bomb_hit(&mut self, pos: &Vector3<f32>, note_time: f32) {
+        self.scoring.bomb(note_time);
         self.cut_fx.spawn_bomb_explosion(pos);
         self.changed();
     }
 
     // Finishes the swing rating of the cuts and updates the effects.
-    fn update_effects(&mut self) {
-        for finished in self.scoring.update(self.time) {
+    fn update_effects(&mut self, audio_ts: f32) {
+        for finished in self.scoring.update(self.time, audio_ts) {
             self.flying_texts.update_score(finished.id, finished.score);
             self.changed();
         }

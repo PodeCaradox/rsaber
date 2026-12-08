@@ -56,15 +56,15 @@ pub const MODIFIERS: [ModifierInfo; 15] = [
     ModifierInfo { modifier: NoObstacles, key: "NoObstacles", name: "Keine Wände", icon: "NoObstaclesIcon", multiplier: -0.05, conditional: false, beta: false, harder: false, supported: true, exclusives: &[ZenMode] },
     // Game mode, on hold until the player asks for it.
     ModifierInfo { modifier: NoArrows, key: "NoArrows", name: "Keine Pfeile", icon: "NoArrowsIcon", multiplier: -0.3, conditional: false, beta: false, harder: false, supported: false, exclusives: &[DisappearingArrows, StrictAngles, ZenMode] },
-    ModifierInfo { modifier: GhostNotes, key: "GhostNotes", name: "Gespensternoten", icon: "GhostNotes", multiplier: 0.11, conditional: false, beta: false, harder: true, supported: false, exclusives: &[DisappearingArrows, ZenMode] },
-    ModifierInfo { modifier: DisappearingArrows, key: "DisappearingArrows", name: "Verschwindende Pfeile", icon: "DisappearingArrows", multiplier: 0.07, conditional: false, beta: false, harder: true, supported: false, exclusives: &[NoArrows, GhostNotes, ZenMode] },
-    ModifierInfo { modifier: SmallCubes, key: "SmallCubes", name: "Kleine Noten", icon: "SmallNotesIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: false, exclusives: &[ZenMode] },
-    ModifierInfo { modifier: ProMode, key: "ProMode", name: "Profi-Modus", icon: "ProModeIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: false, exclusives: &[ZenMode] },
-    ModifierInfo { modifier: StrictAngles, key: "StrictAngles", name: "Genaue Winkel", icon: "PreciseAnglesIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: false, exclusives: &[NoArrows, ZenMode] },
+    ModifierInfo { modifier: GhostNotes, key: "GhostNotes", name: "Gespensternoten", icon: "GhostNotes", multiplier: 0.11, conditional: false, beta: false, harder: true, supported: true, exclusives: &[DisappearingArrows, ZenMode] },
+    ModifierInfo { modifier: DisappearingArrows, key: "DisappearingArrows", name: "Verschwindende Pfeile", icon: "DisappearingArrows", multiplier: 0.07, conditional: false, beta: false, harder: true, supported: true, exclusives: &[NoArrows, GhostNotes, ZenMode] },
+    ModifierInfo { modifier: SmallCubes, key: "SmallCubes", name: "Kleine Noten", icon: "SmallNotesIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: true, exclusives: &[ZenMode] },
+    ModifierInfo { modifier: ProMode, key: "ProMode", name: "Profi-Modus", icon: "ProModeIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: true, exclusives: &[ZenMode] },
+    ModifierInfo { modifier: StrictAngles, key: "StrictAngles", name: "Genaue Winkel", icon: "PreciseAnglesIcon", multiplier: 0.0, conditional: false, beta: true, harder: true, supported: true, exclusives: &[NoArrows, ZenMode] },
     ModifierInfo { modifier: ZenMode, key: "ZenMode", name: "Zen-Modus", icon: "ZenIcon", multiplier: -10.0, conditional: false, beta: false, harder: false, supported: true, exclusives: &[ProMode, FourLives, DisappearingArrows, GhostNotes, OneLife, NoArrows, NoBombs, NoFail, NoObstacles, SmallCubes, StrictAngles] },
-    ModifierInfo { modifier: SlowerSong, key: "SlowerSong", name: "Langsamerer Song", icon: "SlowerSongIcon", multiplier: -0.3, conditional: false, beta: false, harder: false, supported: false, exclusives: &[FasterSong, SuperFastSong] },
-    ModifierInfo { modifier: FasterSong, key: "FasterSong", name: "Schneller Song", icon: "FasterSongIcon", multiplier: 0.08, conditional: false, beta: false, harder: true, supported: false, exclusives: &[SlowerSong, SuperFastSong] },
-    ModifierInfo { modifier: SuperFastSong, key: "SuperFastSong", name: "Superschneller Song", icon: "SuperFastSongIcon", multiplier: 0.1, conditional: false, beta: false, harder: true, supported: false, exclusives: &[SlowerSong, FasterSong] },
+    ModifierInfo { modifier: SlowerSong, key: "SlowerSong", name: "Langsamerer Song", icon: "SlowerSongIcon", multiplier: -0.3, conditional: false, beta: false, harder: false, supported: true, exclusives: &[FasterSong, SuperFastSong] },
+    ModifierInfo { modifier: FasterSong, key: "FasterSong", name: "Schneller Song", icon: "FasterSongIcon", multiplier: 0.08, conditional: false, beta: false, harder: true, supported: true, exclusives: &[SlowerSong, SuperFastSong] },
+    ModifierInfo { modifier: SuperFastSong, key: "SuperFastSong", name: "Superschneller Song", icon: "SuperFastSongIcon", multiplier: 0.1, conditional: false, beta: false, harder: true, supported: true, exclusives: &[SlowerSong, FasterSong] },
 ];
 
 // Beat Saber: StrictAngles requires ProMode (_requires), ProMode is required by StrictAngles.
@@ -153,6 +153,29 @@ impl ModifierSet {
         }
 
         f32::max(total, 0.0)
+    }
+
+    // GameplayModifiers.songSpeedMul: Slower 0.85, Faster 1.2, Super Fast 1.5.
+    pub fn song_speed(&self) -> f32 {
+        if self.is_on(SlowerSong) {
+            0.85
+        } else if self.is_on(FasterSong) {
+            1.2
+        } else if self.is_on(SuperFastSong) {
+            1.5
+        } else {
+            1.0
+        }
+    }
+
+    // GameplayModifiers.notesUniformScale: Small Notes 0.5.
+    pub fn notes_uniform_scale(&self) -> f32 {
+        if self.is_on(SmallCubes) { 0.5 } else { 1.0 }
+    }
+
+    // GameplayModifiers.cutAngleTolerance: Strict Angles 40, otherwise 60 [deg].
+    pub fn cut_angle_tolerance(&self) -> f32 {
+        if self.is_on(StrictAngles) { 40.0 } else { 60.0 }
     }
 
     // RankModelHelper.MaxRankForGameplayModifiers (energy 1).

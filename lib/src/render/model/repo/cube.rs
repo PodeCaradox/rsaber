@@ -6,7 +6,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_ARROW, NOTEGLOW_MODE_ARROW_GLOW, NOTEGLOW_MODE_DOT, NOTE_MATERIAL, NoteGlow, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_ARROW, NOTEGLOW_MODE_ARROW_GLOW, NOTEGLOW_CUTOUT_SCALE, NOTEGLOW_MODE_DOT, NOTE_MATERIAL, NoteGlow, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 pub enum CubeSymbol {
@@ -123,6 +123,8 @@ pub struct Cube {
 struct Inner {
     mode: CubeMode,
     scale: f32,
+    hide_body: bool, // Ghost notes (Beat Saber: DisappearingArrowControllerBase._hideMesh).
+    arrow_transparency: f32, // 1: visible, 0: gone (Beat Saber: SetArrowTransparency).
     pos: Vector3<f32>,
     pos_l: Vector3<f32>,
     pos_r: Vector3<f32>,
@@ -150,6 +152,8 @@ impl Cube {
             inner: RefCell::new(Inner {
                 mode: CubeMode::Single,
                 scale: 1.0,
+                hide_body: false,
+                arrow_transparency: 1.0,
                 pos: Vector3::zero(),
                 pos_l: Vector3::zero(),
                 pos_r: Vector3::zero(),
@@ -182,14 +186,26 @@ impl Cube {
         
         let arrow = visible && matches!(self.param.symbol, CubeSymbol::Arrow);
 
-        self.handle.set_visible(0, visible);
-        self.handle.set_visible(1, visible);
+        self.handle.set_visible(0, visible && !inner.hide_body);
+        self.handle.set_visible(1, visible && !inner.hide_body);
         self.handle.set_visible(2, arrow);
         self.handle.set_visible(3, visible && matches!(self.param.symbol, CubeSymbol::Dot));
 
         if self.glows {
             self.handle.set_visible(4, arrow);
         }
+    }
+
+    // Ghost notes: the body is not drawn (Beat Saber disables the cube mesh renderer). Call it
+    // before set_visible.
+    pub fn set_hide_body(&self, hide: bool) {
+        self.inner.borrow_mut().hide_body = hide;
+    }
+
+    // Disappearing arrows and ghost notes: transparency of the arrow and the glows (1 visible,
+    // 0 gone). The arrow dissolves (cutout 1 - transparency), the glows fade.
+    pub fn set_arrow_transparency(&self, transparency: f32) {
+        self.inner.borrow_mut().arrow_transparency = transparency.clamp(0.0, 1.0);
     }
 
     pub fn set_visible_l(&self, visible: bool) {
@@ -278,6 +294,10 @@ impl Model for Cube {
             4 => (&self.param.body_color, NOTEGLOW_MODE_ARROW_GLOW),
             _ => panic!("Unknown inst_index"),
         };
+
+        // The cutout (1 - transparency) is added to the mode (see pn_noteglow.wgsl).
+        let cutout = 1.0 - self.inner.borrow().arrow_transparency;
+        let mode = mode + cutout * NOTEGLOW_CUTOUT_SCALE;
 
         let (scale, pos, rot) = self.get_transform(inst_index);
         InstNoteGlowBuf::fill(color, mode, &scale, &rot, &pos)

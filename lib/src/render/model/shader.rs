@@ -895,6 +895,8 @@ const INST_NOTEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See ver
 pub const NOTEGLOW_MODE_ARROW_GLOW: f32 = 0.0;
 pub const NOTEGLOW_MODE_DOT: f32 = 1.0;
 pub const NOTEGLOW_MODE_ARROW: f32 = 2.0;
+// Cutout of the arrow (disappearing arrows, ghost notes), added to the mode: mode + cutout * scale.
+pub const NOTEGLOW_CUTOUT_SCALE: f32 = 0.4;
 
 pub struct InstNoteGlow {
     texture_opt: Option<(Sampler, TextureView)>,

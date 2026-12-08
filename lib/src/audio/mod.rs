@@ -12,3 +12,5 @@ pub use hitsound::*;
 
 mod lowpass;
 pub use lowpass::*;
+
+mod stretch;

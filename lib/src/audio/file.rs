@@ -14,7 +14,8 @@ use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
 
 use crate::asset::AssetFileBox;
 use crate::audio::{AudioInput, AudioSource, AudioSourceState};
-use crate::circbuf::{self, Receiver};
+use crate::audio::stretch::TimeStretch;
+use crate::circbuf::{self, Receiver, Sender};
 
 const BUF_LEN: u16 = 3; // [s]
 const RATE_CONV_CHUNK: usize = 1024;
@@ -23,6 +24,7 @@ pub struct AudioFile {
     asset_file: AssetFileBox,
     inner: InnerRc,
     segment_opt: Option<(f32, f32)>, // (start, duration) [s]: only this part is played (song preview).
+    speed: f32, // Song speed (tempo, the pitch stays), see stretch.rs.
 }
 
 // Song preview (Beat Saber: previewStartTime, previewDuration of Info.dat): faded in and out.
@@ -87,6 +89,7 @@ impl AudioFile {
             asset_file,
             inner: Arc::clone(&inner_rc),
             segment_opt: None,
+            speed: 1.0,
         };
 
         let handle = AudioFileHandle::new(inner_rc);
@@ -101,15 +104,21 @@ impl AudioFile {
         (input, handle)
     }
 
+    // Song speed modifiers: the song is played faster or slower with the same pitch.
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed;
+        self
+    }
+
     fn build(self, channels: u16, sample_rate: u32) -> AudioFileSource {
-        let rx = Self::build_impl(self.asset_file, channels, sample_rate, self.segment_opt);
+        let rx = Self::build_impl(self.asset_file, channels, sample_rate, self.segment_opt, self.speed);
         AudioFileSource::new(self.inner, rx)
     }
 
-    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32, segment_opt: Option<(f32, f32)>) -> Receiver<f32> {
+    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32, segment_opt: Option<(f32, f32)>, speed: f32) -> Receiver<f32> {
         let channels = channels as usize;
-        let mut segment_opt = segment_opt.map(|(start, duration)| Segment::new(start, duration, channels, sample_rate));
-        let mut segment_buf = Vec::new();
+        let segment_opt = segment_opt.map(|(start, duration)| Segment::new(start, duration, channels, sample_rate));
+        let stretch_opt = ((speed - 1.0).abs() > 1.0e-3).then(|| TimeStretch::new(channels, speed));
 
         // Setup circular buffer.
 
@@ -165,6 +174,14 @@ impl AudioFile {
         let track_id = track.id;
 
         thread::spawn(move || {
+            let mut sink = Sink {
+                tx,
+                segment_opt,
+                segment_buf: Vec::new(),
+                stretch_opt,
+                stretch_buf: Vec::new(),
+            };
+
             let mut do_decode = || {
                 loop {
                     let packet = match format.next_packet() {
@@ -296,38 +313,22 @@ impl AudioFile {
                     // Send output.
 
                     let out = &out_buf[..(out_wr * channels)];
-                    match segment_opt.as_mut() {
-                        Some(segment) => {
-                            let more = segment.process(out, &mut segment_buf);
-                            if (!segment_buf.is_empty() && !tx.send(&segment_buf)) || !more {
-                                break;
-                            }
-                        },
-                        None => {
-                            if !tx.send(out) {
-                                break;
-                            }
-                        },
+                    if !sink.send(out) {
+                        break;
                     }
                 }
+
+                sink.finish();
             } else {
                 // Rate conversion is not needed.
 
                 while let Some((buf, _)) = do_decode() {
-                    match segment_opt.as_mut() {
-                        Some(segment) => {
-                            let more = segment.process(&buf, &mut segment_buf);
-                            if (!segment_buf.is_empty() && !tx.send(&segment_buf)) || !more {
-                                break;
-                            }
-                        },
-                        None => {
-                            if !tx.send(&buf) {
-                                break;
-                            }
-                        },
+                    if !sink.send(&buf) {
+                        break;
                     }
                 }
+
+                sink.finish();
             }
         });
 
@@ -344,6 +345,50 @@ impl AudioFile {
 
     fn create_rate_conv_adapter(buf: &mut [f32], channels: usize, len: usize) -> InterleavedSlice<&mut [f32]> {
         InterleavedSlice::new_mut(buf, channels, len).expect("Unable to create adapter")
+    }
+}
+
+// Output of the decoder thread: time stretch (song speed), segment (song preview), buffer.
+struct Sink {
+    tx: Sender<f32>,
+    segment_opt: Option<Segment>,
+    segment_buf: Vec<f32>,
+    stretch_opt: Option<TimeStretch>,
+    stretch_buf: Vec<f32>,
+}
+
+impl Sink {
+    // Returns false, when the output is done (buffer dropped or segment finished).
+    fn send(&mut self, buf: &[f32]) -> bool {
+        let buf = match self.stretch_opt.as_mut() {
+            Some(stretch) => {
+                stretch.process(buf, &mut self.stretch_buf);
+                if self.stretch_buf.is_empty() {
+                    return true;
+                }
+                &self.stretch_buf[..]
+            },
+            None => buf,
+        };
+
+        match self.segment_opt.as_mut() {
+            Some(segment) => {
+                let more = segment.process(buf, &mut self.segment_buf);
+                (self.segment_buf.is_empty() || self.tx.send(&self.segment_buf)) && more
+            },
+            None => self.tx.send(buf),
+        }
+    }
+
+    // End of the input: the rest of the time stretch.
+    fn finish(&mut self) {
+        if let Some(mut stretch) = self.stretch_opt.take() {
+            let mut out = Vec::new();
+            stretch.flush(&mut out);
+            if !out.is_empty() {
+                self.send(&out);
+            }
+        }
     }
 }
 

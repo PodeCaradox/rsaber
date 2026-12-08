@@ -7,7 +7,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_MODE_DOT, NOTE_MATERIAL, NoteGlow, Obj, PhongParam};
+use crate::render::model::{BsModels, Color, InstNoteBuf, InstNoteGlowBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, NOTEGLOW_CUTOUT_SCALE, NOTEGLOW_MODE_DOT, NOTE_MATERIAL, NoteGlow, Obj, PhongParam};
 use crate::ui::UIManagerRc;
 
 // Without the imported model: the note cube flattened along the arrow axis (Beat Saber:
@@ -108,6 +108,8 @@ pub struct ChainLink {
 
 struct Inner {
     sliced: bool,
+    hide_body: bool, // Ghost notes.
+    arrow_transparency: f32, // Disappearing arrows / ghost notes: fade of the dot (1 visible).
     scale: f32,
     pos: Vector3<f32>,
     pos_l: Vector3<f32>,
@@ -125,6 +127,8 @@ impl ChainLink {
             imported,
             inner: RefCell::new(Inner {
                 sliced: false,
+                hide_body: false,
+                arrow_transparency: 1.0,
                 scale: 1.0,
                 pos: Vector3::zero(),
                 pos_l: Vector3::zero(),
@@ -136,9 +140,19 @@ impl ChainLink {
         }
     }
 
+    // Ghost notes: the body is not drawn. Call it before set_visible.
+    pub fn set_hide_body(&self, hide: bool) {
+        self.inner.borrow_mut().hide_body = hide;
+    }
+
+    pub fn set_arrow_transparency(&self, transparency: f32) {
+        self.inner.borrow_mut().arrow_transparency = transparency.clamp(0.0, 1.0);
+    }
+
     pub fn set_visible(&self, visible: bool) {
-        self.handle.set_visible(0, visible);
-        self.handle.set_visible(1, visible);
+        let hide_body = self.inner.borrow().hide_body;
+        self.handle.set_visible(0, visible && !hide_body);
+        self.handle.set_visible(1, visible && !hide_body);
         self.handle.set_visible(2, visible && !self.inner.borrow().sliced);
     }
 
@@ -214,8 +228,9 @@ impl Model for ChainLink {
     fn fill_note_glow(&self, inst_index: u16) -> InstNoteGlowBuf {
         assert!(inst_index == 2);
 
+        let cutout = 1.0 - self.inner.borrow().arrow_transparency;
         let (scale, pos, rot) = self.get_transform(inst_index);
-        InstNoteGlowBuf::fill(&self.param.color, NOTEGLOW_MODE_DOT, &scale, &rot, &pos)
+        InstNoteGlowBuf::fill(&self.param.color, NOTEGLOW_MODE_DOT + cutout * NOTEGLOW_CUTOUT_SCALE, &scale, &rot, &pos)
     }
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
