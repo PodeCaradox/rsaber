@@ -1246,6 +1246,29 @@ impl InstFakeGlowBuf {
     }
 }
 
+// Baked glows of the environment's light tubes (Custom/Parametric3SliceSprite, see p_envglow.wgsl).
+const INST_ENVGLOW_ATTRS: [VertexAttribute; 7] = vertex_attr_array![ // See vertex shader->@location().
+    6 => Float32x4, // color: rgb (linear), alpha
+    7 => Float32x4, // size: _SizeParams
+    8 => Float32x4, // shape: start/end width, start/end alpha
+    9 => Float32x4, // param: cap uv size, texture v offset and scale, flags
+    10 => Float32x4, // fog: start offset, scale, height scale, height offset
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstEnvGlowBuf {
+    pub color: [f32; 4],
+    pub size: [f32; 4],
+    pub shape: [f32; 4],
+    pub param: [f32; 4],
+    pub fog: [f32; 4],
+    pub rot: [f32; 4],
+    pub pos: [f32; 3],
+}
+
 // A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.
 pub struct InstTexture {
     texture_opt: Option<(Sampler, TextureView)>,
@@ -1327,6 +1350,7 @@ pub mod InstShaderSize {
     pub static SaberGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
     pub static ObstacleGlow: usize = mem::size_of::<super::InstFakeGlowBuf>();
     pub static Arc: usize = mem::size_of::<super::InstArcBuf>();
+    pub static EnvGlow: usize = mem::size_of::<super::InstEnvGlowBuf>();
 }
 
 #[derive(Clone)]
@@ -1353,6 +1377,7 @@ pub enum InstShaderType {
     ObstacleGlow, // Added to the frame.
     Arc, // Added to the frame.
     Bloom, // Full-screen, the blurred lights added to the frame (cheap bloom).
+    EnvGlow, // Added to the frame.
 }
 
 impl InstShaderType {
@@ -1378,6 +1403,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow => "saberglow",
             InstShaderType::ObstacleGlow => "obstacleglow",
             InstShaderType::Arc => "arc",
+            InstShaderType::EnvGlow => "envglow",
         }
     }
 
@@ -1404,6 +1430,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow => (InstShaderSize::SaberGlow, INST_FAKEGLOW_ATTRS.as_slice()),
             InstShaderType::ObstacleGlow => (InstShaderSize::ObstacleGlow, INST_FAKEGLOW_ATTRS.as_slice()),
             InstShaderType::Arc => (InstShaderSize::Arc, INST_ARC_ATTRS.as_slice()),
+            InstShaderType::EnvGlow => (InstShaderSize::EnvGlow, INST_ENVGLOW_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1434,6 +1461,7 @@ impl InstShaderType {
             InstShaderType::Saber => false,
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
+            InstShaderType::EnvGlow => false, // See is_late().
         }
     }
 
@@ -1442,7 +1470,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive)
+        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1458,7 +1486,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -1513,6 +1541,7 @@ impl InstShaderType {
             InstShaderType::Saber => InstShaderImplType::PhongColor(InstPhongColor::new()), // No bind group.
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => InstShaderImplType::Texture(InstTexture::new()),
             InstShaderType::Arc => InstShaderImplType::Texture(InstTexture::new()), // Noise texture.
+            InstShaderType::EnvGlow => InstShaderImplType::Texture(InstTexture::new()), // Glow textures of the environment.
         }
     }
 }

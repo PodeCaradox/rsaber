@@ -869,6 +869,107 @@ def material_lights(scene):
 MAX_BLOOM_PREPASS_LIGHT_TYPE = "MaxBloomPrePassLightType"
 
 
+# Textures of the baked glows of the scene being exported (see baked_glow_entry), written as one
+# atlas glow.tex next to env.json: the textures (64 x 128 in Beat Saber: LaserGlowSprite0, ...)
+# stacked in v, the index of a glow is its slot in the atlas.
+_GLOW_TEXTURES = {"env": None, "list": [], "index": {}}
+GLOW_TEX_SIZE = (64, 128)
+
+
+def _float_prop(mat, name, default):
+    for entry in mat["m_SavedProperties"]["m_Floats"] if mat is not None else []:
+        if entry["first"] == name:
+            return entry["second"]
+    return default
+
+
+def baked_glow_entry(tube, length, scale):
+    """Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite, a
+    Parametric3SliceSpriteController, used without bloom post-processing or with
+    _forceUseBakedGlow), with the values TubeBloomPrePassLight.Refresh sets, or None."""
+    sprite = tube["__file"].deref(tube.get("_dynamic3SliceSprite"))
+    if sprite is None:
+        return None
+    go = sprite["__file"].deref(sprite.get("m_GameObject"))
+    mat = _renderer_material(go) if go is not None else None
+    tex = _main_tex(mat)
+    env = _GLOW_TEXTURES["env"]
+    if tex is None or env is None:
+        return None
+    key = (id(tex["__file"]), tex.get("m_Name"), tex["m_Width"], tex["m_Height"])
+    if key not in _GLOW_TEXTURES["index"]:
+        alpha = _texture_alpha(env, tex)
+        if alpha is None:
+            return None
+        _GLOW_TEXTURES["index"][key] = len(_GLOW_TEXTURES["list"])
+        _GLOW_TEXTURES["list"].append(alpha)
+
+    s = max(scale[0], scale[2])
+    width = tube.get("_width", 0.5) * s * tube.get("_bakedGlowWidthScale", 1.0)
+    if tube.get("_overrideChildrenLength", 0):
+        glow_length = (tube["_length"] + (width if tube.get("_addWidthToLength", 0) else 0.0)) * scale[1]
+    else:
+        glow_length = sprite.get("length", 1.0) * scale[1]
+    if tube.get("_overrideChildrenWidth", 0):
+        widths = (tube.get("_startWidth", 1.0), tube.get("_endWidth", 1.0))
+    else:
+        widths = (sprite.get("widthStart", 1.0), sprite.get("widthEnd", 1.0))
+    if tube.get("_overrideChildrenAlpha", 0):
+        alphas = (tube.get("_startAlpha", 1.0), tube.get("_endAlpha", 1.0))
+    else:
+        alphas = (sprite.get("alphaStart", 1.0), sprite.get("alphaEnd", 1.0))
+    tr = _transform_of(go)
+    offset = tr["m_LocalPosition"]["y"] * scale[1] if tr is not None else 0.0
+    kws = material_keywords(mat)
+    return {
+        "tex": _GLOW_TEXTURES["index"][key],
+        "half_width": round(width * sprite.get("_widthMultiplier", 1.0), 5),  # _SizeParams.x
+        "length": round(glow_length, 4),
+        "offset": round(offset, 4),
+        "width_start": round(widths[0], 4),
+        "width_end": round(widths[1], 4),
+        "alpha_start": round(alphas[0], 4),
+        "alpha_end": round(alphas[1], 4),
+        "alpha_mul": round(tube.get("_colorAlphaMultiplier", 1.0) * tube.get("_fakeBloomIntensityMultiplier", 1.0), 4),
+        "min_alpha": round(tube.get("_minAlpha", 0.0), 4) if tube.get("_limitAlpha", 0) else 0.0,
+        "cap_uv": round(_float_prop(mat, "_CapUVSize", 0.25), 4),
+        "white_boost": round(_float_prop(mat, "_WhiteBoostMultiplier", 1.0), 4),
+        "center": round(tube.get("_center", 0.0), 4),
+        "alpha_width": "ALPHA_WIDTH_SCALE" in kws,
+        "square_alpha": "SQUARE_ALPHA" in kws,
+        "billboard": "ENABLE_Y_AXIS_BILLBOARD" in kws,
+        # 0: none, 1: _WHITEBOOSTTYPE_MAINEFFECT, 2: _WHITEBOOSTTYPE_ALWAYS
+        "white_boost_type": 2 if "_WHITEBOOSTTYPE_ALWAYS" in kws else (1 if "_WHITEBOOSTTYPE_MAINEFFECT" in kws else 0),
+        # _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+        "fog": [round(_float_prop(mat, name, default), 4) for name, default in (("_FogStartOffset", 0.0), ("_FogScale", 1.0), ("_FogHeightScale", 1.0), ("_FogHeightOffset", 0.0))],
+        "force": bool(tube.get("_forceUseBakedGlow", 0)),
+    }
+
+
+def _resample_r8(w, h, px, nw, nh):
+    """Nearest resampling of an 8-bit image."""
+    if (w, h) == (nw, nh):
+        return bytes(px)
+    out = bytearray(nw * nh)
+    for y in range(nh):
+        sy = min(h - 1, y * h // nh)
+        for x in range(nw):
+            out[y * nw + x] = px[sy * w + min(w - 1, x * w // nw)]
+    return bytes(out)
+
+
+def write_glow_textures(pack_dir):
+    """glow.tex: alpha (R8) of the textures of the baked glows, stacked (see _GLOW_TEXTURES).
+    Returns (file name, count) or None."""
+    texs = _GLOW_TEXTURES["list"]
+    if not texs:
+        return None
+    w, h = GLOW_TEX_SIZE
+    atlas = b"".join(_resample_r8(tw, th, px, w, h) for tw, th, px in texs)
+    _write_tex_r8(os.path.join(pack_dir, "glow.tex"), w, h * len(texs), atlas)
+    return "glow.tex", len(texs)
+
+
 def tube_entry(node, comp, pos, rot, scale):
     """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
     tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
@@ -903,6 +1004,11 @@ def tube_entry(node, comp, pos, rot, scale):
     if tube.get("_limitAlpha", 0):
         prepass["alpha_range"] = [round(tube.get("_minAlpha", 0.0), 4), round(tube.get("_maxAlpha", 1.0), 4)]
     entry["prepass"] = prepass
+    glow = baked_glow_entry(tube, length, scale)
+    if glow is not None:
+        entry["baked_glow"] = glow
+        # Tube core (ParametricBoxController, drawn with the baked glow too), missing: only the glow.
+        entry["core"] = tube["__file"].deref(tube.get("_parametricBoxController")) is not None
     return entry
 
 
@@ -1902,6 +2008,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     scene_sf = scene_file_of(env, bundle, scene_name)
     scene = Scene(env, scene_sf)
+    _GLOW_TEXTURES.update({"env": env, "list": [], "index": {}})
 
     colors = None
     if assets_bundle:
@@ -2195,6 +2302,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     noise_file = scene.noise3d.write(pack_dir)
     if noise_file is not None:
         pack["noise3d"] = noise_file
+    glow_atlas = write_glow_textures(pack_dir)
+    if glow_atlas is not None:
+        pack["glow_texture"], pack["glow_texture_count"] = glow_atlas
     with open(os.path.join(pack_dir, "env.bin"), "wb") as f:
         f.write(store.vertices)
         f.write(store.indices)

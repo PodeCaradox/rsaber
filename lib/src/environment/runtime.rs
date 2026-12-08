@@ -16,7 +16,7 @@ use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackR
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, EnvGlowMesh, EnvGlowMeshParam, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
+use crate::render::model::{Color, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -95,8 +95,48 @@ struct RendererInst {
     anim_opt: Option<usize>, // Transform is relative to this animated node.
 }
 
+// Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite), see
+// p_envglow.wgsl.
+struct BakedGlowInst {
+    model: Rc<EnvGlow>,
+    alpha_mul: f32, // _colorAlphaMultiplier * _fakeBloomIntensityMultiplier
+    min_alpha: f32,
+    offset: f32, // Origin of the sprite from the start of the tube along its axis [m]
+}
+
+impl BakedGlowInst {
+    // Parametric3SliceSpriteController.Refresh: the color of the light, its alpha times
+    // alphaMultiplier, at least minAlpha. pos: start of the tube.
+    fn update(&self, state: &Rgba, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
+        let alpha = (state[3] * self.alpha_mul).max(self.min_alpha);
+
+        if alpha > 0.001 {
+            self.model.set_color([state[0], state[1], state[2], alpha]);
+            self.model.set_transform(rot, &(*pos + *rot * Vector3::new(0.0, 0.0, self.offset)));
+            self.model.set_visible(true);
+        } else {
+            self.model.set_visible(false);
+        }
+    }
+
+    fn hide(&self) {
+        self.model.set_visible(false);
+    }
+}
+
+// Baked glows of the tubes: used without the bloom post-processing (rsaber: setting "Bloom" off)
+// or always (_forceUseBakedGlow), only with the look of Beat Saber (bloom fog).
+struct BakedGlowCtx {
+    tex_opt: Option<Rc<TexData>>,
+    count: u32,
+    enabled: bool,
+    post_bloom: bool,
+}
+
 struct TubeInst {
     model: Rc<TubeLight>,
+    glow_opt: Option<BakedGlowInst>,
+    core: bool, // Tube core is drawn (otherwise only the baked glow).
     prepass: Prepass,
     slot_opt: Option<usize>,
     gain: f32,
@@ -345,6 +385,7 @@ struct RingMeshElem {
 }
 
 struct RingTubeElem {
+    core: bool,
     prepass: Prepass,
     slot_opt: Option<usize>,
     gain: f32,
@@ -408,6 +449,7 @@ struct RingSet {
     tube_elems: Box<[RingTubeElem]>,
     mesh_models: Box<[Surface]>, // [ring * mesh_elems.len() + elem]
     tube_models: Box<[Rc<TubeLight>]>, // [ring * tube_elems.len() + elem]
+    glow_models: Box<[Option<BakedGlowInst>]>, // Like tube_models
     rings: Vec<RingState>,
     effects: Vec<RingRotationEffect>,
 }
@@ -530,11 +572,18 @@ impl RingSet {
             }
 
             let tube_models = &self.tube_models[ring_index * self.tube_elems.len()..(ring_index + 1) * self.tube_elems.len()];
-            for ((model, elem), color_opt) in tube_models.iter().zip(self.tube_elems.iter()).zip(tube_colors.iter()) {
+            let glow_models = &self.glow_models[ring_index * self.tube_elems.len()..(ring_index + 1) * self.tube_elems.len()];
+            for (((model, glow_opt), elem), color_opt) in tube_models.iter().zip(glow_models.iter()).zip(self.tube_elems.iter()).zip(tube_colors.iter()) {
                 let rot = ring_rot * elem.rot;
                 let pos = ring_pos + ring_rot * elem.pos;
 
-                if let Some(color) = color_opt {
+                if let Some(glow) = glow_opt {
+                    glow.update(&elem.slot_opt.map_or([0.0; 4], |slot| states[slot]), &rot, &pos);
+                }
+
+                if !elem.core {
+                    model.set_visible(false);
+                } else if let Some(color) = color_opt {
                     model.set_transform(&elem.scale, &rot, &pos);
                     model.set_color(color);
                     model.set_visible(true);
@@ -592,8 +641,16 @@ impl EnvRuntime {
         beat_to_time: &dyn Fn(f32) -> Option<f32>,
         effects: EnvEffects,
         fog_opt: Option<FogSharedRc>,
+        post_bloom: bool, // Bloom post-processing (setting "Bloom"), otherwise the baked glows of the tubes.
     ) -> Self {
         let pack = pack_data.pack;
+
+        let glow_ctx = BakedGlowCtx {
+            count: pack_data.glow_opt.as_ref().map_or(0, |(_, count)| *count),
+            tex_opt: pack_data.glow_opt.map(|(tex, _)| Rc::new(tex)),
+            enabled: fog_opt.is_some(),
+            post_bloom,
+        };
 
         let show = LightShow::new(&pack.light_switch, palette, events, boost_events, effects);
 
@@ -697,13 +754,15 @@ impl EnvRuntime {
         // Light tubes.
 
         let tubes = Box::from_iter(pack.tubes.iter().map(|tube| {
-            let (model, scale) = create_tube(model_reg, tube);
+            let (model, scale, glow_opt) = create_tube(model_reg, tube, &glow_ctx);
             let rot = to_quat(&tube.rot);
             let pos = to_vec(&tube.pos);
             model.set_transform(&scale, &rot, &pos);
 
             TubeInst {
                 model,
+                core: tube.core || glow_opt.is_none(),
+                glow_opt,
                 prepass: Prepass::new(tube),
                 slot_opt: get_slot(tube.light_id),
                 gain: TUBE_GAIN * tube.intensity,
@@ -790,7 +849,7 @@ impl EnvRuntime {
 
         // Track lane rings.
 
-        let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights, baked)));
+        let ring_sets = Box::from_iter(pack.rings.iter().map(|ring_set| create_ring_set(ring_set, model_reg, &mesh_data, &get_slot, &get_lights, baked, &glow_ctx)));
 
         // Bloom fog, sky and directional lights.
 
@@ -1047,6 +1106,9 @@ impl EnvRuntime {
         for (tube_index, tube) in self.tubes.iter().enumerate() {
             if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false)) {
                 tube.model.set_visible(false);
+                if let Some(glow) = &tube.glow_opt {
+                    glow.hide();
+                }
                 continue; // Switched off (float FX).
             }
 
@@ -1062,7 +1124,13 @@ impl EnvRuntime {
                 (tube.rot, tube.pos)
             };
 
-            if intensity > MIN_VISIBLE {
+            if let Some(glow) = &tube.glow_opt {
+                glow.update(&state, &rot, &pos);
+            }
+
+            if !tube.core {
+                tube.model.set_visible(false);
+            } else if intensity > MIN_VISIBLE {
                 tube.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
                 if tube.anim_opt.is_some() || tube.group_opt.is_some() {
@@ -1250,7 +1318,50 @@ fn update_rotation_data(state: &mut RotateState, value: i32, start_offset: f32, 
     }
 }
 
-fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>, Vector3<f32>) {
+// Baked glow of a tube (see BakedGlowCtx), None if not used.
+fn create_baked_glow(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &BakedGlowCtx) -> Option<BakedGlowInst> {
+    let glow = tube.baked_glow.as_ref()?;
+    if !glow_ctx.enabled || glow_ctx.tex_opt.is_none() || glow.tex >= glow_ctx.count || (glow_ctx.post_bloom && !glow.force) {
+        return None;
+    }
+
+    let mut flags = 0;
+    if glow.alpha_width {
+        flags |= ENVGLOW_ALPHA_WIDTH;
+    }
+    if glow.square_alpha {
+        flags |= ENVGLOW_SQUARE_ALPHA;
+    }
+    if glow.billboard {
+        flags |= ENVGLOW_BILLBOARD;
+    }
+    // _WHITEBOOSTTYPE_ALWAYS, _WHITEBOOSTTYPE_MAINEFFECT (main effect without post-processing).
+    if glow.white_boost_type != 0 {
+        flags |= ENVGLOW_WHITE_BOOST;
+    }
+
+    let v_scale = 1.0 / glow_ctx.count as f32;
+    let shape = EnvGlowShape {
+        size: [glow.half_width, glow.length, glow.center, glow.half_width * 2.0],
+        shape: [glow.width_start, glow.width_end, glow.alpha_start, glow.alpha_end],
+        param: [glow.cap_uv, glow.tex as f32 * v_scale, v_scale, flags as f32],
+        fog: glow.fog,
+    };
+
+    let model = model_reg.create(EnvGlowParam::new(shape, glow_ctx.tex_opt.clone()));
+    model.set_visible(false);
+
+    Some(BakedGlowInst {
+        model,
+        alpha_mul: glow.alpha_mul,
+        min_alpha: glow.min_alpha,
+        // The sprite is centered like the tube (_center), its own position along the tube added.
+        offset: glow.center * tube.length + glow.offset,
+    })
+}
+
+fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &BakedGlowCtx) -> (Rc<TubeLight>, Vector3<f32>, Option<BakedGlowInst>) {
+    let glow_opt = create_baked_glow(model_reg, tube, glow_ctx);
     let model = model_reg.create(TubeLightParam::new());
 
     // Radius of the glow around the tube, thin lasers get a wider glow (like the
@@ -1266,7 +1377,8 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>
     let length = tube.length.max(0.01);
     let core = (radius / glow_radius).clamp(0.02, 0.9);
     let end_fade = (glow_radius / length).min(0.5);
-    let glow = TUBE_GLOW * (0.5 + 0.5 * tube.bloom.clamp(0.0, 3.0) / 3.0);
+    // With the baked glow only the core (Beat Saber: ParametricBoxController, no bloom).
+    let glow = if glow_opt.is_some() { 0.0 } else { TUBE_GLOW * (0.5 + 0.5 * tube.bloom.clamp(0.0, 3.0) / 3.0) };
 
     model.set_glow_param([core, glow, 0.35 + tube.white, end_fade]);
     model.set_visible(false);
@@ -1276,7 +1388,7 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube) -> (Rc<TubeLight>
     let max_w = start_w.max(end_w);
     let (start_mul, end_mul) = if max_w > 1.0e-4 { (start_w / max_w, end_w / max_w) } else { (1.0, 1.0) };
 
-    (model, Vector3::new(glow_radius * start_mul, glow_radius * end_mul, length))
+    (model, Vector3::new(glow_radius * start_mul, glow_radius * end_mul, length), glow_opt)
 }
 
 // lightmap_st: scale and offset of the lightmap texture coordinates of the renderer.
@@ -1307,6 +1419,7 @@ fn create_ring_set(
     get_slot: &dyn Fn(i32) -> Option<usize>,
     get_lights: &dyn Fn(&[(i32, f32)]) -> Box<[(usize, f32)]>,
     baked: BakedAvail,
+    glow_ctx: &BakedGlowCtx,
 ) -> RingSet {
     let count = ring_set.count as usize;
 
@@ -1327,6 +1440,7 @@ fn create_ring_set(
 
     let mut mesh_models = Vec::with_capacity(count * ring_set.meshes.len());
     let mut tube_models = Vec::with_capacity(count * ring_set.tubes.len());
+    let mut glow_models = Vec::with_capacity(count * ring_set.tubes.len());
     let mut tube_scales = Vec::with_capacity(ring_set.tubes.len());
 
     for _ in 0..count {
@@ -1339,13 +1453,16 @@ fn create_ring_set(
 
         tube_scales.clear();
         for tube in ring_set.tubes.iter() {
-            let (model, scale) = create_tube(model_reg, tube);
+            let (model, scale, glow_opt) = create_tube(model_reg, tube, glow_ctx);
             tube_models.push(model);
+            glow_models.push(glow_opt);
             tube_scales.push(scale);
         }
     }
 
-    let tube_elems = Box::from_iter(ring_set.tubes.iter().zip(tube_scales.iter()).map(|(tube, scale)| RingTubeElem {
+    let has_glows: Vec<bool> = glow_models.iter().take(ring_set.tubes.len()).map(Option::is_some).collect();
+    let tube_elems = Box::from_iter(ring_set.tubes.iter().zip(tube_scales.iter()).zip(has_glows.iter()).map(|((tube, scale), has_glow)| RingTubeElem {
+        core: tube.core || !has_glow,
         prepass: Prepass::new(tube),
         slot_opt: get_slot(tube.light_id),
         gain: TUBE_GAIN * tube.intensity,
@@ -1383,6 +1500,7 @@ fn create_ring_set(
         tube_elems,
         mesh_models: mesh_models.into_boxed_slice(),
         tube_models: tube_models.into_boxed_slice(),
+        glow_models: glow_models.into_boxed_slice(),
         rings: vec![RingState::default(); count],
         effects: Vec::new(),
     }

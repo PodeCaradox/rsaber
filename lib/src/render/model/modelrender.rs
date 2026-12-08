@@ -16,7 +16,7 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{InstArcBuf, InstBurnMarkBuf, InstEnvLitBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{InstArcBuf, InstBurnMarkBuf, InstEnvGlowBuf, InstEnvLitBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::StatsRc;
 
@@ -186,6 +186,10 @@ pub trait Model {
     }
 
     fn fill_arc(&self, _inst_index: u16) -> InstArcBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_env_glow(&self, _inst_index: u16) -> InstEnvGlowBuf {
         panic!("Method is not implemented");
     }
 }
@@ -669,7 +673,8 @@ impl ModelRenderer {
             (Saber, fill_saber),
             (SaberGlow, fill_fake_glow),
             (ObstacleGlow, fill_fake_glow),
-            (Arc, fill_arc)
+            (Arc, fill_arc),
+            (EnvGlow, fill_env_glow)
         );
 
         // Performance: state changes only if needed.

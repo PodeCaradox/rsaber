@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, TexData};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -62,6 +62,10 @@ pub struct Pack {
     pub textures: Option<String>, // Texture array of the surfaces ("RTX3", see the importer).
     #[serde(default)]
     pub noise3d: Option<String>, // 3D noise texture of the emission ("RTX4", see the importer).
+    #[serde(default)]
+    pub glow_texture: Option<String>, // Textures of the baked glows of the tubes, stacked in v ("RTX1").
+    #[serde(default)]
+    pub glow_texture_count: u32,
 }
 
 // Dirt texture of a surface (Beat Saber: OCCLUSION of Custom/SimpleLit, ENABLE_DIRT of
@@ -648,6 +652,64 @@ pub struct PackTube {
     pub anim: i32, // Animated node, the transform is relative to it.
     #[serde(default)]
     pub prepass: Option<PackPrepass>,
+    #[serde(default)]
+    pub baked_glow: Option<PackBakedGlow>,
+    #[serde(default = "yes")]
+    pub core: bool, // Tube core (Beat Saber: ParametricBoxController), otherwise only the baked glow.
+}
+
+fn yes() -> bool {
+    true
+}
+
+// Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite, a
+// Parametric3SliceSpriteController with Custom/Parametric3SliceSprite), shown without bloom
+// post-processing or always (force), see p_envglow.wgsl.
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackBakedGlow {
+    pub tex: u32, // Index in the glow texture of the environment.
+    pub half_width: f32, // _SizeParams.x [m]
+    pub length: f32, // [m]
+    #[serde(default)]
+    pub offset: f32, // Along the tube [m] (local position of the sprite).
+    #[serde(default)]
+    pub center: f32, // TubeBloomPrePassLight._center
+    #[serde(default = "one")]
+    pub width_start: f32,
+    #[serde(default = "one")]
+    pub width_end: f32,
+    #[serde(default = "one")]
+    pub alpha_start: f32,
+    #[serde(default = "one")]
+    pub alpha_end: f32,
+    #[serde(default = "one")]
+    pub alpha_mul: f32, // _colorAlphaMultiplier * _fakeBloomIntensityMultiplier
+    #[serde(default)]
+    pub min_alpha: f32,
+    #[serde(default = "glow_cap_uv")]
+    pub cap_uv: f32,
+    #[serde(default = "one")]
+    pub white_boost: f32, // _WhiteBoostMultiplier
+    #[serde(default)]
+    pub alpha_width: bool, // ALPHA_WIDTH_SCALE
+    #[serde(default)]
+    pub square_alpha: bool, // SQUARE_ALPHA
+    #[serde(default)]
+    pub billboard: bool, // ENABLE_Y_AXIS_BILLBOARD
+    #[serde(default)]
+    pub white_boost_type: u32, // 0: none, 1: main effect, 2: always
+    #[serde(default = "glow_fog")]
+    pub fog: [f32; 4], // _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+    #[serde(default)]
+    pub force: bool, // _forceUseBakedGlow
+}
+
+fn glow_cap_uv() -> f32 {
+    0.25
+}
+
+fn glow_fog() -> [f32; 4] {
+    [0.0, 1.0, 1.0, 0.0]
 }
 
 // Line of a light tube in the bloom pre-pass (Beat Saber: TubeBloomPrePassLight).
@@ -772,6 +834,7 @@ pub struct PackData {
     pub probes: [Option<EnvTexture>; 2], // Cube maps
     pub textures_opt: Option<EnvTextureArray>,
     pub noise_opt: Option<EnvNoise3D>,
+    pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
 }
 
 // 3D noise texture file ("RTX4", see the importer): R8 (linear), slice by slice.
@@ -926,6 +989,10 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let noise_opt = pack.noise3d.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_noise3d(&dir.join(file)));
     let textures_opt = pack.textures.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_array(&dir.join(file)));
 
+    let glow_count = pack.glow_texture_count;
+    let glow_opt = pack.glow_texture.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..") && glow_count > 0).and_then(|file| load_tex_r8(&dir.join(file))).map(|tex| (tex, glow_count));
+    // Baked glows with a texture outside of glow_texture_count are not shown (see EnvRuntime).
+
     // Texture layers of the surfaces must exist.
 
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
@@ -944,5 +1011,30 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         probes,
         textures_opt,
         noise_opt,
+        glow_opt,
+    })
+}
+
+// 8-bit texture file ("RTX1", see the importer): width, height, mip count, R8 data of all mip levels.
+pub fn load_tex_r8(path: &Path) -> Option<TexData> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX1" {
+        return None;
+    }
+
+    let width = u32::from_le_bytes(bin[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bin[8..12].try_into().ok()?);
+    let mip_count = u32::from_le_bytes(bin[12..16].try_into().ok()?);
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() {
+        return None;
+    }
+
+    let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize).sum();
+    let data = bin[16..].to_vec();
+    (data.len() == len).then_some(TexData {
+        width,
+        height,
+        mip_count,
+        data,
     })
 }

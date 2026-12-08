@@ -27,6 +27,9 @@ pub use cube::*;
 mod debris;
 pub use debris::*;
 
+mod envglow;
+pub use envglow::*;
+
 mod envmesh;
 pub use envmesh::*;
 
