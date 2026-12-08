@@ -286,8 +286,12 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     if (flags & (DIFFUSE | SPECULAR)) != 0u {
     for (var i = 0u; i < 5u; i++) {
-        let dir = uni.dir_light_dir[i];
         let light_color = uni.dir_light_color[i].rgb;
+        // Performance: lights which are off (uniform, so the branch is coherent).
+        if all(light_color == vec3<f32>(0.0)) {
+            continue;
+        }
+        let dir = uni.dir_light_dir[i];
         let d = in.world_pos - uni.dir_light_pos[i].xyz;
         let falloff = 1.0 / (dot(d, d) * 25.0 / max(dir.w * dir.w, 0.0001) + 1.0);
 

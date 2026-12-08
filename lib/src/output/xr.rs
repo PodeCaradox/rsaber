@@ -23,7 +23,6 @@ type OutputViewMat = [ViewMat; 2];
 const XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME: &[u8] = b"XR_VALVE_frame_controller_interaction\0"; // See https://partner.steamgames.com/doc/steamframe/engines/custom .
 
 const VALVE_VENDOR_ID: u32 = 10462; // 0x28de
-const STEAM_FRAME_PANEL_SIZE: (u32, u32) = (2160, 2160); // Native LCD resolution per eye.
 const MAX_DISPLAY_LEAD_NS: i64 = 100_000_000; // Upper bound for (predicted display time - now), to reject bogus values.
 
 // Analog trigger thresholds: selecting works with a half pressed trigger.
@@ -474,10 +473,11 @@ impl XROutput {
                 height = 2040;
             },
             XRHardware::Valve_SteamFrame => {
-                // Render at native panel resolution: the runtime recommendation depends on the
-                // (possibly automatic) render resolution setting of SteamVR.
-
-                (width, height) = STEAM_FRAME_PANEL_SIZE;
+                // Like Beat Saber (Unity XR: the recommended size times the render scale 1.0):
+                // the runtime recommendation, which follows SteamVR's (automatic) render
+                // resolution. Before, rsaber always rendered at the native panel resolution
+                // (2160 x 2160 per eye), which costs much more GPU time. RSABER_RESOLUTION (see
+                // below) overrides it, e.g. "2160x2160".
             },
             _ => (),
         }

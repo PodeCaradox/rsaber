@@ -1367,8 +1367,11 @@ fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &BakedG
     // Radius of the glow around the tube, thin lasers get a wider glow (like the
     // baked glow in Beat Saber).
 
+    // With the baked glow only the core is drawn: no quads wider than the core (overdraw).
     let radius = tube.width * 0.5;
-    let glow_radius = if tube.thin {
+    let glow_radius = if glow_opt.is_some() {
+        radius
+    } else if tube.thin {
         radius * 3.0 + 0.12
     } else {
         radius * 3.0 + 0.06
