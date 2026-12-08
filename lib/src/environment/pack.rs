@@ -658,10 +658,6 @@ pub struct PackTube {
     pub core: bool, // Tube core (Beat Saber: ParametricBoxController), otherwise only the baked glow.
 }
 
-fn yes() -> bool {
-    true
-}
-
 // Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite, a
 // Parametric3SliceSpriteController with Custom/Parametric3SliceSprite), shown without bloom
 // post-processing or always (force), see p_envglow.wgsl.
