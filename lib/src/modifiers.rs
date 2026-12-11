@@ -178,25 +178,30 @@ impl ModifierSet {
         if self.is_on(StrictAngles) { 40.0 } else { 60.0 }
     }
 
-    // RankModelHelper.MaxRankForGameplayModifiers (energy 1).
+    // RankModelHelper.MaxRankForGameplayModifiers (energy 1, the modified maximum floored like
+    // ScoreModel.GetModifiedScoreForGameplayModifiersScoreMultiplier).
     pub fn max_rank(&self) -> &'static str {
-        let max_multiplied = 1_000_000.0;
-        let max_modified = (max_multiplied * self.total_multiplier(false)).round();
-        rank_for_score(0.0, max_modified, max_multiplied, max_modified)
+        let max_multiplied = 1_000_000;
+        let max_modified = (max_multiplied as f32 * self.total_multiplier(false)).floor() as i64;
+        rank_for_score(0, max_modified, max_multiplied, max_modified)
     }
 }
 
-// RankModel.GetRankForScore: ranks E, D, C, B, A, S, SS, SSS.
-pub fn rank_for_score(multiplied: f32, modified: f32, max_multiplied: f32, max_modified: f32) -> &'static str {
-    if max_modified <= 0.0 {
+// RankModel.GetRankForScore: ranks E, D, C, B, A, S, SS, SSS. The scores are clamped to their
+// maximums (LevelScore overload).
+pub fn rank_for_score(multiplied: i64, modified: i64, max_multiplied: i64, max_modified: i64) -> &'static str {
+    let multiplied = multiplied.min(max_multiplied);
+    let modified = modified.min(max_modified);
+
+    if max_modified <= 0 {
         return "E";
     }
 
-    if max_multiplied == 0.0 {
+    if max_multiplied == 0 {
         return "SS";
     }
 
-    let relative = modified / f32::max(max_multiplied, max_modified);
+    let relative = modified as f32 / max_multiplied.max(max_modified) as f32;
 
     if multiplied == max_multiplied && modified >= multiplied {
         "SSS"

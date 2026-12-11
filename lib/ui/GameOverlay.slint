@@ -64,6 +64,8 @@ export component PauseWindow inherits WindowBase {
     in property<string> heading: "PAUSE";
     in property<string> subtitle;
     in property<bool> can-continue: true;
+    // Level failed (Beat Saber: LevelFailedTextEffect): only the text, no menu.
+    in property<bool> level-failed;
 
     callback continue-clicked();
     callback restart-clicked();
@@ -71,8 +73,8 @@ export component PauseWindow inherits WindowBase {
 
     Rectangle {
         border-radius: 24px;
-        background: #0b1020e8;
-        border-width: 2px;
+        background: root.level-failed ? #00000000 : #0b1020e8;
+        border-width: root.level-failed ? 0px : 2px;
         border-color: #ffffff26;
 
         VerticalLayout {
@@ -97,7 +99,7 @@ export component PauseWindow inherits WindowBase {
                 wrap: word-wrap;
             }
 
-            HorizontalLayout {
+            if (!root.level-failed) : HorizontalLayout {
                 spacing: 20px;
                 alignment: center;
 

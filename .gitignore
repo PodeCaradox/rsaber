@@ -9,3 +9,6 @@ environments/
 
 # tools/mapcheck build output
 /tools/mapcheck/target
+
+# tools/gamecheck build output
+/tools/gamecheck/target

@@ -40,6 +40,10 @@ pub struct SceneInput<'a> {
     // Predicted point in time when the frame being rendered becomes visible (if known).
     // The poses are predicted for the same point in time.
     pub display_instant_opt: Option<Instant>,
+
+    // The application has the input focus (OpenXR session state FOCUSED). Without it, the level
+    // pauses (Beat Saber: PauseController.HandleSystemStateChange, XR state loss).
+    pub focused: bool,
 }
 
 pub trait ScenePose {

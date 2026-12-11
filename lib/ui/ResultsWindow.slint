@@ -2,7 +2,8 @@ import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
 // Results of a level like in Beat Saber, in place of the level selection: the banner (level
-// cleared or failed), the level, and for a cleared level rank, score, good cuts and combo.
+// cleared or failed), the level, and for a cleared level rank, score, good cuts and combo
+// (ResultsViewController.SetDataToUI: no percentage, no counts of bad cuts and misses).
 // The restart button plays the level again, "FORTFAHREN" returns to the level selection.
 
 component ResultLabel inherits Text {
@@ -128,13 +129,6 @@ export component ResultsWindow inherits WindowBase {
                         font-size: 120px;
                         horizontal-alignment: center;
                     }
-
-                    Text {
-                        text: root.accuracy;
-                        color: Const.bs-text-dim;
-                        font-size: 34px;
-                        horizontal-alignment: center;
-                    }
                 }
 
                 VerticalLayout {
@@ -192,13 +186,6 @@ export component ResultsWindow inherits WindowBase {
                 text: root.full-combo ? "VOLLE COMBO" : "MAX. COMBO " + root.max-combo;
                 color: root.full-combo ? Const.bs-cyan-light : #ffffff;
                 font-size: 40px;
-                horizontal-alignment: center;
-            }
-
-            Text {
-                text: "FEHLSCHLÄGE " + root.bad-cuts + "   ·   VERPASST " + root.misses;
-                color: Const.bs-text-dim;
-                font-size: 30px;
                 horizontal-alignment: center;
             }
         }
