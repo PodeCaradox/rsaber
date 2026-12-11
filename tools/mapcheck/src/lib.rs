@@ -14,5 +14,8 @@ pub mod lightbox;
 pub mod songdef;
 #[path = "../../../lib/src/songinfo.rs"]
 pub mod songinfo;
+// Movement of the objects like in Beat Saber, dependency free: its unit tests run here in CI.
+#[path = "../../../lib/src/scene/repo/notemove.rs"]
+pub mod notemove;
 
 pub mod check;

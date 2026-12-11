@@ -21,6 +21,7 @@ pub struct CubeParam {
     symbol_color: Color,
     symbol_phong_param: PhongParam,
     models_opt: Option<Rc<BsModels>>,
+    chain_head: bool,
 }
 
 impl CubeParam {
@@ -32,7 +33,16 @@ impl CubeParam {
             symbol_color: *symbol_color,
             symbol_phong_param: *symbol_phong_param,
             models_opt: None,
+            chain_head: false,
         }
+    }
+
+    // Head of a chain like in Beat Saber (prefab BurstSliderHeadNote): the body is the note cut
+    // off below (its own mesh CubeNoteSmoothHD, imported as note_head_l/r), arrow and glows like
+    // the normal note.
+    pub fn with_chain_head(mut self, chain_head: bool) -> Self {
+        self.chain_head = chain_head;
+        self
     }
 
     // Use the imported Beat Saber note model, if available.
@@ -44,6 +54,11 @@ impl CubeParam {
     // Front of the note like in Beat Saber: arrow, arrow glow and dot glow (submeshes 2, 3, 4).
     fn has_glows(&self) -> bool {
         self.models_opt.as_ref().is_some_and(|models| models.has_note_glows())
+    }
+
+    // First submesh of the chain head body (after the note submeshes), None without the import.
+    fn head_base(&self) -> Option<u16> {
+        self.models_opt.as_ref().filter(|models| models.has("note_head_l") && models.has("note_head_r")).map(|_| if self.has_glows() { 5 } else { 4 })
     }
 }
 
@@ -68,22 +83,39 @@ impl ModelFactory for CubeParam {
 
             let body_sh_type = if models.has_reflection() { InstShaderType::Note } else { InstShaderType::PhongColor };
 
-            if self.has_glows() && let Some(mesh) = models.create_mesh(output_device.clone(), &[
+            // The chain head bodies follow the note submeshes (see head_base()).
+            let heads = self.head_base().is_some();
+
+            let mut glow_parts = vec![
                 ("note_body_l", body_sh_type.clone()), // 0
                 ("note_body_r", body_sh_type.clone()), // 1
                 ("note_arrow", InstShaderType::NoteArrow), // 2
                 ("note_circle_glow", InstShaderType::NoteGlowDot), // 3
                 ("note_arrow_glow", InstShaderType::NoteGlowAdd), // 4
-            ]) {
+            ];
+
+            if heads {
+                glow_parts.push(("note_head_l", body_sh_type.clone())); // 5
+                glow_parts.push(("note_head_r", body_sh_type.clone())); // 6
+            }
+
+            if self.has_glows() && let Some(mesh) = models.create_mesh(output_device.clone(), &glow_parts) {
                 return mesh;
             }
 
-            if let Some(mesh) = models.create_mesh(output_device.clone(), &[
+            let mut parts = vec![
                 ("note_body_l", body_sh_type.clone()), // 0
-                ("note_body_r", body_sh_type), // 1
+                ("note_body_r", body_sh_type.clone()), // 1
                 ("note_arrow", InstShaderType::PhongColor), // 2
                 ("note_dot", InstShaderType::PhongColor), // 3
-            ]) {
+            ];
+
+            if heads {
+                parts.push(("note_head_l", body_sh_type.clone())); // 4
+                parts.push(("note_head_r", body_sh_type)); // 5
+            }
+
+            if let Some(mesh) = models.create_mesh(output_device.clone(), &parts) {
                 return mesh;
             }
         }
@@ -117,6 +149,7 @@ pub struct Cube {
     param: CubeParam,
     handle: ModelHandle,
     glows: bool,
+    body: [u16; 2], // Submeshes of the body halves (chain heads have their own).
     inner: RefCell<Inner>,
 }
 
@@ -144,11 +177,16 @@ enum CubeMode {
 impl Cube {
     fn new(param: CubeParam, handle: ModelHandle) -> Self {
         let glows = param.has_glows();
+        let body = match param.head_base() {
+            Some(base) if param.chain_head => [base, base + 1],
+            _ => [0, 1],
+        };
 
         Self {
             param,
             handle,
             glows,
+            body,
             inner: RefCell::new(Inner {
                 mode: CubeMode::Single,
                 scale: 1.0,
@@ -186,8 +224,8 @@ impl Cube {
         
         let arrow = visible && matches!(self.param.symbol, CubeSymbol::Arrow);
 
-        self.handle.set_visible(0, visible && !inner.hide_body);
-        self.handle.set_visible(1, visible && !inner.hide_body);
+        self.handle.set_visible(self.body[0], visible && !inner.hide_body);
+        self.handle.set_visible(self.body[1], visible && !inner.hide_body);
         self.handle.set_visible(2, arrow);
         self.handle.set_visible(3, visible && matches!(self.param.symbol, CubeSymbol::Dot));
 
@@ -212,14 +250,14 @@ impl Cube {
         let inner = self.inner.borrow();
         assert!(matches!(inner.mode, CubeMode::Sliced));
         
-        self.handle.set_visible(0, visible);
+        self.handle.set_visible(self.body[0], visible);
     }
 
     pub fn set_visible_r(&self, visible: bool) {
         let inner = self.inner.borrow();
         assert!(matches!(inner.mode, CubeMode::Sliced));
         
-        self.handle.set_visible(1, visible);
+        self.handle.set_visible(self.body[1], visible);
     }
 
     pub fn set_scale(&self, scale: f32) {
@@ -275,11 +313,9 @@ impl Cube {
 
         let (pos, rot) = match inner.mode {
             CubeMode::Single => (inner.pos, inner.rot),
-            CubeMode::Sliced => match inst_index {
-                0 => (inner.pos_l, inner.rot_l),
-                1 => (inner.pos_r, inner.rot_r),
-                _ => panic!("Mode is Sliced"),
-            }
+            CubeMode::Sliced if inst_index == self.body[0] => (inner.pos_l, inner.rot_l),
+            CubeMode::Sliced if inst_index == self.body[1] => (inner.pos_r, inner.rot_r),
+            CubeMode::Sliced => panic!("Mode is Sliced"),
         };
 
         (Vector3::new(inner.scale, inner.scale, inner.scale), pos, rot)
@@ -304,7 +340,7 @@ impl Model for Cube {
     }
 
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
-        assert!(inst_index < 2);
+        assert!(self.body.contains(&inst_index));
 
         let (scale, pos, rot) = self.get_transform(inst_index);
         InstNoteBuf::fill(&self.param.body_color, &NOTE_MATERIAL, &scale, &rot, &pos)
@@ -312,22 +348,12 @@ impl Model for Cube {
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
         let (color, phong_param) = match inst_index {
-            0 | 1 => (&self.param.body_color, &self.param.body_phong_param),
             2 | 3 => (&self.param.symbol_color, &self.param.symbol_phong_param),
+            _ if self.body.contains(&inst_index) => (&self.param.body_color, &self.param.body_phong_param),
             _ => panic!("Unknown inst_index"),
         };
 
-        let inner = self.inner.borrow();
-
-        let (pos, rot) = match inner.mode {
-            CubeMode::Single => (inner.pos, inner.rot),
-            CubeMode::Sliced => match inst_index {
-                0 => (inner.pos_l, inner.rot_l),
-                1 => (inner.pos_r, inner.rot_r),
-                _ => panic!("Mode is Sliced"),
-            }
-        };
-
-        InstPhongColorBuf::fill(color, phong_param, &Vector3::new(inner.scale, inner.scale, inner.scale), &rot, &pos)
+        let (scale, pos, rot) = self.get_transform(inst_index);
+        InstPhongColorBuf::fill(color, phong_param, &scale, &rot, &pos)
     }
 }

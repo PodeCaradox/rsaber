@@ -42,10 +42,20 @@ impl ModelFactory for NoteDebrisParam {
     fn get_mesh_dyn(&self, _asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
         // The whole note body (both halves of the model), the cut plane is in the shader.
 
-        self.models.create_mesh(output_device, &[
+        // Debris of chain heads (Beat Saber: NoteDebrisSpawner by gameplayType) is their own body
+        // (submeshes 2, 3), if imported.
+
+        let mut parts = vec![
             ("note_body_l", InstShaderType::NoteDebris), // 0
             ("note_body_r", InstShaderType::NoteDebris), // 1
-        ]).expect("Note body is missing")
+        ];
+
+        if has_heads(&self.models) {
+            parts.push(("note_head_l", InstShaderType::NoteDebris)); // 2
+            parts.push(("note_head_r", InstShaderType::NoteDebris)); // 3
+        }
+
+        self.models.create_mesh(output_device, &parts).expect("Note body is missing")
     }
 
     fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
@@ -58,7 +68,9 @@ impl ModelFactory for NoteDebrisParam {
 
         NoteDebris {
             handle,
+            heads: has_heads(&self.models),
             inner: RefCell::new(Inner {
+                head: false,
                 color: Color([1.0, 1.0, 1.0]),
                 cut_plane: [1.0, 0.0, 0.0, 0.0],
                 cutout: [0.0; 4],
@@ -72,10 +84,16 @@ impl ModelFactory for NoteDebrisParam {
 
 pub struct NoteDebris {
     handle: ModelHandle,
+    heads: bool,
     inner: RefCell<Inner>,
 }
 
+fn has_heads(models: &BsModels) -> bool {
+    models.has("note_head_l") && models.has("note_head_r")
+}
+
 struct Inner {
+    head: bool, // Piece of a chain head.
     color: Color,
     cut_plane: [f32; 4],
     cutout: [f32; 4],
@@ -86,8 +104,20 @@ struct Inner {
 
 impl NoteDebris {
     pub fn set_visible(&self, visible: bool) {
-        self.handle.set_visible(0, visible);
-        self.handle.set_visible(1, visible);
+        let head = self.heads && self.inner.borrow().head;
+
+        self.handle.set_visible(0, visible && !head);
+        self.handle.set_visible(1, visible && !head);
+
+        if self.heads {
+            self.handle.set_visible(2, visible && head);
+            self.handle.set_visible(3, visible && head);
+        }
+    }
+
+    // Piece of a chain head (its own body) or of a note, call it before set_visible.
+    pub fn set_head(&self, head: bool) {
+        self.inner.borrow_mut().head = head;
     }
 
     // cut_plane: normal (model axes) and offset [m] of the plane in the model space (scaled),

@@ -81,8 +81,10 @@ struct Moved {
     dt: f32, // Time until this point arrives [s]
 }
 
-// Moves the point like a note (see Game: ZoneInfo, CubeObj): zone 3 (and after the player) at
-// constant speed, zone 2 faster with the rise of the note, zone 1 is far away.
+// Moves the point like a note (see Game: Jumper, notemove.rs): linear with the NJS (p1.w), during
+// the first half of the jump (p3.w: jump duration, p2.w: half of it) it rises from the floor on
+// the parabola of the jump (param.y: rise), before the jump it waits at the jump start (p4.w +
+// p5.w: jump distance).
 fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     let v = in.p1.w;
     let in3_t = in.p2.w;
@@ -95,7 +97,7 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     if dt > in3_t {
         let factor = clamp((in23_t - dt) / max(in23_t - in3_t, 1e-4), 0.0, 1.0);
         dist = in.p4.w * (1.0 - factor) + in.p5.w;
-        rise = in.param.y * sin(1.5707964 * factor);
+        rise = in.param.y * (1.0 - (1.0 - factor) * (1.0 - factor));
     }
 
     var out: Moved;

@@ -954,6 +954,12 @@ impl NjsTimeline {
         self.events.is_empty()
     }
 
+    // Lowest relative note jump speed of the map (0 without slower events), Beat Saber spawns the
+    // objects early enough for it (VariableMovementDataProvider.Init).
+    pub fn min_relative(&self) -> f32 {
+        self.events.iter().map(|(_, value, _)| *value).fold(0.0, f32::min)
+    }
+
     // Relative note jump speed at the song time: the value of the last event, eased to the
     // next event, if it has an ease type.
     pub fn get(&self, ts: f32) -> f32 {

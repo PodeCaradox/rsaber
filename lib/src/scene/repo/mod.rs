@@ -27,6 +27,8 @@ mod gameplay;
 
 mod saberfx;
 
+mod notemove;
+
 mod menu;
 pub use menu::*;
 

@@ -51,6 +51,7 @@ pub struct DebrisFx {
     next: usize,
     random: u32,
     centroid_points: Box<[V3]>,
+    chain_head: bool, // The pieces being spawned are of a chain head.
 }
 
 impl DebrisFx {
@@ -83,6 +84,7 @@ impl DebrisFx {
             next: 0,
             random: 0x2545_F491,
             centroid_points,
+            chain_head: false,
         })
     }
 
@@ -112,7 +114,9 @@ impl DebrisFx {
     // A note was cut: two pieces (Beat Saber: NoteDebrisSpawner.SpawnDebris). time_to_next: time
     // to the next note of the same color [s], move_vec: velocity of the note [m/s].
     #[expect(clippy::too_many_arguments)]
-    pub fn spawn(&mut self, cut_point: &V3, cut_normal: &V3, saber_speed: f32, saber_dir: &V3, note_pos: &V3, note_rot: &Quaternion<f32>, note_scale: f32, color: &Color, time_to_next: f32, move_vec: &V3) {
+    pub fn spawn(&mut self, cut_point: &V3, cut_normal: &V3, saber_speed: f32, saber_dir: &V3, note_pos: &V3, note_rot: &Quaternion<f32>, note_scale: f32, color: &Color, time_to_next: f32, move_vec: &V3, chain_head: bool) {
+        self.chain_head = chain_head;
+
         let move_speed = move_vec.magnitude();
         let lifetime = (time_to_next + 0.05).clamp(0.2, 2.0);
 
@@ -182,6 +186,7 @@ impl DebrisFx {
         piece.model.init(color, &[n.x, n.y, n.z, w], &[cutout_offset.x, cutout_offset.y, cutout_offset.z]);
         piece.model.set_cutout(0.0);
         piece.model.set_transform(&state.scale, &state.rot, &(state.pos - state.rot * state.centroid));
+        piece.model.set_head(self.chain_head);
         piece.model.set_visible(true);
         piece.state_opt = Some(state);
     }
