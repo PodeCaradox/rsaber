@@ -177,12 +177,12 @@ impl CutFx {
 
     // Debris of a cut note like in Beat Saber, false if not available (no imported models).
     #[expect(clippy::too_many_arguments)]
-    pub fn spawn_note_debris(&mut self, cut_point: &V3, cut_normal: &V3, saber_speed: f32, saber_dir: &V3, note_pos: &V3, note_rot: &Quaternion<f32>, note_scale: f32, color: &Color, time_to_next: f32, move_vec: &V3) -> bool {
+    pub fn spawn_note_debris(&mut self, cut_point: &V3, cut_normal: &V3, saber_speed: f32, saber_dir: &V3, note_pos: &V3, note_rot: &Quaternion<f32>, note_scale: f32, color: &Color, time_to_next: f32, move_vec: &V3, chain_head: bool) -> bool {
         let Some(debris) = &mut self.debris_opt else {
             return false;
         };
 
-        debris.spawn(cut_point, cut_normal, saber_speed, saber_dir, note_pos, note_rot, note_scale, color, time_to_next, move_vec);
+        debris.spawn(cut_point, cut_normal, saber_speed, saber_dir, note_pos, note_rot, note_scale, color, time_to_next, move_vec, chain_head);
         true
     }
 

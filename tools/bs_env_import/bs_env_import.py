@@ -2875,6 +2875,22 @@ def export_models(shared_bundles, bundle_dir, out_dir):
                     apos = [(p[0], min(p[1], -0.505), p[2]) for p in apos]
                     store.add("note_arrow", apos, anrm, a[2])
 
+        # Chain head (prefab BurstSliderHeadNote): its own body mesh, the note cut off below
+        # (CubeNoteSmoothHD of the head: y from -0.04 to 0.2474 instead of +-0.2474), same
+        # arrow, glows and colliders as the normal note.
+        head = _node_of(env, "BurstSliderHeadNote")
+        head_cube = _child(head, "NoteCube") if head is not None else None
+        head_mesh = _mesh_of(head_cube) if head_cube is not None else None
+        if head_mesh is not None:
+            hm = decode_mesh(head_mesh, head_mesh["__file"])
+            hpos = [to_note(p, 2.0) for p in hm["positions"]]
+            hnrm = [to_note(n, 1.0) for n in (hm["normals"] or [(0, 1, 0)] * len(hpos))]
+            htris = []
+            for sub in hm["submeshes"]:
+                htris += [tuple(sub[i:i + 3]) for i in range(0, len(sub) - 2, 3)]
+            store.add("note_head_l", hpos, hnrm, [t for t in htris if sum(hpos[i][0] for i in t) < 0])
+            store.add("note_head_r", hpos, hnrm, [t for t in htris if sum(hpos[i][0] for i in t) >= 0])
+
         # Dot: disc on the front face (the original is a glow sprite).
         seg = 32
         dpos = [(0.0, -0.505, 0.0)] + [(0.15 * math.cos(2 * math.pi * k / seg), -0.505, 0.15 * math.sin(2 * math.pi * k / seg)) for k in range(seg)]

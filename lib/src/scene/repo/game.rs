@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
-use cgmath::{Angle, Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
+use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::asset::AssetManagerRc;
 use crate::audio::{ogg_vorbis_length, AudioEngineRc, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioTimestamp, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
@@ -22,6 +22,7 @@ use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
 use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, clash_effect_pos, obstacle_counts_for_head, speed_to_volume};
+use super::notemove as nm;
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ScoreHud, UILoop, UIManagerRc};
@@ -30,22 +31,11 @@ use crate::util::StatsRc;
 
 const GRID_SIZE: f32 = 0.6; // [m]
 const OBJ_SIZE: f32 = 0.5; // [m]
-const CUBE_BOMB_FLOOR: f32 = 0.6; // [m]
 const OBSTACLE_FLOOR: f32 = 0.1; // [m]
 const OBSTACLE_TOP: f32 = 3.1; // [m], Beat Saber: highest top of the walls
 
-const OFFSET_Y: f32 = 1.0; // When ts == obj.ts, then distance between the player and the front side of the object [m]
-
 const OUTLINE_WIDTH: f32 = 0.05; // Beat Saber: StretchableObstacle._edgeSize
 
-// TODO: These are depending on songinfo + environmental geometry:
-const ZONE_IN1_DIST: f32 = 100.0; // [m]
-const ZONE_IN1_V: f32 = 200.0; // [m/s]
-const ZONE_IN2_DIST: f32 = 10.0; // [m]
-const ZONE_IN3_DIST: f32 = 10.0; // [m]
-const ZONE_OUT_DIST: f32 = 15.0; // [m]
-
-const OBSTACLE_SPEED_TWEAK: f32 = 5.0;
 const OBSTACLE_SCALE_MIN: f32 = 0.025;
 
 const BOMB_COLOR: Color = Color([0.1, 0.1, 0.1]);
@@ -146,6 +136,7 @@ pub struct Game {
     pointer: Rc<Pointer>,
     laser: Rc<TubeLight>,
     cursor: Rc<TubeLight>,
+    jump_def: JumpDef,
     cube_infos: Box<[Rc<CubeInfo>]>,
     obstacle_infos: Box<[Rc<ObstacleInfo>]>,
     bomb_infos: Box<[Rc<BombInfo>]>,
@@ -168,107 +159,85 @@ pub struct Game {
     inner: RefCell<Inner>,
 }
 
-struct ZoneInfo {
-    in1_dist: f32,
-    in1_v: f32,
-    in2_dist: f32,
-    in2_v: f32,
-    in3_dist: f32,
-    in3_v: f32,
-    out_dist: f32,
-    out_v: f32,
-    in3_t: f32,
-    in23_t: f32,
-    in123_t: f32,
-    out_t: f32,
+// Jump of the objects like in Beat Saber (VariableMovementDataProvider, beat offset mode): the half
+// jump duration in beats is fixed by the NJS and the BPM of the map and the jump offset (4 beats,
+// halved while the half jump is longer than 18 m), NJS events of the map change the speed of all
+// moving objects, slower ones also the duration.
+struct JumpDef {
+    njs: f32, // [m/s] NJS of the map
+    one_beat: f32, // [s] Beat of the map (its BPM at the start)
+    offset: f32, // [beats] Jump offset of the map
+    hjd_beats: f32,
+    njs_timeline: NjsTimeline,
+    spawn_ahead: f32, // [s] Objects are spawned this time before their time (for the slowest NJS).
 }
 
-enum ZoneInfoState {
-    In1,
-    In2(f32),
-    In3,
-    Out,
-}
-
-impl ZoneInfo {
-    #[expect(clippy::too_many_arguments)]
-    fn new(in1_dist: f32, in1_v: f32, in2_dist: f32, in2_v: f32, in3_dist: f32, in3_v: f32, out_dist: f32, out_v: f32) -> Self {
-        let in1_t = in1_dist / in1_v;
-        let in2_t = in2_dist / in2_v;
-        let in3_t = in3_dist / in3_v;
-        let in23_t = in2_t + in3_t;
-        let in123_t = in1_t + in2_t + in3_t;
-        let out_t = out_dist / out_v;
+impl JumpDef {
+    fn new(njs: f32, one_beat: f32, offset: f32, njs_timeline: NjsTimeline) -> Self {
+        let njs = njs.max(0.01);
+        let hjd_beats = nm::half_jump_duration_in_beats(njs, one_beat, offset);
+        let spawn_ahead = nm::spawn_ahead_time(one_beat, hjd_beats, njs, njs_timeline.min_relative());
 
         Self {
-            in1_dist,
-            in1_v,
-            in2_dist,
-            in2_v,
-            in3_dist,
-            in3_v,
-            out_dist,
-            out_v,
-            in3_t,
-            in23_t,
-            in123_t,
-            out_t,
+            njs,
+            one_beat,
+            offset,
+            hjd_beats,
+            njs_timeline,
+            spawn_ahead,
         }
     }
 
-    fn get_in1_dist(&self) -> f32 {
-        self.in1_dist
+    // Jump of the moving objects at the song time.
+    fn at(&self, ts: f32) -> nm::JumpValues {
+        let njs = if self.njs_timeline.is_empty() { self.njs } else { (self.njs + self.njs_timeline.get(ts)).max(0.01) };
+        nm::JumpValues::fixed(njs, nm::variable_half_jump_duration(self.one_beat, self.hjd_beats, njs, self.njs))
     }
 
-    fn get_in1_v(&self) -> f32 {
-        self.in1_v
-    }
-
-    fn get_in2_dist(&self) -> f32 {
-        self.in2_dist
-    }
-
-    fn get_in2_v(&self) -> f32 {
-        self.in2_v
-    }
-
-    fn get_in3_dist(&self) -> f32 {
-        self.in3_dist
-    }
-
-    fn get_in3_v(&self) -> f32 {
-        self.in3_v
-    }
-
-    fn get_out_dist(&self) -> f32 {
-        self.out_dist
-    }
-
-    fn get_out_v(&self) -> f32 {
-        self.out_v
-    }
-
-    fn get_in123_t(&self) -> f32 {
-        self.in123_t
-    }
-
-    fn get_out_t(&self) -> f32 {
-        self.out_t
-    }
-
-    fn calc<F: FnOnce(ZoneInfoState) -> R, R>(&self, ts: f32, func: F) -> (f32, R) {
-        if ts <= 0.0 {
-            (ts * self.out_v, func(ZoneInfoState::Out))
-        } else if ts <= self.in3_t {
-            (ts * self.in3_v, func(ZoneInfoState::In3))
-        } else if ts <= self.in23_t {
-            let factor = (self.in23_t - ts) / (self.in23_t - self.in3_t);
-            (self.in2_dist * (1.0 - factor) + self.in3_dist, func(ZoneInfoState::In2(factor)))
-        } else {
-            let factor = (self.in123_t - ts) / (self.in123_t - self.in23_t);
-            (self.in1_dist * (1.0 - factor) + self.in2_dist + self.in3_dist, func(ZoneInfoState::In1))
+    // Objects with their own NJS or offset (custom data of the map) jump on their own.
+    fn custom(&self, njs_opt: Option<f32>, offset_opt: Option<f32>) -> Option<nm::JumpValues> {
+        if njs_opt.is_none() && offset_opt.is_none() {
+            return None;
         }
+
+        Some(nm::JumpValues::new(njs_opt.unwrap_or(self.njs), 60.0 / self.one_beat, offset_opt.unwrap_or(self.offset)))
     }
+
+    fn spawn_ahead(&self, jv_opt: &Option<nm::JumpValues>) -> f32 {
+        jv_opt.map_or(self.spawn_ahead, |jv| jv.spawn_ahead_time())
+    }
+}
+
+// Point of the Beat Saber space (x right, y up, z forward) in the space of the game.
+fn bs_to_game(v: nm::V3) -> Vector3<f32> {
+    let v = nm::to_game(v);
+    Vector3::new(v[0], v[1], v[2])
+}
+
+// Rotation of the Beat Saber space in the space of the game.
+fn bs_rot_to_game(q: nm::Quat) -> Quaternion<f32> {
+    let q = q.to_game();
+    Quaternion::new(q[3], q[0], q[1], q[2])
+}
+
+// Beat Saber: NoteCutDirection.
+fn cut_dir_index(cut_dir: NoteCutDir) -> u8 {
+    match cut_dir {
+        NoteCutDir::Up => 0,
+        NoteCutDir::Down => 1,
+        NoteCutDir::Left => 2,
+        NoteCutDir::Right => 3,
+        NoteCutDir::UpLeft => 4,
+        NoteCutDir::UpRight => 5,
+        NoteCutDir::DownLeft => 6,
+        NoteCutDir::DownRight => 7,
+        NoteCutDir::Any => nm::CUT_ANY,
+    }
+}
+
+// Line of the grid (0..3) of a map x (rsaber: line - 2).
+fn line_of(x: f32) -> f32 {
+    x + 2.0
 }
 
 // Strength of the cheap bloom (added blurred light of the bloom fog prepass).
@@ -276,12 +245,11 @@ const BLOOM_INTENSITY: f32 = 0.5;
 
 struct CubeInfo {
     ts: f32,
+    chain_head: bool, // Head of a chain (Beat Saber: BurstSliderHeadNote, its own body mesh).
     ts_spawn: f32,
-    zone_info: ZoneInfo,
-    x: f32,
-    z: f32,
+    spawn: nm::NoteSpawn, // Movement like in Beat Saber (NoteFloorMovement, NoteJump).
+    jv_opt: Option<nm::JumpValues>, // Own jump (custom data), otherwise the one of the map.
     note_type: NoteType,
-    angle: f32,
     any: bool,
     reduce_debris: bool,
     long_sound: Cell<bool>, // Beat Saber uses the long hit sound, if the next note of the same color is far away.
@@ -329,11 +297,8 @@ impl NoteVisual {
 struct LinkInfo {
     ts: f32,
     ts_spawn: f32,
-    zone_info: ZoneInfo,
-    x: f32,
-    z: f32,
+    spawn: nm::NoteSpawn, // Jumps with the head, offset in its plane (BurstSliderSpawner).
     note_type: NoteType,
-    angle: f32,
     big_box: NoteBoxDef, // Elongated towards the previous link.
     visual: NoteVisual,
     reduce_debris: bool,
@@ -347,7 +312,7 @@ struct ArcInfo {
     head_ts: f32,
     tail_ts: f32,
     ts_spawn: f32,
-    zone_info: ZoneInfo,
+    rise: f32, // [m] Rise of the head during the jump without the jump offset (like its note).
     saber_index: usize,
     note_type: NoteType,
     has_head_note: bool,
@@ -366,9 +331,9 @@ struct ArcInfo {
 
 struct ObstacleInfo {
     ts_start: f32,
-    ts_end: f32,
+    duration: f32, // [s]
     ts_spawn: f32,
-    zone_info: ZoneInfo,
+    jv_opt: Option<nm::JumpValues>,
     x: f32,
     z: f32,
     offset_y: f32,
@@ -379,9 +344,8 @@ struct ObstacleInfo {
 struct BombInfo {
     ts: f32,
     ts_spawn: f32,
-    zone_info: ZoneInfo,
-    x: f32,
-    z: f32,
+    spawn: nm::NoteSpawn,
+    jv_opt: Option<nm::JumpValues>,
     reduce_debris: bool,
     bomb: Rc<Bomb>,
 }
@@ -513,29 +477,11 @@ impl Game {
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
 
-        // Setup base zone info:
-        // - Individual objects can have their own settings (e.g. speed),
-        //   so zone info is determined and stored for each object.
-        // - Because of bpm map (variable bpm), the exact time interval of
-        //   bpm_offset is depending on the actual bpm.
-        //   TODO: which bpm to consider: bpm_pos + notejump_bpm_offset or
-        //   bpm_pos - notejump_bpm_offset?
-        // - The objects are sorted by ts_spawn to avoid scanning the full
-        //   object list during spawn (see update_objs).
+        // The objects are sorted by ts_spawn to avoid scanning the full object list during spawn
+        // (see update_objs).
 
         let notejump_speed = beatmap_info.get_notejump_speed();
         let notejump_bpm_offset = beatmap_info.get_notejump_bpm_offset();
-
-        let base_zone_info = ZoneInfo::new(
-            ZONE_IN1_DIST,
-            ZONE_IN1_V,
-            ZONE_IN2_DIST,
-            notejump_speed,
-            ZONE_IN3_DIST,
-            notejump_speed,
-            ZONE_OUT_DIST,
-            notejump_speed
-        );
 
         let beatmap = beatmap_info.load().map_err(|e| format!("Unable to load beatmap: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
         let beatmap = if Settings::get().left_handed { beatmap.mirrored() } else { beatmap }; // Beat Saber "Linkshänder"
@@ -550,7 +496,42 @@ impl Game {
         // time (Beat Saber changes the speed of the moving objects, see NjsTimeline).
 
         let njs_timeline = NjsTimeline::new(beatmap.get_njs_events(), &|bpm_pos| bpm_info.get_ts(bpm_pos));
-        let njs_at = |ts: f32| if njs_timeline.is_empty() { notejump_speed } else { (notejump_speed + njs_timeline.get(ts)).max(0.01) };
+
+        // Jump like in Beat Saber: the beat of the map is the one at its start (Info: BPM).
+        let one_beat = match (bpm_info.get_ts(0.0), bpm_info.get_ts(1.0)) {
+            (Some(ts0), Some(ts1)) if ts1 > ts0 => ts1 - ts0,
+            _ => 0.5,
+        };
+        let jump_def = JumpDef::new(notejump_speed, one_beat, notejump_bpm_offset, njs_timeline);
+        let njs_at = |ts: f32| jump_def.at(ts).njs;
+
+        // Notes and bombs of the same time (Beat Saber: BeatmapObjectsInTimeRowProcessor): the layer
+        // they jump from, notes crossing each other, the angle of two notes of the same color.
+
+        let chains = beatmap.get_chains();
+        let sliders = beatmap.get_sliders();
+
+        let slider_times: Vec<f32> = chains.iter().flat_map(|chain| [chain.bpm_pos, chain.tail_bpm_pos]).chain(sliders.iter().flat_map(|slider| [slider.bpm_pos, slider.tail_bpm_pos])).filter_map(|bpm_pos| bpm_info.get_ts(bpm_pos)).collect();
+
+        let row_notes: Vec<nm::RowNote> = beatmap.get_notes().iter().map(|note_data| nm::RowNote {
+            time: bpm_info.get_ts(note_data.get_bpm_pos()).unwrap_or(f32::NAN),
+            line: line_of(note_data.get_x()),
+            layer: note_data.get_y(),
+            color: match note_data.get_note_type() {
+                NoteType::Left => 0,
+                NoteType::Right => 1,
+            },
+            cut: cut_dir_index(note_data.get_cut_dir()),
+        }).chain(beatmap.get_bombs().iter().map(|bomb_data| nm::RowNote {
+            time: bpm_info.get_ts(bomb_data.get_bpm_pos()).unwrap_or(f32::NAN),
+            line: line_of(bomb_data.get_x()),
+            layer: bomb_data.get_y(),
+            color: -1,
+            cut: nm::CUT_NONE,
+        })).collect();
+
+        let row_results = nm::process_time_rows(&row_notes, &slider_times);
+        let note_count = beatmap.get_notes().len();
 
         // Setup cubes.
         // TODO: instead of creating model object for each note/obstacle/bomb, calculate the upper
@@ -566,9 +547,6 @@ impl Game {
         let symbol_phong_param = PhongParam::new(0.5, 0.3, 0.6, 16.0);
 
         // Notes with chains and arcs score differently (Beat Saber: NoteData.scoringType).
-
-        let chains = beatmap.get_chains();
-        let sliders = beatmap.get_sliders();
 
         // Gameplay modifiers of the notes (Beat Saber: BasicBeatmapObjectManager.ProcessNoteData):
         // with Ghost Notes all notes but the first one are ghosts, with Disappearing Arrows the
@@ -588,7 +566,7 @@ impl Game {
         };
         let notes_scale = modifiers.notes_uniform_scale();
 
-        let mut cube_infos = Box::from_iter(beatmap.get_notes().iter().filter_map(|note_data| {
+        let mut cube_infos = Box::from_iter(beatmap.get_notes().iter().enumerate().filter_map(|(note_index, note_data)| {
             let bpm_pos = note_data.get_bpm_pos();
 
             let ts = match bpm_info.get_ts(bpm_pos) {
@@ -596,37 +574,31 @@ impl Game {
                 None => return None,
             };
 
-            let ts_notejump = match bpm_info.get_ts(bpm_pos + note_data.get_notejump_bpm_offset_opt().unwrap_or(notejump_bpm_offset)) {
-                Some(ts_notejump) => ts_notejump,
-                None => return None,
-            };
-
-            let in23_out_v = note_data.get_notejump_speed_opt().unwrap_or_else(|| njs_at(ts));
-            let zone_info = Self::calc_zone_info(&base_zone_info, in23_out_v, ts_notejump - ts);
-            let ts_spawn = ts - zone_info.get_in123_t();
+            let jv_opt = jump_def.custom(note_data.get_notejump_speed_opt(), note_data.get_notejump_bpm_offset_opt());
+            let ts_spawn = ts - jump_def.spawn_ahead(&jv_opt);
 
             let note_type = note_data.get_note_type();
-            let mut any = false;
-            let mut symbol = CubeSymbol::Arrow;
+            let any = note_data.get_cut_dir() == NoteCutDir::Any;
+            let symbol = if any { CubeSymbol::Dot } else { CubeSymbol::Arrow };
 
-            let angle = match note_data.get_cut_dir() {
-                NoteCutDir::Up => match note_type {
-                    NoteType::Left => -180.0,
-                    NoteType::Right => 180.0,
-                },
-                NoteCutDir::Down => 0.0,
-                NoteCutDir::Left => 90.0,
-                NoteCutDir::Right => -90.0,
-                NoteCutDir::UpLeft => 135.0,
-                NoteCutDir::UpRight => -135.0,
-                NoteCutDir::DownLeft => 45.0,
-                NoteCutDir::DownRight => -45.0,
-                NoteCutDir::Any => {
-                    any = true;
-                    symbol = CubeSymbol::Dot;
-                    0.0
-                }
-            } - note_data.get_angle_offset(); // Beat Saber: cutDirectionAngleOffset (the angles of rsaber are mirrored)
+            // Beat Saber: NoteJump.Init with the values of GetJumpingNoteSpawnData, the rotation is
+            // RotationAngle plus cutDirectionAngleOffset (replaced by the time row processing).
+
+            let row = &row_results[note_index];
+            let line = line_of(note_data.get_x());
+            let angle_offset = row.angle_offset_opt.unwrap_or(note_data.get_angle_offset());
+
+            let spawn = nm::NoteSpawn {
+                time: ts,
+                start_x: nm::line_x(row.flip_line),
+                end_x: nm::line_x(line),
+                before_y: nm::line_y(row.before_jump_layer),
+                highest_y: nm::highest_jump_y(note_data.get_y()),
+                end_rotation: nm::rotation_angle(cut_dir_index(note_data.get_cut_dir())) + angle_offset,
+                y_avoidance: nm::NoteSpawn::y_avoidance_for(row.flip_y_side),
+                rotate_to_player: true,
+                random_rotation: true,
+            };
 
             let color = match note_data.get_color_opt() {
                 Some(color) => color,
@@ -644,23 +616,20 @@ impl Game {
             let arc_tail = sliders.iter().any(|slider| note_at_pos(note_data, slider.tail_bpm_pos, slider.tail_x, slider.tail_y));
             let score_def = ScoreDef::for_note(chain_head, arc_head, arc_tail);
 
-            let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
+            let cube_param = CubeParam::new(symbol, color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone()).with_chain_head(chain_head);
             let cube = model_reg.create(cube_param);
             cube.set_scale(OBJ_SIZE * notes_scale);
 
             let visual = note_visual_for(ts);
             cube.set_hide_body(visual == NoteVisual::Ghost);
 
-            let (x, z) = Self::calc_xz_center(note_data.get_x(), note_data.get_y());
-
             let cube_info = Rc::new(CubeInfo {
                 ts,
+                chain_head,
                 ts_spawn,
-                zone_info,
-                x,
-                z,
+                spawn,
+                jv_opt,
                 note_type,
-                angle,
                 any,
                 reduce_debris: settings.reduce_debris,
                 long_sound: Cell::new(false),
@@ -720,7 +689,7 @@ impl Game {
         let link_box_scale = notes_scale * (2.0 - notes_scale);
 
         for chain in chains {
-            let (Some(head_ts), Some(tail_ts), Some(ts_notejump)) = (bpm_info.get_ts(chain.bpm_pos), bpm_info.get_ts(chain.tail_bpm_pos), bpm_info.get_ts(chain.bpm_pos + notejump_bpm_offset)) else {
+            let (Some(head_ts), Some(tail_ts)) = (bpm_info.get_ts(chain.bpm_pos), bpm_info.get_ts(chain.tail_bpm_pos)) else {
                 continue;
             };
 
@@ -728,36 +697,40 @@ impl Game {
                 continue;
             }
 
-            let (head_x, head_z) = Self::calc_xz_center(chain.x, chain.y);
-            let (tail_x, tail_z) = Self::calc_xz_center(chain.tail_x, chain.tail_y);
+            // Head and tail at the top of their jump, the links jump with the head (from its layer
+            // before the jump, without flip) and are offset in this plane.
 
-            let v = [tail_x - head_x, tail_z - head_z];
-            let dist = (v[0] * v[0] + v[1] * v[1]).sqrt();
-            let dir = cut_dir_vec(chain.cut_dir, chain.angle_offset);
-            let p1 = [dir[0] * dist * 0.5, dir[1] * dist * 0.5];
+            let head = [nm::line_x(line_of(chain.x)), nm::highest_jump_y(chain.y)];
+            let tail = [nm::line_x(line_of(chain.tail_x)), nm::highest_jump_y(chain.tail_y)];
+            let head_angle = nm::rotation_angle(cut_dir_index(chain.cut_dir)) + chain.angle_offset;
+
+            let head_before_layer = beatmap.get_notes().iter().position(|note_data| note_at(note_data, chain.bpm_pos, chain.x, chain.y, chain.note_type)).map_or(chain.y, |index| row_results[index].before_jump_layer);
 
             let color = match chain.note_type {
                 NoteType::Left => color_l,
                 NoteType::Right => color_r,
             };
 
-            for i in 1..chain.slice_count {
-                let t = i as f32 / (chain.slice_count - 1) as f32;
-                let s = t * chain.squish;
+            let link_speed = njs_at(head_ts);
+            let links = nm::chain_links(head, tail, head_angle, chain.slice_count, chain.squish);
+            let last = links.len();
 
-                let pos = [2.0 * (1.0 - s) * s * p1[0] + s * s * v[0], 2.0 * (1.0 - s) * s * p1[1] + s * s * v[1]];
-                let mut tangent = [2.0 * (1.0 - s) * p1[0] + 2.0 * s * (v[0] - p1[0]), 2.0 * (1.0 - s) * p1[1] + 2.0 * s * (v[1] - p1[1])];
+            for (i, link_def) in links.into_iter().enumerate() {
+                let ts = head_ts + (tail_ts - head_ts) * link_def.t;
+                let time_to_prev = link_def.t * (tail_ts - head_ts) * 0.5;
+                let ts_spawn = ts - jump_def.spawn_ahead(&None);
 
-                if tangent[0].abs() + tangent[1].abs() < 1.0e-6 {
-                    tangent = dir;
-                }
-
-                let ts = head_ts + (tail_ts - head_ts) * t;
-                let time_to_prev = t * (tail_ts - head_ts) * 0.5;
-
-                let link_speed = njs_at(head_ts);
-                let zone_info = Self::calc_zone_info(&base_zone_info, link_speed, ts_notejump - head_ts);
-                let ts_spawn = ts - zone_info.get_in123_t();
+                let spawn = nm::NoteSpawn {
+                    time: ts,
+                    start_x: head[0] + link_def.offset[0],
+                    end_x: head[0] + link_def.offset[0],
+                    before_y: nm::line_y(head_before_layer),
+                    highest_y: head[1] + link_def.offset[1],
+                    end_rotation: link_def.end_rotation,
+                    y_avoidance: 0.0,
+                    rotate_to_player: false,
+                    random_rotation: false,
+                };
 
                 let link_param = ChainLinkParam::new(color, &body_phong_param, &COLOR_WHITE, &symbol_phong_param).with_models(models_opt.clone());
                 let link = model_reg.create(link_param);
@@ -769,15 +742,12 @@ impl Game {
                 link_infos.push(Rc::new(LinkInfo {
                     ts,
                     ts_spawn,
-                    zone_info,
-                    x: head_x + pos[0],
-                    z: head_z + pos[1],
+                    spawn,
                     note_type: chain.note_type,
-                    angle: dir_to_angle(&tangent),
                     big_box: LINK_BIG_BOX.scaled(link_box_scale).elongated(link_speed * time_to_prev),
                     visual,
                     reduce_debris: settings.reduce_debris,
-                    time_to_next: if i == chain.slice_count - 1 { LINK_LAST_TIME_TO_NEXT } else { LINK_TIME_TO_NEXT },
+                    time_to_next: if i + 1 == last { LINK_LAST_TIME_TO_NEXT } else { LINK_TIME_TO_NEXT },
                     color: *color,
                     link,
                 }));
@@ -792,7 +762,7 @@ impl Game {
         let mut arc_infos = Vec::new();
 
         for slider in sliders {
-            let (Some(head_ts), Some(tail_ts), Some(ts_notejump)) = (bpm_info.get_ts(slider.bpm_pos), bpm_info.get_ts(slider.tail_bpm_pos), bpm_info.get_ts(slider.bpm_pos + notejump_bpm_offset)) else {
+            let (Some(head_ts), Some(tail_ts)) = (bpm_info.get_ts(slider.bpm_pos), bpm_info.get_ts(slider.tail_bpm_pos)) else {
                 continue;
             };
 
@@ -800,11 +770,11 @@ impl Game {
                 continue;
             }
 
-            let zone_info = Self::calc_zone_info(&base_zone_info, njs_at(head_ts), ts_notejump - head_ts);
-            let ts_spawn = head_ts - zone_info.get_in123_t();
+            let head_jv = jump_def.at(head_ts);
+            let ts_spawn = head_ts - jump_def.spawn_ahead(&None);
             // Beat Saber: SliderData.hasHeadNote/hasTailNote, a note at the position (any color).
             let head_note = beatmap.get_notes().iter().any(|note_data| note_at_pos(note_data, slider.bpm_pos, slider.x, slider.y));
-            let (points, two_segments) = calc_arc_points(slider, head_note, (tail_ts - head_ts) * zone_info.in3_v);
+            let (points, two_segments) = calc_arc_points(slider, head_note, (tail_ts - head_ts) * head_jv.njs);
 
             // Beat Saber has meshes with more segments for longer arcs.
 
@@ -824,7 +794,7 @@ impl Game {
                 NoteType::Right => (1, color_r),
             };
 
-            let head_intensity = if tail_ts - head_ts < zone_info.in23_t {
+            let head_intensity = if tail_ts - head_ts < head_jv.half_jump_duration {
                 ARC_SHORT_HEAD_INTENSITY
             } else {
                 ARC_LONG_HEAD_INTENSITY
@@ -853,7 +823,7 @@ impl Game {
                 head_ts,
                 tail_ts,
                 ts_spawn,
-                zone_info,
+                rise: nm::highest_jump_y(slider.y) - nm::line_y(slider.y),
                 saber_index,
                 note_type: slider.note_type,
                 has_head_note: head_note,
@@ -884,46 +854,31 @@ impl Game {
                 None => return None,
             };
 
-            let ts_notejump = match bpm_info.get_ts(bpm_pos + obstacle_data.get_notejump_bpm_offset_opt().unwrap_or(notejump_bpm_offset)) {
-                Some(ts_notejump) => ts_notejump,
-                None => return None,
-            };
+            // Like Beat Saber (ObstacleController): the length is the NJS times the duration, the
+            // front arrives at the player at the start time and moves on linearly. Walls with a
+            // negative duration (modded maps) are converted to their positive range.
 
-            let in23_out_v = obstacle_data.get_notejump_speed_opt().unwrap_or_else(|| njs_at(ts_start));
-            let mut zone_info = Self::calc_zone_info(&base_zone_info, in23_out_v, ts_notejump - ts_start);
-
-            if obstacle_data.get_fast() {
-                // TODO: OBSTACLE_SPEED_TWEAK: What is the correct formula for tweaking speed
-                // in case of negative duration (fast/hyper walls)?
-
-                zone_info = ZoneInfo::new(
-                    zone_info.get_in1_dist(),
-                    zone_info.get_in1_v(),
-                    zone_info.get_in2_dist(),
-                    zone_info.get_in2_v() * OBSTACLE_SPEED_TWEAK,
-                    zone_info.get_in3_dist(),
-                    zone_info.get_in3_v() * OBSTACLE_SPEED_TWEAK,
-                    zone_info.get_out_dist(),
-                    zone_info.get_out_v() * OBSTACLE_SPEED_TWEAK
-                );
-            }
-            
-            let ts_spawn = ts_start - zone_info.get_in123_t(); // TODO: Do we need to tweak ts_spawn because of scaling/rotation?
+            let jv_opt = jump_def.custom(obstacle_data.get_notejump_speed_opt(), obstacle_data.get_notejump_bpm_offset_opt());
+            let in23_out_v = jv_opt.map_or_else(|| njs_at(ts_start), |jv| jv.njs);
+            let ts_spawn = ts_start - jump_def.spawn_ahead(&jv_opt);
+            let mut duration = 0.0;
 
             let mut x = (2.0 * obstacle_data.get_x() + obstacle_data.get_width()) * GRID_SIZE / 2.0;
             let mut z = obstacle_data.get_y() * GRID_SIZE + OBSTACLE_FLOOR;
 
             let mut scale_x = obstacle_data.get_width() * GRID_SIZE;
             let mut scale_y = match obstacle_data.get_depth() {
-                ObstacleDepth::Duration(duration) => {
-                    let ts_end = match bpm_info.get_ts(bpm_pos + duration) {
+                ObstacleDepth::Duration(beats) => {
+                    let ts_end = match bpm_info.get_ts(bpm_pos + beats) {
                         Some(ts_end) => ts_end,
                         None => return None,
                     };
 
-                    (ts_end - ts_start) * in23_out_v
+                    duration = ts_end - ts_start;
+                    duration * in23_out_v
                 },
                 ObstacleDepth::Scale(scale) => {
+                    duration = scale * GRID_SIZE / in23_out_v; // Passes the player like a wall of this length.
                     scale * GRID_SIZE
                 },
             };
@@ -973,17 +928,11 @@ impl Game {
             z += offset.z;
             let offset_y = offset.y;
 
-            // Determine the timestamp, when the back side is reaching the player. Make sure
-            // that the position is initial when calling calc_box().
-
-            let (_, box_max) = obstacle.calc_box();
-            let ts_end = ts_start + (box_max.y + offset_y) / zone_info.get_out_v();
-
             let obstacle_info = Rc::new(ObstacleInfo {
                 ts_start,
-                ts_end,
+                duration,
                 ts_spawn,
-                zone_info,
+                jv_opt,
                 x,
                 z,
                 offset_y,
@@ -998,7 +947,7 @@ impl Game {
 
         // Setup bombs.
 
-        let mut bomb_infos = Box::from_iter(beatmap.get_bombs().iter().filter_map(|bomb_data| {
+        let mut bomb_infos = Box::from_iter(beatmap.get_bombs().iter().enumerate().filter_map(|(bomb_index, bomb_data)| {
             let bpm_pos = bomb_data.get_bpm_pos();
 
             let ts = match bpm_info.get_ts(bpm_pos) {
@@ -1006,26 +955,34 @@ impl Game {
                 None => return None,
             };
 
-            let ts_notejump = match bpm_info.get_ts(bpm_pos + notejump_bpm_offset) {
-                Some(ts_notejump) => ts_notejump,
-                None => return None,
-            };
+            let jv_opt = None;
+            let ts_spawn = ts - jump_def.spawn_ahead(&jv_opt);
 
-            let zone_info = Self::calc_zone_info(&base_zone_info, njs_at(ts), ts_notejump - ts);
-            let ts_spawn = ts - zone_info.get_in123_t();
+            // Bombs jump like notes, without flip (GetJumpingNoteSpawnData).
+            let row = &row_results[note_count + bomb_index];
+            let x = nm::line_x(line_of(bomb_data.get_x()));
+
+            let spawn = nm::NoteSpawn {
+                time: ts,
+                start_x: x,
+                end_x: x,
+                before_y: nm::line_y(row.before_jump_layer),
+                highest_y: nm::highest_jump_y(bomb_data.get_y()),
+                end_rotation: 0.0,
+                y_avoidance: 0.0,
+                rotate_to_player: true,
+                random_rotation: true,
+            };
 
             let bomb_param = BombParam::new(&BOMB_COLOR, &BOMB_PHONG_PARAM).with_models(models_opt.clone());
             let bomb = model_reg.create(bomb_param);
             bomb.set_scale(OBJ_SIZE);
 
-            let (x, z) = Self::calc_xz_center(bomb_data.get_x(), bomb_data.get_y());
-
             let bomb_info = Rc::new(BombInfo {
                 ts,
                 ts_spawn,
-                zone_info,
-                x,
-                z,
+                spawn,
+                jv_opt,
                 reduce_debris: settings.reduce_debris,
                 bomb,
             });
@@ -1319,6 +1276,7 @@ impl Game {
             pointer,
             laser,
             cursor,
+            jump_def,
             cube_infos,
             obstacle_infos,
             bomb_infos,
@@ -1489,6 +1447,11 @@ impl Game {
 
         let ts_diff = audio_ts - *prev_audio_ts;
 
+        game_stats.jv = self.jump_def.at(audio_ts);
+        if let Some(head) = scene_input.head_pos_opt {
+            game_stats.head = nm::from_game([head.x, head.y, head.z]);
+        }
+
         game_stats.update_sabers(scene_input);
         let mut i = 0;
 
@@ -1594,39 +1557,6 @@ impl Game {
         }
 
         *prev_audio_ts = audio_ts;
-    }
-
-    fn calc_zone_info(base_zone_info: &ZoneInfo, in23_out_v: f32, in23_t_offset: f32) -> ZoneInfo {
-        // If in23_t_offset > 0, then:
-        // - Enlarge zone 2 and 3.
-        // - Shorten zone 1 to compensate for distance difference.
-        // TODO: Clamp values to prevent incorrect geometry.
-
-        let in23_t_offset_half = in23_t_offset / 2.0;
-
-        let in2_dist_diff = in23_out_v * in23_t_offset_half;
-        let in3_dist_diff = in23_out_v * in23_t_offset_half;
-        let in1_dist_diff = -(in2_dist_diff + in3_dist_diff);
-
-        ZoneInfo::new(
-            base_zone_info.get_in1_dist() + in1_dist_diff,
-            base_zone_info.get_in1_v(),
-            base_zone_info.get_in2_dist() + in2_dist_diff,
-            in23_out_v,
-            base_zone_info.get_in3_dist() + in3_dist_diff,
-            in23_out_v,
-            base_zone_info.get_out_dist(),
-            in23_out_v
-        )
-    }
-
-    fn calc_xz_center(x_val: f32, y_val: f32) -> (f32, f32) {
-        // Calculate position on the grid.
-
-        let x = (x_val + 0.5) * GRID_SIZE;
-        let z = (y_val + 0.5) * GRID_SIZE;
-
-        (x, z)
     }
 
     // Results of the level for the menu (like in Beat Saber).
@@ -1969,8 +1899,57 @@ impl Scene for Game {
     }
 }
 
+// Movement of a jumping object like in Beat Saber (NoteMovement: NoteFloorMovement, then
+// NoteJump), positions and rotations of nm in the space of the game.
+struct Jumper {
+    rot: nm::Quat, // Rotation in the space of Beat Saber, kept after the half of the jump.
+}
+
+struct JumpState {
+    pos: Vector3<f32>,
+    rot: Quaternion<f32>,
+    jumping: bool, // In the jump (after the floor movement).
+    finished: bool, // The jump is over.
+    dist: f32, // [m] Distance to the head along the movement (NoteJump.distanceToPlayer).
+    jump_start_dist: f32, // [m] Distance of the jump start (NoteMovement.moveEndPos.z).
+}
+
+impl Jumper {
+    fn new() -> Self {
+        Self {
+            rot: nm::Quat::IDENTITY,
+        }
+    }
+
+    fn update(&mut self, spawn: &nm::NoteSpawn, jv: &nm::JumpValues, song_time: f32, game_stats: &GameStats) -> JumpState {
+        let head = game_stats.head;
+        let (pos, phase) = spawn.position(jv, song_time, game_stats.jump_offset_y, head[2]);
+
+        let (jumping, finished) = match phase {
+            nm::NotePhase::Floor => (false, false),
+            nm::NotePhase::Jump(p) => {
+                if p < 0.5 {
+                    self.rot = spawn.rotation(p, pos, head, nm::up_of(self.rot));
+                }
+
+                (true, p >= 1.0)
+            },
+        };
+
+        JumpState {
+            pos: bs_to_game(pos),
+            rot: bs_rot_to_game(self.rot),
+            jumping,
+            finished,
+            dist: (pos[2] - head[2]).abs(),
+            jump_start_dist: jv.move_end_z(nm::NOTE_Z_OFFSET) + head[2],
+        }
+    }
+}
+
 struct CubeObj {
     cube_info: Rc<CubeInfo>,
+    jumper: Jumper,
     voice: HitVoice,
     last_pos: Vector3<f32>,
     missed: bool, // Passed the missed marker (Beat Saber: NoteJump._missedTime), can't be cut.
@@ -1992,6 +1971,7 @@ impl CubeObj {
 
         Self {
             cube_info,
+            jumper: Jumper::new(),
             voice: HitVoice::NotStarted,
             last_pos: Vector3::new(0.0, 0.0, 0.0),
             missed: false,
@@ -2016,15 +1996,15 @@ impl Obj for CubeObj {
             },
         }
 
-        // Hide outgoing cube.
+        // Movement like in Beat Saber, the note is done at the end of its jump.
 
         let cube_info = &self.cube_info;
-        let zone_info = &cube_info.zone_info;
+        let jv = cube_info.jv_opt.unwrap_or(game_stats.jv);
+        let song_time = if !test { audio_ts } else { cube_info.ts };
+        let state = self.jumper.update(&cube_info.spawn, &jv, song_time, game_stats);
 
         if !test {
-            let ts_out = audio_ts - zone_info.get_out_t();
-
-            if cube_info.ts < ts_out {
+            if state.finished {
                 cube_info.cube.set_visible(false);
 
                 if !self.missed {
@@ -2044,23 +2024,7 @@ impl Obj for CubeObj {
             }
         }
 
-        // Update position.
-        // TODO: shorter rotation time? z_base is fine.
-        // TODO: always display cubes at z=0 and then move them up?
-
-        let ts = if !test { cube_info.ts - audio_ts } else { 0.0 };
-
-        let jump_offset_y = game_stats.jump_offset_y;
-        let (y, (z_base, angle)) = zone_info.calc(ts, |state| {
-            match state {
-                ZoneInfoState::In1 => (0.0, 0.0),
-                ZoneInfoState::In2(factor) => (calc_z_base(factor, jump_offset_y), cube_info.angle * factor),
-                ZoneInfoState::In3 => (CUBE_BOMB_FLOOR + jump_offset_y, cube_info.angle),
-                ZoneInfoState::Out => (CUBE_BOMB_FLOOR + jump_offset_y, cube_info.angle),
-            }
-        });
-
-        let pos = Vector3::new(cube_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, cube_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
+        let pos = state.pos;
         cube_info.cube.set_pos(&pos);
 
         // Pro Mode: the trailing small colliders cover the distance moved since the previous
@@ -2068,12 +2032,11 @@ impl Obj for CubeObj {
         let frame_move = if self.last_pos.y != 0.0 { (self.last_pos.y - pos.y).max(0.0) } else { 0.0 };
         self.last_pos = pos;
 
-        if cube_info.visual != NoteVisual::Normal {
-            let jump_start_dist = zone_info.get_in2_dist() + zone_info.get_in3_dist();
-            cube_info.cube.set_arrow_transparency(cube_info.visual.arrow_transparency(y, jump_start_dist));
+        if cube_info.visual != NoteVisual::Normal && state.jumping {
+            cube_info.cube.set_arrow_transparency(cube_info.visual.arrow_transparency(state.dist, state.jump_start_dist));
         }
 
-        let rot = Quaternion::from_angle_y(Deg(angle));
+        let rot = state.rot;
         cube_info.cube.set_rot(&rot);
 
         let saber_index = match cube_info.note_type {
@@ -2139,9 +2102,9 @@ impl Obj for CubeObj {
             // Debris like in Beat Saber (NoteDebrisSpawner, NoteDebris): two pieces, cut along
             // the saber plane (with the imported note model).
 
-            let move_vec = Vector3::new(0.0, -zone_info.get_out_v(), 0.0);
+            let move_vec = Vector3::new(0.0, -jv.njs, 0.0);
 
-            if game_stats.spawn_note_debris(&cut_info, &pos, &rot, &move_vec, cube_info.time_to_next.get(), &cube_info.color) {
+            if game_stats.spawn_note_debris(&cut_info, &pos, &rot, &move_vec, cube_info.time_to_next.get(), &cube_info.color, cube_info.chain_head) {
                 cube_info.cube.set_visible(false);
                 return UpdateResult::Remove;
             }
@@ -2266,6 +2229,7 @@ impl Obj for CubeSlicedObj {
 // Chain link: moves like a note, any cut direction, fixed score.
 struct LinkObj {
     link_info: Rc<LinkInfo>,
+    jumper: Jumper,
     last_pos: Vector3<f32>,
     missed: bool,
 }
@@ -2276,6 +2240,7 @@ impl LinkObj {
 
         Self {
             link_info,
+            jumper: Jumper::new(),
             last_pos: Vector3::new(0.0, 0.0, 0.0),
             missed: false,
         }
@@ -2289,9 +2254,10 @@ impl Obj for LinkObj {
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
         let link_info = &self.link_info;
-        let zone_info = &link_info.zone_info;
+        let jv = game_stats.jv;
+        let state = self.jumper.update(&link_info.spawn, &jv, audio_ts, game_stats);
 
-        if link_info.ts < audio_ts - zone_info.get_out_t() {
+        if state.finished {
             link_info.link.set_visible(false);
 
             if !self.missed {
@@ -2309,24 +2275,14 @@ impl Obj for LinkObj {
             game_stats.link_miss(&self.last_pos, link_info.ts);
         }
 
-        let jump_offset_y = game_stats.jump_offset_y;
-        let (y, (z_base, angle)) = zone_info.calc(link_info.ts - audio_ts, |state| {
-            match state {
-                ZoneInfoState::In1 => (0.0, 0.0),
-                ZoneInfoState::In2(factor) => (calc_z_base(factor, jump_offset_y), link_info.angle * factor),
-                ZoneInfoState::In3 | ZoneInfoState::Out => (CUBE_BOMB_FLOOR + jump_offset_y, link_info.angle),
-            }
-        });
-
-        let pos = Vector3::new(link_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, link_info.z + z_base);
-        let rot = Quaternion::from_angle_y(Deg(angle));
+        let pos = state.pos;
+        let rot = state.rot;
         link_info.link.set_pos(&pos);
         link_info.link.set_rot(&rot);
         self.last_pos = pos;
 
-        if link_info.visual != NoteVisual::Normal {
-            let jump_start_dist = zone_info.get_in2_dist() + zone_info.get_in3_dist();
-            link_info.link.set_arrow_transparency(link_info.visual.arrow_transparency(y, jump_start_dist));
+        if link_info.visual != NoteVisual::Normal && state.jumping {
+            link_info.link.set_arrow_transparency(link_info.visual.arrow_transparency(state.dist, state.jump_start_dist));
         }
 
         if self.missed {
@@ -2377,7 +2333,7 @@ impl Obj for LinkObj {
 
             let move_dir = Vector3::new(0.0, -1.0, 0.0);
             let projected = cut_info.saber_dir - move_dir * cut_info.saber_dir.dot(move_dir);
-            let mut v = projected * (cut_info.saber_speed * DEBRIS_CUT_DIR_MULTIPLIER) + move_dir * (zone_info.get_out_v() * DEBRIS_MOVE_SPEED_MULTIPLIER);
+            let mut v = projected * (cut_info.saber_speed * DEBRIS_CUT_DIR_MULTIPLIER) + move_dir * (jv.njs * DEBRIS_MOVE_SPEED_MULTIPLIER);
 
             if cut_info.point.z < DEBRIS_UP_DOWN_HEIGHT {
                 v.z = v.z.min(0.0);
@@ -2502,7 +2458,7 @@ impl Obj for ArcObj {
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
         let arc_info = &self.arc_info;
-        let zone_info = &arc_info.zone_info;
+        let jv = game_stats.jv;
 
         // The strips fade out at the player, so the arc is done after its tail.
 
@@ -2521,17 +2477,22 @@ impl Obj for ArcObj {
         let p = &arc_info.points.map(|point| [point[0], point[1] + jump_offset_y, point[2]]);
         let color = arc_info.color.0;
 
+        // The arc moves like its notes (see p_arc.wgsl): linear with the NJS, during the first
+        // half of the jump it rises from the floor. Its head arrives with the note center.
+        let hj_dist = jv.half_jump_distance();
+        let head_dist = nm::CENTER_Z + nm::NOTE_Z_OFFSET + game_stats.head[2];
+
         arc_info.arc.set(&InstArcBuf {
             data: [
                 [p[0][0], p[0][1], p[0][2], arc_info.head_ts - audio_ts],
-                [p[1][0], p[1][1], p[1][2], zone_info.in3_v],
-                [p[2][0], p[2][1], p[2][2], zone_info.in3_t],
-                [p[3][0], p[3][1], p[3][2], zone_info.in23_t],
-                [p[4][0], p[4][1], p[4][2], zone_info.in2_dist],
-                [p[5][0], p[5][1], p[5][2], zone_info.in3_dist],
+                [p[1][0], p[1][1], p[1][2], jv.njs],
+                [p[2][0], p[2][1], p[2][2], jv.half_jump_duration],
+                [p[3][0], p[3][1], p[3][2], jv.jump_duration()],
+                [p[4][0], p[4][1], p[4][2], hj_dist],
+                [p[5][0], p[5][1], p[5][2], hj_dist],
                 [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
                 [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
-                [OBJ_SIZE / 2.0 + OFFSET_Y, CUBE_BOMB_FLOOR + jump_offset_y, arc_info.random, arc_info.len],
+                [head_dist, arc_info.rise + jump_offset_y, arc_info.random, arc_info.len],
                 [arc_info.fade[0], arc_info.fade[1], 0.0, 0.0],
             ],
         });
@@ -2603,24 +2564,20 @@ impl Obj for ObstacleObj {
         // Hide outgoing obstacle.
 
         let obstacle_info = &self.obstacle_info;
-        let zone_info = &obstacle_info.zone_info;
+        let jv = obstacle_info.jv_opt.unwrap_or(game_stats.jv);
 
-        if !test {
-            let ts_out = audio_ts - zone_info.get_out_t();
-
-            if obstacle_info.ts_end < ts_out {
-                obstacle_info.obstacle.set_visible(false);
-                return UpdateResult::Remove;
-            }
+        if !test && audio_ts > jv.obstacle_end_time(obstacle_info.ts_start, obstacle_info.duration) {
+            obstacle_info.obstacle.set_visible(false);
+            return UpdateResult::Remove;
         }
 
-        // Update position.
+        // Movement like in Beat Saber (ObstacleController.GetPosForTime): the front arrives at
+        // the player at the start time, the walls are moved up/down for the player height
+        // (jumpOffsetY).
 
-        let ts_start = if !test { obstacle_info.ts_start - audio_ts } else { 0.0 };
-        let (y, _) = zone_info.calc(ts_start, |_| {});
-
-        // Beat Saber: the walls are moved up/down for the player height (jumpOffsetY).
-        let pos = Vector3::new(obstacle_info.x, y + OFFSET_Y + obstacle_info.offset_y, obstacle_info.z + game_stats.jump_offset_y);
+        let song_time = if !test { audio_ts } else { obstacle_info.ts_start };
+        let front = jv.obstacle_z(obstacle_info.ts_start, obstacle_info.duration, song_time) + game_stats.head[2];
+        let pos = Vector3::new(obstacle_info.x, front + obstacle_info.offset_y, obstacle_info.z + game_stats.jump_offset_y);
         obstacle_info.obstacle.set_pos(&pos);
 
         // Saber in the wall like in Beat Saber (ObstacleSaberSparkleEffectManager): rumble,
@@ -2660,6 +2617,7 @@ impl Obj for ObstacleObj {
 
 struct BombObj {
     bomb_info: Rc<BombInfo>,
+    jumper: Jumper,
     missed: bool,
     #[cfg(feature = "test")]
     test: bool,
@@ -2671,6 +2629,7 @@ impl BombObj {
 
         Self {
             bomb_info,
+            jumper: Jumper::new(),
             missed: false,
             #[cfg(feature = "test")]
             test,
@@ -2693,15 +2652,13 @@ impl Obj for BombObj {
             },
         }
 
-        // Hide outgoing bomb.
-
         let bomb_info = &self.bomb_info;
-        let zone_info = &bomb_info.zone_info;
+        let jv = bomb_info.jv_opt.unwrap_or(game_stats.jv);
+        let song_time = if !test { audio_ts } else { bomb_info.ts };
+        let state = self.jumper.update(&bomb_info.spawn, &jv, song_time, game_stats);
 
         if !test {
-            let ts_out = audio_ts - zone_info.get_out_t();
-
-            if bomb_info.ts < ts_out {
+            if state.finished {
                 bomb_info.bomb.set_visible(false);
 
                 if !self.missed {
@@ -2720,21 +2677,7 @@ impl Obj for BombObj {
             }
         }
 
-        // Update position.
-
-        let ts = if !test { bomb_info.ts - audio_ts } else { 0.0 };
-
-        let jump_offset_y = game_stats.jump_offset_y;
-        let (y, z_base) = zone_info.calc(ts, |state| {
-            match state {
-                ZoneInfoState::In1 => 0.0,
-                ZoneInfoState::In2(factor) => calc_z_base(factor, jump_offset_y),
-                ZoneInfoState::In3 => CUBE_BOMB_FLOOR + jump_offset_y,
-                ZoneInfoState::Out => CUBE_BOMB_FLOOR + jump_offset_y,
-            }
-        });
-
-        let pos = Vector3::new(bomb_info.x, y + OBJ_SIZE / 2.0 + OFFSET_Y, bomb_info.z + z_base); // TODO: ts_in/ts_out should be offseted because of OFFSET_Y.
+        let pos = state.pos;
         bomb_info.bomb.set_pos(&pos);
 
         // Beat Saber: BombNoteController.HandleDidPassHalfJump, the bomb can't be cut anymore
@@ -2793,6 +2736,8 @@ struct GameStats {
     auto_player_height: bool,
     height_change_weight: f32,
     jump_offset_y: f32, // [m] Beat Saber: PlayerHeightToJumpOffsetYProvider
+    jv: nm::JumpValues, // Jump of the moving objects at the current time (VariableMovementDataProvider).
+    head: nm::V3, // Head in the space of Beat Saber (PlayerTransforms.headPseudoLocalPos).
     room_height: f32, // [m] Height offset of the room adjustment (settings).
     note_mods: NoteMods, // Small Notes, Pro Mode, Strict Angles.
     song_speed: f32, // Song speed modifiers: song time per real time.
@@ -2830,6 +2775,8 @@ impl GameStats {
             auto_player_height: Settings::get().auto_player_height,
             height_change_weight: 0.0,
             jump_offset_y: Settings::jump_offset_y(settings_height()),
+            jv: nm::JumpValues::fixed(10.0, 1.0),
+            head: [0.0, 1.8, 0.0],
             room_height: Settings::get_play_space().room_center[2],
             note_mods: NoteMods::default(),
             song_speed: 1.0,
@@ -2876,8 +2823,9 @@ impl GameStats {
         self.movements[index].last().map(|sample| (sample.bottom, sample.top))
     }
 
-    fn spawn_note_debris(&mut self, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, move_vec: &Vector3<f32>, time_to_next: f32, color: &Color) -> bool {
-        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE * self.note_mods.scale, color, time_to_next, move_vec)
+    #[expect(clippy::too_many_arguments)]
+    fn spawn_note_debris(&mut self, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, move_vec: &Vector3<f32>, time_to_next: f32, color: &Color, chain_head: bool) -> bool {
+        self.cut_fx.spawn_note_debris(&cut_info.point, &cut_info.normal, cut_info.saber_speed, &cut_info.saber_dir, note_pos, note_rot, OBJ_SIZE * self.note_mods.scale, color, time_to_next, move_vec, chain_head)
     }
 
     // The head is inside an obstacle in this frame.
@@ -3162,14 +3110,6 @@ cfg_select! {
     _ => {},
 }
 
-// Rise of the notes/bombs in zone 2 to their height at the player. Beat Saber moves the highest
-// jump position for the player height (PlayerHeightToJumpOffsetYProvider.jumpOffsetY), the notes
-// are at this position when they reach the player.
-fn calc_z_base(factor: f32, jump_offset_y: f32) -> f32 {
-    (CUBE_BOMB_FLOOR + jump_offset_y) * Deg(90.0 * factor).sin()
-}
-
-
 // Beat Saber: NoteCutDirectionExtensions.RotationAngle [deg] (any: like down).
 fn bs_rotation_angle(cut_dir: NoteCutDir) -> f32 {
     match cut_dir {
@@ -3190,12 +3130,11 @@ fn cut_dir_vec(cut_dir: NoteCutDir, angle_offset: f32) -> [f32; 2] {
     [angle.sin(), -angle.cos()]
 }
 
-// Rotation angle (around y, see CubeObj) of a note pointing in the direction (x: right, z: up).
-fn dir_to_angle(dir: &[f32; 2]) -> f32 {
-    (-dir[0]).atan2(-dir[1]).to_degrees()
+// Is the note at this position (heads and tails of chains and arcs)?
+fn note_at(note: &Note, bpm_pos: f32, x: f32, y: f32, note_type: NoteType) -> bool {
+    note_at_pos(note, bpm_pos, x, y) && note.get_note_type() == note_type
 }
 
-// Is the note at this position (heads and tails of chains and arcs)?
 fn note_at_pos(note: &Note, bpm_pos: f32, x: f32, y: f32) -> bool {
     (note.get_bpm_pos() - bpm_pos).abs() < 1.0e-3 && (note.get_x() - x).abs() < 1.0e-3 && (note.get_y() - y).abs() < 1.0e-3
 }
@@ -3207,16 +3146,18 @@ fn note_at_pos(note: &Note, bpm_pos: f32, x: f32, y: f32) -> bool {
 fn calc_arc_points(slider: &Slider, head_note: bool, tail_dist: f32) -> ([[f32; 3]; 7], bool) {
     let add = |a: [f32; 3], b: [f32; 3], f: f32| [a[0] + b[0] * f, a[1] + b[1] * f, a[2] + b[2] * f];
 
-    let (head_x, head_z) = Game::calc_xz_center(slider.x, slider.y);
-    let (tail_x, tail_z) = Game::calc_xz_center(slider.tail_x, slider.tail_y);
+    // Heights at the top of the jump like the notes (HighestJumpPosYForLineLayer, without the
+    // jump offset).
+    let (head_x, head_z) = (nm::line_x(line_of(slider.x)), nm::highest_jump_y(slider.y));
+    let (tail_x, tail_z) = (nm::line_x(line_of(slider.tail_x)), nm::highest_jump_y(slider.tail_y));
 
     let head_dir = cut_dir_vec(slider.cut_dir, slider.angle_offset);
     let tail_dir = cut_dir_vec(slider.tail_cut_dir, slider.tail_angle_offset);
 
     let head_offset = if head_note { ARC_ANCHOR_OFFSET } else { ARC_ANCHOR_OFFSET * 0.1 };
 
-    let anchor_head = [head_x + head_dir[0] * head_offset, head_z + CUBE_BOMB_FLOOR + head_dir[1] * head_offset, ARC_ANCHOR_OFFSET];
-    let anchor_tail = [tail_x - tail_dir[0] * ARC_ANCHOR_OFFSET, tail_z + CUBE_BOMB_FLOOR - tail_dir[1] * ARC_ANCHOR_OFFSET, tail_dist + ARC_ANCHOR_OFFSET];
+    let anchor_head = [head_x + head_dir[0] * head_offset, head_z + head_dir[1] * head_offset, ARC_ANCHOR_OFFSET];
+    let anchor_tail = [tail_x - tail_dir[0] * ARC_ANCHOR_OFFSET, tail_z - tail_dir[1] * ARC_ANCHOR_OFFSET, tail_dist + ARC_ANCHOR_OFFSET];
 
     let control = |cut_dir: NoteCutDir, dir: [f32; 2]| if cut_dir == NoteCutDir::Any { [0.0; 3] } else { [dir[0], dir[1], -1.0e-5] };
 
