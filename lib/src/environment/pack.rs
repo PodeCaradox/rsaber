@@ -399,6 +399,9 @@ pub struct PackMat {
     pub box_pos_offset: [f32; 3],
     #[serde(default)]
     pub vertex_ms: bool, // Metallic and smoothness are scaled by the vertex color (r, a).
+    // Beat Saber material _Cull (Unity CullMode: 0 off, 1 front, 2 back). Older imports: 0.
+    #[serde(default)]
+    pub cull: u8,
     #[serde(default)]
     pub dirt: Option<PackDirt>,
     #[serde(default)]

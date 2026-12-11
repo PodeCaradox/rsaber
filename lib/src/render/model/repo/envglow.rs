@@ -23,6 +23,51 @@ pub struct EnvGlowShape {
     pub shape: [f32; 4], // _StartWidth, _EndWidth, _AlphaStart, _AlphaEnd
     pub param: [f32; 4], // _CapUVSize, texture v offset, texture v scale, flags
     pub fog: [f32; 4], // _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+    pub trim: [f32; 2], // Part of the start, end cap which is not drawn (see glow_tex_trims())
+}
+
+// Mip levels for which the trimmed caps are exact (trilinear filtering: up to level 3, sprites
+// wider than about 8 pixels). The parts of smaller sprites outside of the trimmed caps are at
+// most a few pixels of the faint ends of the caps.
+const TRIM_MIPS: u32 = 4;
+
+// Texture v (of each texture in the stacked glow textures, count of them) below and above which
+// the texture is zero in the mip levels 0..TRIM_MIPS, including bilinear filtering: (start, end).
+// (0, 1) if nothing can be trimmed.
+pub fn glow_tex_trims(tex: &TexData, count: u32) -> Vec<[f32; 2]> {
+    let mut trims = vec![[1.0f32, 0.0f32]; count as usize];
+    if count == 0 {
+        return trims;
+    }
+
+    let mut offset = 0usize;
+    for mip in 0..tex.mip_count {
+        let width = (tex.width >> mip).max(1) as usize;
+        let height = (tex.height >> mip).max(1) as usize;
+        let len = width * height;
+
+        if mip < TRIM_MIPS && height % count as usize == 0 && height / count as usize >= 2 && let Some(data) = tex.data.get(offset..offset + len) {
+            let rows = height / count as usize;
+
+            for (index, trim) in trims.iter_mut().enumerate() {
+                let nonzero = |row: usize| data[(index * rows + row) * width..(index * rows + row + 1) * width].iter().any(|value| *value != 0);
+
+                if let (Some(first), Some(last)) = ((0..rows).find(|row| nonzero(*row)), (0..rows).rev().find(|row| nonzero(*row))) {
+                    // Bilinear: v up to the center of the row before the first nonzero row only
+                    // samples zero rows (and the same at the end).
+                    trim[0] = trim[0].min((first as f32 - 0.5) / rows as f32);
+                    trim[1] = trim[1].max((last as f32 + 1.5) / rows as f32);
+                }
+            }
+        } else if mip < TRIM_MIPS {
+            // Unexpected layout: nothing is trimmed.
+            return vec![[0.0, 1.0]; count as usize];
+        }
+
+        offset += len;
+    }
+
+    trims.into_iter().map(|[start, end]| if start <= end { [start.max(0.0), end.min(1.0)] } else { [0.0, 1.0] }).collect()
 }
 
 // Baked glow of a light tube of the environment (see p_envglow.wgsl). The texture (the glow
@@ -146,6 +191,29 @@ impl Model for EnvGlow {
         self.inner.borrow().pos
     }
 
+    // The sprite (see the vertex shader of p_envglow.wgsl): along the axis from -center * length
+    // to (1 - center) * length, the caps half of their length beyond, as wide as the widest row
+    // (also as billboard, turned around the axis).
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        if inst_index != 0 {
+            return None;
+        }
+
+        let [half_width, length, center, cap_length] = self.shape.size;
+        let [width_start, width_end, _, _] = self.shape.shape;
+        let cap_end = (width_start + (width_end - width_start) * 1.3333).max(width_end * 0.01);
+        let cap_start = (width_end + (width_start - width_end) * 1.3333).max(width_start * 0.01);
+        let width = half_width.abs() * width_start.abs().max(width_end.abs()).max(cap_start.abs()).max(cap_end.abs());
+
+        let start = -center * length - cap_length.abs() * 0.5;
+        let end = (1.0 - center) * length + cap_length.abs() * 0.5;
+        let half = (end - start).abs() * 0.5;
+
+        let inner = self.inner.borrow();
+        let mid = inner.pos + inner.rot * Vector3::new(0.0, 0.0, (start + end) * 0.5);
+        Some((mid, (half * half + width * width).sqrt()))
+    }
+
     fn fill_env_glow(&self, inst_index: u16) -> InstEnvGlowBuf {
         assert!(inst_index == 0);
 
@@ -158,6 +226,7 @@ impl Model for EnvGlow {
             fog: self.shape.fog,
             rot: inner.rot.into(),
             pos: inner.pos.into(),
+            trim: self.shape.trim,
         }
     }
 }

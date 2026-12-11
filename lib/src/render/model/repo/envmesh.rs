@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cgmath::{One, Quaternion, Vector3, Zero};
+use cgmath::{ElementWise, InnerSpace, One, Quaternion, Vector3, Zero};
 use wgpu::util::BufferInitDescriptor;
-use wgpu::{AddressMode, BufferUsages, FilterMode, MipmapFilterMode, TextureFormat};
+use wgpu::{AddressMode, BufferUsages, Face, FilterMode, FrontFace, MipmapFilterMode, TextureFormat};
 
 use crate::asset::AssetManagerRc;
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
@@ -52,6 +52,8 @@ pub struct EnvMeshData {
     vertex_data: Vec<u8>, // VertexPosNormalExt
     index_data: Vec<u8>, // u16
     submeshes: Vec<(u32, u32, i32)>, // (index start, index count, base vertex)
+    bounds: Vec<([f32; 3], f32)>, // Bounding sphere of each submesh (local center, radius)
+    back_face_culling: Vec<bool>, // Lit surfaces: the back faces of the submesh are not drawn (see EnvMeshData::new())
     surfaces: RefCell<Vec<EnvLitParam>>, // Static parameters of the lit surfaces (see add_surface())
     gpu: RefCell<EnvGpu>,
 }
@@ -63,14 +65,19 @@ enum EnvGpu {
 }
 
 impl EnvMeshData {
-    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2], textures_opt: Option<EnvTextureArray>, noise_opt: Option<EnvNoise3D>) -> Self {
+    // back_face_culling: per submesh, true if all lit surfaces using it have Beat Saber's _Cull Back
+    // (and are not mirrored), see pack.rs->PackMat::cull.
+    pub fn new(vertex_data: Vec<u8>, index_data: Vec<u8>, submeshes: Vec<(u32, u32, i32)>, back_face_culling: Vec<bool>, lightmaps: [Option<EnvTexture>; 2], probes: [Option<EnvTexture>; 2], textures_opt: Option<EnvTextureArray>, noise_opt: Option<EnvNoise3D>) -> Self {
         let [lightmap1, lightmap2] = lightmaps;
         let [probe1, probe2] = probes;
+        let bounds = submeshes.iter().map(|submesh| submesh_bounds(&vertex_data, &index_data, *submesh)).collect();
 
         Self {
             vertex_data,
             index_data,
             submeshes,
+            bounds,
+            back_face_culling,
             surfaces: RefCell::new(Vec::new()),
             gpu: RefCell::new(EnvGpu::Data([lightmap1, lightmap2, probe1, probe2], textures_opt, noise_opt)),
         }
@@ -84,10 +91,52 @@ impl EnvMeshData {
         (surfaces.len() - 1) as u32
     }
 
+    // Bounding sphere of an instance of a submesh in world space (for the view frustum culling).
+    fn get_bounds(&self, submesh: u16, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) -> Option<(Vector3<f32>, f32)> {
+        let (center, radius) = self.bounds.get(submesh as usize)?;
+        let center = Vector3::from(*center);
+        let max_scale = scale.x.abs().max(scale.y.abs()).max(scale.z.abs());
+        Some((*pos + *rot * center.mul_element_wise(*scale), radius * max_scale))
+    }
+
     // Shader variant of a surface (see EnvLitParam::get_variant()).
     fn get_surface_variant(&self, surface: u32) -> Option<u32> {
         self.surfaces.borrow().get(surface as usize).map(|param| param.get_variant())
     }
+}
+
+// Size of a vertex in EnvMeshData (VertexPosNormalExt), the position first.
+const ENV_VERTEX_SIZE: usize = 44;
+
+// Bounding sphere of the vertexes of a submesh (center of the bounding box, radius), an
+// infinite radius if the data is unexpected (never culled).
+fn submesh_bounds(vertex_data: &[u8], index_data: &[u8], (index_start, index_count, base_vertex): (u32, u32, i32)) -> ([f32; 3], f32) {
+    let pos = |index: u16| -> Option<Vector3<f32>> {
+        let vertex = usize::try_from(base_vertex + index as i32).ok()?;
+        let bytes = vertex_data.get(vertex * ENV_VERTEX_SIZE..vertex * ENV_VERTEX_SIZE + 12)?;
+        let f = |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        Some(Vector3::new(f(0), f(4), f(8)))
+    };
+    let indexes = || index_data.get(index_start as usize * 2..(index_start + index_count) as usize * 2).into_iter().flat_map(|bytes| bytes.chunks_exact(2).map(|index| u16::from_le_bytes([index[0], index[1]])));
+
+    let mut min = Vector3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut max = -min;
+    for index in indexes() {
+        let Some(p) = pos(index) else {
+            return ([0.0; 3], f32::INFINITY);
+        };
+        min = Vector3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+        max = Vector3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+    }
+
+    if !(min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+        return ([0.0; 3], f32::INFINITY);
+    }
+
+    let center = (min + max) * 0.5;
+    let radius = indexes().filter_map(pos).map(|p| (p - center).magnitude2()).fold(0.0f32, f32::max).sqrt();
+
+    if radius.is_finite() { (center.into(), radius) } else { ([0.0; 3], f32::INFINITY) }
 }
 
 impl EnvLitSource for EnvMeshData {
@@ -199,7 +248,7 @@ impl ModelFactory for EnvMeshParam {
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
-        EnvMesh::new(self.submesh, self.phong_param, handle)
+        EnvMesh::new(self.data, self.submesh, self.phong_param, handle)
     }
 }
 
@@ -207,8 +256,16 @@ fn build_mesh(data: &EnvMeshData, output_device: OutputDeviceRc, inst_sh_type: I
     let mut primitive_state = get_default_primitive_state();
     primitive_state.cull_mode = None; // Imported meshes are not always closed.
 
-    let submeshes = Box::from_iter(data.submeshes.iter().map(|(index_start, index_count, base_vertex)| {
-        Submesh::new(*index_start, *index_start + *index_count, *base_vertex, primitive_state, inst_sh_type.clone())
+    // Lit surfaces: back faces culled like Beat Saber's material (_Cull Back). The imported
+    // meshes (Unity's axes x, z, y) have clockwise front faces.
+    let mut culled_state = primitive_state;
+    culled_state.front_face = FrontFace::Cw;
+    culled_state.cull_mode = Some(Face::Back);
+    let lit = matches!(inst_sh_type, InstShaderType::EnvLit);
+
+    let submeshes = Box::from_iter(data.submeshes.iter().enumerate().map(|(index, (index_start, index_count, base_vertex))| {
+        let state = if lit && data.back_face_culling.get(index).copied().unwrap_or(false) { culled_state } else { primitive_state };
+        Submesh::new(*index_start, *index_start + *index_count, *base_vertex, state, inst_sh_type.clone())
     }));
 
     let vertex_buf = output_device.create_buffer_init(&BufferInitDescriptor {
@@ -256,7 +313,7 @@ impl ModelFactory for EnvGlowMeshParam {
     }
 
     fn create(self, handle: ModelHandle, _output_device: OutputDeviceRc, _inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
-        EnvGlowMesh(EnvMesh::new(self.submesh, PhongParam::new(1.0, 0.0, 0.0, 0.0), handle))
+        EnvGlowMesh(EnvMesh::new(self.data, self.submesh, PhongParam::new(1.0, 0.0, 0.0, 0.0), handle))
     }
 }
 
@@ -281,12 +338,17 @@ impl Model for EnvGlowMesh {
         self.0.inner.borrow().pos
     }
 
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        self.0.bounds(inst_index)
+    }
+
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
         self.0.fill_phong_color(inst_index)
     }
 }
 
 pub struct EnvMesh {
+    data: Rc<EnvMeshData>,
     submesh: u16,
     phong_param: PhongParam,
     handle: ModelHandle,
@@ -301,8 +363,9 @@ struct Inner {
 }
 
 impl EnvMesh {
-    fn new(submesh: u16, phong_param: PhongParam, handle: ModelHandle) -> Self {
+    fn new(data: Rc<EnvMeshData>, submesh: u16, phong_param: PhongParam, handle: ModelHandle) -> Self {
         Self {
+            data,
             submesh,
             phong_param,
             handle,
@@ -335,7 +398,21 @@ impl EnvMesh {
     }
 }
 
+impl EnvMesh {
+    fn bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        if inst_index != self.submesh {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        self.data.get_bounds(self.submesh, &inner.scale, &inner.rot, &inner.pos)
+    }
+}
+
 impl Model for EnvMesh {
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        self.bounds(inst_index)
+    }
+
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {
         assert!(inst_index == self.submesh);
 
@@ -468,6 +545,14 @@ impl EnvLitMesh {
 impl Model for EnvLitMesh {
     fn get_sort_pos(&self, inst_index: u16) -> Option<Vector3<f32>> {
         (inst_index == self.submesh).then(|| self.inner.borrow().pos)
+    }
+
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        if inst_index != self.submesh {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        self.data.get_bounds(self.submesh, &inner.scale, &inner.rot, &inner.pos)
     }
 
     fn get_variant(&self, inst_index: u16) -> Option<u32> {

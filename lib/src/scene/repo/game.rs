@@ -1784,7 +1784,7 @@ impl Scene for Game {
                 .map(|(index, name)| format!("{} {}/{}", name, stats.scene_draws[index], k(stats.scene_tris[index])))
                 .collect::<Vec<_>>().join(" · ");
             let [width, height, samples] = stats.render_size;
-            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, width, height, samples, passes, categories);
+            let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {} außer Sicht · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, stats.culled, width, height, samples, passes, categories);
 
             self.ui_loop.add_callback({
                 let perf_hud_weak = self.perf_hud_weak.clone();

@@ -128,6 +128,18 @@ impl Model for TubeLight {
         self.inner.borrow().pos
     }
 
+    // Quads around the axis (local z, 0..length), radius scale x at the start, y at the end.
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        if inst_index != 0 {
+            return None;
+        }
+
+        let inner = self.inner.borrow();
+        let half = inner.scale.z.abs() * 0.5;
+        let radius = inner.scale.x.abs().max(inner.scale.y.abs());
+        Some((inner.pos + inner.rot * Vector3::new(0.0, 0.0, inner.scale.z * 0.5), (half * half + radius * radius).sqrt()))
+    }
+
     fn fill_glow(&self, inst_index: u16) -> InstGlowBuf {
         assert!(inst_index == 0);
 

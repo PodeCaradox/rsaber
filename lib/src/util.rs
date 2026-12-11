@@ -79,6 +79,7 @@ pub struct StatsInner {
     pub gpu_passes: [u32; MAX_GPU_PASSES], // [us]
     pub gpu_pass_names: [&'static str; MAX_GPU_PASSES],
     pub pipeline_changes: u32,
+    pub culled: u32, // Instances outside of the view (view frustum culling, not drawn).
     // Scene pass: draw calls and triangles per category (see SCENE_CATEGORIES), render size per
     // eye and MSAA sample count.
     pub scene_draws: [u32; SCENE_CATEGORIES.len()],
@@ -107,6 +108,7 @@ impl Stats {
             gpu_passes: [0; MAX_GPU_PASSES],
             gpu_pass_names: [""; MAX_GPU_PASSES],
             pipeline_changes: 0,
+            culled: 0,
             scene_draws: [0; SCENE_CATEGORIES.len()],
             scene_tris: [0; SCENE_CATEGORIES.len()],
             render_size: [0; 3],

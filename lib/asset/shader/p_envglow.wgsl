@@ -27,6 +27,7 @@ struct VertexIn {
     @location(8) shape: vec4<f32>, // _StartWidth, _EndWidth, _AlphaStart, _AlphaEnd
     @location(9) param: vec4<f32>, // _CapUVSize, texture v offset, texture v scale, flags (see FLAG_*)
     @location(10) fog: vec4<f32>, // _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+    @location(11) trim: vec2<f32>, // Part of the start, end cap which is not drawn (texture zero there)
     @location(14) model_rot: vec4<f32>,
     @location(15) model_pos: vec3<f32>, // Origin of the sprite (its center is at size.z of the length)
 }
@@ -72,6 +73,18 @@ struct VertexOut {
         w = width_start;
     }
 
+    // Performance (overdraw): the outer part of a cap, where the texture is zero (in the mip
+    // levels used for sprites larger than a few pixels), is not drawn. The end vertexes move
+    // towards the middle part, the width, the texture v and the position are linear along the
+    // cap, so the rest of the sprite is unchanged.
+
+    let end = abs(v_in - 0.5) >= 0.49;
+    var trim = 0.0;
+    if end {
+        trim = clamp(select(in.trim.x, in.trim.y, v_in > 0.5), 0.0, 1.0);
+        w = mix(w, select(width_start, width_end, v_in > 0.5), trim);
+    }
+
     var x = in.pos.x * size.x * w;
 
     // Narrower when the glow fades out.
@@ -84,12 +97,12 @@ struct VertexOut {
 
     // Along the axis, the caps are beyond the ends of the middle part.
 
-    let end = abs(v_in - 0.5) >= 0.49;
     var along = (in.pos.y - size.z) * size.y;
     var v = v_in;
 
     if end {
-        along += (in.pos.y - 0.5) * size.w;
+        along += (in.pos.y - 0.5) * size.w * (1.0 - trim);
+        v = mix(v_in, select(in.param.x, 1.0 - in.param.x, v_in > 0.5), trim);
     } else {
         v += sign(v_in - 0.5) * (0.25 - in.param.x);
     }
