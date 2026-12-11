@@ -668,10 +668,7 @@ impl Menu {
 
                                 let last_pack_index = if tab == TAB_PACKS { window.get_tab0_pack() } else { window.get_tab1_pack() };
                                 let selectable = |pack_index: &usize| tab_packs.contains(pack_index) && pack_entries[*pack_index].id != PACK_ID_NEW_PLAYLIST;
-                                let pack_index_opt = [window.get_pack_index(), last_pack_index].into_iter()
-                                    .filter_map(|pack_index| usize::try_from(pack_index).ok())
-                                    .find(selectable)
-                                    .or_else(|| tab_packs.iter().copied().find(selectable));
+                                let pack_index_opt = choose_pack_index(&[window.get_pack_index(), last_pack_index], &tab_packs, selectable);
 
                                 match pack_index_opt {
                                     Some(pack_index) => {
@@ -1536,7 +1533,7 @@ impl Menu {
 
                         window.set_show_playlists(false);
                         window.set_show_detail(false);
-                        window.set_tab(if has_packs { TAB_PACKS } else { TAB_CUSTOM });
+                        window.set_tab(solo_start_tab(has_packs));
                         window.set_pack_index(-1);
                         window.set_tab0_pack(-1);
                         window.set_tab1_pack(-1);
@@ -3262,6 +3259,24 @@ impl Scene for Menu {
 }
 
 // sRGB color <-> hue [deg], saturation, value (0..1), for the color scheme editor.
+// Beat Saber LevelFilteringNavigationController.SetupBeatmapLevelPacks: the enabled level
+// categories start with the music packs (LevelCategory 1), Setup selects the first one when
+// no start state is given (SOLO from the main menu). Without official packs the own levels.
+fn solo_start_tab(has_packs: bool) -> i32 {
+    if has_packs { TAB_PACKS } else { TAB_CUSTOM }
+}
+
+// Pack of a tab: the requested one (pack index, then the last one of the tab), if it can be
+// selected, otherwise the first selectable pack of the tab (Beat Saber
+// LevelFilteringNavigationController.ShowPacksInSecondChildController: index 0 when
+// _levelPackIdToBeSelectedAfterPresent is not set).
+fn choose_pack_index(requested: &[i32], tab_packs: &[usize], selectable: impl Fn(&usize) -> bool) -> Option<usize> {
+    requested.iter()
+        .filter_map(|pack_index| usize::try_from(*pack_index).ok())
+        .find(|pack_index| selectable(pack_index))
+        .or_else(|| tab_packs.iter().copied().find(|pack_index| selectable(pack_index)))
+}
+
 fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     let [r, g, b] = c.map(|x| x.clamp(0.0, 1.0));
     let max = r.max(g).max(b);
@@ -3311,4 +3326,33 @@ fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {
     window.set_curve_radius(r);
     window.set_pos(&Vector3::new(-r * angle.sin(), center_y + r * angle.cos(), height));
     window.set_rot(&Quaternion::from_angle_z(Rad(angle)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_starts_with_the_music_packs() {
+        assert_eq!(solo_start_tab(true), TAB_PACKS);
+        assert_eq!(solo_start_tab(false), TAB_CUSTOM);
+    }
+
+    #[test]
+    fn solo_start_selects_the_first_pack() {
+        // SOLO resets the pack index (-1, no start state): the first pack of the tab.
+        let tab_packs = [2, 3, 5];
+        let selectable = |pack_index: &usize| tab_packs.contains(pack_index);
+        assert_eq!(choose_pack_index(&[-1, -1], &tab_packs, selectable), Some(2));
+    }
+
+    #[test]
+    fn pack_selection_keeps_a_valid_request() {
+        let tab_packs = [2, 3, 5];
+        let selectable = |pack_index: &usize| tab_packs.contains(pack_index);
+        assert_eq!(choose_pack_index(&[5, 3], &tab_packs, selectable), Some(5));
+        assert_eq!(choose_pack_index(&[-1, 3], &tab_packs, selectable), Some(3)); // Last pack of the tab.
+        assert_eq!(choose_pack_index(&[7, -1], &tab_packs, selectable), Some(2)); // Not in the tab.
+        assert_eq!(choose_pack_index(&[-1], &[], |_: &usize| true), None);
+    }
 }

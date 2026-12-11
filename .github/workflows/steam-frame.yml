@@ -57,6 +57,9 @@ jobs:
         mkdir -p ../output
         cp ../target/release/rsaber_pcvr ../output/rsaber_pcvr_linux_arm64
 
+    - name: Unit tests (rsaber_lib)
+      run: cargo test --release -p rsaber_lib --lib
+
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:
