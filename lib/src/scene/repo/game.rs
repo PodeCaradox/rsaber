@@ -246,6 +246,7 @@ const BLOOM_INTENSITY: f32 = 0.5;
 struct CubeInfo {
     ts: f32,
     chain_head: bool, // Head of a chain (Beat Saber: BurstSliderHeadNote, its own body mesh).
+    grid: (f32, f32), // Line and layer of the note in the map (to find the arcs starting at it).
     ts_spawn: f32,
     spawn: nm::NoteSpawn, // Movement like in Beat Saber (NoteFloorMovement, NoteJump).
     jv_opt: Option<nm::JumpValues>, // Own jump (custom data), otherwise the one of the map.
@@ -316,7 +317,7 @@ struct ArcInfo {
     saber_index: usize,
     note_type: NoteType,
     has_head_note: bool,
-    head_x: f32, // Position of the head on the grid (see calc_xz_center).
+    head_x: f32, // Line and layer of the head in the map (see CubeInfo.grid).
     head_z: f32,
     color: Color,
     head_intensity: f32,
@@ -624,6 +625,7 @@ impl Game {
             cube.set_hide_body(visual == NoteVisual::Ghost);
 
             let cube_info = Rc::new(CubeInfo {
+                grid: (note_data.get_x(), note_data.get_y()),
                 ts,
                 chain_head,
                 ts_spawn,
@@ -817,7 +819,7 @@ impl Game {
             // Beat Saber: SliderController.randomValue (offset of the noise), deterministic here.
             let random = ((slider.bpm_pos * 12.9898 + slider.x * 78.233 + slider.y * 37.719).sin() * 43758.547).fract().abs();
 
-            let (head_x, head_z) = Self::calc_xz_center(slider.x, slider.y);
+            let (head_x, head_z) = (slider.x, slider.y); // Grid position of the head (CubeInfo.grid).
 
             arc_infos.push(Rc::new(ArcInfo {
                 head_ts,
@@ -2602,7 +2604,7 @@ impl Obj for ObstacleObj {
         // Beat Saber: PlayerHeadAndObstacleInteraction.RefreshIntersectingObstacles, a wall counts
         // until it passed the avoided mark (ObstacleController._passedAvoidedMarkTime: its end + 0.15 s).
 
-        if obstacle_counts_for_head(audio_ts, obstacle_info.ts_end) && let Some(head_pos) = &scene_input.head_pos_opt && obstacle_info.obstacle.contains_point(head_pos) {
+        if obstacle_counts_for_head(audio_ts, obstacle_info.ts_start + obstacle_info.duration) && let Some(head_pos) = &scene_input.head_pos_opt && obstacle_info.obstacle.contains_point(head_pos) {
             game_stats.head_in_obstacle();
         }
         
@@ -2982,7 +2984,7 @@ impl GameStats {
 
         // Good cuts of notes, for the arcs that start at them (SliderController.HandleNoteWasCut).
         self.arc_head_cuts.retain(|(ts, ..)| *ts > cube_info.ts - 2.0);
-        self.arc_head_cuts.push((cube_info.ts, cube_info.note_type, cube_info.x, cube_info.z));
+        self.arc_head_cuts.push((cube_info.ts, cube_info.note_type, cube_info.grid.0, cube_info.grid.1));
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             let volume = GOOD_CUT_VOLUME * cube_info.sound_mul.get();
