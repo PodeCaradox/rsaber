@@ -14,3 +14,9 @@ mod lowpass;
 pub use lowpass::*;
 
 mod stretch;
+
+mod volume;
+pub use volume::*;
+
+mod songpreview;
+pub use songpreview::*;

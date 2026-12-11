@@ -304,8 +304,12 @@ impl LocalSongAudioRequest {
 // previewDuration of Info.dat), (start, duration) [s].
 pub type PreviewSegment = (f32, f32);
 
+// Audio of a song preview: the audio file, the part to play and the music volume [dB] (Beat
+// Saber: loudness correction of the level).
+pub type PreviewAudio = (AssetFileBox, Option<PreviewSegment>, f32);
+
 impl Request for LocalSongAudioRequest {
-    type Response = (AssetFileBox, Option<PreviewSegment>);
+    type Response = PreviewAudio;
     type Error = LocalSongError;
 
     async fn exec(self, _client: Client) -> Result<Self::Response, Self::Error> {
@@ -324,7 +328,7 @@ impl Request for LocalSongAudioRequest {
                 (start >= 0.0 && duration > 0.0).then_some((start, duration))
             });
 
-        Ok((asset_mgr.open(song_info.get_song_filename())?, segment_opt))
+        Ok((asset_mgr.open(song_info.get_song_filename())?, segment_opt, song_info.get_music_volume()))
     }
 }
 

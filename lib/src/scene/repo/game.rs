@@ -20,7 +20,7 @@ use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, Obst
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, speed_to_volume};
+use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_HEAD_IN_OBSTACLE, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, clash_effect_pos, speed_to_volume};
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
 use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ScoreHud, UILoop, UIManagerRc};
@@ -2768,7 +2768,13 @@ impl GameStats {
             }
         }
 
-        self.clash_opt = check_saber_clash(&self.movements, self.time);
+        // Beat Saber SaberClashEffect.LateUpdate: the effect is placed 4 cm from the clashing point
+        // towards the camera (the haptics are played on both hands every frame while clashing).
+
+        self.clash_opt = check_saber_clash(&self.movements, self.time).map(|point| match scene_input.head_pos_opt {
+            Some(head_pos) => clash_effect_pos(point, head_pos),
+            None => point,
+        });
     }
 
     fn pause(&mut self) {

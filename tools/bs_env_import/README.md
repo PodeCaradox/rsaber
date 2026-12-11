@@ -28,8 +28,9 @@ rsaber looks for packs in (first match wins):
 - `~/.local/share/rsaber/environments` (Linux) or `%APPDATA%\rsaber\environments` (Windows).
 
 Besides the environments the tool writes the note/saber models (`models/`), the
-hit sounds (`sounds/`) and the main menu logo (`ui/logo.png`, from the menu scene
-`maincore_scenes_all_*.bundle`) to the output directory.
+hit sounds (`sounds/`), the menu music (`sounds/Menu.ogg`, the default clip of the
+menu's song preview player, repackaged without re-encoding) and the main menu logo
+(`ui/logo.png`, from the menu scene `maincore_scenes_all_*.bundle`) to the output directory.
 
 A pack is used, if its name matches the environment of the map (`_environmentName`
 in Info.dat). In the player options of the menu, the environment and the

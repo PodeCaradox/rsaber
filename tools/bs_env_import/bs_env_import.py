@@ -3238,6 +3238,59 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
     print("  Menu textures: {}".format(", ".join(done) if done else "not found"))
 
 
+def export_menu_music(bs_dir, bundle_dir, out_dir):
+    """Menu music: the default clip of the SongPreviewPlayer in the main menu scene (AudioClip
+    "Menu", FMOD/Vorbis) as Ogg Vorbis without re-encoding, plus its length:
+    out_dir/sounds/Menu.ogg and Menu.json. Personal use only, never commit it."""
+    import fsb5ogg
+
+    player_dll = os.path.join(bs_dir, "UnityPlayer.dll")
+    if not os.path.isfile(player_dll):
+        print("  Menu music skipped: UnityPlayer.dll not found")
+        return
+
+    env = Environment()
+    for path in sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
+        env.load_bundle(path)
+
+    clip = None
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != 114:  # MonoBehaviour
+                continue
+            try:
+                mb = sf.read(path_id)
+            except Exception:
+                continue
+            if "_defaultAudioClip" not in mb or "_crossFadeToDefaultSpeed" not in mb:  # SongPreviewPlayer
+                continue
+            clip = sf.deref(mb["_defaultAudioClip"])
+            if clip is not None:
+                break
+        if clip is not None:
+            break
+    if clip is None:
+        print("  Menu music not found")
+        return
+
+    res = clip.get("m_Resource", {})
+    data = env.get_resource(res.get("m_Source", ""))
+    if data is None:
+        print("  Menu music skipped: audio data missing")
+        return
+
+    fsb = bytes(data[res["m_Offset"]:res["m_Offset"] + res["m_Size"]])
+    ogg, _ = fsb5ogg.fsb5_to_ogg(fsb, fsb5ogg.SetupHeaders(player_dll))
+
+    sound_dir = os.path.join(out_dir, "sounds")
+    os.makedirs(sound_dir, exist_ok=True)
+    with open(os.path.join(sound_dir, "Menu.ogg"), "wb") as f:
+        f.write(ogg)
+    with open(os.path.join(sound_dir, "Menu.json"), "w") as f:
+        json.dump({"name": clip.get("m_Name", ""), "length": clip.get("m_Length", 0.0)}, f)
+    print("  Menu music: {} ({:.1f} s)".format(clip.get("m_Name", ""), clip.get("m_Length", 0.0)))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -3290,6 +3343,11 @@ def main():
         export_menu_textures(shared, bundle_dir, args.out_dir)
     except Exception as e:
         print("  Menu textures failed: {}".format(e))
+
+    try:
+        export_menu_music(args.bs_dir, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  Menu music failed: {}".format(e))
 
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 

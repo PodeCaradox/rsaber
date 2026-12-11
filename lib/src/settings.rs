@@ -134,6 +134,13 @@ pub struct Settings {
     // Performance display: the scene is drawn in several measured render passes (objects,
     // environment, background, glows, transparent), costs extra GPU time.
     pub split_scene_profile: bool,
+    // Beat Saber PlayerData.lastSelectedBeatmapDifficulty / lastSelectedBeatmapCharacteristic:
+    // stored when the player changes the difficulty or characteristic of a level
+    // (StandardLevelDetailViewController.HandleDidChangeDifficultyBeatmap), used when a level is
+    // shown (StandardLevelDetailView.SetContent). Difficulty 0 (Easy) .. 4 (Expert+), default
+    // Normal (PlayerData constructor), characteristic default Standard.
+    pub last_difficulty: i32,
+    pub last_characteristic: String,
     // Version of the stored settings (missing in older files: 0), see migrate().
     #[serde(default)]
     pub version: u32,
@@ -177,6 +184,8 @@ impl Default for Settings {
             bloom: false,
             antialiasing: 4,
             split_scene_profile: false,
+            last_difficulty: 1,
+            last_characteristic: crate::songdef::CHAR_STANDARD.to_string(),
             version: SETTINGS_VERSION,
         }
     }

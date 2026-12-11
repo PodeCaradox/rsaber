@@ -87,3 +87,26 @@ impl AssetFileTrait for EmbedAssetFile {
         Ok(String::from(str::from_utf8(&self.data).map_err(|_| AssetError::Decode)?))
     }
 }
+
+// File in memory, e.g. read from the imported Beat Saber data (see environment::load_menu_music).
+pub struct BytesAssetFile {
+    data: Arc<[u8]>,
+}
+
+impl BytesAssetFile {
+    pub fn new(data: Arc<[u8]>) -> Self {
+        Self {
+            data,
+        }
+    }
+}
+
+impl AssetFileTrait for BytesAssetFile {
+    fn read(&self) -> AssetResult<Box<dyn Read + Send + Sync>> {
+        Ok(Box::new(Cursor::new(Arc::clone(&self.data))))
+    }
+
+    fn read_str(&self) -> AssetResult<String> {
+        Ok(String::from(str::from_utf8(&self.data).map_err(|_| AssetError::Decode)?))
+    }
+}

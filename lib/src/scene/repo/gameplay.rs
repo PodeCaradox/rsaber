@@ -605,6 +605,17 @@ pub fn check_saber_clash(movements: &[SaberMovement; 2], play_time: f32) -> Opti
     (dist < SABER_CLASH_DIST).then_some(point)
 }
 
+// Beat Saber SaberClashEffect.LateUpdate: the effect position, 0.04 m from the clashing point
+// towards the camera.
+pub fn clash_effect_pos(point: V3, camera_pos: V3) -> V3 {
+    const OFFSET: f32 = 0.04; // [m]
+
+    let to_camera = camera_pos - point;
+    let dist = to_camera.magnitude();
+
+    if dist > 1.0e-6 { point + to_camera * (OFFSET / dist) } else { point }
+}
+
 // Hit sound volumes of Beat Saber (NoteCutSoundEffect prefab and MainAudioMixer group SFX:
 // -0.227 dB): before the cut the volume follows the saber speed, after a good cut it is
 // _goodCutVolume, after a bad cut _badCutVolume.
@@ -1539,5 +1550,14 @@ mod tests {
         scoring.update(0.0, 1.2);
         assert_eq!(scoring.get_rank(false), (1.0, "SS"));
         assert_eq!(scoring.get_result_rank(false), "SSS");
+    }
+
+    #[test]
+    fn clash_effect_moves_towards_camera() {
+        let point = V3::new(0.0, 0.5, 1.0);
+        let camera = V3::new(0.0, 0.5, 1.7);
+        let pos = clash_effect_pos(point, camera);
+        assert!((pos - V3::new(0.0, 0.5, 1.04)).magnitude() < 1.0e-6);
+        assert_eq!(clash_effect_pos(point, point), point);
     }
 }

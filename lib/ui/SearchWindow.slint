@@ -593,6 +593,8 @@ export component SearchWindow inherits WindowBase {
     callback test();
     callback select(int);
     callback select-characteristic(int);
+    callback select-difficulty(int); // By the player (stored like Beat Saber's lastSelectedBeatmapDifficulty).
+    callback solo-entered(); // SOLO in the main menu: the level selection starts like in Beat Saber.
     callback selection-changed(); // Level, characteristic or difficulty (for the leaderboard).
 
     changed detail-item => {
@@ -1249,7 +1251,7 @@ export component SearchWindow inherits WindowBase {
                                 active: root.difficulty-index == index;
 
                                 clicked => {
-                                    root.difficulty-index = index;
+                                    root.select-difficulty(index);
                                 }
                             }
                         }

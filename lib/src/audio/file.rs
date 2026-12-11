@@ -23,57 +23,31 @@ const RATE_CONV_CHUNK: usize = 1024;
 pub struct AudioFile {
     asset_file: AssetFileBox,
     inner: InnerRc,
-    segment_opt: Option<(f32, f32)>, // (start, duration) [s]: only this part is played (song preview).
+    start: f32, // [s] Playback starts here (Beat Saber: AudioSource.time, e.g. previewStartTime).
+    looped: bool, // Beat Saber: AudioSource.loop, the file is played again from the start at its end.
     speed: f32, // Song speed (tempo, the pitch stays), see stretch.rs.
 }
 
-// Song preview (Beat Saber: previewStartTime, previewDuration of Info.dat): faded in and out.
-const SEGMENT_FADE_IN: f32 = 0.5; // [s]
-const SEGMENT_FADE_OUT: f32 = 1.0; // [s]
-
-// Cuts the output to a segment and fades it in and out. Returns false, when the segment is done.
-struct Segment {
-    start: usize, // [frames]
-    end: usize,
-    fade_in: usize,
-    fade_out: usize,
-    pos: usize,
+// Skips the first frames of the output (start time of the playback).
+struct Skip {
+    frames: usize,
     channels: usize,
 }
 
-impl Segment {
-    fn new(start: f32, duration: f32, channels: usize, sample_rate: u32) -> Self {
-        let sr = sample_rate as f32;
-        let start = (start.max(0.0) * sr) as usize;
-        let len = (duration.max(0.0) * sr) as usize;
-
+impl Skip {
+    fn new(start: f32, channels: usize, sample_rate: u32) -> Self {
         Self {
-            start,
-            end: start + len,
-            fade_in: ((SEGMENT_FADE_IN * sr) as usize).min(len / 2).max(1),
-            fade_out: ((SEGMENT_FADE_OUT * sr) as usize).min(len / 2).max(1),
-            pos: 0,
+            frames: (start.max(0.0) * sample_rate as f32) as usize,
             channels,
         }
     }
 
-    // Keeps the samples of buf in the segment (faded) in out.
-    fn process(&mut self, buf: &[f32], out: &mut Vec<f32>) -> bool {
-        out.clear();
+    // The part of buf after the skipped frames.
+    fn process<'a>(&mut self, buf: &'a [f32]) -> &'a [f32] {
         let frames = buf.len() / self.channels;
-
-        for frame in 0..frames {
-            let pos = self.pos + frame;
-            if pos < self.start || pos >= self.end {
-                continue;
-            }
-
-            let gain = ((pos - self.start) as f32 / self.fade_in as f32).min(1.0).min((self.end - pos) as f32 / self.fade_out as f32);
-            out.extend(buf[frame * self.channels..(frame + 1) * self.channels].iter().map(|sample| sample * gain));
-        }
-
-        self.pos += frames;
-        self.pos < self.end
+        let skip = self.frames.min(frames);
+        self.frames -= skip;
+        &buf[skip * self.channels..]
     }
 }
 
@@ -88,7 +62,8 @@ impl AudioFile {
         let input = Self {
             asset_file,
             inner: Arc::clone(&inner_rc),
-            segment_opt: None,
+            start: 0.0,
+            looped: false,
             speed: 1.0,
         };
 
@@ -97,11 +72,16 @@ impl AudioFile {
         (input, handle)
     }
 
-    // Only the segment (start, duration) [s] is played, faded in and out.
-    pub fn new_segment(asset_file: AssetFileBox, start: f32, duration: f32) -> (Self, AudioFileHandle) {
-        let (mut input, handle) = Self::new(asset_file);
-        input.segment_opt = Some((start, duration));
-        (input, handle)
+    // Playback starts at this time [s] (Beat Saber: AudioSource.time).
+    pub fn with_start(mut self, start: f32) -> Self {
+        self.start = start;
+        self
+    }
+
+    // The file is played again from the start at its end (Beat Saber: AudioSource.loop).
+    pub fn with_loop(mut self, looped: bool) -> Self {
+        self.looped = looped;
+        self
     }
 
     // Song speed modifiers: the song is played faster or slower with the same pitch.
@@ -111,13 +91,13 @@ impl AudioFile {
     }
 
     fn build(self, channels: u16, sample_rate: u32) -> AudioFileSource {
-        let rx = Self::build_impl(self.asset_file, channels, sample_rate, self.segment_opt, self.speed);
+        let rx = Self::build_impl(self.asset_file, channels, sample_rate, self.start, self.looped, self.speed);
         AudioFileSource::new(self.inner, rx)
     }
 
-    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32, segment_opt: Option<(f32, f32)>, speed: f32) -> Receiver<f32> {
+    fn build_impl(asset_file: AssetFileBox, channels: u16, sample_rate: u32, start: f32, looped: bool, speed: f32) -> Receiver<f32> {
         let channels = channels as usize;
-        let segment_opt = segment_opt.map(|(start, duration)| Segment::new(start, duration, channels, sample_rate));
+        let skip = Skip::new(start, channels, sample_rate);
         let stretch_opt = ((speed - 1.0).abs() > 1.0e-3).then(|| TimeStretch::new(channels, speed));
 
         // Setup circular buffer.
@@ -125,89 +105,113 @@ impl AudioFile {
         let len = channels * sample_rate as usize * BUF_LEN as usize;
         let (tx, rx) = circbuf::circbuf::<f32>(len);
 
-        // Open audio file.
-
-        let read = match asset_file.read() { // TODO: Report error on UI
-            Ok(read) => read,
-            Err(_) => return rx,
-        };
-
-        let src = ReadOnlySource::new(read);
-        let mss = MediaSourceStream::new(Box::new(src), Default::default());
-        let mut format = match symphonia::default::get_probe().probe(&Default::default(), mss, Default::default(), Default::default()) { // TODO: Report error on UI
-            Ok(format) => format,
-            Err(_) => return rx,
-        };
-
-        let track = match format.default_track(TrackType::Audio) { // TODO: Report error on UI
-            Some(track) => track,
-            None => return rx,
-        };
-
-        let codec_params = match &track.codec_params { // TODO: Report error on UI
-            Some(codec_params) => codec_params.audio().unwrap(),
-            None => return rx,
-        };
-        if codec_params.channels.as_ref().unwrap().count() != channels { // TODO: Report error on UI
-            return rx;
-        }
-
-        let mut decoder = match symphonia::default::get_codecs().make_audio_decoder(codec_params, &Default::default()) { // TODO: Report error on UI
-            Ok(decoder) => decoder,
-            Err(_) => return rx,
-        };
-
-        // Determine, if we need rate conversion.
-
-        let decoder_sample_rate = codec_params.sample_rate.unwrap();
-
-        let rate_conv_opt = if decoder_sample_rate != sample_rate {
-            let rate_conv = Fft::<f32>::new(decoder_sample_rate as usize, sample_rate as usize, RATE_CONV_CHUNK, channels, FixedSync::Both).expect("Unable to create sample rate converter");
-            Some(rate_conv)
-        } else {
-            None
-        };
-
-        // Start decoder thread. At the end, the decoded data should be converted
-        // to interleaved samples, since this is the format expected by the audio engine.
-
-        let track_id = track.id;
+        // Start decoder thread: it opens the audio file (again at its end, if looped). At the
+        // end, the decoded data should be converted to interleaved samples, since this is the
+        // format expected by the audio engine. If the file can't be played, the thread ends and
+        // the receiver reports EOF.
 
         thread::spawn(move || {
+            let open = |asset_file: &AssetFileBox| {
+                let read = match asset_file.read() { // TODO: Report error on UI
+                    Ok(read) => read,
+                    Err(_) => return None,
+                };
+
+                let src = ReadOnlySource::new(read);
+                let mss = MediaSourceStream::new(Box::new(src), Default::default());
+                let format = match symphonia::default::get_probe().probe(&Default::default(), mss, Default::default(), Default::default()) { // TODO: Report error on UI
+                    Ok(format) => format,
+                    Err(_) => return None,
+                };
+
+                let track = match format.default_track(TrackType::Audio) { // TODO: Report error on UI
+                    Some(track) => track,
+                    None => return None,
+                };
+
+                let codec_params = match track.codec_params.as_ref().and_then(|codec_params| codec_params.audio()) { // TODO: Report error on UI
+                    Some(codec_params) => codec_params,
+                    None => return None,
+                };
+
+                if codec_params.channels.as_ref().map(|channels| channels.count()) != Some(channels) { // TODO: Report error on UI
+                    return None;
+                }
+
+                let decoder = match symphonia::default::get_codecs().make_audio_decoder(codec_params, &Default::default()) { // TODO: Report error on UI
+                    Ok(decoder) => decoder,
+                    Err(_) => return None,
+                };
+
+                let track_id = track.id;
+                let decoder_sample_rate = match codec_params.sample_rate {
+                    Some(decoder_sample_rate) => decoder_sample_rate,
+                    None => return None,
+                };
+
+                Some((format, decoder, track_id, decoder_sample_rate))
+            };
+
+            let Some((format, decoder, track_id, decoder_sample_rate)) = open(&asset_file) else {
+                return;
+            };
+
+            let mut cur = (format, decoder, track_id);
+
+            // Determine, if we need rate conversion.
+
+            let rate_conv_opt = if decoder_sample_rate != sample_rate {
+                let rate_conv = Fft::<f32>::new(decoder_sample_rate as usize, sample_rate as usize, RATE_CONV_CHUNK, channels, FixedSync::Both).expect("Unable to create sample rate converter");
+                Some(rate_conv)
+            } else {
+                None
+            };
+
             let mut sink = Sink {
                 tx,
-                segment_opt,
-                segment_buf: Vec::new(),
+                skip,
                 stretch_opt,
                 stretch_buf: Vec::new(),
             };
 
+            let mut decoded_since_open = false;
+
             let mut do_decode = || {
                 loop {
-                    let packet = match format.next_packet() {
-                        Ok(packet) => match packet {
-                            Some(packet) => packet,
-                            None => break None,
-                        },
+                    let packet_opt = match cur.0.next_packet() {
+                        Ok(packet_opt) => packet_opt,
                         Err(err) => match err {
                             symphonia_Error::IoError(err) => {
                                 if err.kind() == io::ErrorKind::UnexpectedEof {
-                                    break None;
+                                    None
+                                } else {
+                                    None // TODO: Report error on UI
                                 }
-
-                                break None; // TODO: Report error on UI
                             },
                             _ => {
-                                break None; // TODO: Report error on UI
+                                None // TODO: Report error on UI
                             }
                         }
                     };
 
-                    if packet.track_id != track_id {
+                    let Some(packet) = packet_opt else {
+                        // End of the file: again from the start, if looped (not for files
+                        // without any audio).
+
+                        if looped && decoded_since_open && let Some((format, decoder, track_id, _)) = open(&asset_file) {
+                            cur = (format, decoder, track_id);
+                            decoded_since_open = false;
+                            continue;
+                        }
+
+                        break None;
+                    };
+
+                    if packet.track_id != cur.2 {
                         continue;
                     }
 
-                    let decoded = match decoder.decode(&packet) { // TODO: Report error on UI
+                    let decoded = match cur.1.decode(&packet) { // TODO: Report error on UI
                         Ok(decoded) => decoded,
                         Err(_) => break None,
                     };
@@ -216,6 +220,8 @@ impl AudioFile {
                     if decoded_len == 0 {
                         continue;
                     }
+
+                    decoded_since_open = true;
 
                     let mut buf = vec![0.0; decoded.samples_interleaved()];
                     decoded.copy_to_slice_interleaved(&mut buf);
@@ -348,17 +354,16 @@ impl AudioFile {
     }
 }
 
-// Output of the decoder thread: time stretch (song speed), segment (song preview), buffer.
+// Output of the decoder thread: time stretch (song speed), start time, buffer.
 struct Sink {
     tx: Sender<f32>,
-    segment_opt: Option<Segment>,
-    segment_buf: Vec<f32>,
+    skip: Skip,
     stretch_opt: Option<TimeStretch>,
     stretch_buf: Vec<f32>,
 }
 
 impl Sink {
-    // Returns false, when the output is done (buffer dropped or segment finished).
+    // Returns false, when the output is done (buffer dropped).
     fn send(&mut self, buf: &[f32]) -> bool {
         let buf = match self.stretch_opt.as_mut() {
             Some(stretch) => {
@@ -371,13 +376,8 @@ impl Sink {
             None => buf,
         };
 
-        match self.segment_opt.as_mut() {
-            Some(segment) => {
-                let more = segment.process(buf, &mut self.segment_buf);
-                (self.segment_buf.is_empty() || self.tx.send(&self.segment_buf)) && more
-            },
-            None => self.tx.send(buf),
-        }
+        let buf = self.skip.process(buf);
+        buf.is_empty() || self.tx.send(buf)
     }
 
     // End of the input: the rest of the time stretch.

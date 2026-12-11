@@ -165,6 +165,18 @@ pub fn find_sounds_dir() -> Option<PathBuf> {
     get_dirs().into_iter().map(|dir| dir.join("sounds")).find(|dir| dir.join("HitShortLeft1.wav").is_file())
 }
 
+// Menu music imported from Beat Saber (the default clip "Menu" of the SongPreviewPlayer in the
+// main menu scene, see tools/bs_env_import export_menu_music): Ogg Vorbis file and the length of
+// the clip [s] (AudioClip.m_Length).
+pub fn load_menu_music() -> Option<(std::sync::Arc<[u8]>, f32)> {
+    get_dirs().into_iter().map(|dir| dir.join("sounds")).find_map(|dir| {
+        let data = fs::read(dir.join("Menu.ogg")).ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("Menu.json")).ok()?).ok()?;
+        let length = info.get("length")?.as_f64()? as f32;
+        Some((std::sync::Arc::from(data), length))
+    })
+}
+
 // Main menu logo imported from Beat Saber (see tools/bs_env_import): RGBA pixels, width, height.
 pub fn load_logo() -> Option<(Vec<u8>, u32, u32)> {
     load_ui_png(&PathBuf::from("logo.png"))

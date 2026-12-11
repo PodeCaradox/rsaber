@@ -8,23 +8,22 @@ use cgmath::{Deg, Quaternion, Rad, Rotation3, Vector3, Zero};
 use url::Url;
 
 use crate::APP_VERSION;
-use crate::asset::{AssetFileBox, AssetManagerRc};
-use crate::audio::{AudioEngineRc, AudioFader, AudioFaderHandle, AudioFile, AudioFileHandle};
+use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
+use crate::audio::{AudioEngineRc, SongPreviewPlayer};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverSearchRequest, BeatSaverSong, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, PAGE_SIZE, Playlist, PlaylistSong, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
+use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverSearchRequest, BeatSaverSong, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, PAGE_SIZE, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_saber};
-use crate::songdef::{CHAR_STANDARD, SongDifficulty};
-use crate::songinfo::{SongInfo, ColorScheme};
+use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
+use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
 use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
 use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
-const FADE_RATE: u8 = 80; // [dB/s]
 
 pub struct MenuParam {
     results_opt: Option<LevelResults>,
@@ -131,13 +130,13 @@ pub struct Menu {
 }
 
 struct Inner {
-    audio_info_opt: Option<AudioInfo>,
-    preview_info_opt: Option<PreviewInfo>,
+    preview_player: SongPreviewPlayer, // Menu music and song previews like Beat Saber's SongPreviewPlayer.
+    last_update_opt: Option<std::time::Instant>,
+    volume_check: u32, // Frames until the volume setting is read again.
 }
 
 enum SearchMessage {
-    PreviewStart(AssetFileBox, Option<PreviewSegment>, usize),
-    PreviewStop,
+    PreviewStart(AssetFileBox, Option<PreviewSegment>, f32, usize), // (.., music volume [dB], serial)
     GameStart(AssetManagerRc, SongInfo, usize, bool), // (.., practice)
     #[cfg(feature = "test")]
     TestStart,
@@ -146,6 +145,13 @@ enum SearchMessage {
 struct SearchState {
     active_info_opt: Option<ActiveInfo>,
     preview_serial: usize,
+    // The level played before is selected again after the level: like in Beat Saber (the menu
+    // stays as it was, LevelCollectionViewController keeps its selection) without starting its
+    // preview, the menu music plays (SongPreviewPlayer.OnEnable).
+    select_without_preview: bool,
+    // No level is selected (anymore): the menu music is crossfaded in (Beat Saber:
+    // CrossfadeToDefault), handled by the main thread.
+    to_default: bool,
 }
 
 // Main menu like in Beat Saber (SOLO shows the level selection, its back button the main menu).
@@ -238,15 +244,6 @@ struct ActiveInfo {
     preview_active: bool,
 }
 
-struct AudioInfo {
-    file_handle: AudioFileHandle,
-    fader_handle: AudioFaderHandle,
-}
-
-struct PreviewInfo {
-    file_handle: AudioFileHandle,
-    serial: usize,
-}
 
 enum VirtualKeyboardMessage {
     Open,
@@ -562,6 +559,8 @@ impl Menu {
         let search_window_state_mutex = Arc::new(Mutex::new(SearchState {
             active_info_opt: None,
             preview_serial: 0,
+            select_without_preview: false,
+            to_default: false,
         }));
 
         let window_param = WindowParam::new(1500, 850, {
@@ -603,12 +602,14 @@ impl Menu {
                         window.set_message("Suche ...".into());
 
                         // Clear active item. Since UI- and main-thread are running parallel, preview_serial is used
-                        // to match the actual audio file.
+                        // to match the actual audio file. A new list without a selected level: the menu
+                        // music like Beat Saber (LevelCollectionViewController.SetData: CrossfadeToDefault).
 
                         {
                             let mut search_window_state = search_window_state_mutex.lock().unwrap();
 
                             search_window_state.preview_serial += 1;
+                            search_window_state.to_default = true;
                             Self::update_item(&window, &mut search_window_state, UpdateItemOp::Clear);
                         }
 
@@ -1035,12 +1036,12 @@ impl Menu {
                         let mut search_window_state = search_window_state_mutex.lock().unwrap();
                         let handle_opt_ref = &mut handle_opt; // Suppress "value captured by ... is never read" warnings.
 
-                        // Stop audio.
+                        // New selection: an older preview, which is still being loaded, isn't played
+                        // anymore. Like Beat Saber the playing music continues until the preview of
+                        // the level is loaded (SongPlayerCrossfadeToLevelAsync).
 
                         search_window_state.preview_serial += 1;
                         let preview_serial = search_window_state.preview_serial;
-
-                        search_window_tx.send(SearchMessage::PreviewStop).unwrap();
 
                         // Terminate fetch.
 
@@ -1051,13 +1052,14 @@ impl Menu {
 
                         let model = window.get_items();
 
-                        // Characteristic and difficulty of the previous level (kept, if available).
+                        // Restored selection after a level: no preview (see SearchState).
 
-                        let selection_opt = Self::get_selection(&window);
+                        let with_preview = !std::mem::take(&mut search_window_state.select_without_preview);
 
                         if let Some(active_info) = &search_window_state.active_info_opt {
                             if item_index_selected == active_info.item_index {
                                 if active_info.preview_active {
+                                    search_window_state.to_default = true;
                                     Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
                                     return;
                                 }
@@ -1073,9 +1075,12 @@ impl Menu {
                         let item = model.row_data(item_index_selected).expect("Item expected");
                         let preview_url: String = item.preview_url.clone().into();
 
-                        let (characteristic_index, difficulty_index) = match &selection_opt {
-                            Some((characteristic_name, difficulty_int)) => Self::find_selection(&item, characteristic_name, *difficulty_int),
-                            None => (0, Self::find_difficulty(&item.characteristics.row_data(0).unwrap_or_default(), i32::MAX)),
+                        // Characteristic and difficulty like Beat Saber (StandardLevelDetailView.SetContent):
+                        // the last selected ones of the player (stored), or the closest lower difficulty.
+
+                        let (characteristic_index, difficulty_index) = {
+                            let settings = Settings::get();
+                            Self::find_selection(&item, &settings.last_characteristic, settings.last_difficulty)
                         };
 
                         window.set_show_detail(true);
@@ -1085,11 +1090,14 @@ impl Menu {
                         window.set_characteristic_index(characteristic_index as i32);
                         window.set_difficulty_index(difficulty_index as i32);
 
-                        // Submit audio preview fetch. For local songs, the whole song is played.
+                        // Submit audio preview fetch: for local songs the preview part of the song
+                        // (Info.dat previewStartTime, previewDuration), for BeatSaver songs their
+                        // preview file.
 
                         let Ok(url) = Url::parse(&preview_url) else {
-                            // Song of a playlist which is not on BeatSaver: no preview.
+                            // Song of a playlist which is not on BeatSaver: no preview, the menu music.
 
+                            search_window_state.to_default = true;
                             Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
                             return;
                         };
@@ -1099,12 +1107,20 @@ impl Menu {
                             let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                             let window_weak = window_weak.clone();
 
-                            move |asset_file_opt: Option<(AssetFileBox, Option<PreviewSegment>)>| {
-                                if let Some((asset_file, segment_opt)) = asset_file_opt {
-                                    search_window_tx.send(SearchMessage::PreviewStart(asset_file, segment_opt, preview_serial)).unwrap();
-                                } else {
-                                    let mut search_window_state = search_window_state_mutex.lock().unwrap();
+                            move |audio_opt: Option<PreviewAudio>| {
+                                let mut search_window_state = search_window_state_mutex.lock().unwrap();
 
+                                // Another selection meanwhile (or the level is started): the preview
+                                // is not played anymore. The single message slot must not lose
+                                // another message (e.g. the start of the level).
+
+                                if search_window_state.preview_serial != preview_serial {
+                                    return;
+                                }
+
+                                if let Some((asset_file, segment_opt, music_volume)) = audio_opt {
+                                    search_window_tx.send(SearchMessage::PreviewStart(asset_file, segment_opt, music_volume, preview_serial)).unwrap();
+                                } else {
                                     // Remove play icon.
 
                                     let window = window_weak.unwrap();
@@ -1167,10 +1183,18 @@ impl Menu {
                             *stats_handle_opt_ref = Some(handle);
                         }
 
+                        if !with_preview {
+                            Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
+                            return;
+                        }
+
+                        // BeatSaver previews: loudness unknown, the default of Beat Saber's loudness
+                        // correction.
+
                         let handle = if url.scheme() == "file" {
                             net_manager_exec.submit(LocalSongAudioRequest::new(url), move |r| preview_done(r.ok()))
                         } else {
-                            net_manager_exec.submit(AssetFileRequest::new(url), move |r| preview_done(r.ok().map(|asset_file| (asset_file, None)))) // TODO: cache?
+                            net_manager_exec.submit(AssetFileRequest::new(url), move |r| preview_done(r.ok().map(|asset_file| (asset_file, None, music_volume_for_loudness(None))))) // TODO: cache?
                         };
 
                         *handle_opt_ref = Some(handle);
@@ -1191,7 +1215,8 @@ impl Menu {
                     move |practice: bool| { // TODO: use window->detail_item instead of active_info.item_index?
                         let window = window_weak.unwrap();
                         let item_index = {
-                            let search_window_state = search_window_state_mutex.lock().unwrap();
+                            let mut search_window_state = search_window_state_mutex.lock().unwrap();
+                            search_window_state.preview_serial += 1; // A preview still being loaded isn't started anymore.
                             let active_info = search_window_state.active_info_opt.as_ref().expect("Active expected");
                             active_info.item_index
                         };
@@ -1351,6 +1376,19 @@ impl Menu {
 
                         window.set_characteristic_index(characteristic_index);
                         window.set_difficulty_index(Self::find_difficulty(&characteristic, difficulty_int) as i32);
+
+                        Self::store_selection(&window);
+                    }
+                });
+
+                window.on_select_difficulty({
+                    let window_weak = window.as_weak();
+
+                    move |difficulty_index| {
+                        let window = window_weak.unwrap();
+                        window.set_difficulty_index(difficulty_index);
+
+                        Self::store_selection(&window);
                     }
                 });
 
@@ -1367,14 +1405,16 @@ impl Menu {
                 });
 
                 window.on_back({
-                    let search_window_tx = search_window_tx.clone();
                     let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
                     let window_weak = window.as_weak();
                     let main_menu_tx = main_menu_tx.clone();
 
                     move || {
-                        // Deselect the level (stops the preview), without a selected level back to
-                        // the main menu like in Beat Saber.
+                        // Like Beat Saber: the level selection is the root view of SOLO, its back
+                        // button returns to the main menu (SinglePlayerLevelSelectionFlowCoordinator.
+                        // BackButtonWasPressed), the level list crossfades to the menu music
+                        // (LevelCollectionViewController.DidDeactivate: CrossfadeToDefault). The
+                        // playlist chooser of rsaber is closed first.
 
                         let window = window_weak.unwrap();
 
@@ -1383,18 +1423,16 @@ impl Menu {
                             return;
                         }
 
-                        if !window.get_show_detail() {
-                            main_menu_tx.send(MainMenuMessage::Back).unwrap();
-                            return;
-                        }
-
                         let mut search_window_state = search_window_state_mutex.lock().unwrap();
 
                         search_window_state.preview_serial += 1;
-                        search_window_tx.send(SearchMessage::PreviewStop).unwrap();
+                        search_window_state.to_default = true;
 
-                        Self::update_item(&window, &mut search_window_state, UpdateItemOp::Clear);
-                        window.set_show_detail(false);
+                        if search_window_state.active_info_opt.as_ref().is_some_and(|active_info| active_info.preview_active) {
+                            Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
+                        }
+
+                        main_menu_tx.send(MainMenuMessage::Back).unwrap();
                     }
                 });
 
@@ -1468,6 +1506,46 @@ impl Menu {
                     });
                 }
 
+                // SOLO in the main menu: like Beat Saber (LevelSelectionFlowCoordinator.DidActivate
+                // without a start state) the first category (the music packs, the own levels
+                // without music packs) with its first pack, no level selected: the pack is shown
+                // (LevelCollectionViewController.SetData selects the pack header) and the menu
+                // music plays (CrossfadeToDefault).
+
+                window.on_solo_entered({
+                    let search = Arc::clone(&search);
+                    let search_window_state_mutex = Arc::clone(&search_window_state_mutex);
+                    let window_weak = window.as_weak();
+
+                    move || {
+                        let window = window_weak.unwrap();
+
+                        {
+                            let mut search_window_state = search_window_state_mutex.lock().unwrap();
+
+                            search_window_state.preview_serial += 1;
+                            search_window_state.select_without_preview = false;
+                            search_window_state.to_default = true;
+
+                            if search_window_state.active_info_opt.is_some() {
+                                Self::update_item(&window, &mut search_window_state, UpdateItemOp::Clear);
+                            }
+                        }
+
+                        let has_packs = Self::get_pack_entries().iter().any(|entry| entry.tab == TAB_PACKS);
+
+                        window.set_show_playlists(false);
+                        window.set_show_detail(false);
+                        window.set_tab(if has_packs { TAB_PACKS } else { TAB_CUSTOM });
+                        window.set_pack_index(-1);
+                        window.set_tab0_pack(-1);
+                        window.set_tab1_pack(-1);
+                        window.set_page(0);
+
+                        search();
+                    }
+                });
+
                 // Execute initial query: the music packs (if there are any), or the level
                 // played before with its pack (like in Beat Saber).
 
@@ -1491,7 +1569,9 @@ impl Menu {
                 search();
 
                 if let Some((_, _, download_url, characteristic_name, difficulty_int)) = last_level_opt {
+                    search_window_state_mutex.lock().unwrap().select_without_preview = true;
                     Self::select_level(&window, &download_url, &characteristic_name, difficulty_int);
+                    search_window_state_mutex.lock().unwrap().select_without_preview = false; // The level might not be in the list.
                 }
 
                 window
@@ -1643,9 +1723,21 @@ impl Menu {
 
         let rg = rgb.build(model_renderer.get_out("out_color"));
         
+        // Menu music: Beat Saber's default clip of the SongPreviewPlayer ("Menu", imported from the
+        // own installation), else the menu song of rsaber.
+
+        let open_default: Box<dyn Fn() -> Option<(AssetFileBox, f32)>> = match crate::environment::load_menu_music() {
+            Some((data, length)) => Box::new(move || Some((Box::new(BytesAssetFile::new(Arc::clone(&data))) as AssetFileBox, length))),
+            None => {
+                let asset_mgr = Arc::clone(&asset_mgr);
+                Box::new(move || asset_mgr.open("/audio/menu.mp3").ok().map(|asset_file| (asset_file, 0.0)))
+            },
+        };
+
         let inner = Inner {
-            audio_info_opt: None,
-            preview_info_opt: None,
+            preview_player: SongPreviewPlayer::new(Rc::clone(&audio_engine), open_default, Settings::get().volume),
+            last_update_opt: None,
+            volume_check: 0,
         };
 
         Ok(Self {
@@ -2748,6 +2840,16 @@ impl Menu {
                         self.leaderboard_window.set_visible(true);
                         self.settings_window.set_visible(true);
                         self.set_settings_mode(0);
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.search_window.as_weak::<SearchWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.invoke_solo_entered();
+                                }
+                            }
+                        });
                     },
                     MainMenuMessage::Settings => {
                         let open = !self.settings_window.is_visible();
@@ -2815,6 +2917,17 @@ impl Menu {
         window.set_scroll_serial(window.get_scroll_serial() + 1);
     }
 
+    // Beat Saber StandardLevelDetailViewController.HandleDidChangeDifficultyBeatmap: the
+    // characteristic and difficulty chosen by the player are stored (PlayerData).
+    fn store_selection(window: &SearchWindow) {
+        if let Some((characteristic_name, difficulty_int)) = Self::get_selection(window) {
+            Settings::update(|settings| {
+                settings.last_characteristic = characteristic_name;
+                settings.last_difficulty = difficulty_int;
+            });
+        }
+    }
+
     // Selected (characteristic name, difficulty) of the level details.
     fn get_selection(window: &SearchWindow) -> Option<(String, i32)> {
         let characteristic = window.get_detail_item().characteristics.row_data(usize::try_from(window.get_characteristic_index()).ok()?)?;
@@ -2835,9 +2948,7 @@ impl Menu {
     fn find_difficulty(characteristic: &SearchWindowCharacteristic, difficulty_int: i32) -> usize {
         let difficulty_ints: Vec<_> = characteristic.difficulty_ints.iter().collect();
 
-        difficulty_ints.iter().position(|other| *other == difficulty_int)
-            .or_else(|| difficulty_ints.iter().rposition(|other| *other < difficulty_int))
-            .unwrap_or(0)
+        closest_difficulty_index(&difficulty_ints, difficulty_int)
     }
 
     // Stats of a difficulty like in the level details of Beat Saber (German number format).
@@ -2985,44 +3096,26 @@ impl Scene for Menu {
             *self.head_height_mutex.lock().unwrap() = Some(head_pos.z);
         }
 
-        // Start audio on first update, and when ended.
-        // TODO: implement lifecycle methods?
+        // Menu music and song previews (Beat Saber's SongPreviewPlayer.Update), the volume setting
+        // is read again every 30 frames.
 
-        let mut restart = false;
+        let now = std::time::Instant::now();
+        let dt = inner.last_update_opt.map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
+        inner.last_update_opt = Some(now);
 
-        if let Some(audio_info) = &inner.audio_info_opt {
-            if audio_info.file_handle.at_eof() {
-                restart = true;
-            }
-        } else {
-            restart = true;
+        if inner.volume_check == 0 {
+            inner.preview_player.set_main_volume(Settings::get().volume);
+            inner.volume_check = 30;
+        }
+        inner.volume_check -= 1;
+
+        // Deselection (the pack is shown) or leaving the level list: Beat Saber CrossfadeToDefault.
+
+        if std::mem::take(&mut self.search_window_state_mutex.lock().unwrap().to_default) {
+            inner.preview_player.crossfade_to_default();
         }
 
-        if restart {
-            let asset_file = self.asset_mgr.open_or_err("/audio/menu.mp3");
-
-            let (file_input, file_handle) = AudioFile::new(asset_file);
-            let (fader_input, fader_handle) = AudioFader::new(file_input);
-            self.audio_engine.add(fader_input);
-
-            // If preview is active, then silence menu song.
-
-            if inner.preview_info_opt.is_some() {
-                fader_handle.silence();
-            }
-
-            file_handle.play();
-
-            let audio_info = AudioInfo {
-                file_handle,
-                fader_handle,
-            };
-
-            inner.audio_info_opt = Some(audio_info);
-        }
-
-        let audio_info = inner.audio_info_opt.as_ref().unwrap();
-        let fader_handle = &audio_info.fader_handle;
+        let preview_ended_opt = inner.preview_player.update(dt);
 
         // Handle UI events.
 
@@ -3056,33 +3149,19 @@ impl Scene for Menu {
         match self.search_window_rx.try_recv() {
             Ok(msg) => {
                 match msg {
-                    SearchMessage::PreviewStart(asset_file, segment_opt, serial) => {
-                        fader_handle.fade_out(FADE_RATE);
-
+                    SearchMessage::PreviewStart(asset_file, segment_opt, music_volume, serial) => {
                         // TODO: At the moment we can't start preview directly on the UI thread,
                         // as the AudioEngineRc is Rc and not Arc. 
                         // TODO: Use Content-Type from response to avoid format guess?
 
-                        // Local songs: the preview part like Beat Saber, else the whole file.
-                        let (input, file_handle) = match segment_opt {
-                            Some((start, duration)) => AudioFile::new_segment(asset_file, start, duration),
-                            None => AudioFile::new(asset_file),
-                        };
-                        self.audio_engine.add(input);
+                        // Only the preview of the selected level (a newer selection or a deselection
+                        // might have happened meanwhile).
 
-                        file_handle.play();
-
-                        let preview_info = PreviewInfo {
-                            file_handle,
-                            serial,
-                        };
-
-                        inner.preview_info_opt = Some(preview_info);
-                    },
-                    SearchMessage::PreviewStop => {
-                        fader_handle.fade_in(FADE_RATE);
-
-                        inner.preview_info_opt = None;
+                        if serial == self.search_window_state_mutex.lock().unwrap().preview_serial {
+                            // Local songs: the preview part like Beat Saber, else the whole file.
+                            let (start, duration) = segment_opt.unwrap_or((0.0, -1.0));
+                            inner.preview_player.crossfade_to_preview(asset_file, serial, music_volume, start, duration);
+                        }
                     },
                     SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice) => {
                         if let Err(e) = scene_mgr.load(GameParam::new(asset_mgr, song_info, beatmap_info_index, #[cfg(feature = "test")] false).with_practice(practice)) {
@@ -3154,15 +3233,12 @@ impl Scene for Menu {
             },
         }
 
-        // Handle the end of audio preview.
+        // End of a song preview (the menu music follows): the play icon of the level is removed.
 
-        if let Some(preview_info) = &inner.preview_info_opt && preview_info.file_handle.at_eof() {
-            fader_handle.fade_in(FADE_RATE);
-
+        if let Some(preview_serial) = preview_ended_opt {
             self.ui_loop.add_callback({
-                let search_window_state_mutex = Arc::clone(&self.search_window_state_mutex);            
+                let search_window_state_mutex = Arc::clone(&self.search_window_state_mutex);
                 let window_weak = self.search_window.as_weak::<SearchWindow>();
-                let preview_serial = preview_info.serial;
 
                 move || {
                     let window_opt = window_weak.upgrade();
@@ -3172,13 +3248,11 @@ impl Scene for Menu {
                     let window = window_opt.unwrap();
 
                     let mut search_window_state = search_window_state_mutex.lock().unwrap();
-                    if search_window_state.preview_serial == preview_serial {
+                    if search_window_state.preview_serial == preview_serial && search_window_state.active_info_opt.is_some() {
                         Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
                     }
                 }
             });
-
-            inner.preview_info_opt = None;
         }
     }
 

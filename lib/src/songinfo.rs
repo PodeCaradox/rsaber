@@ -75,6 +75,18 @@ pub struct SongInfo {
     beatmap_infos: Box<[BeatmapInfo]>,
 }
 
+// Music volume [dB] like Beat Saber's loudness normalization: loud songs are turned down, quiet
+// songs are not amplified. Beat Saber: music volume [dB] = min(0, -11 - loudness) - 2, with a
+// default loudness of -6 LUFS if the map doesn't provide it (v2 maps, lufs = 0).
+pub fn music_volume_for_loudness(loudness_opt: Option<f32>) -> f32 {
+    const DEFAULT_LOUDNESS: f32 = -6.0; // [LUFS]
+    const TARGET: f32 = -11.0; // [LUFS]
+    const OFFSET: f32 = -2.0; // [dB]
+
+    let loudness = loudness_opt.unwrap_or(DEFAULT_LOUDNESS);
+    (TARGET - loudness).min(0.0) + OFFSET
+}
+
 impl SongInfo {
     pub fn load(asset_mgr: AssetManagerRc) -> Result<Self> {
         // From https://docs.rs/serde_json/latest/serde_json/fn.from_reader.html :
@@ -149,14 +161,13 @@ impl SongInfo {
     // down, quiet songs are not amplified. Beat Saber: music volume [dB] = min(0, -11 - loudness) - 2,
     // with a default loudness of -6 LUFS if the map doesn't provide it (v2 maps, lufs = 0).
     pub fn get_music_gain(&self) -> f32 {
-        const DEFAULT_LOUDNESS: f32 = -6.0; // [LUFS]
-        const TARGET: f32 = -11.0; // [LUFS]
-        const OFFSET: f32 = -2.0; // [dB]
+        10.0f32.powf(self.get_music_volume() / 20.0)
+    }
 
-        let loudness = self.loudness_opt.unwrap_or(DEFAULT_LOUDNESS);
-        let db = (TARGET - loudness).min(0.0) + OFFSET;
-
-        10.0f32.powf(db / 20.0)
+    // The same as music volume [dB] (Beat Saber: loudness correction of the level, also used for
+    // the song preview in the level selection).
+    pub fn get_music_volume(&self) -> f32 {
+        music_volume_for_loudness(self.loudness_opt)
     }
 
     pub fn get_loudness_opt(&self) -> Option<f32> {
