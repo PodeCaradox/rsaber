@@ -369,7 +369,7 @@ struct Inner {
     link_range_end: usize,
     arc_range_end: usize,
     prev_audio_ts: f32,
-    prev_firm_click: bool,
+    prev_pause_button: bool,
     paused: bool,
     failed: bool,
     fail_start_opt: Option<Instant>, // Level failed (energy reached zero).
@@ -1256,7 +1256,7 @@ impl Game {
             link_range_end: 0,
             arc_range_end: 0,
             prev_audio_ts: 0.0, // TODO: is this correct to default it to 0?
-            prev_firm_click: true,
+            prev_pause_button: true,
             paused: false,
             failed: false,
             fail_start_opt: None,
@@ -1667,7 +1667,7 @@ impl Game {
 
     fn resume(&self, scene_mgr: &SceneManager, inner: &mut Inner) {
         inner.paused = false;
-        inner.prev_firm_click = true; // The trigger may still be pressed.
+        inner.prev_pause_button = true; // The button may still be pressed.
 
         self.pause_window.set_visible(false);
         self.pointer.set_visible(false);
@@ -1704,7 +1704,7 @@ impl Scene for Game {
         let mut done = false;
         let mut results = false; // Show the results in the menu (end of the level, or failed).
 
-        // Pause menu (Beat Saber: menu button, here the firm click of the trigger).
+        // Pause menu (Beat Saber: menu button, here the X button; the trigger doesn't pause).
 
         match self.pause_action.swap(PAUSE_ACTION_NONE, Ordering::Relaxed) {
             PAUSE_ACTION_CONTINUE if inner.paused && !inner.failed => {
@@ -1730,9 +1730,9 @@ impl Scene for Game {
             _ => (),
         }
 
-        let firm_click = [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_firm_click());
+        let pause_button = [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_pause_button());
 
-        if firm_click && !inner.prev_firm_click && !inner.paused {
+        if pause_button && !inner.prev_pause_button && !inner.paused {
             self.pause(scene_mgr, inner, false);
         }
 
@@ -1742,7 +1742,7 @@ impl Scene for Game {
             self.pause(scene_mgr, inner, false);
         }
 
-        inner.prev_firm_click = firm_click;
+        inner.prev_pause_button = pause_button;
 
         // Level failed (energy reached zero), unless No Fail is enabled (Beat Saber:
         // StandardLevelGameplayManager.HandleGameEnergyDidReach0). StandardLevelFailedController:

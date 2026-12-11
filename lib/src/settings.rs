@@ -131,6 +131,12 @@ pub struct Settings {
     // 4. Default like Beat Saber on standalone headsets with a mobile GPU (SettingPresets
     // kStandaloneMobileGPU, kQuest3: 4). Takes effect after a restart.
     pub antialiasing: u32,
+    // Beat Saber render scale (QualitySettings.vrResolutionScale, Unity XR eye texture resolution
+    // scale): factor for the width and height of the render size recommended by the runtime.
+    // Values like Beat Saber's settings (FormattedFloatListSettingsController of
+    // StandaloneGraphicSettingsViewController._vrRenderingScale): 0.8 .. 1.8 in steps of 0.1,
+    // default 1.0. Takes effect after a restart (RSABER_RESOLUTION overrides it).
+    pub render_scale: f32,
     // Performance display: the scene is drawn in several measured render passes (objects,
     // environment, background, glows, transparent), costs extra GPU time.
     pub split_scene_profile: bool,
@@ -183,12 +189,27 @@ impl Default for Settings {
             // pure in the reference screenshots), so the extra bloom overlay is off.
             bloom: false,
             antialiasing: 4,
+            render_scale: 1.0,
             split_scene_profile: false,
             last_difficulty: 1,
             last_characteristic: crate::songdef::CHAR_STANDARD.to_string(),
             version: SETTINGS_VERSION,
         }
     }
+}
+
+// Render scale steps (see Settings.render_scale).
+pub const RENDER_SCALES: [f32; 11] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8];
+
+// Render size per eye recommended by the runtime (before the render scale) and the maximum, set
+// by the XR output at startup (shown in the settings).
+pub static BASE_RENDER_SIZE: std::sync::OnceLock<([u32; 2], [u32; 2])> = std::sync::OnceLock::new();
+
+// Render size per eye for a render scale (Unity XR: eyeTextureResolutionScale scales width and
+// height), limited to the maximum of the runtime.
+pub fn scaled_render_size(base: [u32; 2], max: [u32; 2], scale: f32) -> [u32; 2] {
+    let scale = if scale.is_finite() { scale.clamp(RENDER_SCALES[0], RENDER_SCALES[RENDER_SCALES.len() - 1]) } else { 1.0 };
+    [0, 1].map(|index| (((base[index] as f32) * scale).round() as u32).clamp(1, max[index].max(1)))
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Settings::load()));

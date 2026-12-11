@@ -459,6 +459,12 @@ impl Menu {
                                     let current = LEVELS.iter().position(|level| *level == settings.antialiasing).unwrap_or(2) as i32;
                                     settings.antialiasing = LEVELS[(current + dir as i32).clamp(0, LEVELS.len() as i32 - 1) as usize];
                                 },
+                                // Beat Saber render scale 0.8 .. 1.8 (after a restart).
+                                "render-scale" => {
+                                    let levels = crate::settings::RENDER_SCALES;
+                                    let current = levels.iter().position(|level| (level - settings.render_scale).abs() < 0.01).unwrap_or(2) as i32;
+                                    settings.render_scale = levels[(current + dir as i32).clamp(0, levels.len() as i32 - 1) as usize];
+                                },
                                 "room-x" => settings.room_center[0] = Self::step_room(settings.room_center[0], dir),
                                 "room-y" => settings.room_center[1] = Self::step_room(settings.room_center[1], dir),
                                 "room-z" => settings.room_center[2] = Self::step_room(settings.room_center[2], dir),
@@ -1918,6 +1924,13 @@ impl Menu {
             1 => "Aus".to_string(),
             level => format!("{level}x MSAA"),
         }.into());
+        window.set_render_scale_text(match crate::settings::BASE_RENDER_SIZE.get() {
+            Some((base, max)) => {
+                let [width, height] = crate::settings::scaled_render_size(*base, *max, settings.render_scale);
+                format!("{:.1} ({}x{})", settings.render_scale, width, height)
+            },
+            None => format!("{:.1}", settings.render_scale),
+        }.replace('.', ",").into());
         window.set_room_x_text(meters(settings.room_center[0]).into());
         window.set_room_y_text(meters(settings.room_center[1]).into());
         window.set_room_z_text(meters(settings.room_center[2]).into());

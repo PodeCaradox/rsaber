@@ -61,6 +61,7 @@ pub struct XROutput {
     xr_left_trigger: openxr::Action<f32>,
     xr_right_trigger: openxr::Action<f32>,
     xr_trigger_pressed: Cell<(bool, bool)>, // Trigger state with hysteresis (left, right).
+    xr_pause: openxr::Action<bool>,
     xr_left_scroll: XRScroll,
     xr_right_scroll: XRScroll,
     xr_left_haptic: openxr::Action<openxr::Haptic>,
@@ -482,6 +483,12 @@ impl XROutput {
             _ => (),
         }
 
+        // Render scale like Beat Saber (setting "Auflösung", QualitySettings.vrResolutionScale).
+
+        let max_size = [xr_view.max_image_rect_width, xr_view.max_image_rect_height];
+        let _ = crate::settings::BASE_RENDER_SIZE.set(([width, height], max_size));
+        [width, height] = crate::settings::scaled_render_size([width, height], max_size, crate::settings::Settings::get().render_scale);
+
         if let Some((env_width, env_height)) = env::var(ENV_RESOLUTION).ok().and_then(|value| parse_resolution(&value)) {
             width = env_width;
             height = env_height;
@@ -570,6 +577,11 @@ impl XROutput {
         let xr_right_scroll_x = xr_action_set.create_action::<f32>("right_scroll_x", "Right Scroll X", &[]).expect("OpenXR create_action() failed");
         let xr_right_scroll_y = xr_action_set.create_action::<f32>("right_scroll_y", "Right Scroll Y", &[]).expect("OpenXR create_action() failed");
 
+        // Pause button (X button): opens the pause menu during a level. The trigger doesn't
+        // pause, so it can't interrupt the play.
+
+        let xr_pause = xr_action_set.create_action::<bool>("pause", "Pause", &[]).expect("OpenXR create_action() failed");
+
         let xr_left_haptic = xr_action_set.create_action::<openxr::Haptic>("left_haptic", "Left Haptic", &[]).expect("OpenXR create_action() failed");
         let xr_right_haptic = xr_action_set.create_action::<openxr::Haptic>("right_haptic", "Right Haptic", &[]).expect("OpenXR create_action() failed");
 
@@ -580,7 +592,7 @@ impl XROutput {
 
         let mut xr_ok = false;
 
-        for (interaction_profile, aim, click, scroll_opt, haptic, trigger_opt) in [ // TODO: use const structs here
+        for (interaction_profile, aim, click, scroll_opt, haptic, trigger_opt, pause_paths) in [ // TODO: use const structs here
             // Generic
             (
                 "/khr/simple_controller",
@@ -589,6 +601,7 @@ impl XROutput {
                 None,
                 "/output/haptic",
                 None,
+                &["/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"][..], // No X button.
             ),
 
             // Oculus_Quest2
@@ -600,6 +613,7 @@ impl XROutput {
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
                 Some("/input/trigger/value"),
+                &["/user/hand/left/input/x/click"][..], // X is on the left Touch controller.
             ),
 
             // Valve_SteamFrame
@@ -610,6 +624,9 @@ impl XROutput {
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
                 Some("/input/trigger/value"),
+                // The Steam Frame controllers have A, B, X and Y on the right controller (the
+                // left one has a d-pad), see partner.steamgames.com/doc/steamhardware/steamframe/input.
+                &["/user/hand/right/input/x/click"][..],
             ),
         ] {
             let mut interaction_bindings = vec![
@@ -664,27 +681,46 @@ impl XROutput {
 
             let profile_path = xr_inst.string_to_path(&format!("/interaction_profiles{}", interaction_profile)).expect("OpenXR string_to_path() failed");
 
-            // Try with the analog trigger first, if the runtime doesn't accept it, then
-            // without it.
+            // Optional bindings: the analog trigger and the pause button. Try with both first,
+            // if the runtime doesn't accept them, then with fewer.
+
+            let trigger_bindings: Vec<openxr::Binding> = trigger_opt.map(|trigger| vec![
+                openxr::Binding::new(
+                    &xr_left_trigger,
+                    xr_inst.string_to_path(&format!("{}{}", xr_left_hand, trigger)).expect("OpenXR string_to_path() failed"),
+                ),
+                openxr::Binding::new(
+                    &xr_right_trigger,
+                    xr_inst.string_to_path(&format!("{}{}", xr_right_hand, trigger)).expect("OpenXR string_to_path() failed"),
+                ),
+            ]).unwrap_or_default();
+
+            let pause_bindings: Vec<openxr::Binding> = pause_paths.iter().map(|path| openxr::Binding::new(
+                &xr_pause,
+                xr_inst.string_to_path(path).expect("OpenXR string_to_path() failed"),
+            )).collect();
 
             let mut ok = false;
 
-            if let Some(trigger) = trigger_opt {
-                let mut trigger_bindings = interaction_bindings.clone();
-                trigger_bindings.push(openxr::Binding::new(
-                    &xr_left_trigger,
-                    xr_inst.string_to_path(&format!("{}{}", xr_left_hand, trigger)).expect("OpenXR string_to_path() failed"),
-                ));
-                trigger_bindings.push(openxr::Binding::new(
-                    &xr_right_trigger,
-                    xr_inst.string_to_path(&format!("{}{}", xr_right_hand, trigger)).expect("OpenXR string_to_path() failed"),
-                ));
+            for (with_trigger, with_pause) in [(true, true), (true, false), (false, true), (false, false)] {
+                if (with_trigger && trigger_bindings.is_empty()) || (with_pause && pause_bindings.is_empty()) {
+                    continue;
+                }
 
-                ok = xr_inst.suggest_interaction_profile_bindings(profile_path, &trigger_bindings).is_ok();
-            }
+                let mut bindings = interaction_bindings.clone();
 
-            if !ok {
-                ok = xr_inst.suggest_interaction_profile_bindings(profile_path, &interaction_bindings).is_ok();
+                if with_trigger {
+                    bindings.extend(trigger_bindings.iter().cloned());
+                }
+
+                if with_pause {
+                    bindings.extend(pause_bindings.iter().cloned());
+                }
+
+                if xr_inst.suggest_interaction_profile_bindings(profile_path, &bindings).is_ok() {
+                    ok = true;
+                    break;
+                }
             }
 
             xr_ok |= ok;
@@ -744,6 +780,7 @@ impl XROutput {
             xr_left_trigger,
             xr_right_trigger,
             xr_trigger_pressed: Cell::new((false, false)),
+            xr_pause,
             xr_left_scroll,
             xr_right_scroll,
             xr_left_haptic,
@@ -994,8 +1031,10 @@ impl XROutput {
         let scroll_l = self.calc_scroll(&self.xr_left_scroll, ts_diff);
         let scroll_r = self.calc_scroll(&self.xr_right_scroll, ts_diff);
 
-        let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), scroll_l, &self.xr_left_haptic);
-        let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), scroll_r, &self.xr_right_haptic);
+        let pause = self.xr_pause.state(&self.xr_session, openxr::Path::NULL).is_ok_and(|state| state.current_state);
+
+        let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), pause, scroll_l, &self.xr_left_haptic);
+        let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), pause, scroll_r, &self.xr_right_haptic);
 
         
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos, head_m);
@@ -1035,7 +1074,7 @@ impl XROutput {
         )
     }
 
-    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: (bool, bool), scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>) -> Option<XRPose> {
+    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: (bool, bool), pause: bool, scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>) -> Option<XRPose> {
         if focused && location.location_flags.contains(openxr::SpaceLocationFlags::POSITION_VALID | openxr::SpaceLocationFlags::ORIENTATION_VALID) {
             let offset = Quaternion::from_angle_x(Deg(-45.0));
 
@@ -1050,7 +1089,7 @@ impl XROutput {
             let pos = origin_rot_inv * (Vector3::new(xr_pos.x, -xr_pos.z, xr_pos.y) - origin.pos); // inverse(origin.rot) * inverse(origin.pos) * xr_pos
             let rot = origin_rot_inv * Quaternion::new(xr_rot.w, xr_rot.x, -xr_rot.z, xr_rot.y) * offset;
 
-            Some(XRPose::new(&pos, &rot, click, scroll, self.xr_session.clone(), haptic.clone()))
+            Some(XRPose::new(&pos, &rot, click, pause, scroll, self.xr_session.clone(), haptic.clone()))
         } else {
             None
         }
@@ -1205,18 +1244,20 @@ struct XRPose {
     rot: Quaternion<f32>,
     click: bool,
     firm_click: bool,
+    pause: bool,
     scroll: ScenePoseScroll,
     xr_session: openxr::Session<openxr::Vulkan>,
     haptic: openxr::Action<openxr::Haptic>,
 }
 
 impl XRPose {
-    fn new(pos: &Vector3<f32>, rot: &Quaternion<f32>, (click, firm_click): (bool, bool), scroll: ScenePoseScroll, xr_session: openxr::Session<openxr::Vulkan>, haptic: openxr::Action<openxr::Haptic>) -> Self {
+    fn new(pos: &Vector3<f32>, rot: &Quaternion<f32>, (click, firm_click): (bool, bool), pause: bool, scroll: ScenePoseScroll, xr_session: openxr::Session<openxr::Vulkan>, haptic: openxr::Action<openxr::Haptic>) -> Self {
         Self {
             pos: *pos,
             rot: *rot,
             click,
             firm_click,
+            pause,
             scroll,
             xr_session,
             haptic,
@@ -1239,6 +1280,10 @@ impl ScenePose for XRPose {
 
     fn get_firm_click(&self) -> bool {
         self.firm_click
+    }
+
+    fn get_pause_button(&self) -> bool {
+        self.pause
     }
 
     fn get_scroll(&self) -> ScenePoseScroll {

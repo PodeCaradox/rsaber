@@ -420,6 +420,7 @@ export component SettingsWindow inherits WindowBase {
     in property<string> room-rot-text: "0°";
     in property<string> volume-text: "100 %";
     in property<string> antialiasing-text: "4x MSAA";
+    in property<string> render-scale-text: "1,0";
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
     // Colors (Beat Saber: color scheme selection and editor)
@@ -921,6 +922,15 @@ export component SettingsWindow inherits WindowBase {
 
                     toggled => {
                         root.changed();
+                    }
+                }
+
+                StepperRow {
+                    label: "Auflösung (nach Neustart)";
+                    value: root.render-scale-text;
+
+                    step(dir) => {
+                        root.step("render-scale", dir);
                     }
                 }
 

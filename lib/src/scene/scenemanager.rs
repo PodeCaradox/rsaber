@@ -56,6 +56,12 @@ pub trait ScenePose {
         self.get_click()
     }
 
+    // Button that opens the pause menu during a level (the X button; Beat Saber: the menu
+    // button). Without a dedicated button (windowed mode): the firm click.
+    fn get_pause_button(&self) -> bool {
+        self.get_firm_click()
+    }
+
     fn get_scroll(&self) -> ScenePoseScroll;
     fn get_render(&self) -> bool;
     fn apply_haptic(&self);
