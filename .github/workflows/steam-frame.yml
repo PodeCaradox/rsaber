@@ -123,6 +123,30 @@ jobs:
         output/mapcheck_linux_x86_64 -v /tmp/beatsaver | tee /tmp/beatsaver_report.txt
         { echo '```'; grep -v '^  ' /tmp/beatsaver_report.txt | tail -n 200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+  # Gameplay rule tests: tools/gamecheck compiles the gameplay rules of rsaber_lib standalone.
+  gamecheck:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Update rust
+      run: rustup update
+
+    - name: Cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          tools/gamecheck/target
+        key: gamecheck-${{ hashFiles('tools/gamecheck/Cargo.toml') }}
+        restore-keys: gamecheck-
+
+    - name: Test
+      run: cargo test --manifest-path tools/gamecheck/Cargo.toml
+
   shaders:
     runs-on: ubuntu-24.04
 

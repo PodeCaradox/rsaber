@@ -627,6 +627,7 @@ pub struct EnvRuntime {
     frame: u64,
     fixed_time: f32, // Time since the last fixed step.
     rng: Rng,
+    fail_ts_opt: Option<f32>, // Level failed (see fail_stop()).
 }
 
 impl EnvRuntime {
@@ -953,6 +954,7 @@ impl EnvRuntime {
             frame: 0,
             fixed_time: 0.0,
             rng: Rng::new(0x5EED_1234),
+            fail_ts_opt: None,
         };
 
         runtime.reset_simulation();
@@ -990,10 +992,15 @@ impl EnvRuntime {
     }
 
     pub fn update(&mut self, ts: f32) {
+        // After the level failed the events of the map stop (their time stays), the simulation
+        // (rings) goes on.
+        let sim_ts = ts;
+        let ts = self.fail_ts_opt.map_or(ts, |fail_ts| fail_ts.min(ts));
+
         self.show.update(ts);
 
         for (state, light_id) in self.states.iter_mut().zip(self.slots.iter()) {
-            *state = self.show.get_state(*light_id, ts);
+            *state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(*light_id, ts) };
         }
 
         // Light groups: the color of an element replaces the state once its events started.
@@ -1024,12 +1031,12 @@ impl EnvRuntime {
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
 
-        if self.last_ts_opt.is_some_and(|last_ts| ts < last_ts - 0.1) {
+        if self.last_ts_opt.is_some_and(|last_ts| sim_ts < last_ts - 0.1) {
             self.reset_simulation();
         }
 
-        let dt = self.last_ts_opt.map_or(0.0, |last_ts| (ts - last_ts).clamp(0.0, MAX_FRAME_DT));
-        self.last_ts_opt = Some(ts);
+        let dt = self.last_ts_opt.map_or(0.0, |last_ts| (sim_ts - last_ts).clamp(0.0, MAX_FRAME_DT));
+        self.last_ts_opt = Some(sim_ts);
         self.frame += 1;
 
         // FixedUpdate: rings.
@@ -1214,6 +1221,21 @@ impl EnvRuntime {
         for particle_system in self.particle_systems.iter_mut() {
             particle_system.update(dt, &mut || rng.value());
         }
+    }
+
+    // Level failed (Beat Saber: GameSongController.FailStopSong): the events 0 to 15 with the value
+    // 0 (off) are sent once, then the events of the map stop. Classic lights go off, rotating
+    // lights stop, the rings react to their events.
+    pub fn fail_stop(&mut self, ts: f32) {
+        self.frame += 1;
+
+        for event_type in 0..16 {
+            let same_type_index = self.events[..self.event_index].iter().filter(|event| event.event_type == event_type).count() as u32 + 1;
+            self.handle_event(&EnvEvent { ts, event_type, value: 0, same_type_index });
+        }
+
+        self.event_index = self.events.len();
+        self.fail_ts_opt = Some(ts);
     }
 
     fn handle_event(&mut self, event: &EnvEvent) {

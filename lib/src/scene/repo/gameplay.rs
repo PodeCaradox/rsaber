@@ -145,16 +145,16 @@ const MIN_BLADE_SPEED: f32 = 2.0; // [m/s]
 const SABER_CLASH_DIST: f32 = 0.08; // [m]
 const SABER_CLASH_DELAY: f32 = 0.1; // [s]
 
-// Beat Saber: HapticPresetSO (duration [s], strength).
+// Beat Saber: HapticPresetSO (duration [s], strength), sharedassets bundle: HitNoteHapticPreset,
+// HitNoteBadCutHapticPreset, HitBombHapticPreset and HitChainHeadHapticPreset (0.13 s, 1.0),
+// ClashSaberHapticPreset and ObstacleSaberHapticPreset (0.01 s, 0.75, continuous).
 pub const HAPTIC_CUT: (f32, f32) = (0.13, 1.0);
 pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
-pub const HAPTIC_HEAD_IN_OBSTACLE: (f32, f32) = (0.13, 10.0);
 
-// Chain links and arcs have their own presets in Beat Saber (NoteCutHapticEffect._chainLinkPreset,
-// SliderHapticFeedbackInteractionEffect._hapticPreset), their values are not in the game data
-// that is read here, so these are estimates: short and weak.
-pub const HAPTIC_CHAIN_LINK: (f32, f32) = (0.05, 0.5);
-pub const HAPTIC_ARC: (f32, f32) = (0.01, 0.3);
+// Chain links and arcs (NoteCutHapticEffect._chainLinkPreset: HitChainLinkHapticPreset,
+// SliderHapticFeedbackInteractionEffect._hapticPreset: ArcSaberHapticPreset, maincore assets).
+pub const HAPTIC_CHAIN_LINK: (f32, f32) = (0.13, 1.0);
+pub const HAPTIC_ARC: (f32, f32) = (0.01, 0.75);
 
 // Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
 pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
@@ -220,9 +220,24 @@ impl ScoreDef {
         self.center_dist + self.before.1 + self.after.1 + self.fixed
     }
 
-    // The score depends on the swing (Beat Saber: CutScoreBuffer.Init).
+    // The pre-swing and the post-swing are rated, if their score depends on the swing (Beat Saber:
+    // CutScoreBuffer.Init: max > 0 and min != max).
+    fn rate_before(&self) -> bool {
+        self.before.1 > 0 && self.before.0 != self.before.1
+    }
+
+    fn rate_after(&self) -> bool {
+        self.after.1 > 0 && self.after.0 != self.after.1
+    }
+
     fn has_swing(&self) -> bool {
-        self.before.1 > 0 && self.before.0 != self.before.1 || self.after.1 > 0 && self.after.0 != self.after.1
+        self.rate_before() || self.rate_after()
+    }
+
+    // Beat Saber: NoteScoreDefinition.executionOrder (the maximum cut score), the order of scoring
+    // elements with the same note time.
+    fn execution_order(&self) -> u32 {
+        self.max()
     }
 }
 
@@ -633,6 +648,8 @@ pub fn speed_to_volume(speed: f32) -> f32 {
 // when the blade top crossed the plane through the note center and the post-swing is
 // complete, or after 0.4 s.
 pub struct SwingRatingCounter {
+    rate_before: bool,
+    rate_after: bool,
     cut_plane_normal: V3,
     cut_time: f32,
     before_rating: f32,
@@ -644,14 +661,18 @@ pub struct SwingRatingCounter {
 }
 
 impl SwingRatingCounter {
-    fn new(movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>) -> Self {
+    // Beat Saber: SaberSwingRatingCounter.Init. A rating that isn't rated (fixed part of the
+    // score) is 1.
+    fn new(movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, rate_before: bool, rate_after: bool) -> Self {
         let last = *movement.last().expect("Blade sample missing");
 
         let mut counter = Self {
+            rate_before,
+            rate_after,
             cut_plane_normal: last.normal,
             cut_time: last.time,
-            before_rating: movement.compute_swing_rating(None),
-            after_rating: 0.0,
+            before_rating: if rate_before { movement.compute_swing_rating(None) } else { 1.0 },
+            after_rating: if rate_after { 0.0 } else { 1.0 },
             plane_center: *note_pos,
             note_forward: *note_rot * V3::unit_y(),
             plane_was_cut: false,
@@ -671,7 +692,8 @@ impl SwingRatingCounter {
             return;
         }
 
-        if new.time - self.cut_time > SWING_RATING_TIME || self.plane_was_cut && self.after_rating >= 1.0 {
+        // Done after 0.4 s, or when the plane was cut and the post-swing isn't rated or complete.
+        if new.time - self.cut_time > SWING_RATING_TIME || self.plane_was_cut && (!self.rate_after || self.after_rating >= 1.0) {
             self.finished = true;
             return;
         }
@@ -703,8 +725,15 @@ impl SwingRatingCounter {
             let angle_after = angle_deg(&cut_blade, &(new.top - new.bottom));
 
             self.cut_time = new.time;
-            self.before_rating = movement.compute_swing_rating(Some(angle_before));
-            self.after_rating = after_cut_step_rating(angle_after, 0.0).min(1.0);
+
+            if self.rate_before {
+                self.before_rating = movement.compute_swing_rating(Some(angle_before));
+            }
+
+            if self.rate_after {
+                self.after_rating = after_cut_step_rating(angle_after, 0.0).min(1.0);
+            }
+
             self.plane_was_cut = true;
         } else {
             let normal_diff = angle_deg(&new.normal, &self.cut_plane_normal);
@@ -714,7 +743,9 @@ impl SwingRatingCounter {
                 return;
             }
 
-            self.after_rating = (self.after_rating + after_cut_step_rating(new.angle, normal_diff)).min(1.0);
+            if self.rate_after {
+                self.after_rating = (self.after_rating + after_cut_step_rating(new.angle, normal_diff)).min(1.0);
+            }
         }
     }
 }
@@ -734,6 +765,20 @@ fn calc_cut_score(def: &ScoreDef, before_rating: f32, after_rating: f32, center_
 // time is less than the song time + 0.15 s, or not later than the earliest spawned note that has
 // no scoring element yet (the elements are processed in the order of the note times).
 const SCORING_TIME_AHEAD: f32 = 0.15; // [s]
+
+// Beat Saber: BadCutScoringElement and MissScoringElement.executionOrder (after the good cuts).
+const ORDER_FAILED: u32 = 100_000;
+
+// Beat Saber: ObstacleController.ManualUpdate, _passedAvoidedMarkTime = end of the wall + 0.15 s.
+// After it the head in the wall doesn't count anymore (PlayerHeadAndObstacleInteraction.
+// RefreshIntersectingObstacles: hasPassedAvoidedMark).
+const OBSTACLE_AVOIDED_MARK_OFFSET: f32 = 0.15; // [s]
+
+// Does the head in the wall count (combo break, energy drain)? ts_end: the end of the wall
+// reaches the player.
+pub fn obstacle_counts_for_head(audio_ts: f32, ts_end: f32) -> bool {
+    audio_ts < ts_end + OBSTACLE_AVOIDED_MARK_OFFSET
+}
 
 // Beat Saber: NoteJump._missedTime = note time + 0.15 s. After it the note can't be cut anymore
 // and counts as missed (GameNoteController.NoteDidPassMissedMarker).
@@ -809,12 +854,10 @@ impl MultiplierCounter {
         }
     }
 
+    // Beat Saber: ScoreMultiplierCounter.normalizedProgress (at x8 the progress stays 0, the
+    // ring of the HUD is empty).
     pub fn fraction(&self) -> f32 {
-        if self.multiplier >= 8 {
-            1.0
-        } else {
-            self.progress as f32 / self.max_progress as f32
-        }
+        self.progress as f32 / self.max_progress as f32
     }
 }
 
@@ -835,6 +878,7 @@ enum ElementState {
 struct ScoringElement {
     id: Option<u32>, // Good cuts (flying score).
     note_time: f32,
+    order: u32, // Beat Saber: ScoringElement.executionOrder (elements with the same note time).
     event: MultiplierEvent,
     would_be_event: MultiplierEvent, // For the maximum score.
     max_cut_score: u32,
@@ -878,6 +922,9 @@ pub struct Scoring {
     pub good_cuts: u32,
     pub bad_cuts: u32,
     pub misses: u32,
+    pub bomb_hits: u32, // Beat Saber: BombExecutionRating NotGood.
+    pub obstacle_hits: u32, // Beat Saber: ObstacleExecutionRating NotGood (head entered a wall).
+    level_max_score: u32, // Maximum multiplied score of the whole level (0: unknown).
     next_id: u32,
     note_times: Vec<f32>, // Spawned notes without a scoring element, sorted.
     without_multiplier: Vec<ScoringElement>, // Sorted by the note time.
@@ -902,6 +949,9 @@ impl Scoring {
             good_cuts: 0,
             bad_cuts: 0,
             misses: 0,
+            bomb_hits: 0,
+            obstacle_hits: 0,
+            level_max_score: 0,
             next_id: 0,
             note_times: Vec::new(),
             without_multiplier: Vec::new(),
@@ -934,6 +984,13 @@ impl Scoring {
         self.modifiers = modifiers;
     }
 
+    // Maximum multiplied score of the level (Beat Saber: ScoreModel.ComputeMaxMultipliedScoreForBeatmap):
+    // the notes and chain links (note time, maximum cut score) in the order of their times (same
+    // time: by the maximum cut score), all with the best multiplier. Bombs don't count.
+    pub fn set_level_notes(&mut self, notes: &[(f32, u32)]) {
+        self.level_max_score = level_max_score(notes);
+    }
+
     // Beat Saber: ScoreController.HandleNoteWasSpawned (notes, chain links and bombs).
     pub fn note_spawned(&mut self, note_time: f32) {
         let index = self.note_times.partition_point(|&t| t <= note_time);
@@ -949,7 +1006,8 @@ impl Scoring {
     fn add_element(&mut self, element: ScoringElement) {
         self.remove_note_time(element.note_time);
 
-        let index = self.without_multiplier.partition_point(|e| e.note_time <= element.note_time);
+        // Sorted like Beat Saber's ScoringElement.CompareTo: note time, then execution order.
+        let index = self.without_multiplier.partition_point(|e| e.note_time < element.note_time || e.note_time == element.note_time && e.order <= element.order);
         self.without_multiplier.insert(index, element);
     }
 
@@ -1008,7 +1066,7 @@ impl Scoring {
             let (score, _) = calc_cut_score(def, 0.0, 0.0, center_dist);
             (ElementState::Finished { cut_score: score }, score)
         } else {
-            let counter = SwingRatingCounter::new(movement, note_pos, note_rot);
+            let counter = SwingRatingCounter::new(movement, note_pos, note_rot, def.rate_before(), def.rate_after());
             let (score, _) = calc_cut_score(def, counter.before_rating, counter.after_rating, center_dist);
 
             (
@@ -1025,6 +1083,7 @@ impl Scoring {
         self.add_element(ScoringElement {
             id: Some(id),
             note_time,
+            order: def.execution_order(),
             event: MultiplierEvent::Positive,
             would_be_event: MultiplierEvent::Positive,
             max_cut_score: def.max(),
@@ -1041,6 +1100,7 @@ impl Scoring {
         self.add_element(ScoringElement {
             id: None,
             note_time,
+            order: ORDER_FAILED,
             event: MultiplierEvent::Negative,
             would_be_event: MultiplierEvent::Positive,
             max_cut_score: def.max(),
@@ -1070,12 +1130,14 @@ impl Scoring {
     // A bomb was cut (Beat Saber: scoring type NoScore, multiplier event negative, no maximum
     // score, energy -0.15).
     pub fn bomb(&mut self, note_time: f32) {
+        self.bomb_hits += 1;
         self.break_combo();
         self.add_energy_change(ENERGY_BOMB);
 
         self.add_element(ScoringElement {
             id: None,
             note_time,
+            order: ORDER_FAILED,
             event: MultiplierEvent::Negative,
             would_be_event: MultiplierEvent::Neutral,
             max_cut_score: 0,
@@ -1092,6 +1154,7 @@ impl Scoring {
         self.add_element(ScoringElement {
             id: None,
             note_time,
+            order: ORDER_FAILED,
             event: MultiplierEvent::Neutral,
             would_be_event: MultiplierEvent::Neutral,
             max_cut_score: 0,
@@ -1105,6 +1168,7 @@ impl Scoring {
     // The head entered obstacles (Beat Saber: ComboController and ScoreController,
     // headDidEnterObstaclesEvent): combo break, the multiplier is decreased at once.
     pub fn head_entered_obstacles(&mut self) {
+        self.obstacle_hits += 1;
         self.counter.process(MultiplierEvent::Negative);
         self.multiplier = self.counter.multiplier;
         self.break_combo();
@@ -1235,30 +1299,60 @@ impl Scoring {
         Self::modified(self.max_score, self.total_multiplier(no_fail))
     }
 
-    // Relative score [0..1] (multiplied score / immediate maximum, Beat Saber:
-    // RelativeScoreAndImmediateRankCounter) and the rank of the HUD (SSS is shown as SS).
+    // Relative score [0..1] and rank of the HUD (Beat Saber: RelativeScoreAndImmediateRankCounter):
+    // multiplied score / immediate maximum, the rank of the score with the immediate maximum, SSS
+    // is shown as SS. Before the first score: 100 % and the maximum rank of the modifiers
+    // (RankModelHelper.MaxRankForGameplayModifiers).
     pub fn get_rank(&self, no_fail: bool) -> (f32, &'static str) {
+        let hud_rank = |rank: &'static str| if rank == "SSS" { "SS" } else { rank };
+
         if self.max_score == 0 {
-            return (1.0, "SS");
+            return (1.0, hud_rank(self.modifiers.max_rank()));
         }
 
-        let relative = if self.max_score > 0 { self.score as f32 / self.max_score as f32 } else { 1.0 };
-        let rank = match self.get_result_rank(no_fail) {
-            "SSS" => "SS",
-            rank => rank,
-        };
-
-        (relative, rank)
-    }
-
-    // Rank of the level (Beat Saber: RankModel.GetRankForScore).
-    pub fn get_result_rank(&self, no_fail: bool) -> &'static str {
-        let multiplied = self.score.min(self.max_score);
+        let relative = self.score as f32 / self.max_score as f32;
         let max_modified = self.get_max_modified_score(no_fail);
-        let modified = self.get_modified_score(no_fail).min(max_modified);
+        let rank = crate::modifiers::rank_for_score(self.score as i64, self.get_modified_score(no_fail) as i64, self.max_score as i64, max_modified as i64);
 
-        crate::modifiers::rank_for_score(multiplied as f32, modified as f32, self.max_score as f32, max_modified as f32)
+        (relative, hud_rank(rank))
     }
+
+    // Rank of the level (Beat Saber: LevelCompletionResultsHelper.Create): the score against the
+    // maximum of the whole level.
+    pub fn get_result_rank(&self, no_fail: bool) -> &'static str {
+        let max = self.get_level_max_score();
+        let max_modified = Self::modified(max, self.total_multiplier(no_fail));
+
+        crate::modifiers::rank_for_score(self.score as i64, self.get_modified_score(no_fail) as i64, max as i64, max_modified as i64)
+    }
+
+    // Maximum multiplied score of the level (the immediate maximum, if unknown).
+    pub fn get_level_max_score(&self) -> u32 {
+        if self.level_max_score > 0 { self.level_max_score } else { self.max_score }
+    }
+
+    // Beat Saber: LevelCompletionResultsHelper.Create, no bad cuts, misses, bomb hits and walls
+    // hit by the head (and a level with notes).
+    pub fn is_full_combo(&self, no_fail: bool) -> bool {
+        let max_modified = Self::modified(self.get_level_max_score(), self.total_multiplier(no_fail));
+        self.bad_cuts == 0 && self.misses == 0 && self.bomb_hits == 0 && self.obstacle_hits == 0 && max_modified > 0
+    }
+}
+
+// Beat Saber: ScoreModel.ComputeMaxMultipliedScoreForBeatmap (notes: note time, maximum cut score).
+pub fn level_max_score(notes: &[(f32, u32)]) -> u32 {
+    let mut notes = notes.to_vec();
+    notes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut counter = MultiplierCounter::new();
+    let mut max = 0;
+
+    for (_, cut_score) in notes {
+        counter.process(MultiplierEvent::Positive);
+        max += cut_score * counter.multiplier;
+    }
+
+    max
 }
 
 #[cfg(test)]
@@ -1537,12 +1631,12 @@ mod tests {
         use crate::modifiers::rank_for_score;
 
         // Thresholds are exclusive (Beat Saber: relative > 0.9 for SS).
-        assert_eq!(rank_for_score(900.0, 900.0, 1000.0, 1000.0), "S");
-        assert_eq!(rank_for_score(901.0, 901.0, 1000.0, 1000.0), "SS");
-        assert_eq!(rank_for_score(1000.0, 1000.0, 1000.0, 1000.0), "SSS");
-        assert_eq!(rank_for_score(650.0, 650.0, 1000.0, 1000.0), "B");
-        assert_eq!(rank_for_score(200.0, 200.0, 1000.0, 1000.0), "E");
-        assert_eq!(rank_for_score(201.0, 201.0, 1000.0, 1000.0), "D");
+        assert_eq!(rank_for_score(900, 900, 1000, 1000), "S");
+        assert_eq!(rank_for_score(901, 901, 1000, 1000), "SS");
+        assert_eq!(rank_for_score(1000, 1000, 1000, 1000), "SSS");
+        assert_eq!(rank_for_score(650, 650, 1000, 1000), "B");
+        assert_eq!(rank_for_score(200, 200, 1000, 1000), "E");
+        assert_eq!(rank_for_score(201, 201, 1000, 1000), "D");
 
         // The HUD shows SSS as SS, the score with modifiers is floored.
         let mut scoring = Scoring::new();
@@ -1559,5 +1653,210 @@ mod tests {
         let pos = clash_effect_pos(point, camera);
         assert!((pos - V3::new(0.0, 0.5, 1.04)).magnitude() < 1.0e-6);
         assert_eq!(clash_effect_pos(point, point), point);
+    }
+
+    // A swing of a 1 m blade around the hand at (0, -0.5, 0) in the y-z plane: angles [deg]
+    // (0: blade along +y, positive: top at +z, the arrow side of a down note), one sample every
+    // 2 ms. The note at (0, 0.5, 0) is cut, when the top crosses z = 0. Returns the score after
+    // the swing rating finished.
+    fn swing_score(angles: &[f32], def: &ScoreDef) -> u32 {
+        let mut scoring = Scoring::new();
+        let mut movement = SaberMovement::new();
+        let bottom = V3::new(0.0, -0.5, 0.0);
+        let note_pos = V3::new(0.0, 0.5, 0.0);
+        let mut cut = false;
+        let mut prev_z = f32::NAN;
+
+        scoring.note_spawned(0.5);
+
+        for (i, angle) in angles.iter().enumerate() {
+            let a = angle.to_radians();
+            let top = bottom + V3::new(0.0, a.cos(), a.sin());
+            let time = i as f32 * 0.002;
+
+            movement.add(top, bottom, time);
+            scoring.process_blade_sample(0, &movement);
+
+            if !cut && prev_z > 0.0 && top.z <= 0.0 {
+                scoring.good_cut(0, &movement, &note_pos, &identity(), 0.0, time, 0.5, def);
+                cut = true;
+            }
+
+            prev_z = top.z;
+            scoring.update(time, 0.0);
+        }
+
+        assert!(cut);
+        scoring.update(10.0, 1.0);
+        scoring.score
+    }
+
+    fn degrees(from: f32, to: f32) -> Vec<f32> {
+        let step = if to > from { 1.0 } else { -1.0 };
+        let n = ((to - from) / step) as usize;
+        (0..=n).map(|i| from + step * i as f32).collect()
+    }
+
+    #[test]
+    fn full_swing_scores_115() {
+        // 100 degrees before and 60 after the cut (SaberSwingRating: 100 / 60 for rating 1).
+        assert_eq!(swing_score(&degrees(100.5, -70.5), &ScoreDef::NORMAL), 115);
+
+        // Half of it: 50 before (35), 30 after (15).
+        assert_eq!(swing_score(&degrees(50.5, -29.5), &ScoreDef::NORMAL), 35 + 15 + 15);
+    }
+
+    #[test]
+    fn fixed_parts_are_not_rated() {
+        // Arc tail: the pre-swing is fixed (70), only the post-swing is rated.
+        let def = ScoreDef::for_note(false, false, true);
+        assert_eq!(swing_score(&degrees(10.5, -70.5), &def), 70 + 30 + 15);
+
+        // Chain head: no post-swing, done as soon as the plane was cut.
+        let def = ScoreDef::for_note(true, false, false);
+        assert_eq!(swing_score(&degrees(100.5, -1.5), &def), 70 + 15);
+    }
+
+    #[test]
+    fn pre_swing_ends_at_the_previous_swing() {
+        // Up swing to 30 degrees, then the down swing through the note: the up swing doesn't
+        // count (swing plane turned by more than 90 degrees), only about 30 degrees (21).
+        let mut angles = degrees(-60.5, 30.5);
+        angles.extend(degrees(29.5, -70.5));
+        let score = swing_score(&angles, &ScoreDef::NORMAL);
+        assert!((20 + 30 + 15..=22 + 30 + 15).contains(&score), "{}", score);
+    }
+
+    #[test]
+    fn pre_swing_is_limited_to_0_4_s() {
+        // A very slow swing (one degree per 2 ms, 100 degrees take 0.2 s, here 300 degrees in
+        // 0.6 s): only the last 0.4 s (200 degrees) count, the rating is clamped to 1.
+        let score = swing_score(&degrees(300.5, -70.5), &ScoreDef::NORMAL);
+        assert_eq!(score, 115);
+    }
+
+    #[test]
+    fn blade_speed_is_capped() {
+        // Beat Saber: SaberMovementData.AddNewData, speed at most 100 m/s, rising with rate 24.
+        let mut movement = SaberMovement::new();
+        movement.add(V3::new(0.0, 0.5, 0.0), V3::new(0.0, -0.5, 0.0), 0.0);
+        movement.add(V3::new(10.0, 0.5, 0.0), V3::new(10.0, -0.5, 0.0), 0.01);
+        assert!((movement.get_blade_speed() - 100.0 * 0.24).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn same_time_elements_by_execution_order() {
+        // Chain link (order 20) before the note (115) at the same time, bad cuts last.
+        let mut scoring = Scoring::new();
+        scoring.note_spawned(1.0);
+        scoring.note_spawned(1.0);
+        scoring.note_spawned(1.0);
+
+        scoring.miss_def(&ScoreDef::NORMAL, 1.0);
+        fixed_cut(&mut scoring, 1.0);
+        fixed_cut(&mut scoring, 1.0);
+        let order: Vec<u32> = scoring.without_multiplier.iter().map(|e| e.order).collect();
+        assert_eq!(order, [20, 20, ORDER_FAILED]);
+
+        // Two links x1, x2 (20 + 40), then the miss.
+        scoring.update(0.0, 1.0);
+        assert_eq!(scoring.score, 60);
+        assert_eq!(scoring.multiplier, 1);
+    }
+
+    #[test]
+    fn multiplier_ring_is_empty_at_x8() {
+        let mut counter = MultiplierCounter::new();
+
+        for _ in 0..14 {
+            counter.process(MultiplierEvent::Positive);
+        }
+
+        assert_eq!(counter.multiplier, 8);
+        assert_eq!(counter.fraction(), 0.0);
+    }
+
+    #[test]
+    fn hud_rank_before_the_first_score() {
+        use crate::modifiers::ModifierSet;
+
+        let scoring = Scoring::new();
+        assert_eq!(scoring.get_rank(false), (1.0, "SS"));
+
+        // No Bombs and No Walls: 85 % at most (RankModelHelper.MaxRankForGameplayModifiers).
+        let mut scoring = Scoring::new();
+        scoring.set_modifiers(ModifierSet::from_keys(&["NoBombs".to_string(), "NoObstacles".to_string()], false));
+        assert_eq!(scoring.get_rank(false), (1.0, "S"));
+    }
+
+    #[test]
+    fn level_maximum() {
+        // Three notes: 115 * (1 + 2 + 2). Same time: the chain link (20) first.
+        assert_eq!(level_max_score(&[(1.0, 115), (2.0, 115), (3.0, 115)]), 575);
+        assert_eq!(level_max_score(&[(1.0, 115), (1.0, 20)]), 20 + 115 * 2);
+
+        // The result rank uses the maximum of the level, the HUD the immediate maximum.
+        let mut scoring = Scoring::new();
+        scoring.set_level_notes(&[(1.0, 20), (2.0, 20), (3.0, 20), (4.0, 20)]);
+        fixed_cut(&mut scoring, 1.0);
+        scoring.update(0.0, 1.2);
+        assert_eq!(scoring.get_rank(false).1, "SS");
+        assert_eq!(scoring.get_result_rank(false), "E"); // 20 of 140.
+    }
+
+    #[test]
+    fn full_combo() {
+        let mut scoring = Scoring::new();
+        scoring.set_level_notes(&[(1.0, 20)]);
+        fixed_cut(&mut scoring, 1.0);
+        scoring.update(0.0, 1.2);
+        assert!(scoring.is_full_combo(false));
+
+        // A cut bomb or the head in a wall: no full combo (BombExecutionRating,
+        // ObstacleExecutionRating).
+        scoring.bomb(2.0);
+        assert!(!scoring.is_full_combo(false));
+
+        let mut scoring = Scoring::new();
+        scoring.set_level_notes(&[(1.0, 20)]);
+        scoring.head_entered_obstacles();
+        assert!(!scoring.is_full_combo(false));
+    }
+
+    #[test]
+    fn two_notes_in_one_swing() {
+        // Both notes get their own swing rating from the same blade movement.
+        let mut scoring = Scoring::new();
+        let mut movement = SaberMovement::new();
+        let bottom = V3::new(0.0, -0.5, 0.0);
+        let mut cut = false;
+
+        scoring.note_spawned(0.5);
+        scoring.note_spawned(0.5);
+
+        for (i, angle) in degrees(100.5, -70.5).iter().enumerate() {
+            let a = angle.to_radians();
+            let time = i as f32 * 0.002;
+            movement.add(bottom + V3::new(0.0, a.cos(), a.sin()), bottom, time);
+            scoring.process_blade_sample(0, &movement);
+
+            if !cut && *angle < 0.0 {
+                scoring.good_cut(0, &movement, &V3::new(0.0, 0.5, 0.0), &identity(), 0.0, time, 0.5, &ScoreDef::NORMAL);
+                scoring.good_cut(0, &movement, &V3::new(0.0, 0.5, 0.0), &identity(), 0.0, time, 0.5, &ScoreDef::NORMAL);
+                cut = true;
+            }
+
+            scoring.update(time, 0.0);
+        }
+
+        scoring.update(10.0, 1.0);
+        assert_eq!(scoring.score, 115 + 115 * 2);
+    }
+
+    #[test]
+    fn wall_counts_until_the_avoided_mark() {
+        assert!(obstacle_counts_for_head(10.0, 10.0));
+        assert!(obstacle_counts_for_head(10.14, 10.0));
+        assert!(!obstacle_counts_for_head(10.15, 10.0));
     }
 }

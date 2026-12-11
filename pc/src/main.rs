@@ -225,7 +225,9 @@ impl ApplicationHandler for App {
                             let mut scene_input = SceneInput {
                                 pose_l_opt: None,
                                 pose_r_opt: None,
+                                head_pos_opt: None,
                                 display_instant_opt: None,
+                                focused: true,
                             };
 
                             let pose;

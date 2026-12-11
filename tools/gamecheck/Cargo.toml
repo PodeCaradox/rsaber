@@ -1,0 +1,18 @@
+# Gameplay rule tests: compiles the gameplay rules of rsaber_lib (scoring, cut detection, energy,
+# modifiers) and the song length helper standalone, without the engine (wgpu, slint, audio), so
+# their unit tests run quickly in CI:
+#
+#   cargo test --manifest-path tools/gamecheck/Cargo.toml
+
+[package]
+
+name = "gamecheck"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+
+cgmath = "0.18.0"
+
+[workspace] # Standalone, not part of the rsaber workspace.
