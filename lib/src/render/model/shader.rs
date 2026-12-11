@@ -1291,7 +1291,7 @@ impl InstFakeGlowBuf {
 }
 
 // Baked glows of the environment's light tubes (Custom/Parametric3SliceSprite, see p_envglow.wgsl).
-const INST_ENVGLOW_ATTRS: [VertexAttribute; 7] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ENVGLOW_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See vertex shader->@location().
     6 => Float32x4, // color: rgb (linear), alpha
     7 => Float32x4, // size: _SizeParams
     8 => Float32x4, // shape: start/end width, start/end alpha
@@ -1299,6 +1299,7 @@ const INST_ENVGLOW_ATTRS: [VertexAttribute; 7] = vertex_attr_array![ // See vert
     10 => Float32x4, // fog: start offset, scale, height scale, height offset
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
+    11 => Float32x2, // trim: part of the start, end cap which is not drawn
 ];
 
 #[repr(C)]
@@ -1311,6 +1312,7 @@ pub struct InstEnvGlowBuf {
     pub fog: [f32; 4],
     pub rot: [f32; 4],
     pub pos: [f32; 3],
+    pub trim: [f32; 2],
 }
 
 // Glowing ring of the menu (Beat Saber's MenuFogRing, see p_fogring.wgsl).

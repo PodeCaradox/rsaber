@@ -1518,6 +1518,8 @@ def material_entry(scene, mat, light_entries=()):
             "box_size_offset": to_rs_s(vec4_xyz(col.get("_ReflectionProbeBoxProjectionSizeOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "vertex_ms": "_VERTEXMODE_METALSMOOTHNESS" in kws,
+            # Unity CullMode (0 off, 1 front, 2 back), rsaber doesn't draw the back faces with 2.
+            "cull": int(fl.get("_Cull", 0)),
         }
         # Dirt texture (OCCLUSION): the lit color is multiplied by 1 + intensity * (dirt - 1).
         if "OCCLUSION" in kws and not any(k.startswith("_OCCLUSION_SOURCE") for k in kws) and textures is not None:

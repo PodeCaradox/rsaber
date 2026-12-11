@@ -12,11 +12,11 @@ use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
+use crate::environment::pack::{Pack, PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -129,6 +129,7 @@ impl BakedGlowInst {
 struct BakedGlowCtx {
     tex_opt: Option<Rc<TexData>>,
     count: u32,
+    trims: Vec<[f32; 2]>, // Zero texture v at the start and the end of each texture (glow_tex_trims())
     enabled: bool,
     post_bloom: bool,
 }
@@ -647,6 +648,7 @@ impl EnvRuntime {
 
         let glow_ctx = BakedGlowCtx {
             count: pack_data.glow_opt.as_ref().map_or(0, |(_, count)| *count),
+            trims: pack_data.glow_opt.as_ref().map_or(Vec::new(), |(tex, count)| glow_tex_trims(tex, *count)),
             tex_opt: pack_data.glow_opt.map(|(tex, _)| Rc::new(tex)),
             enabled: fog_opt.is_some(),
             post_bloom,
@@ -698,6 +700,7 @@ impl EnvRuntime {
             pack_data.vertex_data,
             pack_data.index_data,
             pack.meshes.iter().map(|mesh| (mesh.index_start, mesh.index_count, mesh.vertex_start as i32)).collect(),
+            back_face_culling(&pack),
             if baked.lightmaps { pack_data.lightmaps } else { [None, None] },
             if baked.probes { pack_data.probes } else { [None, None] },
             pack_data.textures_opt,
@@ -1340,12 +1343,22 @@ fn create_baked_glow(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &
         flags |= ENVGLOW_WHITE_BOOST;
     }
 
+    // Performance: the parts of the caps where the texture is zero (the cap is v 0..cap_uv at
+    // the start, 1 - cap_uv..1 at the end) are not drawn.
+    let [zero_start, zero_end] = glow_ctx.trims.get(glow.tex as usize).copied().unwrap_or([0.0, 1.0]);
+    let trim = if glow.cap_uv > 1.0e-4 {
+        [(zero_start / glow.cap_uv).clamp(0.0, 1.0), ((1.0 - zero_end) / glow.cap_uv).clamp(0.0, 1.0)]
+    } else {
+        [0.0, 0.0]
+    };
+
     let v_scale = 1.0 / glow_ctx.count as f32;
     let shape = EnvGlowShape {
         size: [glow.half_width, glow.length, glow.center, glow.half_width * 2.0],
         shape: [glow.width_start, glow.width_end, glow.alpha_start, glow.alpha_end],
         param: [glow.cap_uv, glow.tex as f32 * v_scale, v_scale, flags as f32],
         fog: glow.fog,
+        trim,
     };
 
     let model = model_reg.create(EnvGlowParam::new(shape, glow_ctx.tex_opt.clone()));
@@ -1358,6 +1371,36 @@ fn create_baked_glow(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &
         // The sprite is centered like the tube (_center), its own position along the tube added.
         offset: glow.center * tube.length + glow.offset,
     })
+}
+
+// Per mesh: the back faces of the lit surfaces are not drawn, if every lit surface using the mesh
+// has Beat Saber's _Cull Back (Unity CullMode 2) and is not mirrored (negative scale turns the
+// faces around). Performance: back faces are not shaded, and like in Beat Saber they don't hide
+// what is behind them.
+fn back_face_culling(pack: &Pack) -> Vec<bool> {
+    const CULL_BACK: u8 = 2;
+    let mut cull = vec![None; pack.meshes.len()];
+    let mut add = |mesh: u32, mat: &PackMat, scale: &[f32; 3]| {
+        if let Some(entry) = cull.get_mut(mesh as usize) {
+            let ok = mat.cull == CULL_BACK && scale[0] * scale[1] * scale[2] > 0.0;
+            *entry = Some(entry.unwrap_or(true) && ok);
+        }
+    };
+
+    for renderer in pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()) {
+        if let Some(mat) = &renderer.mat {
+            add(renderer.mesh, mat, &renderer.scale);
+        }
+    }
+    for ring_set in pack.rings.iter() {
+        for mesh in ring_set.meshes.iter() {
+            if let Some(mat) = &mesh.mat {
+                add(mesh.mesh, mat, &mesh.scale);
+            }
+        }
+    }
+
+    cull.into_iter().map(|entry| entry.unwrap_or(false)).collect()
 }
 
 fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &BakedGlowCtx) -> (Rc<TubeLight>, Vector3<f32>, Option<BakedGlowInst>) {

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use cgmath::{InnerSpace, Matrix4, SquareMatrix, Vector3};
+use cgmath::{InnerSpace, Matrix4, SquareMatrix, Vector3, Vector4};
 use hashbrown::HashMap;
 use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
 
@@ -129,6 +129,12 @@ pub trait Model {
 
     // Shader variant of the instance (see EnvLitParam::get_variant()), None: generic shader.
     fn get_variant(&self, _inst_index: u16) -> Option<u32> {
+        None
+    }
+
+    // Bounding sphere in world space (center, radius) for the view frustum culling, None: the
+    // instance is always drawn.
+    fn get_bounds(&self, _inst_index: u16) -> Option<(Vector3<f32>, f32)> {
         None
     }
 
@@ -345,6 +351,7 @@ struct Inner {
     sort_infos: Box<[SortInfo]>,
     env_draws: Vec<EnvDraw>, // Reused every frame (no allocation).
     env_groups: Vec<(usize, usize, f32)>, // Range in env_draws, distance of the nearest
+    cull_buf: Vec<u32>, // Model indexes of the instances in the view (reused every frame).
     render_buf_opt: Option<RenderBuf>,
 }
 
@@ -661,6 +668,7 @@ impl ModelRenderer {
             sort_infos,
             env_draws: Vec::new(),
             env_groups: Vec::new(),
+            cull_buf: Vec::new(),
             render_buf_opt: None,
         };
 
@@ -975,9 +983,13 @@ impl RenderNodeExec for ModelRenderer {
         let mut state = DrawState::default();
         let mut render_pass_opt: Option<RenderPass<'static>> = None;
 
+        // View frustum culling of the instances with bounds (both eyes).
+        let frustums = Frustums::new(view_ms);
+
         let sort_infos = &mut inner.sort_infos;
         let env_draws = &mut inner.env_draws;
         let env_groups = &mut inner.env_groups;
+        let cull_buf = &mut inner.cull_buf;
         let offsets = &mut inner.offsets;
 
         for (phase, &phase_name) in PHASE_NAMES.iter().enumerate() {
@@ -1007,8 +1019,10 @@ impl RenderNodeExec for ModelRenderer {
                             let model_index_it_len = model_indexes.len() as u32;
 
                             if model_index_it_len > 0 && !inst_sh_type.is_late() && !inst_sh_type.is_sorted() && !matches!(inst_sh_type, InstShaderType::EnvLit) {
-                                let model_index_it = model_indexes.iter().copied();
-                                Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, model_index_it, model_index_it_len, &mut stats);
+                                frustums.cull(&render_info.models, inst_index as u16, model_indexes, cull_buf, &mut stats);
+                                if !cull_buf.is_empty() {
+                                    Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, cull_buf.iter().copied(), cull_buf.len() as u32, &mut stats);
+                                }
                             }
                         }
                     }
@@ -1027,7 +1041,21 @@ impl RenderNodeExec for ModelRenderer {
                             if !model_indexes.is_empty() && matches!(submesh.get_inst_sh_type(), InstShaderType::EnvLit) {
                                 for model_index in model_indexes {
                                     let model = &render_info.models[*model_index as usize];
-                                    let d = model.get_sort_pos(inst_index as u16).map_or(0.0, |pos| (pos - cam_pos).magnitude2());
+
+                                    // Distance of the nearest point of the bounding sphere (large
+                                    // surfaces around the player are near), otherwise of the
+                                    // origin of the instance.
+                                    let d = match model.get_bounds(inst_index as u16) {
+                                        Some((center, radius)) => {
+                                            if !frustums.visible(&center, radius) {
+                                                stats.culled += 1;
+                                                continue;
+                                            }
+                                            let d = ((center - cam_pos).magnitude() - radius).max(0.0);
+                                            d * d
+                                        },
+                                        None => model.get_sort_pos(inst_index as u16).map_or(0.0, |pos| (pos - cam_pos).magnitude2()),
+                                    };
 
                                     env_draws.push(EnvDraw {
                                         render_info_index: render_info_index as u16,
@@ -1080,8 +1108,10 @@ impl RenderNodeExec for ModelRenderer {
                         for (inst_index, (submesh, model_indexes)) in render_info.mesh.get_submeshes().iter().zip(visibles.iter()).enumerate() {
                             let model_index_it_len = model_indexes.len() as u32;
                             if model_index_it_len > 0 && submesh.get_inst_sh_type().is_late() {
-                                let model_index_it = model_indexes.iter().copied();
-                                Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, model_index_it, model_index_it_len, &mut stats);
+                                frustums.cull(&render_info.models, inst_index as u16, model_indexes, cull_buf, &mut stats);
+                                if !cull_buf.is_empty() {
+                                    Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, cull_buf.iter().copied(), cull_buf.len() as u32, &mut stats);
+                                }
                             }
                         }
                     }
@@ -1101,15 +1131,23 @@ impl RenderNodeExec for ModelRenderer {
                                 let inst_index = inst_index as u16;
                                 let end = sort_infos_len + model_index_it_len as usize;
 
-                                for (model_index, sort_info) in model_indexes.iter().zip(sort_infos[sort_infos_len..end].iter_mut()) {
+                                let mut len = sort_infos_len;
+                                for model_index in model_indexes.iter() {
                                     let model = &render_info.models[*model_index as usize];
+                                    if let Some((center, radius)) = model.get_bounds(inst_index) && !frustums.visible(&center, radius) {
+                                        stats.culled += 1;
+                                        continue;
+                                    }
+
                                     let pos = model.get_pos(inst_index);
                                     let d = (pos - cam_pos).magnitude2(); // It is faster than magnitude().
 
-                                    *sort_info = SortInfo::new(render_info_index, inst_index, *model_index, d);
+                                    sort_infos[len] = SortInfo::new(render_info_index, inst_index, *model_index, d);
+                                    len += 1;
                                 }
 
-                                sort_infos_len = end;
+                                debug_assert!(len <= end);
+                                sort_infos_len = len;
                             }
                         }
                     }
@@ -1168,11 +1206,66 @@ impl RenderNodeExec for ModelRenderer {
             stats_inner.draw_calls += stats.draw_calls;
             stats_inner.pipeline_changes += state.pipeline_changes;
             stats_inner.inst_num += stat_inst_num;
+            stats_inner.culled += stats.culled;
             stats_inner.buf_upload += current_offset as u32;
 
             for (category, (draws, tris)) in stats.category_draws.iter().zip(stats.category_tris.iter()).enumerate() {
                 stats_inner.scene_draws[category] += draws;
                 stats_inner.scene_tris[category] += tris;
+            }
+        }
+    }
+}
+
+// View frustums of the eyes (side planes, they meet at the eye, so they also reject what is
+// behind it): an instance with a bounding sphere (Model::get_bounds()) is drawn, if the sphere
+// is in the view of one of the eyes. More than 2 views (or none): culling is off.
+struct Frustums {
+    planes: [[Vector4<f32>; 4]; 2],
+    len: usize,
+}
+
+impl Frustums {
+    fn new(view_ms: &[ViewMat]) -> Self {
+        let mut planes = [[Vector4::new(0.0, 0.0, 0.0, 0.0); 4]; 2];
+        let len = if view_ms.len() <= planes.len() { view_ms.len() } else { 0 };
+
+        for (view_planes, view_m) in planes.iter_mut().zip(view_ms.iter()).take(len) {
+            // Clip space: -w <= x <= w, -w <= y <= w (rows of the view projection matrix).
+            let m = Matrix4::from(*view_m);
+            let row = |i: usize| Vector4::new(m.x[i], m.y[i], m.z[i], m.w[i]);
+            let (r0, r1, r3) = (row(0), row(1), row(3));
+
+            for (plane, p) in view_planes.iter_mut().zip([r3 + r0, r3 - r0, r3 + r1, r3 - r1]) {
+                let n = p.truncate().magnitude();
+                // Degenerated plane: never rejects.
+                *plane = if n > 1.0e-12 && n.is_finite() { p / n } else { Vector4::new(0.0, 0.0, 0.0, f32::INFINITY) };
+            }
+        }
+
+        Self {
+            planes,
+            len,
+        }
+    }
+
+    fn visible(&self, center: &Vector3<f32>, radius: f32) -> bool {
+        if self.len == 0 || !radius.is_finite() {
+            return true;
+        }
+
+        self.planes[..self.len].iter().any(|view_planes| view_planes.iter().all(|plane| plane.truncate().dot(*center) + plane.w >= -radius))
+    }
+
+    // Model indexes of the visible instances into buf.
+    fn cull(&self, models: &[Rc<dyn Model>], inst_index: u16, model_indexes: &HashSet<u32>, buf: &mut Vec<u32>, stats: &mut DrawStats) {
+        buf.clear();
+
+        for model_index in model_indexes.iter() {
+            if let Some((center, radius)) = models[*model_index as usize].get_bounds(inst_index) && !self.visible(&center, radius) {
+                stats.culled += 1;
+            } else {
+                buf.push(*model_index);
             }
         }
     }
@@ -1198,6 +1291,7 @@ impl EnvDraw {
 #[derive(Default)]
 struct DrawStats {
     draw_calls: u32,
+    culled: u32, // Instances outside of the view (not drawn).
     category_draws: [u32; SCENE_CATEGORIES.len()],
     category_tris: [u32; SCENE_CATEGORIES.len()],
 }
