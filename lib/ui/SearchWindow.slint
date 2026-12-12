@@ -17,7 +17,7 @@ global LocalConst {
     out property<length> tile-step: 126px;
     out property<length> row-height: 80px;
     out property<length> cover-wh: 77px; // Beat Saber: CoverImage 7.7 units of the 8 units high cell.
-    out property<length> detail-cover-wh: 132px;
+    out property<length> detail-cover-wh: 140px; // Beat Saber: LevelBarBig SongArtwork 14 x 14 units.
     out property<length> pack-cover-wh: 430px;
 }
 
@@ -327,29 +327,35 @@ component Song {
     }
 }
 
+// One value of Beat Saber's LevelParamsPanel (StandardLevelDetailView BeatmapParamsPanel): 18 x 6
+// units, the icon 3.2 x 4 units (white) at the left, the value 4 units, italic, white 50 %, 3.7 units
+// from the left. 10 px per unit.
 component Stat {
     in property<image> icon;
+    in property<bool> imported-icon; // Sprite of the own Beat Saber installation (not tinted).
     in property<string> value;
 
-    horizontal-stretch: 1;
+    width: 180px;
+    height: 60px;
 
-    HorizontalLayout {
-        alignment: center;
-        spacing: 8px;
+    Image {
+        x: 0px;
+        y: 10px;
+        width: 32px;
+        height: 40px;
+        source: root.icon;
+        colorize: root.imported-icon ? transparent : #ffffff;
+        image-fit: contain;
+    }
 
-        Image {
-            width: 30px;
-            source: root.icon;
-            colorize: Const.bs-text-dim;
-            image-fit: contain;
-        }
-
-        BsText {
-            text: root.value == "" ? "-" : root.value;
-            color: Const.bs-text-dim;
-            font-size: 38px;
-            vertical-alignment: center;
-        }
+    BsText {
+        x: 37px;
+        width: 130px;
+        height: parent.height;
+        text: root.value == "" ? "-" : root.value;
+        color: #ffffff80;
+        font-size: 40px;
+        vertical-alignment: center;
     }
 }
 
@@ -553,6 +559,13 @@ export component SearchWindow inherits WindowBase {
     in property<[SearchWindowItem]> items;
     in property<[SearchWindowLetter]> letters;
     in property<SearchWindowItem> detail-item;
+    // Icons of the level params (Beat Saber: NPSIcon, GameNoteIcon, ObstacleIcon, BombIcon, imported
+    // from the own installation; otherwise these).
+    in property<image> icon-nps: @image-url("image/bs-nps.svg");
+    in property<image> icon-notes: @image-url("image/bs-notes.svg");
+    in property<image> icon-walls: @image-url("image/bs-walls.svg");
+    in property<image> icon-bombs: @image-url("image/bs-bombs.svg");
+    in property<bool> imported-icons;
     in-out property<int> characteristic-index;
     in-out property<int> difficulty-index;
     in property<string> detail-message;
@@ -1141,15 +1154,16 @@ export component SearchWindow inherits WindowBase {
                         horizontal-stretch: 1;
                         alignment: center;
 
+                        // LevelBarBig: SongNameText 5 units white, AuthorNameText 4 units white 75 %.
                         BsText {
                             text: root.detail-item.title;
-                            font-size: 54px;
+                            font-size: 50px;
                         }
 
                         BsText {
                             text: root.detail-item.artist;
-                            color: Const.bs-text-dim;
-                            font-size: 34px;
+                            color: #ffffffbf;
+                            font-size: 40px;
                         }
 
                         if (root.detail-item.uploader-name != "") : BsText {
@@ -1186,27 +1200,32 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
 
+                // BeatmapParamsPanel: 70 x 6 units, 4.5 units from the left.
                 HorizontalLayout {
-                    padding-top: 6px;
-                    spacing: 8px;
+                    padding-left: 45px;
+                    alignment: start;
 
                     Stat {
-                        icon: @image-url("image/bs-nps.svg");
+                        icon: root.icon-nps;
+                        imported-icon: root.imported-icons;
                         value: root.detail-stats.nps;
                     }
 
                     Stat {
-                        icon: @image-url("image/bs-notes.svg");
+                        icon: root.icon-notes;
+                        imported-icon: root.imported-icons;
                         value: root.detail-stats.notes;
                     }
 
                     Stat {
-                        icon: @image-url("image/bs-walls.svg");
+                        icon: root.icon-walls;
+                        imported-icon: root.imported-icons;
                         value: root.detail-stats.walls;
                     }
 
                     Stat {
-                        icon: @image-url("image/bs-bombs.svg");
+                        icon: root.icon-bombs;
+                        imported-icon: root.imported-icons;
                         value: root.detail-stats.bombs;
                     }
                 }

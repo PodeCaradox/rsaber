@@ -25,9 +25,11 @@ What is supported:
   transparent and additive materials (from the blend mode of the shader).
 - Shaders that need the rendered frame (distortion, screen displacement) are not drawn, like
   Beat Saber's mobile quality preset.
-- The first CustomTrail of each saber: its width (PointStart, PointEnd along the blade), length
-  (`Length` frames at 30 Hz) and color (`colorType`, `TrailColor`, `MultiplierColor`), drawn
-  with Beat Saber's trail texture (the trail material is not used).
+- All CustomTrails of each saber: their points (PointStart, PointEnd, also beside the blade),
+  length (`Length` frames at 30 Hz) and color (`colorType`, `TrailColor`, `MultiplierColor`),
+  drawn with Beat Saber's trail texture (the trail material is not used).
+- The cover (SaberDescriptor `CoverImage`, a texture or a sprite) as `cover.png`, shown in the
+  saber selection.
 - The hit detection uses the default blade, like the mods.
 
 Not supported: animations, particle systems, event effects (EventManager), compressed meshes,

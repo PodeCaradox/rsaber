@@ -13,6 +13,8 @@ pub use openxr;
 pub mod asset;
 use asset::AssetManagerTrait;
 
+mod animcurve;
+
 mod audio;
 use audio::{AudioEngine, AudioEngineRc};
 

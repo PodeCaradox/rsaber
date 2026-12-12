@@ -3087,6 +3087,8 @@ UI_SPRITES = [
     "LocalPartyButton", "LocalPartyHighlightButton", "LocalPartyButtonOverlay",
     "OptionsButton", "OptionsHighlightButton", "HelpButton", "HelpHighlightButton",
     "EditorButton", "EditorHighlightButton", "ExitButton", "ExitHighlightButton",
+    # Level params of the level details (StandardLevelDetailView BeatmapParamsPanel).
+    "NPSIcon", "GameNoteIcon", "ObstacleIcon", "BombIcon",
 ]
 
 

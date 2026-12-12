@@ -42,11 +42,11 @@ pub struct CustomSaberPart {
     pub st: [f32; 4],
 }
 
-// Trail of a custom saber (CustomTrail): positions along the blade, duration and color.
+// Trail of a custom saber (CustomTrail): its points, duration and color.
 #[derive(Clone, Copy)]
 pub struct CustomTrailDef {
-    pub bottom: f32, // [m] along the saber (z of PointStart)
-    pub top: f32, // [m] (z of PointEnd)
+    pub start: [f32; 3], // [m] PointStart in saber space (the trail may be beside the blade)
+    pub end: [f32; 3], // [m] PointEnd
     pub duration: f32, // [s]
     pub color_opt: Option<[f32; 4]>, // Linear rgba, None: the saber color.
     pub multiplier: [f32; 4],
@@ -78,6 +78,8 @@ struct SaberFile {
     vertex_count: u32,
     index_count: u32,
     sabers: Vec<SaberSide>,
+    #[serde(default)]
+    cover: Option<String>, // PNG next to saber.json
 }
 
 #[derive(serde::Deserialize)]
@@ -117,6 +119,14 @@ struct SaberFileTrail {
     color_type: i32,
     color: [f32; 4],
     multiplier: [f32; 4],
+}
+
+// Cover image file of an imported saber (for the list in the settings).
+pub fn read_custom_saber_cover(dir: &Path) -> Option<std::path::PathBuf> {
+    let file: SaberFile = serde_json::from_str(&std::fs::read_to_string(dir.join("saber.json")).ok()?).ok()?;
+    let cover = file.cover.filter(|cover| file.format == CUSTOM_SABER_FORMAT && !cover.contains(['/', '\\']) && cover.ends_with(".png"))?;
+    let path = dir.join(cover);
+    path.is_file().then_some(path)
 }
 
 // Name and author of an imported saber (for the list in the settings).
@@ -200,13 +210,14 @@ impl CustomSaberData {
                 });
             }
 
+            // All trails (CustomSabers creates a trail for each CustomTrail component).
             for trail in &saber.trails {
-                let (bottom, top) = (trail.start[2].min(trail.end[2]), trail.start[2].max(trail.end[2]));
+                let length = (0..3).map(|i| (trail.end[i] - trail.start[i]).powi(2)).sum::<f32>().sqrt();
 
-                if top - bottom > 1.0e-3 && trail.duration > 0.0 {
+                if length > 1.0e-3 && trail.duration > 0.0 {
                     trails[side].push(CustomTrailDef {
-                        bottom,
-                        top,
+                        start: trail.start,
+                        end: trail.end,
                         duration: trail.duration.clamp(0.05, 2.0),
                         color_opt: (trail.color_type == 2).then_some(trail.color),
                         multiplier: trail.multiplier,
@@ -456,7 +467,7 @@ mod tests {
         assert!(data.parts[0].blend == CustomSaberBlend::Add);
         assert!(data.parts[0].saber_color);
         assert_eq!(data.trails[0].len(), 1);
-        assert!((data.trails[0][0].top - 1.0).abs() < 1.0e-6);
+        assert!((data.trails[0][0].end[2] - 1.0).abs() < 1.0e-6);
         assert!(data.trails[1].is_empty());
         assert_eq!(read_custom_saber_info(&dir), Some(("Test".to_string(), "Me".to_string())));
 

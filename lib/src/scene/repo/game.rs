@@ -8,7 +8,7 @@ use std::time::Instant;
 use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::asset::AssetManagerRc;
-use crate::audio::{ogg_vorbis_length, AudioEngineRc, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioTimestamp, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
+use crate::audio::{ogg_vorbis_length, AudioEngineRc, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
@@ -23,9 +23,10 @@ use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
 use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
 use super::notemove as nm;
+use super::pausefx;
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
-use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ScoreHud, UILoop, UIManagerRc};
+use crate::ui::{ComboHud, EnergyHud, PauseWindow, PerfHud, ResumeCircleWindow, ScoreHud, UILoop, UIManagerRc};
 use crate::ui::slintimpl;
 use crate::util::StatsRc;
 
@@ -63,6 +64,7 @@ const ARC_FADE_WITH_NOTE: f32 = 0.4;
 const ARC_FADE_WITHOUT_NOTE: f32 = 1.0;
 // Beat Saber: StandardLevelFailedController, results 2 s after the level failed.
 const LEVEL_FAILED_DELAY: f32 = 2.0; // [s]
+const PAUSE_UNIT: f32 = 0.02; // [m] Unit of the pause menu canvas (Beat Saber: scale 0.02).
 
 // Beat Saber: GameSongController.LateUpdate, the level ends 0.2 s before the end of the song.
 const SONG_END_OFFSET: f32 = 0.2; // [s]
@@ -126,6 +128,8 @@ pub struct Game {
     practice: bool,
     pause_window: Rc<Window>,
     pause_window_weak: slintimpl::Weak<PauseWindow>,
+    resume_window: Rc<Window>, // Circle of the resume animation (pausefx).
+    resume_window_weak: slintimpl::Weak<ResumeCircleWindow>,
     pause_action: Arc<AtomicU8>,
     pointer: Rc<Pointer>,
     laser: Rc<TubeLight>,
@@ -352,6 +356,8 @@ struct AudioInfo {
     speed: f32, // Song speed modifier: song time = played time * speed.
     ts: AudioTimestamp,
     lowpass: AudioLowPassHandle, // Muffled song while the head is in a wall.
+    pitch: AudioPitchHandle, // Beat Saber: AudioSource.pitch (AudioPitchGainEffect when the level failed).
+    gain: AudioVolumeHandle, // Beat Saber: AudioSource.volume (AudioPitchGainEffect).
 }
 
 struct Inner {
@@ -369,6 +375,7 @@ struct Inner {
     paused: bool,
     failed: bool,
     fail_start_opt: Option<Instant>, // Level failed (energy reached zero).
+    resume_start_opt: Option<Instant>, // Resume animation after continue (pausefx).
     env_opt: Option<EnvRuntime>,
     saber_fxs: [SaberFx; 2],
     game_stats: GameStats,
@@ -1105,14 +1112,28 @@ impl Game {
         // Pause menu with pointer (like in Beat Saber).
 
         let pause_action = Arc::new(AtomicU8::new(PAUSE_ACTION_NONE));
-        let pause_subtitle = format!("{} - {}", song_info.get_author(), song_info.get_title());
+        let pause_song_name = song_info.get_title().to_string();
+        let pause_author = song_info.get_author().to_string();
+        let pause_beatmap_opt = song_info.get_beatmap_infos().get(param.beatmap_info_index);
+        let pause_difficulty = pause_beatmap_opt.map_or("", |beatmap_info| difficulty_name(beatmap_info.get_difficulty())).to_string();
+        let pause_characteristic = pause_beatmap_opt.map_or("Standard", |beatmap_info| beatmap_info.get_characteristic()).to_string();
+        let pause_cover_opt = super::menu::last_level_cover();
 
-        let pause_window = model_reg.create(WindowParam::new(800, 400, {
+        // 100 x 24 units (+ 2 x 2 units, see PauseWindow) at 10 px per unit.
+        let pause_window = model_reg.create(WindowParam::new(1020, 260, {
             let pause_action = Arc::clone(&pause_action);
 
             move || {
                 let window = PauseWindow::new().unwrap();
-                window.set_subtitle(pause_subtitle.into());
+                window.set_song_name(pause_song_name.into());
+                window.set_author(pause_author.into());
+                window.set_difficulty(pause_difficulty.into());
+                window.set_characteristic(pause_characteristic.into());
+
+                if let Some(cover) = pause_cover_opt {
+                    window.set_cover(slintimpl::Image::from_rgba8(cover));
+                    window.set_has_cover(true);
+                }
 
                 window.on_continue_clicked({
                     let pause_action = Arc::clone(&pause_action);
@@ -1133,9 +1154,21 @@ impl Game {
             }
         }));
 
+        // Beat Saber: PauseMenu Wrapper/MenuWrapper at (0, 1.3, 2), its Canvas (scale 0.02,
+        // CurvedCanvasSettings radius 150 units = 3 m) 0.25 m higher, the MainBar 5 units below
+        // the canvas center: the bar's center at 1.45 m, 2 m in front of the player.
         pause_window.set_visible(false);
-        pause_window.set_scale(1.6, 0.8);
-        pause_window.set_pos(&Vector3::new(0.0, 2.2, 1.45));
+        pause_window.set_scale(1020.0 * PAUSE_UNIT / 10.0, 260.0 * PAUSE_UNIT / 10.0);
+        pause_window.set_curve_radius(150.0 * PAUSE_UNIT);
+        pause_window.set_pos(&Vector3::new(0.0, 2.0, 1.45 + 12.0 * PAUSE_UNIT - 13.0 * PAUSE_UNIT));
+
+        // Circle of the resume animation (see pausefx).
+        let resume_window = model_reg.create(WindowParam::new(200, 200, || ResumeCircleWindow::new().unwrap()));
+        resume_window.set_visible(false);
+        resume_window.set_scale(pausefx::RESUME_CIRCLE_SIZE, pausefx::RESUME_CIRCLE_SIZE);
+        resume_window.set_pos(&Vector3::from(pausefx::RESUME_CIRCLE_POS));
+        let resume_window_weak = resume_window.as_weak::<ResumeCircleWindow>();
+
         let pause_window_weak = pause_window.as_weak::<PauseWindow>();
 
         let pointer = model_reg.create(PointerParam::new(&POINTER_COLOR));
@@ -1211,7 +1244,9 @@ impl Game {
 
             let (input, handle) = AudioFile::new(asset_file);
             let input = input.with_speed(song_speed);
+            let (input, pitch) = AudioPitch::new(input);
             let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume * song_info.get_music_gain());
+            let (input, gain) = AudioVolume::new(input, 1.0);
             let ts = audio_engine.add(input);
 
             let audio_info = AudioInfo {
@@ -1219,6 +1254,8 @@ impl Game {
                 speed: song_speed,
                 ts,
                 lowpass,
+                pitch,
+                gain,
             };
 
             Some(audio_info)
@@ -1254,6 +1291,7 @@ impl Game {
             paused: false,
             failed: false,
             fail_start_opt: None,
+            resume_start_opt: None,
             env_opt,
             saber_fxs,
             game_stats,
@@ -1268,6 +1306,8 @@ impl Game {
             practice: param.practice,
             pause_window,
             pause_window_weak,
+            resume_window,
+            resume_window_weak,
             pause_action,
             pointer,
             laser,
@@ -1624,9 +1664,8 @@ impl Game {
         inner.failed = true;
         inner.fail_start_opt = Some(Instant::now());
 
-        if let Some(audio_info) = &self.audio_info_opt {
-            audio_info.handle.pause();
-        }
+        // The song isn't stopped at once: AudioPitchGainEffect lowers pitch and volume over 2 s
+        // (see update and pausefx::fail_pitch_gain), then the song stops.
 
         inner.game_stats.pause();
 
@@ -1659,26 +1698,70 @@ impl Game {
         self.pause_window.set_visible(true);
     }
 
+    // Beat Saber: PauseController.Resume, the objects are shown again (HideAllBeatmapObjects(false)),
+    // the menu goes and the resume animation starts (PauseMenuManager.StartResumeAnimation, the
+    // pointer is disabled); the game goes on at its end (finish_resume).
     fn resume(&self, scene_mgr: &SceneManager, inner: &mut Inner) {
-        inner.paused = false;
-        inner.prev_pause_button = true; // The button may still be pressed.
-
         self.pause_window.set_visible(false);
-        self.pointer.set_visible(false);
         self.laser.set_visible(false);
         self.cursor.set_visible(false);
         scene_mgr.get_ui_subr().reset();
 
-        inner.game_stats.resume();
-
-        // Beat Saber: PauseController.Resume, HideAllBeatmapObjects(false).
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(false);
         }
 
+        inner.resume_start_opt = Some(Instant::now());
+        self.resume_window.set_opacity(0.0);
+        self.resume_window.set_visible(true);
+    }
+
+    // Beat Saber: PauseController.HandlePauseMenuManagerDidFinishResumeAnimation -> GamePause.Resume
+    // (song, sabers, score); the menu controllers go (PauseMenuManager.HandleResumeFromPauseAnimationDidFinish).
+    fn finish_resume(&self, inner: &mut Inner) {
+        inner.resume_start_opt = None;
+        inner.paused = false;
+        inner.prev_pause_button = true; // The button may still be pressed.
+
+        self.resume_window.set_visible(false);
+        self.pointer.set_visible(false);
+        self.laser.set_visible(false);
+        self.cursor.set_visible(false);
+
+        inner.game_stats.resume();
+
         if let Some(audio_info) = &self.audio_info_opt && !inner.start {
             audio_info.handle.play();
         }
+    }
+
+    // Resume animation (pausefx::resume_circle), true at its end.
+    fn update_resume(&self, inner: &mut Inner) -> bool {
+        let Some(resume_start) = inner.resume_start_opt else {
+            return false;
+        };
+
+        let elapsed = resume_start.elapsed().as_secs_f32();
+
+        if elapsed >= pausefx::RESUME_DURATION {
+            self.finish_resume(inner);
+            return true;
+        }
+
+        let (alpha, fill) = pausefx::resume_circle(elapsed);
+        self.resume_window.set_opacity(alpha);
+
+        self.ui_loop.add_callback({
+            let window_weak = self.resume_window_weak.clone();
+
+            move || {
+                if let Some(window) = window_weak.upgrade() {
+                    window.set_fill(fill);
+                }
+            }
+        });
+
+        false
     }
 
     fn update_saber(saber: &Saber, pose_opt: &Option<&dyn ScenePose>) {
@@ -1701,7 +1784,7 @@ impl Scene for Game {
         // Pause menu (Beat Saber: menu button, here the X button; the trigger doesn't pause).
 
         match self.pause_action.swap(PAUSE_ACTION_NONE, Ordering::Relaxed) {
-            PAUSE_ACTION_CONTINUE if inner.paused && !inner.failed => {
+            PAUSE_ACTION_CONTINUE if inner.paused && !inner.failed && inner.resume_start_opt.is_none() => {
                 self.resume(scene_mgr, inner);
             },
             PAUSE_ACTION_RESTART => {
@@ -1749,6 +1832,17 @@ impl Scene for Game {
         if let Some(fail_start) = inner.fail_start_opt {
             let elapsed = fail_start.elapsed().as_secs_f32();
 
+            // GameSongController.FailStopSong: AudioPitchGainEffect, then the song stops.
+            if let Some(audio_info) = &self.audio_info_opt {
+                let (pitch, gain) = pausefx::fail_pitch_gain(elapsed);
+                audio_info.pitch.set(pitch);
+                audio_info.gain.set(gain);
+
+                if elapsed >= pausefx::FAIL_EFFECT_DURATION {
+                    audio_info.handle.pause();
+                }
+            }
+
             // The environment goes on (rings), its events stay stopped (EnvRuntime::fail_stop).
             let ts = inner.prev_audio_ts + elapsed;
             if let Some(env) = inner.env_opt.as_mut() {
@@ -1760,6 +1854,8 @@ impl Scene for Game {
                 results = true;
             }
         }
+
+        self.update_resume(inner);
 
         if !inner.paused {
             if let Some(audio_info) = &self.audio_info_opt {
@@ -1827,7 +1923,13 @@ impl Scene for Game {
         } else {
             // Pause menu: pointer like in the main menu (none after the level failed).
 
-            if inner.fail_start_opt.is_none() {
+            if inner.resume_start_opt.is_some() {
+                // Resume animation: the menu controllers stay, without pointer (Beat Saber:
+                // PauseMenuManager.StartResumeAnimation disables the VRPointer).
+                scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, &[], scene_input);
+                self.laser.set_visible(false);
+                self.cursor.set_visible(false);
+            } else if inner.fail_start_opt.is_none() {
                 scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, &[&self.pause_window], scene_input);
             }
         }
@@ -3233,5 +3335,16 @@ fn arc_path(points: &[[f32; 3]; 7], two_segments: bool, t: f32) -> [f32; 3] {
         bezier(&points[0..4], t * 2.0)
     } else {
         bezier(&points[3..7], t * 2.0 - 1.0)
+    }
+}
+
+// Beat Saber: BeatmapDifficultyMethods.Name (level bar of the pause menu).
+fn difficulty_name(difficulty: SongDifficulty) -> &'static str {
+    match difficulty {
+        SongDifficulty::Easy => "Easy",
+        SongDifficulty::Normal => "Normal",
+        SongDifficulty::Hard => "Hard",
+        SongDifficulty::Expert => "Expert",
+        SongDifficulty::ExpertPlus => "Expert+",
     }
 }

@@ -196,6 +196,19 @@ fn load_ui_png(rel: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
     (width > 0 && height > 0).then(|| (img.into_raw(), width, height))
 }
 
+// Cover of an imported custom saber (SaberDescriptor.CoverImage, see tools/saber_import):
+// RGBA pixels, width, height.
+pub fn load_custom_saber_cover(id: &str) -> Option<(Vec<u8>, u32, u32)> {
+    if id.is_empty() {
+        return None;
+    }
+
+    let file = get_dirs().into_iter().map(|dir| dir.join(SABERS_DIR).join(id)).find_map(|dir| crate::render::model::read_custom_saber_cover(&dir))?;
+    let img = image::open(file).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    (width > 0 && height > 0).then(|| (img.into_raw(), width, height))
+}
+
 // Custom sabers imported with tools/saber_import (environments/sabers/<id>): (id, name, author),
 // sorted by name.
 pub fn list_custom_sabers() -> Vec<(String, String, String)> {
