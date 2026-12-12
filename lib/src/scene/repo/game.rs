@@ -15,7 +15,7 @@ use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::burnmark::{BurnMarkRenderer, BurnMarkShared};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
-use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, format_score};
+use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, load_custom_saber, format_score};
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
@@ -1099,8 +1099,9 @@ impl Game {
 
         // Setup sabers.
 
-        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt.clone());
-        let saber_fxs = [SaberFx::new(&mut model_reg, color_l, models_opt.clone()), SaberFx::new(&mut model_reg, color_r, models_opt.clone())];
+        let custom_saber_opt = load_custom_saber();
+        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt.clone(), custom_saber_opt.clone());
+        let saber_fxs = [SaberFx::new(&mut model_reg, color_l, models_opt.clone(), custom_saber_opt.as_ref().map(|custom| custom.trails[0].as_slice())), SaberFx::new(&mut model_reg, color_r, models_opt.clone(), custom_saber_opt.as_ref().map(|custom| custom.trails[1].as_slice()))];
 
         // Cut effects and flying texts (like in Beat Saber).
 

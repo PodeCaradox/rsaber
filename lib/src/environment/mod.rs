@@ -27,6 +27,7 @@ pub use runtime::EnvRuntime;
 
 const ENV_ENVS: &str = "RSABER_ENVS";
 const ENVS_DIR: &str = "environments";
+const SABERS_DIR: &str = "sabers"; // Custom sabers (tools/saber_import), in the environments directory.
 pub const PACK_FILE: &str = "env.json";
 
 pub fn get_dirs() -> Vec<PathBuf> {
@@ -193,6 +194,46 @@ fn load_ui_png(rel: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::open(path).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     (width > 0 && height > 0).then(|| (img.into_raw(), width, height))
+}
+
+// Custom sabers imported with tools/saber_import (environments/sabers/<id>): (id, name, author),
+// sorted by name.
+pub fn list_custom_sabers() -> Vec<(String, String, String)> {
+    let mut sabers: Vec<(String, String, String)> = Vec::new();
+
+    for dir in get_dirs() {
+        let Ok(entries) = fs::read_dir(dir.join(SABERS_DIR)) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str()).map(str::to_string) else {
+                continue;
+            };
+
+            if sabers.iter().any(|(other, _, _)| *other == id) {
+                continue; // The first directory wins.
+            }
+
+            if let Some((name, author)) = crate::render::model::read_custom_saber_info(&path) {
+                sabers.push((id, name, author));
+            }
+        }
+    }
+
+    sabers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    sabers
+}
+
+// The custom saber selected in the settings, None: the default saber.
+pub fn load_custom_saber(id: &str) -> Option<std::rc::Rc<crate::render::model::CustomSaberData>> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+
+    let dir = get_dirs().into_iter().map(|dir| dir.join(SABERS_DIR).join(id)).find(|dir| dir.join("saber.json").is_file())?;
+    crate::render::model::CustomSaberData::load(&dir).map(std::rc::Rc::new)
 }
 
 // Note, bomb and saber models imported from Beat Saber (see tools/bs_env_import).

@@ -412,6 +412,7 @@ export component SettingsWindow inherits WindowBase {
     in-out property<bool> no-huds: false;
     in-out property<bool> advanced-hud: false;
     in property<string> trail-text: "50 %";
+    in property<string> saber-text: "Standard";
     in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
     // Settings
     in property<string> room-x-text: "0,00 m";
@@ -676,6 +677,18 @@ export component SettingsWindow inherits WindowBase {
 
                     step(dir) => {
                         root.step("trail", dir);
+                    }
+                }
+
+                Separator {}
+
+                // Custom sabers (imported .saber files, see tools/saber_import).
+                StepperRow {
+                    label: "Säbel";
+                    value: root.saber-text;
+
+                    step(dir) => {
+                        root.step("saber", dir);
                     }
                 }
             }

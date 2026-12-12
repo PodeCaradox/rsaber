@@ -99,11 +99,23 @@ pub fn create_stats_window(model_reg: &mut ModelRegistry, stats: StatsRc, ui_loo
     });
 }
 
-pub fn create_saber(model_reg: &mut ModelRegistry, color_l: &Color, color_r: &Color, models_opt: Option<Rc<BsModels>>) -> (Rc<Saber>, Rc<Saber>) {
+pub fn create_saber(model_reg: &mut ModelRegistry, color_l: &Color, color_r: &Color, models_opt: Option<Rc<BsModels>>, custom_opt: Option<Rc<CustomSaberData>>) -> (Rc<Saber>, Rc<Saber>) {
     // Shaded like the saber of Beat Saber (see Saber), with the imported model if available.
 
     let saber_l = model_reg.create(SaberParam::new(color_l).with_models(models_opt.clone()));
     let saber_r = model_reg.create(SaberParam::new(color_r).with_models(models_opt));
 
+    // A custom saber (imported .saber) is drawn instead in the game.
+
+    if let Some(custom) = custom_opt {
+        saber_l.set_custom(model_reg.create(CustomSaberParam::new(Rc::clone(&custom), 0, color_l)));
+        saber_r.set_custom(model_reg.create(CustomSaberParam::new(custom, 1, color_r)));
+    }
+
     (saber_l, saber_r)
+}
+
+// The custom saber selected in the settings (Settings.custom_saber), None: the default saber.
+pub fn load_custom_saber() -> Option<Rc<CustomSaberData>> {
+    crate::environment::load_custom_saber(&crate::settings::Settings::get().custom_saber)
 }
