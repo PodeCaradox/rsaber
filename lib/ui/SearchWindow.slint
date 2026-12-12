@@ -335,7 +335,12 @@ component Stat {
     in property<bool> imported-icon; // Sprite of the own Beat Saber installation (not tinted).
     in property<string> value;
 
-    width: 180px;
+    // Beat Saber: 18 units per stat; narrower when the detail area is narrower (it must not
+    // push the difficulties over the right edge).
+    horizontal-stretch: 1;
+    min-width: 0px;
+    max-width: 180px;
+    preferred-width: 180px;
     height: 60px;
 
     Image {
@@ -350,7 +355,7 @@ component Stat {
 
     BsText {
         x: 37px;
-        width: 130px;
+        width: Math.max(0px, parent.width - 37px);
         height: parent.height;
         text: root.value == "" ? "-" : root.value;
         color: #ffffff80;
@@ -396,9 +401,11 @@ component DifficultyButton {
     callback clicked();
 
     horizontal-stretch: 1;
+    min-width: 0px;
 
     BsText {
         text: root.text;
+        width: parent.width;
         // Beat Saber: BeatmapDifficultySegmentedControl (TextSegmentedControl _fontSize 3, no cell
         // background), text colors of the SelectableTextCell clips.
         font-size: 30px;

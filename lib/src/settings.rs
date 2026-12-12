@@ -172,7 +172,7 @@ impl Default for Settings {
             no_fail: false,
             modifiers: Vec::new(),
             favorites: Vec::new(),
-            show_perf: true,
+            show_perf: false,
             player_height: 1.8,
             auto_player_height: false,
             left_handed: false,
