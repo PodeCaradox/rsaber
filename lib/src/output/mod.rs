@@ -8,6 +8,9 @@ use wgpu::{Adapter, Features, Limits, TextureFormat, TextureView};
 mod output_device;
 pub use output_device::*;
 
+#[cfg_attr(not(feature = "xr"), allow(dead_code))]
+mod saberpose;
+
 cfg_select! {
     feature = "window" => {
         mod window;

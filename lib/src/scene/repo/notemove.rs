@@ -484,6 +484,13 @@ pub fn obstacle_y_height(layer: f32, height: f32, jump_offset_y: f32) -> (f32, f
     (y, h)
 }
 
+// Walls: like obstacle_y_height(), with the bottom (line_y(layer) - 0.15) and height in m.
+pub fn obstacle_y_height_m(bottom: f32, height: f32, jump_offset_y: f32) -> (f32, f32) {
+    let y = (bottom + jump_offset_y).max(OBSTACLE_MIN_Y);
+    let h = height.min(OBSTACLE_TOP_Y - y);
+    (y, h)
+}
+
 // --- Notes ----------------------------------------------------------------------------------
 
 // A note, bomb or chain link (NoteSpawnData and the values of NoteJump.Init).
@@ -965,6 +972,11 @@ mod tests {
         assert!(close(y, 0.1, 1.0e-6) && close(h, 3.0, 1.0e-6));
         let (y, h) = obstacle_y_height(2.0, 3.0, 0.0);
         assert!(close(y, 1.3, 1.0e-6) && close(h, 1.8, 1.0e-6));
+        // Clamped with the jump offset (player height): bottom >= 0.1 m, top <= 3.1 m.
+        let (y, h) = obstacle_y_height_m(0.1, 3.0, -0.2);
+        assert!(close(y, 0.1, 1.0e-6) && close(h, 3.0, 1.0e-6));
+        let (y, h) = obstacle_y_height_m(0.1, 3.0, 0.3);
+        assert!(close(y, 0.4, 1.0e-6) && close(h, 2.7, 1.0e-6));
         let (y, _) = obstacle_y_height(0.0, 5.0, -0.2);
         assert!(close(y, 0.1, 1.0e-6));
         // Arcs: linear.

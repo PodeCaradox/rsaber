@@ -19,7 +19,7 @@ use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, Sce
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
-use super::cutfx::CutFx;
+use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
 use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
 use super::notemove as nm;
@@ -33,6 +33,7 @@ const GRID_SIZE: f32 = 0.6; // [m]
 const OBJ_SIZE: f32 = 0.5; // [m]
 const OBSTACLE_FLOOR: f32 = 0.1; // [m]
 const OBSTACLE_TOP: f32 = 3.1; // [m], Beat Saber: highest top of the walls
+const OBSTACLE_WIDTH_FACTOR: f32 = 0.98; // Beat Saber: ObstacleController.Init (_width * 0.98)
 
 const OUTLINE_WIDTH: f32 = 0.05; // Beat Saber: StretchableObstacle._edgeSize
 
@@ -334,6 +335,10 @@ struct ObstacleInfo {
     x: f32,
     z: f32,
     offset_y: f32,
+    // Normal walls (no custom geometry, no rotation): bottom without the jump offset and
+    // height [m], clamped with the jump offset like Beat Saber (GetObstacleSpawnData).
+    clamp_opt: Option<(f32, f32)>,
+    scale_xy: (f32, f32),
     color: Color,
     obstacle: Rc<Obstacle>,
 }
@@ -886,7 +891,12 @@ impl Game {
             if !obstacle_data.has_custom_geometry() {
                 z = z.max(OBSTACLE_FLOOR);
                 scale_z = scale_z.min(OBSTACLE_TOP - z);
+
+                // Beat Saber: ObstacleController.Init, the wall is 2 % narrower than its lines.
+                scale_x *= OBSTACLE_WIDTH_FACTOR;
             }
+
+            let clamp_opt = (!obstacle_data.has_custom_geometry() && obstacle_data.get_rot_opt().is_none()).then(|| (obstacle_data.get_y() * GRID_SIZE + OBSTACLE_FLOOR, obstacle_data.get_height() * GRID_SIZE));
 
             // Make really small objects visible.
 
@@ -931,6 +941,8 @@ impl Game {
                 x,
                 z,
                 offset_y,
+                clamp_opt,
+                scale_xy: (scale_x.max(OBSTACLE_SCALE_MIN), scale_y.max(OBSTACLE_SCALE_MIN)),
                 color: *color,
                 obstacle,
             });
@@ -2587,7 +2599,17 @@ impl Obj for ObstacleObj {
 
         let song_time = if !test { audio_ts } else { obstacle_info.ts_start };
         let front = jv.obstacle_z(obstacle_info.ts_start, obstacle_info.duration, song_time) + game_stats.head[2];
-        let pos = Vector3::new(obstacle_info.x, front + obstacle_info.offset_y, obstacle_info.z + game_stats.jump_offset_y);
+        let z = match obstacle_info.clamp_opt {
+            // Beat Saber (GetObstacleSpawnData): the bottom is at least 0.1 m, the top at most 3.1 m.
+            Some((bottom, height)) => {
+                let (y, h) = nm::obstacle_y_height_m(bottom, height, game_stats.jump_offset_y);
+                obstacle_info.obstacle.set_scale(obstacle_info.scale_xy.0, obstacle_info.scale_xy.1, h.max(OBSTACLE_SCALE_MIN));
+                y + 0.5 * h
+            },
+            None => obstacle_info.z + game_stats.jump_offset_y,
+        };
+
+        let pos = Vector3::new(obstacle_info.x, front + obstacle_info.offset_y, z);
         obstacle_info.obstacle.set_pos(&pos);
 
         // Saber in the wall like in Beat Saber (ObstacleSaberSparkleEffectManager): rumble,
@@ -3016,7 +3038,7 @@ impl GameStats {
         // the note, the score flies away.
 
         let lifetime_mul = (cube_info.time_to_next.get() + 0.1).clamp(0.5, 2.0);
-        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &cube_info.color, lifetime_mul);
+        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &cube_info.color, lifetime_mul, CUT_COUNTS_NOTE);
         self.flying_texts.spawn_score(id, score, &cut_info.point);
 
         self.changed();
@@ -3055,7 +3077,7 @@ impl GameStats {
         let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], link_pos, link_rot, cut_info.center_dist, self.time, link_info.ts, &ScoreDef::CHAIN_LINK);
 
         let lifetime_mul = (link_info.time_to_next + 0.1).clamp(0.5, 2.0);
-        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &link_info.color, lifetime_mul);
+        self.cut_fx.spawn_note_cut(&cut_info.point, &cut_info.normal, &cut_info.saber_dir, cut_info.saber_speed, &link_info.color, lifetime_mul, CUT_COUNTS_LINK);
         self.flying_texts.spawn_score(id, score, &cut_info.point);
 
         self.changed();

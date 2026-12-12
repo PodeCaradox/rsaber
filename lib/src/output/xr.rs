@@ -16,6 +16,7 @@ use android_activity::AndroidApp;
 
 use crate::{APP_NAME, APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, Main};
 use crate::scene::{SceneInput, ScenePose, ScenePoseScroll};
+use crate::output::saberpose::{ControllerKind, saber_pose};
 use crate::output::{DEPTH_FORMAT, NEAR_Z, FAR_Z, Frame, OutputDevice, OutputDeviceRc, OutputInfo, ViewMat, get_default_features, get_default_limits, get_sample_count};
 
 type OutputViewMat = [ViewMat; 2];
@@ -33,6 +34,7 @@ const TRIGGER_RELEASE: f32 = 0.2;
 // - RSABER_RESOLUTION: render size per eye, e.g. "2160x2160".
 // - RSABER_REFRESH_RATE: requested display refresh rate [Hz], e.g. "120" (only if the runtime allows switching).
 const ENV_RESOLUTION: &str = "RSABER_RESOLUTION";
+const ENV_SABER_POSE: &str = "RSABER_SABER_POSE"; // "aim": older rsaber saber pose (aim pose, 45 degrees).
 const ENV_REFRESH_RATE: &str = "RSABER_REFRESH_RATE";
 
 const WGPU_FORMATS: [TextureFormat; 2] = [TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb];
@@ -68,6 +70,9 @@ pub struct XROutput {
     xr_right_haptic: openxr::Action<openxr::Haptic>,
     xr_time_conv: bool, // Is xr_inst.now() usable? See calc_display_instant().
     xr_inst: openxr::Instance,
+    legacy_pose: bool,
+    profile_kinds: [(openxr::Path, ControllerKind); 3],
+    hand_paths: [openxr::Path; 2],
 }
 
 struct Inner {
@@ -592,11 +597,26 @@ impl XROutput {
 
         let mut xr_ok = false;
 
+        // Saber pose like Beat Saber: the grip pose with the default offset of the controller
+        // manufacturer (see saberpose.rs). RSABER_SABER_POSE=aim: the older rsaber pose (aim
+        // pose turned by 45 degrees).
+        let legacy_pose = env::var(ENV_SABER_POSE).is_ok_and(|v| v == "aim");
+        let pose_path = if legacy_pose { "/input/aim/pose" } else { "/input/grip/pose" };
+        let profile_kinds = [
+            (xr_inst.string_to_path("/interaction_profiles/oculus/touch_controller").expect("OpenXR string_to_path() failed"), ControllerKind::Oculus),
+            (xr_inst.string_to_path("/interaction_profiles/valve/frame_controller_valve").expect("OpenXR string_to_path() failed"), ControllerKind::Valve),
+            (xr_inst.string_to_path("/interaction_profiles/valve/index_controller").expect("OpenXR string_to_path() failed"), ControllerKind::Valve),
+        ];
+        let hand_paths = [
+            xr_inst.string_to_path("/user/hand/left").expect("OpenXR string_to_path() failed"),
+            xr_inst.string_to_path("/user/hand/right").expect("OpenXR string_to_path() failed"),
+        ];
+
         for (interaction_profile, aim, click, scroll_opt, haptic, trigger_opt, pause_paths) in [ // TODO: use const structs here
             // Generic
             (
                 "/khr/simple_controller",
-                "/input/aim/pose",
+                pose_path,
                 "/input/select/click",
                 None,
                 "/output/haptic",
@@ -608,7 +628,7 @@ impl XROutput {
             // Sony_PlayStationVR2: SteamVR PSVR2: It doesn't have dedicated interaction profile, but it can emulate oculus/touch_controller.
             (
                 "/oculus/touch_controller",
-                "/input/aim/pose",
+                pose_path,
                 "/input/trigger/value",
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
@@ -619,7 +639,7 @@ impl XROutput {
             // Valve_SteamFrame
             (
                 "/valve/frame_controller_valve",
-                "/input/aim/pose",
+                pose_path,
                 "/input/trigger/click",
                 Some(("/input/thumbstick/x", "/input/thumbstick/y")),
                 "/output/haptic",
@@ -787,6 +807,9 @@ impl XROutput {
             xr_right_haptic,
             xr_time_conv,
             xr_inst,
+            legacy_pose,
+            profile_kinds,
+            hand_paths,
         }
     }
 
@@ -1033,8 +1056,8 @@ impl XROutput {
 
         let pause = self.xr_pause.state(&self.xr_session, openxr::Path::NULL).is_ok_and(|state| state.current_state);
 
-        let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), pause, scroll_l, &self.xr_left_haptic);
-        let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), pause, scroll_r, &self.xr_right_haptic);
+        let pose_l_opt = self.calc_pose(focused, origin, &left_location, (click_l, firm_l), pause, scroll_l, &self.xr_left_haptic, 0);
+        let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), pause, scroll_r, &self.xr_right_haptic, 1);
 
         
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos, head_m);
@@ -1074,7 +1097,18 @@ impl XROutput {
         )
     }
 
-    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: (bool, bool), pause: bool, scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>) -> Option<XRPose> {
+    // Manufacturer of the controller of a hand (Beat Saber: UnityXRController.manufacturer), from
+    // the interaction profile the runtime uses.
+    fn controller_kind(&self, hand: usize) -> ControllerKind {
+        let Ok(profile) = self.xr_session.current_interaction_profile(self.hand_paths[hand]) else {
+            return ControllerKind::Unknown;
+        };
+
+        self.profile_kinds.iter().find(|(path, _)| *path == profile).map_or(ControllerKind::Unknown, |(_, kind)| *kind)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn calc_pose(&self, focused: bool, origin: &Origin, location: &openxr::SpaceLocation, click: (bool, bool), pause: bool, scroll: ScenePoseScroll, haptic: &openxr::Action<openxr::Haptic>, hand: usize) -> Option<XRPose> {
         if focused && location.location_flags.contains(openxr::SpaceLocationFlags::POSITION_VALID | openxr::SpaceLocationFlags::ORIENTATION_VALID) {
             let offset = Quaternion::from_angle_x(Deg(-45.0));
 
@@ -1087,7 +1121,13 @@ impl XROutput {
             let origin_rot_inv = origin.rot.conjugate();
 
             let pos = origin_rot_inv * (Vector3::new(xr_pos.x, -xr_pos.z, xr_pos.y) - origin.pos); // inverse(origin.rot) * inverse(origin.pos) * xr_pos
-            let rot = origin_rot_inv * Quaternion::new(xr_rot.w, xr_rot.x, -xr_rot.z, xr_rot.y) * offset;
+            let rot = origin_rot_inv * Quaternion::new(xr_rot.w, xr_rot.x, -xr_rot.z, xr_rot.y);
+
+            let (pos, rot) = if self.legacy_pose {
+                (pos, rot * offset)
+            } else {
+                saber_pose(pos, rot, self.controller_kind(hand), hand == 0)
+            };
 
             Some(XRPose::new(&pos, &rot, click, pause, scroll, self.xr_session.clone(), haptic.clone()))
         } else {

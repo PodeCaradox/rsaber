@@ -22,13 +22,19 @@ use super::debrisfx::DebrisFx;
 
 type V3 = Vector3<f32>;
 
-const MAX_PARTICLES: usize = 320;
+// Beat Saber: the particle systems of the sparkles and the explosion hold 500 particles each
+// (maxNumParticles), the core 10, plus the burn mark sparkles.
+const MAX_PARTICLES: usize = 500 + 500 + 10 + BURN_SPARKLE_MAX;
 
 // Stretched particles: length = size * length scale + speed * velocity scale.
 const VELOCITY_SCALE: f32 = 0.05;
 
-// Sparkles (Beat Saber: 150 per cut).
-const SPARKLE_COUNT: usize = 32;
+// Particles per cut (Beat Saber: NoteCutCoreEffectsSpawner.HandleNoteWasCut): notes and chain
+// heads 150 sparkles and 50 explosion particles, chain links 50 and 20.
+pub const CUT_COUNTS_NOTE: (usize, usize) = (150, 50);
+pub const CUT_COUNTS_LINK: (usize, usize) = (50, 20);
+
+// Sparkles.
 const SPARKLE_SPEED: (f32, f32) = (5.0, 15.0); // [m/s]
 const SPARKLE_SIZE: f32 = 0.015; // [m]
 const SPARKLE_ARC: (f32, f32) = (40.0, 170.0); // [deg]
@@ -36,8 +42,12 @@ const SPARKLE_RADIUS: f32 = 0.5; // [m]
 const SPARKLE_OFFSET: f32 = 0.2; // [m] (behind the cut point)
 const SPARKLE_LIFETIME: (f32, f32) = (0.8, 1.2); // Multiplied by the time to the next note.
 
-// Explosion (Beat Saber: 50 per cut).
-const EXPLOSION_COUNT: usize = 12;
+// Sparkles: noise module (strength 1, frequency 1, scroll speed 0.1).
+const SPARKLE_NOISE_STRENGTH: f32 = 1.0; // [m/s]
+const SPARKLE_NOISE_FREQUENCY: f32 = 1.0; // [1/m]
+const SPARKLE_NOISE_SCROLL: f32 = 0.1; // [1/s]
+
+// Explosion.
 const EXPLOSION_SPEED: (f32, f32) = (8.0, 10.0); // [m/s]
 const EXPLOSION_LIFETIME: (f32, f32) = (0.3, 0.6); // [s]
 const EXPLOSION_RADIUS: f32 = 0.25; // [m]
@@ -100,7 +110,10 @@ enum Shape {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Cut, // Moves straight, fades out linearly.
+    Sparkle, // Cut sparkles: moves with noise, alpha 0 -> 1 (3 %) -> 0.
+    Explosion, // Cut explosion: alpha 0 until 4.1 %, 1 at 6.8 %, then -> 0.
+    Core, // Cut core: alpha 1 -> 0.251 (49.1 %) -> 0.
+    Cut, // Moves straight, fades out linearly (saber in a wall).
     Bomb, // Moves straight, fades in and out (squared alpha).
     BurnSparkle, // Falls, stretched along the velocity, fades out squared.
     ClashSparkle, // Like BurnSparkle.
@@ -112,7 +125,7 @@ impl Kind {
         match self {
             Kind::BurnSparkle => Some((BURN_SPARKLE_GRAVITY, BURN_SPARKLE_VELOCITY_SCALE)),
             Kind::ClashSparkle => Some((CLASH_GRAVITY, CLASH_VELOCITY_SCALE)),
-            Kind::Cut | Kind::Bomb => None,
+            Kind::Sparkle | Kind::Explosion | Kind::Core | Kind::Cut | Kind::Bomb => None,
         }
     }
 }
@@ -145,6 +158,7 @@ pub struct CutFx {
     burn: BurnFx,
     burn_colors: [[f32; 3]; 2], // Beat Saber: ColorForSaberType
     burn_sparkles: usize, // Alive
+    time: f32, // [s] for the noise
 }
 
 impl CutFx {
@@ -172,6 +186,7 @@ impl CutFx {
             burn,
             burn_colors: saber_colors.map(|color| color.0.map(|c| c.clamp(0.0, 1.0))),
             burn_sparkles: 0,
+            time: 0.0,
         }
     }
 
@@ -226,12 +241,13 @@ impl CutFx {
         self.next = (index + 1) % len;
     }
 
-    fn spawn_streak(&mut self, pos: V3, vel: V3, lifetime: f32, size: f32, length_scale: f32, color: [f32; 3]) {
+    #[expect(clippy::too_many_arguments)]
+    fn spawn_streak(&mut self, kind: Kind, pos: V3, vel: V3, lifetime: f32, size: f32, length_scale: f32, color: [f32; 3]) {
         let speed = vel.magnitude();
         let dir = if speed > 1.0e-6 { vel / speed } else { V3::unit_z() };
 
         self.spawn(Particle {
-            kind: Kind::Cut,
+            kind,
             shape: Shape::Streak,
             pos,
             vel,
@@ -245,7 +261,9 @@ impl CutFx {
     }
 
     // Good cut of a note. lifetime_mul: time to the next note + 0.1 s, clamped to 0.5..2.
-    pub fn spawn_note_cut(&mut self, point: &V3, normal: &V3, saber_dir: &V3, saber_speed: f32, color: &Color, lifetime_mul: f32) {
+    // counts: sparkles and explosion particles (CUT_COUNTS_NOTE, CUT_COUNTS_LINK).
+    #[expect(clippy::too_many_arguments)]
+    pub fn spawn_note_cut(&mut self, point: &V3, normal: &V3, saber_dir: &V3, saber_speed: f32, color: &Color, lifetime_mul: f32, (sparkle_count, explosion_count): (usize, usize)) {
         let color = color.0;
 
         let up = if saber_dir.magnitude2() > 0.5 { *saber_dir } else { V3::unit_z() };
@@ -256,7 +274,7 @@ impl CutFx {
 
         let origin = point - up * SPARKLE_OFFSET;
 
-        for _ in 0..SPARKLE_COUNT {
+        for _ in 0..sparkle_count {
             let angle = self.rand_range(SPARKLE_ARC).to_radians();
             let dir = right * angle.cos() + up * angle.sin();
             let dir = (dir + self.rand_dir() * 0.05).normalize();
@@ -264,24 +282,24 @@ impl CutFx {
             let speed = self.rand_range(SPARKLE_SPEED);
             let lifetime = self.rand_range(SPARKLE_LIFETIME) * lifetime_mul;
 
-            self.spawn_streak(pos, dir * speed, lifetime, SPARKLE_SIZE, 1.0, color);
+            self.spawn_streak(Kind::Sparkle, pos, dir * speed, lifetime, SPARKLE_SIZE, 1.0, color);
         }
 
         // Explosion.
 
-        for _ in 0..EXPLOSION_COUNT {
+        for _ in 0..explosion_count {
             let dir = self.rand_dir();
             let pos = point + dir * (EXPLOSION_RADIUS * self.rand().cbrt());
             let speed = self.rand_range(EXPLOSION_SPEED);
             let lifetime = self.rand_range(EXPLOSION_LIFETIME);
 
-            self.spawn_streak(pos, dir * speed, lifetime, SPARKLE_SIZE, EXPLOSION_LENGTH_SCALE, color);
+            self.spawn_streak(Kind::Explosion, pos, dir * speed, lifetime, SPARKLE_SIZE, EXPLOSION_LENGTH_SCALE, color);
         }
 
         // Core.
 
         self.spawn(Particle {
-            kind: Kind::Cut,
+            kind: Kind::Core,
             shape: Shape::Core,
             pos: point - up * CORE_OFFSET,
             vel: up * saber_speed,
@@ -372,7 +390,7 @@ impl CutFx {
             let lifetime = self.rand_range(WALL_LIFETIME);
             let c = color.0;
 
-            self.spawn_streak(*point, dir * speed, lifetime, SPARKLE_SIZE, 1.0, [c[0] * 1.5, c[1] * 1.5, c[2] * 1.5]);
+            self.spawn_streak(Kind::Cut, *point, dir * speed, lifetime, SPARKLE_SIZE, 1.0, [c[0] * 1.5, c[1] * 1.5, c[2] * 1.5]);
         }
     }
 
@@ -432,6 +450,9 @@ impl CutFx {
     }
 
     pub fn update(&mut self, dt: f32) {
+        self.time += dt;
+        let noise_time = self.time * SPARKLE_NOISE_SCROLL;
+
         if let Some(debris) = &mut self.debris_opt {
             debris.update(dt);
         }
@@ -470,8 +491,15 @@ impl CutFx {
 
             particle.pos += particle.vel * dt;
 
+            // Beat Saber: noise module of the sparkles (position amount 1), a smooth random
+            // field added to the movement.
+            if particle.kind == Kind::Sparkle {
+                particle.pos += noise_vec(particle.pos * SPARKLE_NOISE_FREQUENCY, noise_time) * (SPARKLE_NOISE_STRENGTH * dt);
+            }
+
             let t = particle.age / particle.lifetime;
             let fade = match particle.kind {
+                Kind::Sparkle | Kind::Explosion | Kind::Core => cut_alpha(particle.kind, t) * GAIN,
                 Kind::Cut => (1.0 - t) * GAIN,
                 Kind::Bomb => {
                     let alpha = if t < BOMB_ALPHA_PEAK { t / BOMB_ALPHA_PEAK } else { (1.0 - t) / (1.0 - BOMB_ALPHA_PEAK) };
@@ -506,6 +534,88 @@ impl CutFx {
             }
 
             light.set_visible(true);
+        }
+    }
+}
+
+// Alpha over the lifetime t (0..1) of the cut particles (Beat Saber: color gradients of the
+// particle systems of NoteCutParticlesEffect).
+fn cut_alpha(kind: Kind, t: f32) -> f32 {
+    fn keys(t: f32, keys: &[(f32, f32)]) -> f32 {
+        if t <= keys[0].0 {
+            return keys[0].1;
+        }
+
+        for w in keys.windows(2) {
+            let ((t0, a0), (t1, a1)) = (w[0], w[1]);
+            if t <= t1 {
+                return a0 + (a1 - a0) * (t - t0) / (t1 - t0);
+            }
+        }
+
+        keys[keys.len() - 1].1
+    }
+
+    match kind {
+        Kind::Sparkle => keys(t, &[(0.0, 0.0), (0.03, 1.0), (1.0, 0.0)]),
+        Kind::Explosion => keys(t, &[(0.041, 0.0), (0.068, 1.0), (1.0, 0.0)]),
+        Kind::Core => keys(t, &[(0.0, 1.0), (0.491, 0.251), (1.0, 0.0)]),
+        _ => 1.0 - t,
+    }
+}
+
+// Smooth noise in -1..1 (value noise with smoothstep interpolation).
+fn hash(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ (z as u32).wrapping_mul(0xCB1A_B31F) ^ seed;
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5BD1_E995);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+fn value_noise(p: V3, seed: u32) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (ix, iy, iz) = (fx as i32, fy as i32, fz as i32);
+    let s = |v: f32| v * v * (3.0 - 2.0 * v);
+    let (u, v, w) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+
+    let c = |dx: i32, dy: i32, dz: i32| hash(ix + dx, iy + dy, iz + dz, seed);
+    lerp(
+        lerp(lerp(c(0, 0, 0), c(1, 0, 0), u), lerp(c(0, 1, 0), c(1, 1, 0), u), v),
+        lerp(lerp(c(0, 0, 1), c(1, 0, 1), u), lerp(c(0, 1, 1), c(1, 1, 1), u), v),
+        w,
+    )
+}
+
+fn noise_vec(p: V3, time: f32) -> V3 {
+    let p = p + V3::new(time, time, time);
+    V3::new(value_noise(p, 0x1234_5678), value_noise(p, 0x9ABC_DEF0), value_noise(p, 0x0F1E_2D3C))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_alpha_curves() {
+        assert_eq!(cut_alpha(Kind::Sparkle, 0.0), 0.0);
+        assert!((cut_alpha(Kind::Sparkle, 0.03) - 1.0).abs() < 1.0e-6);
+        assert!((cut_alpha(Kind::Sparkle, 0.515) - 0.5).abs() < 1.0e-3);
+        assert_eq!(cut_alpha(Kind::Explosion, 0.02), 0.0);
+        assert!((cut_alpha(Kind::Explosion, 0.068) - 1.0).abs() < 1.0e-6);
+        assert!((cut_alpha(Kind::Core, 0.491) - 0.251).abs() < 1.0e-6);
+        assert!(cut_alpha(Kind::Core, 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn noise_is_bounded_and_smooth() {
+        for i in 0..100 {
+            let p = V3::new(i as f32 * 0.37, i as f32 * 0.11, -(i as f32) * 0.23);
+            let n = noise_vec(p, 0.0);
+            assert!(n.x.abs() <= 1.0 && n.y.abs() <= 1.0 && n.z.abs() <= 1.0);
+            let d = noise_vec(p + V3::new(0.001, 0.0, 0.0), 0.0) - n;
+            assert!(d.x.abs() < 0.01 && d.y.abs() < 0.01 && d.z.abs() < 0.01);
         }
     }
 }
