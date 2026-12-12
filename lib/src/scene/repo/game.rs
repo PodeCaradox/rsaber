@@ -21,7 +21,7 @@ use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, Obst
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::CutFx;
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, check_saber_clash, clash_effect_pos, obstacle_counts_for_head, speed_to_volume};
+use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
 use super::notemove as nm;
 use super::saberfx::SaberFx;
 use crate::settings::Settings;
@@ -57,12 +57,6 @@ const ARC_MID_MOD_Z: f32 = 0.15;
 const ARC_MID_MOD_Y: f32 = 0.25;
 const ARC_MID_MOD_X: f32 = 0.25;
 const ARC_WIDTH: f32 = 0.15; // [m]
-// Beat Saber: SliderIntensityEffect of the slider prefabs (_shortSliderHeadIntensity,
-// _longSliderHeadIntensity, _tailIntensity); an arc is long if it lasts at least the half jump
-// duration (SliderIntensityEffect.Init).
-const ARC_SHORT_HEAD_INTENSITY: f32 = 1.0;
-const ARC_LONG_HEAD_INTENSITY: f32 = 0.5;
-const ARC_TAIL_INTENSITY: f32 = 1.5;
 // Beat Saber: SliderShaderHelper.SetInitialProperties, fade at an end of the arc [m] (with a note
 // there / without), only at ends without a connected arc (_FadeoutMode).
 const ARC_FADE_WITH_NOTE: f32 = 0.4;
@@ -320,7 +314,9 @@ struct ArcInfo {
     head_x: f32, // Line and layer of the head in the map (see CubeInfo.grid).
     head_z: f32,
     color: Color,
-    head_intensity: f32,
+    half_jump_duration: f32, // [s] At the head (SliderIntensityEffect.Init: long or short arc)
+    tail_rise: f32, // [m] Rise of the tail during the jump without the jump offset
+    z_len: f32, // [m] Distance from the head to the tail along the track (_SliderZLength)
     points: [[f32; 3]; 7], // Control points in the space of the arc (x, height, distance from the head).
     two_segments: bool,
     segments_index: u16,
@@ -796,11 +792,6 @@ impl Game {
                 NoteType::Right => (1, color_r),
             };
 
-            let head_intensity = if tail_ts - head_ts < head_jv.half_jump_duration {
-                ARC_SHORT_HEAD_INTENSITY
-            } else {
-                ARC_LONG_HEAD_INTENSITY
-            };
 
             let arc = model_reg.create(ArcRibbonParam::new().with_models(models_opt.clone()));
 
@@ -832,7 +823,9 @@ impl Game {
                 head_x,
                 head_z,
                 color: *color,
-                head_intensity,
+                half_jump_duration: head_jv.half_jump_duration,
+                tail_rise: nm::highest_jump_y(slider.tail_y) - nm::line_y(slider.tail_y),
+                z_len: (tail_ts - head_ts) * head_jv.njs,
                 points,
                 two_segments,
                 segments_index,
@@ -2011,6 +2004,7 @@ impl Obj for CubeObj {
 
                 if !self.missed {
                     game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def, cube_info.ts);
+                    game_stats.arc_head_event(cube_info, false);
                 }
 
                 return UpdateResult::Remove;
@@ -2022,6 +2016,7 @@ impl Obj for CubeObj {
             if !self.missed && cube_info.ts + MISSED_TIME_OFFSET < audio_ts {
                 self.missed = true;
                 game_stats.miss(self.voice, &self.last_pos, &cube_info.score_def, cube_info.ts);
+                game_stats.arc_head_event(cube_info, false);
                 self.voice = HitVoice::Done;
             }
         }
@@ -2090,6 +2085,7 @@ impl Obj for CubeObj {
                 game_stats.good_cut(index, &cut_info, &pos, &rot, self.voice, cube_info, saber_index);
             } else {
                 game_stats.bad_cut(&cut_info, self.voice, &cube_info.score_def, cube_info.ts);
+                game_stats.arc_head_event(cube_info, false);
             }
 
             self.voice = HitVoice::Done;
@@ -2436,19 +2432,24 @@ impl Obj for LinkSlicedObj {
 }
 
 // Arc: the ribbon moves in the vertex shader (see p_arc.wgsl), here the instance data, the
-// intensity and the vibration are updated.
+// intensity (see ArcIntensity), the saber attraction and the vibration are updated.
 struct ArcObj {
     arc_info: Rc<ArcInfo>,
-    attracting: bool, // Beat Saber: SliderController._attractingSaber.
+    intensity: ArcIntensity,
+    head_event_done: bool,
+    saber_point_opt: Option<FixedSmoothV3>, // Beat Saber: SliderController._closeSmoothedSaberInteractionPos
 }
 
 impl ArcObj {
     fn new(arc_info: Rc<ArcInfo>) -> Self {
         arc_info.arc.set_visible(true, arc_info.segments_index);
+        let intensity = ArcIntensity::new(arc_info.tail_ts - arc_info.head_ts, arc_info.half_jump_duration, arc_info.has_head_note);
 
         Self {
             arc_info,
-            attracting: false,
+            intensity,
+            head_event_done: false,
+            saber_point_opt: None,
         }
     }
 }
@@ -2469,19 +2470,39 @@ impl Obj for ArcObj {
             return UpdateResult::Remove;
         }
 
-        // Beat Saber: SliderIntensityEffect, from the head to the tail intensity.
+        // Beat Saber: SliderController.HandleNoteWasCut / HandleNoteWasMissed of the head note (same
+        // color and position).
 
-        let progress = ((audio_ts - arc_info.head_ts) / (arc_info.tail_ts - arc_info.head_ts)).clamp(0.0, 1.0);
-        let intensity = arc_info.head_intensity + (ARC_TAIL_INTENSITY - arc_info.head_intensity) * progress;
+        if !self.head_event_done && let Some((.., good)) = game_stats.arc_head_events.iter().find(|(ts, note_type, x, z, _)| (ts - arc_info.head_ts).abs() < 1.0e-3 && *note_type == arc_info.note_type && (x - arc_info.head_x).abs() < 1.0e-3 && (z - arc_info.head_z).abs() < 1.0e-3) {
+            self.head_event_done = true;
+            self.intensity.head_cut(*good, audio_ts);
+        }
+
+        self.intensity.update(audio_ts, arc_info.head_ts);
+        let intensity = self.intensity.color_intensity();
+
+        // Beat Saber: the saber interaction point (70 % along the blade of the saber of the arc
+        // color), smoothed in the fixed updates, attracts the arc and fades it nearby.
+
+        let saber_point = match game_stats.get_blade(arc_info.saber_index) {
+            Some((bottom, top)) => {
+                let target = saber_interaction_point(bottom, top);
+                let smooth = self.saber_point_opt.get_or_insert_with(|| FixedSmoothV3::new(target));
+                smooth.update(target, game_stats.dt);
+                smooth.value()
+            },
+            None => Vector3::new(0.0, -1000.0, 0.0),
+        };
+
+        let attraction = if self.intensity.is_attracting() { 1.0 } else { 0.0 };
 
         // Beat Saber: the notes (and so the arcs) are moved up/down for the player height.
         let jump_offset_y = game_stats.jump_offset_y;
         let p = &arc_info.points.map(|point| [point[0], point[1] + jump_offset_y, point[2]]);
         let color = arc_info.color.0;
 
-        // The arc moves like its notes (see p_arc.wgsl): linear with the NJS, during the first
-        // half of the jump it rises from the floor. Its head arrives with the note center.
-        let hj_dist = jv.half_jump_distance();
+        // The arc moves like its notes (see p_arc.wgsl): linear with the NJS, every point jumps on
+        // the parabola of the notes. Its head arrives with the note center.
         let head_dist = nm::CENTER_Z + nm::NOTE_Z_OFFSET + game_stats.head[2];
 
         arc_info.arc.set(&InstArcBuf {
@@ -2489,35 +2510,21 @@ impl Obj for ArcObj {
                 [p[0][0], p[0][1], p[0][2], arc_info.head_ts - audio_ts],
                 [p[1][0], p[1][1], p[1][2], jv.njs],
                 [p[2][0], p[2][1], p[2][2], jv.half_jump_duration],
-                [p[3][0], p[3][1], p[3][2], jv.jump_duration()],
-                [p[4][0], p[4][1], p[4][2], hj_dist],
-                [p[5][0], p[5][1], p[5][2], hj_dist],
+                [p[3][0], p[3][1], p[3][2], 0.0],
+                [p[4][0], p[4][1], p[4][2], 0.0],
+                [p[5][0], p[5][1], p[5][2], 0.0],
                 [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
                 [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
                 [head_dist, arc_info.rise + jump_offset_y, arc_info.random, arc_info.len],
-                [arc_info.fade[0], arc_info.fade[1], 0.0, 0.0],
+                [arc_info.fade[0], arc_info.fade[1], arc_info.z_len, arc_info.tail_rise + jump_offset_y],
+                [saber_point.x, saber_point.y, saber_point.z, attraction],
             ],
         });
 
-        // Beat Saber: SliderController.SetSaberAttraction, the arc attracts the saber of its color
-        // after a good cut of its head note (an arc without head note: from its head time, when
-        // the intensity fade in starts) until its tail passes the player. Bad cut or miss of the
-        // head note: no attraction (intensity dip). SliderHapticFeedbackInteractionEffect: while
-        // attracting and the intensity is above 0.2, the saber vibrates every frame.
+        // Beat Saber: SliderHapticFeedbackInteractionEffect, while attracting the saber vibrates
+        // every frame, if the interaction value (core times effect intensity) is above 0.2.
 
-        if !self.attracting && audio_ts < arc_info.tail_ts {
-            self.attracting = if arc_info.has_head_note {
-                game_stats.arc_head_cuts.iter().any(|(ts, note_type, x, z)| (ts - arc_info.head_ts).abs() < 1.0e-3 && *note_type == arc_info.note_type && (x - arc_info.head_x).abs() < 1.0e-3 && (z - arc_info.head_z).abs() < 1.0e-3)
-            } else {
-                audio_ts >= arc_info.head_ts
-            };
-        }
-
-        if audio_ts >= arc_info.tail_ts {
-            self.attracting = false;
-        }
-
-        if self.attracting && intensity > ARC_HAPTIC_MIN_INTENSITY && let Some(pose) = [scene_input.pose_l_opt, scene_input.pose_r_opt][arc_info.saber_index] {
+        if self.intensity.interaction() > ARC_HAPTIC_MIN_INTENSITY && let Some(pose) = [scene_input.pose_l_opt, scene_input.pose_r_opt][arc_info.saber_index] {
             pose.apply_haptic_preset(HAPTIC_ARC.0, HAPTIC_ARC.1);
         }
 
@@ -2731,7 +2738,7 @@ struct GameStats {
     head_obstacles: u32, // Obstacles containing the head in this frame.
     head_in_obstacle: bool,
     ring: f32, // Fill of the multiplier ring of the HUD.
-    arc_head_cuts: Vec<(f32, NoteType, f32, f32)>, // Good cuts of notes: time, type, position.
+    arc_head_events: Vec<(f32, NoteType, f32, f32, bool)>, // Cuts and misses of notes: time, type, position, good cut (for the arcs starting at them).
     ring_multiplier: u32,
     // Player height like in Beat Saber (fixed or measured while playing, PlayerHeightDetector).
     player_height: f32, // [m]
@@ -2771,7 +2778,7 @@ impl GameStats {
             head_obstacles: 0,
             head_in_obstacle: false,
             ring: 0.0,
-            arc_head_cuts: Vec::new(),
+            arc_head_events: Vec::new(),
             ring_multiplier: 1,
             player_height: settings_height(),
             auto_player_height: Settings::get().auto_player_height,
@@ -2978,13 +2985,18 @@ impl GameStats {
         }
     }
 
+    // Cuts and misses of notes, for the arcs that start at them (Beat Saber: SliderController
+    // HandleNoteWasCut, HandleNoteWasMissed).
+    fn arc_head_event(&mut self, cube_info: &CubeInfo, good: bool) {
+        self.arc_head_events.retain(|(ts, ..)| *ts > cube_info.ts - 2.0);
+        self.arc_head_events.push((cube_info.ts, cube_info.note_type, cube_info.grid.0, cube_info.grid.1, good));
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn good_cut(&mut self, saber: usize, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
         let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, cube_info.ts, &cube_info.score_def);
 
-        // Good cuts of notes, for the arcs that start at them (SliderController.HandleNoteWasCut).
-        self.arc_head_cuts.retain(|(ts, ..)| *ts > cube_info.ts - 2.0);
-        self.arc_head_cuts.push((cube_info.ts, cube_info.note_type, cube_info.grid.0, cube_info.grid.1));
+        self.arc_head_event(cube_info, true);
 
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             let volume = GOOD_CUT_VOLUME * cube_info.sound_mul.get();

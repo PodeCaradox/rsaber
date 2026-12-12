@@ -1355,6 +1355,238 @@ pub fn level_max_score(notes: &[(f32, u32)]) -> u32 {
     max
 }
 
+// Arcs (Beat Saber: SliderController, SliderIntensityEffect with the values of the slider
+// prefabs ShortSlider/MediumSlider/LongSlider, SliderMovement). The color of an arc is its note
+// color times core intensity times effect intensity times the arc visibility:
+//
+// - Core intensity: the head intensity (long arcs, lasting at least the half jump duration: 0.5,
+//   short ones: 1.0) until the head reaches the player, then lerped to the tail intensity (1.5)
+//   until the tail reaches the player.
+// - Effect intensity: 1 for arcs with a note at the head, 0 for arcs without. A bad cut or a miss
+//   of the head note (same color and position, SliderController.IsNoteStartOfThisSlider) starts
+//   the dip: 1 -> 0 in 0.3 s (OutQuad), 0 for 1 s, then 0 -> 1 (linear) in the rest of the arc
+//   (at least 0.1 s). An arc without head note starts the fade in (0 -> 1 in the same time)
+//   when its head passes the player.
+// - Saber attraction: after a good cut of the head note, or when the fade in of the dip or of an
+//   arc without head note starts, until the tail passes the player. While attracting, the
+//   interaction value (haptics) is core times effect intensity.
+
+pub const ARC_LONG_HEAD_INTENSITY: f32 = 0.5;
+pub const ARC_SHORT_HEAD_INTENSITY: f32 = 1.0;
+pub const ARC_TAIL_INTENSITY: f32 = 1.5;
+pub const ARC_FADE_OUT_DURATION: f32 = 0.3; // [s]
+pub const ARC_STAY_OFF_DURATION: f32 = 1.0; // [s]
+pub const ARC_MIN_FADE_IN_DURATION: f32 = 0.1; // [s]
+// Beat Saber: SliderIntensityEffect.InitData.sliderColorIntensity of the arc visibility (None 0,
+// Low 0.5, Standard 1, High 1.5), default Standard (PlayerSpecificSettings).
+pub const ARC_VISIBILITY_INTENSITY: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ease {
+    Linear,
+    OutQuad,
+}
+
+impl Ease {
+    // Beat Saber: Interpolation.Interpolate (EaseType 1: Linear, 6: OutQuad).
+    fn apply(self, t: f32) -> f32 {
+        match self {
+            Ease::Linear => t,
+            Ease::OutQuad => 1.0 - (1.0 - t) * (1.0 - t),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FadeElement {
+    ease: Ease,
+    start: f32,
+    end: f32,
+    duration: f32,
+    attract_on_start: bool, // Start callback: SliderController.HandleFadeInDidStart
+}
+
+pub struct ArcIntensity {
+    head_intensity: f32,
+    duration: f32, // [s] From the head to the tail
+    core: f32,
+    effect: f32,
+    fades: Vec<FadeElement>,
+    fade_index: usize,
+    fade_start_opt: Option<f32>, // Song time, when the current element started
+    attracting: bool,
+    has_head_note: bool,
+    head_passed: bool,
+    tail_passed: bool,
+}
+
+impl ArcIntensity {
+    pub fn new(duration: f32, half_jump_duration: f32, has_head_note: bool) -> Self {
+        let head_intensity = if duration < half_jump_duration { ARC_SHORT_HEAD_INTENSITY } else { ARC_LONG_HEAD_INTENSITY };
+
+        Self {
+            head_intensity,
+            duration,
+            core: head_intensity,
+            effect: if has_head_note { 1.0 } else { 0.0 },
+            fades: Vec::new(),
+            fade_index: 0,
+            fade_start_opt: None,
+            attracting: false,
+            has_head_note,
+            head_passed: false,
+            tail_passed: false,
+        }
+    }
+
+    fn fade_in_duration(&self) -> f32 {
+        (self.duration - ARC_FADE_OUT_DURATION - ARC_STAY_OFF_DURATION).max(ARC_MIN_FADE_IN_DURATION)
+    }
+
+    fn start_fades(&mut self, fades: Vec<FadeElement>, song_time: f32) {
+        self.fades = fades;
+        self.fade_index = 0;
+        self.fade_start_opt = None;
+        self.process_fades(song_time);
+    }
+
+    // Beat Saber: SliderIntensityEffect.ProcessEffectCoroutine (an element ends in the first frame
+    // after its duration, the next one starts in the same frame).
+    fn process_fades(&mut self, song_time: f32) {
+        while self.fade_index < self.fades.len() {
+            let fade = self.fades[self.fade_index];
+
+            let start = match self.fade_start_opt {
+                Some(start) => start,
+                None => {
+                    if fade.attract_on_start {
+                        self.attracting = true;
+                    }
+
+                    self.fade_start_opt = Some(song_time);
+                    song_time
+                },
+            };
+
+            let elapsed = song_time - start;
+
+            if elapsed < fade.duration {
+                self.effect = fade.start + (fade.end - fade.start) * fade.ease.apply(elapsed / fade.duration);
+                return;
+            }
+
+            self.fade_index += 1;
+            self.fade_start_opt = None;
+        }
+    }
+
+    // Beat Saber: SliderController.HandleNoteWasCut, HandleNoteWasMissed for the head note.
+    pub fn head_cut(&mut self, good: bool, song_time: f32) {
+        if good {
+            self.attracting = true;
+        } else {
+            self.start_dip(song_time);
+        }
+    }
+
+    pub fn head_missed(&mut self, song_time: f32) {
+        self.start_dip(song_time);
+    }
+
+    fn start_dip(&mut self, song_time: f32) {
+        let fade_in = self.fade_in_duration();
+
+        self.start_fades(vec![
+            FadeElement { ease: Ease::OutQuad, start: 1.0, end: 0.0, duration: ARC_FADE_OUT_DURATION, attract_on_start: false },
+            FadeElement { ease: Ease::Linear, start: 0.0, end: 0.0, duration: ARC_STAY_OFF_DURATION, attract_on_start: false },
+            FadeElement { ease: Ease::Linear, start: 0.0, end: 1.0, duration: fade_in, attract_on_start: true },
+        ], song_time);
+    }
+
+    // Per frame (SliderController.ManualUpdate, SliderMovement: the cut marks are passed, when
+    // the head or the tail reaches the player).
+    pub fn update(&mut self, song_time: f32, head_time: f32) {
+        if !self.head_passed && song_time > head_time {
+            self.head_passed = true;
+
+            if !self.has_head_note {
+                let fade_in = self.fade_in_duration();
+                self.start_fades(vec![FadeElement { ease: Ease::Linear, start: 0.0, end: 1.0, duration: fade_in, attract_on_start: true }], song_time);
+            }
+        }
+
+        if !self.tail_passed && song_time > head_time + self.duration {
+            self.tail_passed = true;
+            self.attracting = false;
+        }
+
+        let t = ((song_time - head_time) / self.duration).clamp(0.0, 1.0);
+        self.core = self.head_intensity + (ARC_TAIL_INTENSITY - self.head_intensity) * t;
+
+        self.process_fades(song_time);
+    }
+
+    pub fn color_intensity(&self) -> f32 {
+        self.core * self.effect * ARC_VISIBILITY_INTENSITY
+    }
+
+    pub fn is_attracting(&self) -> bool {
+        self.attracting
+    }
+
+    // Beat Saber: SliderController.saberInteractionParam (the haptics vibrate above 0.2).
+    pub fn interaction(&self) -> f32 {
+        if self.attracting { self.core * self.effect } else { 0.0 }
+    }
+}
+
+// Beat Saber: FixedUpdateVector3SmoothValue of SliderController (_closeInteractionSaberPosSmoothParam
+// 4 of the prefabs): every fixed update (1/30 s, TimeManager of the game) the value moves 1/4 to
+// the target, rendered between the last two fixed values.
+pub const FIXED_STEP: f32 = 1.0 / 30.0; // [s]
+const ARC_SABER_SMOOTH: f32 = 4.0;
+const MAX_FIXED_STEPS: u32 = 9; // TimeManager: maximum allowed timestep 0.3 s
+
+pub struct FixedSmoothV3 {
+    prev: V3,
+    cur: V3,
+    acc: f32,
+}
+
+impl FixedSmoothV3 {
+    pub fn new(start: V3) -> Self {
+        Self {
+            prev: start,
+            cur: start,
+            acc: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, target: V3, dt: f32) {
+        self.acc += dt.max(0.0);
+        let mut steps = 0;
+
+        while self.acc >= FIXED_STEP {
+            self.acc -= FIXED_STEP;
+            steps += 1;
+
+            if steps <= MAX_FIXED_STEPS {
+                self.prev = self.cur;
+                self.cur += (target - self.cur) / ARC_SABER_SMOOTH;
+            }
+        }
+    }
+
+    pub fn value(&self) -> V3 {
+        self.prev + (self.cur - self.prev) * (self.acc / FIXED_STEP)
+    }
+}
+
+// Beat Saber: SliderController.GetSaberInteractionPoint, 70 % along the blade.
+pub fn saber_interaction_point(bottom: V3, top: V3) -> V3 {
+    bottom + (top - bottom) * 0.7
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,4 +2091,120 @@ mod tests {
         assert!(obstacle_counts_for_head(10.14, 10.0));
         assert!(!obstacle_counts_for_head(10.15, 10.0));
     }
+
+    #[test]
+    fn arc_intensity_with_head_note() {
+        // Long arc (2 s, half jump duration 1 s): head intensity 0.5, effect 1 from the start.
+        let mut arc = ArcIntensity::new(2.0, 1.0, true);
+        arc.update(9.0, 10.0);
+        assert!((arc.color_intensity() - 0.5).abs() < 1.0e-6);
+        assert!(!arc.is_attracting());
+
+        // Good cut of the head: attraction, the core intensity rises to 1.5 at the tail.
+        arc.head_cut(true, 10.0);
+        arc.update(11.0, 10.0);
+        assert!((arc.color_intensity() - 1.0).abs() < 1.0e-6);
+        assert!(arc.is_attracting());
+        assert!((arc.interaction() - 1.0).abs() < 1.0e-6);
+
+        arc.update(12.01, 10.0);
+        assert!((arc.color_intensity() - 1.5).abs() < 1.0e-6);
+        assert!(!arc.is_attracting()); // Tail passed
+        assert_eq!(arc.interaction(), 0.0);
+
+        // Short arc: head intensity 1.0.
+        let mut arc = ArcIntensity::new(0.5, 1.0, true);
+        arc.update(9.0, 10.0);
+        assert!((arc.color_intensity() - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn arc_intensity_dip_after_miss() {
+        // 4 s arc, head missed at 10.15 s: 1 -> 0 in 0.3 s (OutQuad), 0 for 1 s, then back to 1 in
+        // 4 - 1.3 = 2.7 s with attraction from its start.
+        let mut arc = ArcIntensity::new(4.0, 1.0, true);
+        arc.update(10.15, 10.0);
+        arc.head_missed(10.15);
+        let core = |t: f32| 0.5 + (1.5 - 0.5) * ((t - 10.0) / 4.0);
+
+        assert!((arc.color_intensity() - core(10.15)).abs() < 1.0e-5);
+
+        arc.update(10.3, 10.0);
+        let effect = 1.0 - (1.0 - (1.0 - 0.15 / 0.3) * (1.0 - 0.15 / 0.3));
+        assert!((arc.color_intensity() - core(10.3) * effect).abs() < 1.0e-5);
+        assert!(!arc.is_attracting());
+
+        arc.update(10.5, 10.0); // Stay off starts (0.35 s after the dip started)
+        assert_eq!(arc.color_intensity(), 0.0);
+        arc.update(11.4, 10.0);
+        assert_eq!(arc.color_intensity(), 0.0);
+        assert!(!arc.is_attracting());
+
+        arc.update(11.6, 10.0); // Fade in starts (stay off began at 10.5)
+        assert!(arc.is_attracting());
+        assert!(arc.color_intensity() < 1.0e-6);
+
+        arc.update(11.6 + 1.35, 10.0);
+        assert!((arc.color_intensity() - core(12.95) * 0.5).abs() < 1.0e-4);
+
+        arc.update(13.99, 10.0);
+        assert!(arc.color_intensity() > core(13.99) * 0.85);
+    }
+
+    #[test]
+    fn arc_intensity_dip_after_bad_cut() {
+        let mut arc = ArcIntensity::new(2.0, 1.0, true);
+        arc.update(10.0, 10.0);
+        arc.head_cut(false, 10.0);
+        assert!(!arc.is_attracting());
+        arc.update(10.3, 10.0); // Fade out done, stay off starts
+        assert_eq!(arc.color_intensity(), 0.0);
+        arc.update(11.3, 10.0); // Fade in (0.7 s) starts
+        assert!(arc.is_attracting());
+        arc.update(11.65, 10.0);
+        let core = 0.5 + 1.0 * (1.65 / 2.0);
+        assert!((arc.color_intensity() - core * 0.5).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn arc_intensity_without_head_note() {
+        // Invisible until the head passes the player, then fades in over 3 - 1.3 = 1.7 s with
+        // attraction from the start.
+        let mut arc = ArcIntensity::new(3.0, 1.0, false);
+        arc.update(9.5, 10.0);
+        assert_eq!(arc.color_intensity(), 0.0);
+        assert!(!arc.is_attracting());
+
+        arc.update(10.01, 10.0);
+        assert!(arc.is_attracting());
+        assert!(arc.color_intensity() < 1.0e-6);
+
+        arc.update(10.01 + 0.85, 10.0);
+        let core = 0.5 + 1.0 * (0.86 / 3.0);
+        assert!((arc.color_intensity() - core * 0.5).abs() < 1.0e-4);
+
+        // A short arc without head note: fade in of at least 0.1 s.
+        let mut arc = ArcIntensity::new(0.5, 1.0, false);
+        arc.update(10.01, 10.0);
+        arc.update(10.06, 10.0);
+        assert!((arc.color_intensity() - (1.0 + 0.5 * 0.12) * 0.5).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn saber_point_smoothing() {
+        let mut smooth = FixedSmoothV3::new(V3::zero());
+        let target = V3::new(4.0, 0.0, 0.0);
+
+        smooth.update(target, FIXED_STEP * 0.5);
+        assert_eq!(smooth.value(), V3::zero());
+
+        smooth.update(target, FIXED_STEP * 0.5 + 1.0e-6);
+        assert!((smooth.value().x - 0.0).abs() < 1.0e-3); // One step, at its start: previous value
+
+        smooth.update(target, FIXED_STEP * 0.5);
+        assert!((smooth.value().x - 0.5).abs() < 1.0e-3); // Halfway from 0 to 1
+
+        assert_eq!(saber_interaction_point(V3::zero(), V3::new(0.0, 0.0, 1.0)), V3::new(0.0, 0.0, 0.7));
+    }
+
 }

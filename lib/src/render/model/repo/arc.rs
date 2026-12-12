@@ -126,7 +126,7 @@ impl ArcRibbon {
         Self {
             handle,
             buf: RefCell::new(InstArcBuf {
-                data: [[0.0; 4]; 10],
+                data: [[0.0; 4]; 11],
             }),
         }
     }

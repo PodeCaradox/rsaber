@@ -1257,17 +1257,18 @@ const INST_FAKEGLOW_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See ver
 
 // Arc like Beat Saber's sliders (Custom/SliderNoteCrossedStrips): two crossed additive strips
 // along a Bezier path, which is evaluated and moved in the vertex shader (see p_arc.wgsl).
-const INST_ARC_ATTRS: [VertexAttribute; 10] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ARC_ATTRS: [VertexAttribute; 11] = vertex_attr_array![ // See vertex shader->@location().
     1 => Float32x4, // p0, w: time until the head arrives
     2 => Float32x4, // p1, w: speed
-    3 => Float32x4, // p2, w: duration of zone 3
-    4 => Float32x4, // p3, w: duration of the zones 2 and 3
-    5 => Float32x4, // p4, w: distance of zone 2
-    6 => Float32x4, // p5, w: distance of zone 3
+    3 => Float32x4, // p2, w: half jump duration
+    4 => Float32x4, // p3, w: unused
+    5 => Float32x4, // p4, w: unused
+    6 => Float32x4, // p5, w: unused
     7 => Float32x4, // p6, w: two segments
     8 => Float32x4, // color (rgb times intensity), width
-    9 => Float32x4, // y offset of the notes, height of the rise, random, length of the path
-    10 => Float32x4, // head and tail fade lengths
+    9 => Float32x4, // depth of the head, rise of the head, random, length of the path
+    10 => Float32x4, // head and tail fade lengths, z distance head to tail, rise of the tail
+    11 => Float32x4, // saber attraction point, attraction multiplier
 ];
 
 #[repr(C)]
@@ -1377,7 +1378,7 @@ impl InstTexture {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstArcBuf {
-    pub data: [[f32; 4]; 10],
+    pub data: [[f32; 4]; 11],
 }
 
 #[expect(non_snake_case)]
