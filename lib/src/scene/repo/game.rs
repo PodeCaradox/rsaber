@@ -1131,7 +1131,7 @@ impl Game {
                 window.set_characteristic(pause_characteristic.into());
 
                 if let Some(cover) = pause_cover_opt {
-                    window.set_cover(slintimpl::Image::from_rgba8(cover));
+                    window.set_cover_img(slintimpl::Image::from_rgba8(cover));
                     window.set_has_cover(true);
                 }
 

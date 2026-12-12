@@ -78,7 +78,7 @@ export component PauseWindow inherits WindowBase {
     in property<string> author;
     in property<string> difficulty;
     in property<string> characteristic; // Serialized name, e.g. "Standard".
-    in property<image> cover;
+    in property<image> cover-img;
     in property<bool> has-cover;
     in property<bool> can-continue: true;
     // Level failed (Beat Saber: LevelFailedTextEffect): only the text, no menu.
@@ -134,7 +134,7 @@ export component PauseWindow inherits WindowBase {
                 if (root.has-cover) : Image {
                     width: parent.width;
                     height: parent.height;
-                    source: root.cover;
+                    source: root.cover-img;
                     image-fit: cover;
                 }
             }
