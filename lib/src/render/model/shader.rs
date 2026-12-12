@@ -1327,6 +1327,36 @@ pub struct InstFogRingBuf {
     pub color: [f32; 4],
 }
 
+// Part of a custom saber (imported .saber, see repo/customsaber.rs and pn_customsaber.wgsl).
+const INST_CUSTOMSABER_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
+    10 => Float32x4, // color: rgb (linear), alpha
+    11 => Float32x4, // params: lit, matcap, alpha texture, -
+    12 => Float32x4, // st: texture scale (xy), offset (zw)
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstCustomSaberBuf {
+    color: [f32; 4],
+    params: [f32; 4],
+    st: [f32; 4],
+    model_buf: ModelBuf,
+}
+
+impl InstCustomSaberBuf {
+    pub fn fill(color: [f32; 4], params: [f32; 4], st: [f32; 4], model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color,
+            params,
+            st,
+            model_buf: ModelBuf::fill(&Vector3::new(1.0, 1.0, 1.0), model_rot, model_pos),
+        }
+    }
+}
+
 // A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.
 pub struct InstTexture {
     texture_opt: Option<(Sampler, TextureView)>,
@@ -1410,6 +1440,9 @@ pub mod InstShaderSize {
     pub static Arc: usize = mem::size_of::<super::InstArcBuf>();
     pub static EnvGlow: usize = mem::size_of::<super::InstEnvGlowBuf>();
     pub static FogRing: usize = mem::size_of::<super::InstFogRingBuf>();
+    pub static CustomSaber: usize = mem::size_of::<super::InstCustomSaberBuf>();
+    pub static CustomSaberBlend: usize = mem::size_of::<super::InstCustomSaberBuf>();
+    pub static CustomSaberAdd: usize = mem::size_of::<super::InstCustomSaberBuf>();
 }
 
 #[derive(Clone)]
@@ -1438,6 +1471,9 @@ pub enum InstShaderType {
     Bloom, // Full-screen, the blurred lights added to the frame (cheap bloom).
     EnvGlow, // Added to the frame.
     FogRing, // Added to the frame.
+    CustomSaber, // Opaque part of a custom saber.
+    CustomSaberBlend, // Alpha blended part of a custom saber.
+    CustomSaberAdd, // Part of a custom saber added to the frame.
 }
 
 impl InstShaderType {
@@ -1447,7 +1483,7 @@ impl InstShaderType {
             InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
             InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing => 1,
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
-            InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow => 3,
+            InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
             InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
             InstShaderType::Window | InstShaderType::SimpleColor => 5,
         }
@@ -1477,6 +1513,7 @@ impl InstShaderType {
             InstShaderType::Arc => "arc",
             InstShaderType::EnvGlow => "envglow",
             InstShaderType::FogRing => "fogring",
+            InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => "customsaber",
         }
     }
 
@@ -1505,6 +1542,9 @@ impl InstShaderType {
             InstShaderType::Arc => (InstShaderSize::Arc, INST_ARC_ATTRS.as_slice()),
             InstShaderType::EnvGlow => (InstShaderSize::EnvGlow, INST_ENVGLOW_ATTRS.as_slice()),
             InstShaderType::FogRing => (InstShaderSize::FogRing, INST_FOGRING_ATTRS.as_slice()),
+            InstShaderType::CustomSaber => (InstShaderSize::CustomSaber, INST_CUSTOMSABER_ATTRS.as_slice()),
+            InstShaderType::CustomSaberBlend => (InstShaderSize::CustomSaberBlend, INST_CUSTOMSABER_ATTRS.as_slice()),
+            InstShaderType::CustomSaberAdd => (InstShaderSize::CustomSaberAdd, INST_CUSTOMSABER_ATTRS.as_slice()),
         };
 
         OutputVertexBufferLayout {
@@ -1537,6 +1577,8 @@ impl InstShaderType {
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
             InstShaderType::FogRing => false, // See is_late().
+            InstShaderType::CustomSaber => false,
+            InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
     }
 
@@ -1593,6 +1635,26 @@ impl InstShaderType {
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
             InstShaderType::Saber => ShaderPipelineConfig::default(),
+            InstShaderType::CustomSaber => ShaderPipelineConfig::default(),
+            InstShaderType::CustomSaberBlend => ShaderPipelineConfig {
+                depth_write_enabled: false,
+                blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            },
+            InstShaderType::CustomSaberAdd => ShaderPipelineConfig {
+                depth_write_enabled: false,
+                blend_state: BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::Zero,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                },
+            },
         }
     }
 
@@ -1618,6 +1680,7 @@ impl InstShaderType {
             InstShaderType::Arc => InstShaderImplType::Texture(InstTexture::new()), // Noise texture.
             InstShaderType::EnvGlow => InstShaderImplType::Texture(InstTexture::new()), // Glow textures of the environment.
             InstShaderType::FogRing => InstShaderImplType::Texture(InstTexture::new()), // MenuFogRing texture.
+            InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
         }
     }
 }

@@ -24,6 +24,9 @@ pub use chainlink::*;
 mod cube;
 pub use cube::*;
 
+mod customsaber;
+pub use customsaber::*;
+
 mod debris;
 pub use debris::*;
 

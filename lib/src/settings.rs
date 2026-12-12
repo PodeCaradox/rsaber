@@ -117,6 +117,7 @@ pub struct Settings {
     pub sfx_volume: f32, // Beat Saber "Lautstärke der Soundeffekte" (0..1).
     pub volume: f32, // Beat Saber "Lautstärke" (audio settings, 0..1).
     pub saber_trail_intensity: f32, // Beat Saber "Intensität der Säbelspur" (0..1).
+    pub custom_saber: String, // Imported custom saber (directory name in environments/sabers), empty: the default saber.
     pub no_texts_and_huds: bool, // Beat Saber "Kein Text und keine HUDs".
     pub advanced_hud: bool, // Beat Saber "Erweitertes HUD".
     pub room_center: [f32; 3], // Beat Saber "Raum anpassen": position of the play space [m] (x: right, y: forward, z: up).
@@ -178,6 +179,7 @@ impl Default for Settings {
             sfx_volume: 0.7,
             volume: 1.0,
             saber_trail_intensity: 0.5,
+            custom_saber: String::new(),
             no_texts_and_huds: false,
             advanced_hud: true, // Like the Beat Saber reference of the user (score, % and rank shown).
             room_center: [0.0; 3],

@@ -452,6 +452,15 @@ impl Menu {
                                 "height" => settings.player_height = (settings.player_height + dir * 0.01).clamp(1.0, 2.5),
                                 "sfx" => settings.sfx_volume = Self::step_percent(settings.sfx_volume, dir),
                                 "trail" => settings.saber_trail_intensity = Self::step_percent(settings.saber_trail_intensity, dir),
+                                // Custom sabers (imported .saber files), "" is the default saber.
+                                "saber" => {
+                                    let mut ids = vec![String::new()];
+                                    ids.extend(crate::environment::list_custom_sabers().into_iter().map(|(id, _, _)| id));
+
+                                    let current = ids.iter().position(|id| *id == settings.custom_saber).unwrap_or(0) as i32;
+                                    let next = (current + dir as i32).rem_euclid(ids.len() as i32) as usize;
+                                    settings.custom_saber = ids[next].clone();
+                                },
                                 "volume" => settings.volume = Self::step_percent(settings.volume, dir),
                                 // Beat Saber "Kantenglättung": aus, 2x, 4x (after a restart).
                                 "antialiasing" => {
@@ -1706,7 +1715,7 @@ impl Menu {
         let color_l = color_scheme.get_color_l();
         let color_r = color_scheme.get_color_r();
 
-        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt);
+        let (saber_l, saber_r) = create_saber(&mut model_reg, color_l, color_r, models_opt, None);
 
         // Setup pointer.
 
@@ -1919,6 +1928,11 @@ impl Menu {
         window.set_height_text(meters(settings.player_height).into());
         window.set_sfx_text(percent(settings.sfx_volume).into());
         window.set_trail_text(percent(settings.saber_trail_intensity).into());
+        window.set_saber_text(match crate::environment::list_custom_sabers().into_iter().find(|(id, _, _)| *id == settings.custom_saber) {
+            Some((_, name, author)) if !author.is_empty() => format!("{} ({})", name, author),
+            Some((_, name, _)) => name,
+            None => "Standard".to_string(),
+        }.into());
         window.set_volume_text(percent(settings.volume).into());
         window.set_antialiasing_text(match settings.antialiasing {
             1 => "Aus".to_string(),

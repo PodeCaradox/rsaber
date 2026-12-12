@@ -5,7 +5,7 @@ use cgmath::{One, Quaternion, Vector3, Zero};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{BsModels, Color, InstSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, SABER_MODE_BLADE, SABER_MODE_EDGES, SABER_MODE_HANDLE};
+use crate::render::model::{BsModels, Color, CustomSaber, InstSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Obj, SABER_MODE_BLADE, SABER_MODE_EDGES, SABER_MODE_HANDLE};
 use crate::ui::UIManagerRc;
 
 pub const SABER_DIR: Vector3<f32> = Vector3::new(0.0, 0.0, 1.0); // Saber direction in case of neutral/identity rotation, including saber length.
@@ -101,6 +101,7 @@ impl ModelFactory for SaberParam {
 pub struct Saber {
     handle: ModelHandle,
     submesh_count: u16,
+    custom_opt: RefCell<Option<Rc<CustomSaber>>>, // Drawn instead of the blade and handle in the game.
     color: Color, // Saber color (linear)
     handle_color: Color, // Beat Saber: (saber color * 0.50196).linear
     inner: RefCell<Inner>,
@@ -119,6 +120,7 @@ impl Saber {
         Self {
             handle,
             submesh_count,
+            custom_opt: RefCell::new(None),
             color,
             handle_color: Color([tint(color.0[0]), tint(color.0[1]), tint(color.0[2])]),
             inner: RefCell::new(Inner {
@@ -128,12 +130,30 @@ impl Saber {
         }
     }
 
+    // Custom saber (imported .saber): shown instead of this saber, if the ray is visible.
+    pub fn set_custom(&self, custom: Rc<CustomSaber>) {
+        custom.set_visible(false);
+        self.custom_opt.replace(Some(custom));
+    }
+
+    pub fn has_custom(&self) -> bool {
+        self.custom_opt.borrow().is_some()
+    }
+
     pub fn set_visible(&self, visibility: SaberVisibility) {
-        let (handle, ray) = match visibility {
+        let (mut handle, mut ray) = match visibility {
             SaberVisibility::Hidden => (false, false),
             SaberVisibility::Handle => (true, false),
             SaberVisibility::HandleRay => (true, true),
         };
+
+        if let Some(custom) = &*self.custom_opt.borrow() {
+            custom.set_visible(ray);
+
+            if ray {
+                (handle, ray) = (false, false);
+            }
+        }
 
         self.handle.set_visible(0, handle);
 
@@ -144,10 +164,19 @@ impl Saber {
 
     pub fn set_pos(&self, pos: &Vector3<f32>) {
         self.inner.borrow_mut().pos = *pos;
+        self.update_custom();
     }
 
     pub fn set_rot(&self, rot: &Quaternion<f32>) {
         self.inner.borrow_mut().rot = *rot;
+        self.update_custom();
+    }
+
+    fn update_custom(&self) {
+        if let Some(custom) = &*self.custom_opt.borrow() {
+            let inner = self.inner.borrow();
+            custom.set_pose(&inner.pos, &inner.rot);
+        }
     }
 }
 
