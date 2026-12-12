@@ -22,27 +22,36 @@ export component FlyingText inherits WindowBase {
     }
 }
 
+// Button of the pause menu like Beat Saber's PauseMenu buttons (OpaqueTextButton clips):
+// BG RoundRect10 31x8 units, normal (0.125, 0.125, 0.125), highlighted (0.992, 0.145, 0.884) with
+// the horizontal gradient white -> 50 % grey; the underline (RoundRect10BottomLine) white 50 %;
+// the text 4 units, italic, upper case, white 75 % (highlighted 100 %). 10 px per unit.
 component PauseButton {
     in property<string> text;
-    in property<bool> primary;
+    in property<length> bg-width: 310px;
 
     callback clicked();
 
-    min-width: 220px;
-    min-height: 76px;
+    width: root.bg-width;
+    height: 80px;
 
     Rectangle {
-        border-radius: 38px;
-        background: root.primary ? (touch.has-hover ? #49a8ff : #1f8fff) : (touch.has-hover ? #ffffff30 : #ffffff18);
-        border-width: root.primary ? 0px : 2px;
-        border-color: #ffffff40;
+        border-radius: 10px;
+        clip: true;
+        background: touch.has-hover ? @linear-gradient(90deg, #fd25e1 0%, #7f1371 100%) : #202020;
+
+        Rectangle {
+            y: parent.height - 3px;
+            height: 3px;
+            background: #ffffff80;
+        }
 
         Text {
+            y: -10px;
+            height: parent.height;
             text: root.text;
-            color: #ffffff;
-            font-size: 28px;
-            font-weight: 600;
-            letter-spacing: 2px;
+            color: touch.has-hover ? #ffffff : #ffffffbf;
+            font-size: 40px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -55,14 +64,22 @@ component PauseButton {
     }
 }
 
-// Pause menu and "level failed" like in Beat Saber.
-
+// Pause menu like Beat Saber's PauseMenu (StandardGameplay): Wrapper/MenuWrapper/Canvas/MainBar,
+// 100 x 24 units (a unit is 10 px here, 0.02 m in the world), with the LevelBarSimple (cover,
+// song, author, difficulty and characteristic) and the buttons Menu, Restart, Continue. The
+// window is 2 units wider (the buttons start 1 unit left of the bar) and 2 units higher (the
+// buttons end 1 unit below it). "Level failed" (LevelFailedTextEffect) shows only the text.
 export component PauseWindow inherits WindowBase {
     default-font-family: Const.bs-font-slanted;
     background: #00000000;
 
     in property<string> heading: "PAUSE";
-    in property<string> subtitle;
+    in property<string> song-name;
+    in property<string> author;
+    in property<string> difficulty;
+    in property<string> characteristic; // Serialized name, e.g. "Standard".
+    in property<image> cover-img;
+    in property<bool> has-cover;
     in property<bool> can-continue: true;
     // Level failed (Beat Saber: LevelFailedTextEffect): only the text, no menu.
     in property<bool> level-failed;
@@ -71,63 +88,189 @@ export component PauseWindow inherits WindowBase {
     callback restart-clicked();
     callback menu-clicked();
 
-    Rectangle {
-        border-radius: 24px;
-        background: root.level-failed ? #00000000 : #0b1020e8;
-        border-width: root.level-failed ? 0px : 2px;
-        border-color: #ffffff26;
+    if (root.level-failed) : Text {
+        text: root.heading;
+        color: #ff5a5a;
+        font-size: 120px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 
-        VerticalLayout {
-            padding: 30px;
-            spacing: 18px;
-            alignment: center;
+    // MainBar (10 px from the left of the window).
 
+    if (!root.level-failed) : Rectangle {
+        x: 10px;
+        y: 0px;
+        width: 1000px;
+        height: 240px;
+
+        // LevelBarSimple: 98 x 14 units at the top.
+
+        Rectangle {
+            x: 10px;
+            y: 0px;
+            width: 980px;
+            height: 140px;
+
+            // BG: 92 x 14 units, RoundRect10, (0.679, 0.571, 0) with the gradient white ->
+            // white 95 %.
+            Rectangle {
+                x: 50px;
+                width: 920px;
+                border-radius: 10px;
+                background: @linear-gradient(90deg, #ad9200 0%, #ad9200f2 100%);
+            }
+
+            // SongArtwork 14.2 x 14.2 units, 1 unit from the left.
+            Rectangle {
+                x: 10px;
+                y: -1px;
+                width: 142px;
+                height: 142px;
+                border-radius: 10px;
+                clip: true;
+                background: #1b2440;
+
+                if (root.has-cover) : Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.cover-img;
+                    image-fit: cover;
+                }
+            }
+
+            // SongNameText: 5 units, italic, white.
             Text {
-                text: root.heading;
-                color: root.can-continue ? #ffffff : #ff5a5a;
-                font-size: 60px;
-                font-weight: 700;
-                letter-spacing: 4px;
-                horizontal-alignment: center;
+                x: 170px;
+                y: 11px;
+                width: 490px;
+                height: 80px;
+                text: root.song-name;
+                color: #ffffff;
+                font-size: 50px;
+                overflow: elide;
+                vertical-alignment: top;
             }
 
-            if (root.subtitle != "") : Text {
-                text: root.subtitle;
-                color: #9aa6bf;
-                font-size: 24px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+            // AuthorNameText: 4 units, white 75 %.
+            Text {
+                x: 163px;
+                y: 52px;
+                width: 497px;
+                height: 80px;
+                text: root.author;
+                color: #ffffffbf;
+                font-size: 40px;
+                overflow: elide;
+                vertical-alignment: top;
             }
 
-            if (!root.level-failed) : HorizontalLayout {
-                spacing: 20px;
-                alignment: center;
+            // BeatmapDataContainer (right, 1.5 units from the edge): DifficultyText 4 units,
+            // white 75 %, right aligned; characteristic icon 3.5 x 3.5 units, white 75 %.
+            Text {
+                x: 665px;
+                y: 30px;
+                width: 220px;
+                height: 80px;
+                text: root.difficulty;
+                color: #ffffffbf;
+                font-size: 40px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
 
-                PauseButton {
-                    text: "MENÜ";
-
-                    clicked => {
-                        root.menu-clicked();
-                    }
-                }
-
-                PauseButton {
-                    text: "NEU STARTEN";
-
-                    clicked => {
-                        root.restart-clicked();
-                    }
-                }
-
-                if (root.can-continue) : PauseButton {
-                    text: "FORTFAHREN";
-                    primary: true;
-
-                    clicked => {
-                        root.continue-clicked();
-                    }
-                }
+            Image {
+                x: 900px;
+                y: 52px;
+                width: 35px;
+                height: 35px;
+                source: root.characteristic == "OneSaber" ? @image-url("image/bs-char-onesaber.svg")
+                    : root.characteristic == "NoArrows" ? @image-url("image/bs-char-noarrows.svg")
+                    : root.characteristic == "360Degree" ? @image-url("image/bs-char-360.svg")
+                    : root.characteristic == "90Degree" ? @image-url("image/bs-char-90.svg")
+                    : root.characteristic == "Legacy" ? @image-url("image/bs-char-legacy.svg")
+                    : root.characteristic == "Lightshow" ? @image-url("image/bs-char-lightshow.svg")
+                    : root.characteristic == "Lawless" ? @image-url("image/bs-char-lawless.svg")
+                    : @image-url("image/bs-char-standard.svg");
+                colorize: #ffffffbf;
+                image-fit: contain;
             }
         }
+
+        // Buttons: 97 x 10 units, centered 20 units below the top, 2.5 units left of the center;
+        // the backgrounds start 1 unit below the top of each button.
+
+        PauseButton {
+            x: -5px;
+            y: 160px;
+            text: "MENÜ";
+
+            clicked => {
+                root.menu-clicked();
+            }
+        }
+
+        PauseButton {
+            x: 315px;
+            y: 160px;
+            text: "NEU STARTEN";
+
+            clicked => {
+                root.restart-clicked();
+            }
+        }
+
+        if (root.can-continue) : PauseButton {
+            x: 635px;
+            y: 160px;
+            bg-width: 320px;
+            text: "FORTFAHREN";
+
+            clicked => {
+                root.continue-clicked();
+            }
+        }
+    }
+}
+
+// Circle of Beat Saber's resume animation (PauseMenu Wrapper/Resume/FGCircle): white disc,
+// filled radially from the top, clockwise, by the fill amount; its alpha is the window opacity.
+export component ResumeCircleWindow inherits WindowBase {
+    background: #00000000;
+
+    in property<float> fill: 1;
+
+    if (root.fill >= 0.999) : Rectangle {
+        border-radius: self.width / 2;
+        background: #ffffff;
+    }
+
+    if (root.fill > 0.001 && root.fill < 0.999) : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 200;
+        viewbox-height: 200;
+        fill: #ffffff;
+
+        MoveTo {
+            x: 100;
+            y: 100;
+        }
+
+        LineTo {
+            x: 100;
+            y: 0;
+        }
+
+        ArcTo {
+            x: 100 + 100 * sin(root.fill * 360deg);
+            y: 100 - 100 * cos(root.fill * 360deg);
+            radius-x: 100;
+            radius-y: 100;
+            large-arc: root.fill > 0.5;
+            sweep: true;
+        }
+
+        Close {}
     }
 }

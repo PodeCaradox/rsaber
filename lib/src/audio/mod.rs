@@ -16,6 +16,9 @@ pub use hitsound::*;
 mod lowpass;
 pub use lowpass::*;
 
+mod pitch;
+pub use pitch::*;
+
 mod stretch;
 
 mod volume;

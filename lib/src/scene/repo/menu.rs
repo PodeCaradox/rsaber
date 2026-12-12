@@ -94,6 +94,11 @@ struct LastLevel {
 
 static LAST_LEVEL: Mutex<Option<LastLevel>> = Mutex::new(None);
 
+// Cover of the level started last (for the level bar of the pause menu).
+pub(crate) fn last_level_cover() -> Option<slintimpl::SharedPixelBuffer<slintimpl::Rgba8Pixel>> {
+    LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone())
+}
+
 impl SceneFactory for MenuParam {
     type Scene = Menu;
     type Error = ();
@@ -362,9 +367,9 @@ impl Menu {
 
         let leaderboard_window = model_reg.create(window_param);
         leaderboard_window.set_visible(true);
-        leaderboard_window.set_scale(1.5, 2.1);
-        // Right of the level selection (3.6 m wide) on the curved screen system.
-        place_on_screen_cylinder(&leaderboard_window, -(3.6 / 2.0 + 1.5 / 2.0) / SCREEN_CURVE_RADIUS, 1.5);
+        // Beat Saber's RightScreen (ScreenContainer, anchored x +140 units).
+        set_screen_size(&leaderboard_window, 640, 900);
+        place_on_screen_cylinder(&leaderboard_window, -SIDE_SCREEN_X / SCREEN_CURVE_RADIUS, SCREEN_HEIGHT);
 
         // Setup settings window (player options, like in Beat Saber).
 
@@ -556,12 +561,9 @@ impl Menu {
 
         let settings_window = model_reg.create(window_param);
         settings_window.set_visible(true);
-        // Same 2.4 mm per px as the level selection (Beat Saber: all screens share the scale of the
-        // ScreenContainer). Beat Saber places the left screen right next to the main screen on the
-        // curved screen system (anchored x -140 = main half width 80 + left half width 60): here
-        // next to the main menu (3.84 m) on the same cylinder.
-        settings_window.set_scale(2.88, 1.92);
-        place_on_screen_cylinder(&settings_window, (3.84 / 2.0 + 2.88 / 2.0) / SCREEN_CURVE_RADIUS, 1.55);
+        // Beat Saber's LeftScreen (anchored x -140 units = main half width 80 + left half width 60).
+        set_screen_size(&settings_window, 1200, 800);
+        place_on_screen_cylinder(&settings_window, SIDE_SCREEN_X / SCREEN_CURVE_RADIUS, SCREEN_HEIGHT);
 
         // Main menu like in Beat Saber: shown at the start, the level selection after a level.
 
@@ -588,6 +590,15 @@ impl Menu {
             move || {
                 let window = SearchWindow::new().unwrap();
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+
+                // Icons of the level params (Beat Saber's LevelParamsPanel sprites), if imported.
+                if let (Some(nps), Some(notes), Some(walls), Some(bombs)) = (Self::ui_icon("NPSIcon"), Self::ui_icon("GameNoteIcon"), Self::ui_icon("ObstacleIcon"), Self::ui_icon("BombIcon")) {
+                    window.set_icon_nps(nps);
+                    window.set_icon_notes(notes);
+                    window.set_icon_walls(walls);
+                    window.set_icon_bombs(bombs);
+                    window.set_imported_icons(true);
+                }
                 window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
 
@@ -1596,8 +1607,8 @@ impl Menu {
         let search_window = model_reg.create(window_param);
         search_window.set_visible(in_solo && !has_results); // Results first (see below).
         leaderboard_window.set_visible(in_solo && !has_results);
-        search_window.set_scale(3.6, 2.04);
-        place_on_screen_cylinder(&search_window, 0.0, 1.55);
+        set_screen_size(&search_window, 1500, 850);
+        place_on_screen_cylinder(&search_window, 0.0, SCREEN_HEIGHT);
 
         // Setup results window: after a level like in Beat Saber, in place of the level
         // selection ("FORTFAHREN" shows the level selection, the restart button plays the
@@ -1673,8 +1684,8 @@ impl Menu {
 
         let results_window = model_reg.create(window_param);
         results_window.set_visible(has_results);
-        results_window.set_scale(2.4, 1.824); // 2.4 mm per px like the level selection.
-        place_on_screen_cylinder(&results_window, 0.0, 1.55);
+        set_screen_size(&results_window, 1000, 760);
+        place_on_screen_cylinder(&results_window, 0.0, SCREEN_HEIGHT);
 
         // Setup main menu window.
 
@@ -1933,6 +1944,16 @@ impl Menu {
             Some((_, name, _)) => name,
             None => "Standard".to_string(),
         }.into());
+
+        match crate::environment::load_custom_saber_cover(&settings.custom_saber) {
+            Some((pixels, width, height)) => {
+                let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+                buf.make_mut_bytes().copy_from_slice(&pixels);
+                window.set_saber_cover(slintimpl::Image::from_rgba8(buf));
+                window.set_has_saber_cover(true);
+            },
+            None => window.set_has_saber_cover(false),
+        }
         window.set_volume_text(percent(settings.volume).into());
         window.set_antialiasing_text(match settings.antialiasing {
             1 => "Aus".to_string(),
@@ -2832,8 +2853,8 @@ impl Menu {
 
         let main_menu_window = model_reg.create(window_param);
         main_menu_window.set_visible(!in_solo);
-        main_menu_window.set_scale(3.84, 1.92); // 2.4 mm per px like the level selection.
-        place_on_screen_cylinder(&main_menu_window, 0.0, 1.55);
+        set_screen_size(&main_menu_window, 1600, 800); // MainScreen 160 x 80 units.
+        place_on_screen_cylinder(&main_menu_window, 0.0, SCREEN_HEIGHT);
         main_menu_window
     }
 
@@ -3340,11 +3361,22 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     [r + m, g + m, b + m]
 }
 
-// Beat Saber's screens (MenuCore ScreenSystem/ScreenContainer) are curved canvases
-// (CurvedCanvasSettings._radius 140 UI units) at 2.9 / 0.02 = 145 units in front of the player:
-// the cylinder axis is just in front of the player. Same ratio here for the screens 2.7 m away.
-const SCREEN_DIST: f32 = 2.7;
-const SCREEN_CURVE_RADIUS: f32 = SCREEN_DIST * 140.0 / 145.0;
+// Beat Saber's screens: MenuCore UI/ScreenSystem (scale 1.5) / ScreenContainer (local z 2.9,
+// anchored y 0.85, scale 0.02, CurvedCanvasSettings._radius 140 units), so a UI unit is
+// 0.02 * 1.5 = 0.03 m; the screens are 4.35 m in front of the player, their centers 1.275 m high,
+// bent on a cylinder of 4.2 m. MainScreen 160 x 80 units, LeftScreen/RightScreen 120 x 80 units
+// at x -140/+140 units. The windows here have 10 px per unit (e.g. the main menu 1600 x 800 px).
+const SCREEN_UNIT: f32 = 0.02 * 1.5; // [m]
+const SCREEN_DIST: f32 = 2.9 * 1.5; // [m]
+const SCREEN_CURVE_RADIUS: f32 = 140.0 * SCREEN_UNIT; // [m]
+const SCREEN_HEIGHT: f32 = 0.85 * 1.5; // [m]
+const SIDE_SCREEN_X: f32 = 140.0 * SCREEN_UNIT; // [m] along the curve
+const SCREEN_PX: f32 = SCREEN_UNIT / 10.0; // [m]
+
+// Size of a window of the screen system (10 px per Beat Saber UI unit).
+fn set_screen_size(window: &Window, width: u32, height: u32) {
+    window.set_scale(width as f32 * SCREEN_PX, height as f32 * SCREEN_PX);
+}
 
 // Places a window at the angle (rad, positive: left) on the curved screen system.
 fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {

@@ -29,6 +29,8 @@ mod saberfx;
 
 mod notemove;
 
+mod pausefx;
+
 mod menu;
 pub use menu::*;
 

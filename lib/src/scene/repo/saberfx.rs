@@ -24,12 +24,17 @@ const BLADE_BOTTOM: f32 = 0.0;
 const BLADE_TOP: f32 = 1.0;
 
 pub struct SaberFx {
+    glows: Vec<Rc<SaberGlow>>, // None for custom sabers (they have their own glow).
+    trails: Vec<Trail>,
+}
+
+// One trail of the saber (Beat Saber's SaberTrail; custom sabers can have several CustomTrails).
+struct Trail {
     start: Instant,
     color: [f32; 4], // Trail color: linear, alpha
-    glows: Vec<Rc<SaberGlow>>, // None for custom sabers (they have their own glow).
-    trail_on: bool,
     duration: f32, // [s] Trail duration
-    blade: (f32, f32), // [m] Bottom and top of the trail along the saber
+    bottom: Vector3<f32>, // [m] Bottom and top of the trail in saber space (CustomTrail
+    top: Vector3<f32>,    // PointStart/PointEnd, also beside the blade)
     capacity: usize,
     segments: Box<[Rc<TrailSegment>]>,
     elements: TrailElements,
@@ -44,42 +49,30 @@ struct Sampling {
 }
 
 impl SaberFx {
-    // custom_trails_opt: the trails of a custom saber (CustomTrail, only the first one is drawn,
-    // with the Beat Saber trail texture), None: Beat Saber's saber.
+    // custom_trails_opt: the trails of a custom saber (CustomTrail, all of them, with the Beat
+    // Saber trail texture), None: Beat Saber's saber.
     pub fn new(model_reg: &mut ModelRegistry, color: &Color, models_opt: Option<Rc<BsModels>>, custom_trails_opt: Option<&[CustomTrailDef]>) -> Self {
         let glows = match custom_trails_opt {
             None => Vec::from([SaberGlowType::Blade, SaberGlowType::Handle].map(|glow_type| model_reg.create(SaberGlowParam::new(glow_type, color).with_models(models_opt.clone())))),
             Some(_) => Vec::new(),
         };
-        let segments = Box::from_iter((0..GRANULARITY - 1).map(|_| model_reg.create(TrailParam::new())));
 
         // Alpha of the trail tint: Beat Saber "Intensität der Säbelspur" (default 0.5).
         let intensity = crate::settings::Settings::get().saber_trail_intensity.clamp(0.0, 1.0);
         let saber_color = [color.0[0], color.0[1], color.0[2], intensity];
 
-        let (trail_on, duration, blade, color) = match custom_trails_opt {
-            None => (true, TRAIL_DURATION, (BLADE_BOTTOM, BLADE_TOP), saber_color),
-            Some(trails) => match trails.first() {
-                Some(trail) => {
-                    let rgba = trail.color_opt.unwrap_or([color.0[0], color.0[1], color.0[2], 1.0]);
-                    let color = [rgba[0] * trail.multiplier[0], rgba[1] * trail.multiplier[1], rgba[2] * trail.multiplier[2], intensity * rgba[3] * trail.multiplier[3]];
-                    (true, trail.duration, (trail.bottom, trail.top), color)
-                },
-                None => (false, TRAIL_DURATION, (BLADE_BOTTOM, BLADE_TOP), saber_color),
-            },
+        let trails = match custom_trails_opt {
+            None => Vec::from([Trail::new(model_reg, saber_color, TRAIL_DURATION, SABER_DIR.normalize() * BLADE_BOTTOM, SABER_DIR.normalize() * BLADE_TOP)]),
+            Some(trails) => trails.iter().map(|trail| {
+                let rgba = trail.color_opt.unwrap_or([color.0[0], color.0[1], color.0[2], 1.0]);
+                let color = [rgba[0] * trail.multiplier[0], rgba[1] * trail.multiplier[1], rgba[2] * trail.multiplier[2], intensity * rgba[3] * trail.multiplier[3]];
+                Trail::new(model_reg, color, trail.duration, Vector3::from(trail.start), Vector3::from(trail.end))
+            }).collect(),
         };
 
         Self {
-            start: Instant::now(),
-            color,
             glows,
-            trail_on,
-            duration,
-            blade,
-            capacity: capacity(duration),
-            segments,
-            elements: TrailElements::new(capacity(duration)),
-            sampling_opt: None,
+            trails,
         }
     }
 
@@ -89,11 +82,10 @@ impl SaberFx {
                 glow.set_visible(false);
             }
 
-            for segment in self.segments.iter() {
-                segment.set_visible(false);
+            for trail in self.trails.iter_mut() {
+                trail.hide();
             }
 
-            self.sampling_opt = None;
             return;
         };
 
@@ -104,17 +96,44 @@ impl SaberFx {
             glow.set_visible(true);
         }
 
+        for trail in self.trails.iter_mut() {
+            trail.update(pos, rot);
+        }
+    }
+}
+
+impl Trail {
+    fn new(model_reg: &mut ModelRegistry, color: [f32; 4], duration: f32, bottom: Vector3<f32>, top: Vector3<f32>) -> Self {
+        let segments = Box::from_iter((0..GRANULARITY - 1).map(|_| model_reg.create(TrailParam::new())));
+
+        Self {
+            start: Instant::now(),
+            color,
+            duration,
+            bottom,
+            top,
+            capacity: capacity(duration),
+            segments,
+            elements: TrailElements::new(capacity(duration)),
+            sampling_opt: None,
+        }
+    }
+
+    fn hide(&mut self) {
+        for segment in self.segments.iter() {
+            segment.set_visible(false);
+        }
+
+        self.sampling_opt = None;
+    }
+
+    fn update(&mut self, pos: &Vector3<f32>, rot: &Quaternion<f32>) {
         // Trail (Beat Saber: SaberTrail.LateUpdate): the samples are taken with a fixed
         // frequency, interpolated between the last two frames.
 
-        if !self.trail_on {
-            return;
-        }
-
         let time = self.start.elapsed().as_secs_f32();
-        let dir = rot * SABER_DIR.normalize();
-        let bottom = pos + dir * self.blade.0;
-        let top = pos + dir * self.blade.1;
+        let bottom = pos + rot * self.bottom;
+        let top = pos + rot * self.top;
 
         if let Some(sampling) = &mut self.sampling_opt {
             let step = 1.0 / SAMPLING_FREQUENCY;
@@ -166,7 +185,7 @@ impl SaberFx {
         // Rows of the trail mesh (Beat Saber: SaberTrailRenderer.UpdateVertices): along the
         // distance of the samples, white at the newest part (less if the saber is fast).
 
-        let half_width = (self.blade.1 - self.blade.0) * 0.5;
+        let half_width = (self.top - self.bottom).magnitude() * 0.5;
         let mut rows = [(Vector3::zero(), Vector3::zero(), [0.0; 4], 0.0); GRANULARITY]; // (bottom, top, color, v)
         let mut state = LerpState::default();
         let (mut row_pos, mut row_normal, mut row_time) = self.elements.interpolate(0.0, &mut state);

@@ -10,3 +10,9 @@ pub mod gameplay;
 
 #[path = "../../../lib/src/audio/duration.rs"]
 pub mod duration;
+
+#[path = "../../../lib/src/animcurve.rs"]
+pub mod animcurve;
+
+#[path = "../../../lib/src/scene/repo/pausefx.rs"]
+pub mod pausefx;

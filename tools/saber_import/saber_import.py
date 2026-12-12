@@ -37,6 +37,8 @@ MAX_TEXTURE_SIZE = 512
 CLASS_GAMEOBJECT = 1
 CLASS_TRANSFORM = 4
 CLASS_TEXTURE2D = 28
+CLASS_SPRITE = 213
+COVER_SIZE = 256  # [px] longest side of the exported cover
 CLASS_MESHRENDERER = 23
 CLASS_MESHFILTER = 33
 CLASS_MONOBEHAVIOUR = 114
@@ -581,6 +583,48 @@ def export_side(saber, side_go, store, textures, materials):
     return {"parts": parts, "trails": trails}
 
 
+def export_cover(saber, descriptor, out_dir):
+    """SaberDescriptor.CoverImage (a Texture2D, or a Sprite in newer saber versions) as cover.png,
+    None if there is none."""
+    if descriptor is None:
+        return None
+    pptr = descriptor.get("CoverImage") or descriptor.get("coverImage")
+    if not pptr or not pptr.get("m_PathID"):
+        return None
+    obj = saber.deref(descriptor, pptr)
+    if obj is None:
+        return None
+    try:
+        from bs_env_import import _texture_rgba_image, _sprite_render_data  # noqa: E402 (needs Pillow)
+        from PIL import Image
+    except ImportError:
+        return None
+    if obj.get("__class_id") == CLASS_TEXTURE2D:
+        img = _texture_rgba_image(saber.env, obj)
+        if img is None:
+            return None
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)  # Unity rows start at the bottom.
+    elif obj.get("__class_id") == CLASS_SPRITE:
+        rd = _sprite_render_data(obj)
+        if rd is None:
+            return None
+        tex, rect, _ = rd
+        img = _texture_rgba_image(saber.env, tex)
+        if img is None:
+            return None
+        x0, y0 = int(round(rect["x"])), int(round(rect["y"]))
+        w, h = int(round(rect["width"])), int(round(rect["height"]))
+        img = img.crop((x0, y0, x0 + w, y0 + h)).transpose(Image.FLIP_TOP_BOTTOM)
+    else:
+        return None
+    w, h = img.size
+    scale = max(w, h) / COVER_SIZE
+    if scale > 1.0:
+        img = img.resize((max(1, int(w / scale)), max(1, int(h / scale))))
+    img.save(os.path.join(out_dir, "cover.png"))
+    return "cover.png"
+
+
 def safe_name(name):
     name = re.sub(r"[^\w .-]+", "", name, flags=re.UNICODE).strip(" .")
     return name or "saber"
@@ -610,9 +654,7 @@ def import_saber(path, env_dir):
         go = saber.child(saber.root, side)
         sides.append(export_side(saber, go, store, textures, materials) if go is not None else {"parts": [], "trails": []})
 
-    cover = None
-    if descriptor is not None and descriptor.get("CoverImage"):
-        cover = textures.add({"m_Texture": descriptor["CoverImage"]})
+    cover = export_cover(saber, descriptor, out_dir)
 
     with open(os.path.join(out_dir, "saber.bin"), "wb") as f:
         f.write(store.vertices)
