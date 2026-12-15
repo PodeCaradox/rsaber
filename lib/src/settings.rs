@@ -144,7 +144,8 @@ pub struct Settings {
     pub split_scene_profile: bool,
     // Foveated rendering like Beat Saber on Quest (QuestSettings.foveatedRenderingGameplay /
     // foveatedRenderingMenu, FoveatedRenderingLevel 0 Off .. 4 HighTop, defaults 4 and 0, see
-    // output/fdmpattern.rs) and eye tracked foveation (eyeTrackedFoveatedRendering, default off).
+    // output/fdmpattern.rs) and eye tracked foveation (Beat Saber: eyeTrackedFoveatedRendering, default off; here on by
+    // default, the Steam Frame has eye tracking; without eye gaze it falls back to the fixed centre).
     // Takes effect immediately (XR output with Vulkan fragment density maps).
     pub foveation_gameplay: u32,
     pub foveation_menu: u32,
@@ -161,7 +162,7 @@ pub struct Settings {
     pub version: u32,
 }
 
-const SETTINGS_VERSION: u32 = 1;
+const SETTINGS_VERSION: u32 = 2;
 
 // Values needed every frame (room adjustment), without cloning all settings.
 #[derive(Clone, Copy, Debug)]
@@ -204,7 +205,7 @@ impl Default for Settings {
             split_scene_profile: false,
             foveation_gameplay: crate::output::fdmpattern::DEFAULT_GAMEPLAY_LEVEL,
             foveation_menu: crate::output::fdmpattern::DEFAULT_MENU_LEVEL,
-            foveation_eye_tracked: false,
+            foveation_eye_tracked: true,
             last_difficulty: 1,
             last_characteristic: crate::songdef::CHAR_STANDARD.to_string(),
             version: SETTINGS_VERSION,
@@ -276,6 +277,10 @@ impl Settings {
         if self.version < 1 {
             self.bloom = false;
             self.advanced_hud = true;
+        }
+
+        if self.version < 2 {
+            self.foveation_eye_tracked = true; // Steam Frame: eye tracked foveation on by default.
         }
 
         self.version = SETTINGS_VERSION;
