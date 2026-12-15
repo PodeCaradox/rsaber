@@ -109,6 +109,7 @@ pub struct Settings {
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
     pub modifiers: Vec<String>, // Other Beat Saber modifiers (keys of crate::modifiers::MODIFIERS).
     pub favorites: Vec<String>, // Favorite levels (URLs of the local songs), like the favorites of Beat Saber.
+    pub beatsaver_users: Vec<String>, // Last searched BeatSaver users (playlists of the BeatSaver tab), newest first.
     pub show_perf: bool, // Performance display (CPU/GPU times) below the frame rate in the HUD.
     // Player settings of Beat Saber (defaults like Beat Saber's).
     pub player_height: f32, // [m] Beat Saber: notes and walls are placed for this height.
@@ -172,6 +173,7 @@ impl Default for Settings {
             no_fail: false,
             modifiers: Vec::new(),
             favorites: Vec::new(),
+            beatsaver_users: Vec::new(),
             show_perf: false,
             player_height: 1.8,
             auto_player_height: false,

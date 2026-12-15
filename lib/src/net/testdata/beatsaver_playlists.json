@@ -1,0 +1,29 @@
+{
+  "docs": [
+    {
+      "playlistId": 12345,
+      "name": "Favorite Bangers",
+      "description": "Songs I like",
+      "playlistImage": "https://cdn.beatsaver.com/playlist/12345.jpg",
+      "playlistImage512": "https://cdn.beatsaver.com/playlist/512/12345.jpg",
+      "owner": {"id": 4284201, "name": "Tester", "avatar": "https://cdn.beatsaver.com/avatar/4284201.png", "type": "SIMPLE"},
+      "curator": null,
+      "stats": {"totalMaps": 42, "mapperCount": 30, "totalDuration": 7560, "minNps": 2.1, "maxNps": 9.8, "upVotes": 3, "downVotes": 0, "avgScore": 0.9},
+      "createdAt": "2024-05-01T12:00:00Z",
+      "updatedAt": "2024-06-01T12:00:00Z",
+      "songsChangedAt": "2024-06-01T12:00:00Z",
+      "curatedAt": null,
+      "deletedAt": null,
+      "downloadURL": "https://api.beatsaver.com/playlists/id/12345/download",
+      "type": "Public"
+    },
+    {
+      "playlistId": 678,
+      "name": "Empty"
+    },
+    {
+      "name": "Broken: no id"
+    }
+  ],
+  "info": null
+}

@@ -1,0 +1,12 @@
+{
+  "id": 4284201,
+  "name": "Tester",
+  "description": "",
+  "avatar": "https://cdn.beatsaver.com/avatar/4284201.png",
+  "stats": {"totalUpvotes": 10, "totalDownvotes": 1, "totalMaps": 3, "rankedMaps": 0, "avgBpm": 150.0, "avgScore": 90.0, "avgDuration": 180.0},
+  "type": "SIMPLE",
+  "admin": false,
+  "curator": false,
+  "verifiedMapper": false,
+  "playlistUrl": "https://api.beatsaver.com/users/id/4284201/playlist"
+}

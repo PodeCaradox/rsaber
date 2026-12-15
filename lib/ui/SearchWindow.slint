@@ -69,6 +69,14 @@ export struct SearchWindowItem {
     modes: string, // Characteristics of the map (only Standard is playable for now).
 }
 
+// Playlist of a BeatSaver user (BeatSaver tab, "PLAYLISTS").
+export struct SearchWindowBsPlaylist {
+    name: string,
+    info: string, // Maps, owner/curator.
+    cover-img: image,
+    has-cover: bool,
+}
+
 // Playlist of the playlist chooser ("ZUR PLAYLIST").
 export struct SearchWindowPlaylist {
     name: string,
@@ -500,8 +508,113 @@ component SmallButton {
     }
 }
 
+// Playlist of a BeatSaver user in the list (like a level row: cover, name, info).
+component BsPlaylistRow {
+    in property<SearchWindowBsPlaylist> playlist;
+
+    callback clicked();
+
+    height: LocalConst.row-height;
+
+    Rectangle {
+        border-radius: 6px;
+        background: touch.has-hover ? @linear-gradient(90deg, #ffffff00 0%, Const.bs-row-highlight 100%) : #00000000;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 20px;
+            spacing: 12px;
+
+            Rectangle {
+                width: LocalConst.cover-wh;
+                height: LocalConst.cover-wh;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                clip: true;
+                background: #1b2440;
+
+                if (root.playlist.has-cover) : Image {
+                    source: root.playlist.cover-img;
+                    image-fit: cover;
+                    width: LocalConst.cover-wh;
+                    height: LocalConst.cover-wh;
+                }
+
+                if (!root.playlist.has-cover) : Image {
+                    width: 40px;
+                    source: @image-url("image/bs-custom.svg");
+                    colorize: Const.bs-text-dim;
+                    image-fit: contain;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+
+                BsText {
+                    height: 44px;
+                    text: root.playlist.name;
+                    font-size: 40px;
+                    vertical-alignment: center;
+                }
+
+                BsText {
+                    height: 32px;
+                    text: root.playlist.info;
+                    font-size: 30px;
+                    color: #ffffffbf;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Small text button of the BeatSaver tab (mode, recent users, playlist actions).
+component BsSmallButton {
+    in property<string> text;
+    in property<bool> active;
+    in property<bool> enabled: true;
+
+    callback clicked();
+
+    min-width: 70px;
+    preferred-width: label.preferred-width + 32px;
+    height: 56px;
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.active ? Const.bs-cell-selected : (touch.has-hover && root.enabled ? #ffffff26 : #ffffff12);
+
+        label := BsText {
+            text: root.text;
+            font-size: 28px;
+            color: root.active ? #000000 : (root.enabled ? Const.text-color : #ffffff40);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
 component SearchField {
     in property<string> query;
+    in property<string> placeholder: "Suche";
 
     callback clicked();
 
@@ -524,7 +637,7 @@ component SearchField {
             }
 
             BsText {
-                text: root.query == "" ? "Suche" : root.query;
+                text: root.query == "" ? root.placeholder : root.query;
                 color: root.query == "" ? Const.bs-text-dim : Const.text-color;
                 font-size: 32px;
                 vertical-alignment: center;
@@ -554,6 +667,13 @@ export component SearchWindow inherits WindowBase {
     in-out property<int> page; // Page of the BeatSaver search.
     in property<bool> has-more;
     in property<float> download-progress: -1; // [0..1], negative: no download.
+    // BeatSaver tab: 0 maps (search), 1 playlists of a user, 2 maps of a playlist of the user.
+    in-out property<int> bs-mode: 0;
+    in-out property<string> bs-user; // User of the playlists.
+    in property<[string]> bs-recent-users; // Last searched users (newest first).
+    in property<[SearchWindowBsPlaylist]> bs-playlists; // Mode 1.
+    in property<string> bs-playlist-name; // Mode 2.
+    in property<string> bs-status; // E.g. "Playlist gespeichert".
     in property<[SearchWindowPlaylist]> playlists;
     in-out property<bool> show-playlists: false; // Playlist chooser.
     in property<bool> in-playlist; // The selected pack is a playlist.
@@ -647,6 +767,11 @@ export component SearchWindow inherits WindowBase {
     callback rename-playlist();
     callback delete-playlist();
     callback download-missing();
+    callback set-bs-mode(int); // BeatSaver tab: maps (0) or playlists of a user (1).
+    callback change-bs-user(); // Opens the keyboard for the user name.
+    callback pick-bs-user(string); // One of the recent users.
+    callback open-bs-playlist(int); // Index into bs-playlists.
+    callback import-bs-playlist(bool); // Saves the open playlist (mode 2) as .bplist, true: also downloads its missing maps.
 
     changed pack-index => {
         root.confirm-delete-playlist = false;
@@ -799,20 +924,43 @@ export component SearchWindow inherits WindowBase {
                     HorizontalLayout {
                         spacing: 12px;
 
-                        SearchField {
-                            horizontal-stretch: 1;
-                            query: root.query;
+                        if (root.tab == 4) : BsSmallButton {
+                            text: "MAPS";
+                            active: root.bs-mode == 0;
 
                             clicked => {
-                                root.change-query();
+                                root.set-bs-mode(0);
+                            }
+                        }
+
+                        if (root.tab == 4) : BsSmallButton {
+                            text: "PLAYLISTS";
+                            active: root.bs-mode != 0;
+
+                            clicked => {
+                                root.set-bs-mode(1);
+                            }
+                        }
+
+                        SearchField {
+                            horizontal-stretch: 1;
+                            query: root.tab == 4 && root.bs-mode != 0 ? root.bs-user : root.query;
+                            placeholder: root.tab == 4 && root.bs-mode != 0 ? "BeatSaver-Benutzer" : "Suche";
+
+                            clicked => {
+                                if (root.tab == 4 && root.bs-mode != 0) {
+                                    root.change-bs-user();
+                                } else {
+                                    root.change-query();
+                                }
                             }
                         }
 
                         order := ComboBox {
-                            visible: root.tab == 4;
+                            visible: root.tab == 4 && root.bs-mode == 0;
                             model: ["Neueste", "Relevanz", "Bewertung", "Kuratiert", "Dauer"];
                             current-index: 0;
-                            width: root.tab == 4 ? 190px : 0px;
+                            width: root.tab == 4 && root.bs-mode == 0 ? 190px : 0px;
 
                             selected => {
                                 if (root.orig-order-index != self.current-index) { // Trigger callback only in case of change.
@@ -824,10 +972,10 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         ascending := Switch {
-                            visible: root.tab == 4;
+                            visible: root.tab == 4 && root.bs-mode == 0;
                             text: self.checked ? "Aufsteigend" : "Absteigend";
                             checked: false;
-                            width: root.tab == 4 ? 170px : 0px;
+                            width: root.tab == 4 && root.bs-mode == 0 ? 170px : 0px;
 
                             toggled => {
                                 root.page = 0;
@@ -867,9 +1015,10 @@ export component SearchWindow inherits WindowBase {
                         spacing: 12px;
 
                         ranked := Switch {
+                            visible: root.bs-mode == 0;
                             text: "Nur Ranked";
                             checked: false;
-                            width: 170px;
+                            width: root.bs-mode == 0 ? 170px : 0px;
 
                             toggled => {
                                 root.page = 0;
@@ -878,9 +1027,10 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         nps := ComboBox {
+                            visible: root.bs-mode == 0;
                             model: ["Alle NPS", "NPS < 4", "NPS 4 - 7", "NPS > 7"];
                             current-index: 0;
-                            width: 180px;
+                            width: root.bs-mode == 0 ? 180px : 0px;
 
                             selected => {
                                 root.page = 0;
@@ -889,9 +1039,10 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         duration := ComboBox {
+                            visible: root.bs-mode == 0;
                             model: ["Alle Längen", "< 2 min", "2 - 4 min", "> 4 min"];
                             current-index: 0;
-                            width: 180px;
+                            width: root.bs-mode == 0 ? 180px : 0px;
 
                             selected => {
                                 root.page = 0;
@@ -899,7 +1050,67 @@ export component SearchWindow inherits WindowBase {
                             }
                         }
 
-                        Rectangle {
+                        // Playlists of a user: the last searched users.
+
+                        if (root.bs-mode == 1) : HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            for user in root.bs-recent-users : BsSmallButton {
+                                text: user;
+                                active: user == root.bs-user;
+
+                                clicked => {
+                                    root.pick-bs-user(user);
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        // Maps of a playlist: back to the playlists, save it (and download its maps).
+
+                        if (root.bs-mode == 2) : HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+
+                            BsSmallButton {
+                                text: "ZURÜCK";
+
+                                clicked => {
+                                    root.set-bs-mode(1);
+                                }
+                            }
+
+                            BsSmallButton {
+                                text: "ÜBERNEHMEN";
+
+                                clicked => {
+                                    root.import-bs-playlist(false);
+                                }
+                            }
+
+                            BsSmallButton {
+                                text: "ÜBERNEHMEN + LADEN";
+
+                                clicked => {
+                                    root.import-bs-playlist(true);
+                                }
+                            }
+
+                            BsText {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: root.bs-status;
+                                font-size: 26px;
+                                color: Const.bs-text-dim;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if (root.bs-mode == 0) : Rectangle {
                             horizontal-stretch: 1;
                         }
 
@@ -1031,7 +1242,7 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         horizontal-stretch: 1;
-                        content-height: root.items.length * LocalConst.row-height;
+                        content-height: (root.items.length + root.bs-playlists.length) * LocalConst.row-height;
 
                         init => {
                             self.scroll-to-item();
@@ -1048,6 +1259,17 @@ export component SearchWindow inherits WindowBase {
 
                             select => {
                                 root.select(index);
+                            }
+                        }
+
+                        // Playlists of a BeatSaver user (the items are empty then).
+                        for playlist[index] in root.bs-playlists : BsPlaylistRow {
+                            y: index * LocalConst.row-height;
+                            width: list.width;
+                            playlist: playlist;
+
+                            clicked => {
+                                root.open-bs-playlist(index);
                             }
                         }
                     }

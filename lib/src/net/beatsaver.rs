@@ -440,3 +440,294 @@ impl Request for BeatSaverDownloadRequest {
         Ok((path, asset_mgr))
     }
 }
+
+// Playlists of a BeatSaver user (like the playlists on beatsaver.com/profile/<id>#playlists):
+// the user is looked up by name (GET users/name/{name}), then the page of their playlists
+// (GET playlists/user/{userId}/{page}).
+pub struct BeatSaverUserPlaylistsRequest {
+    user_name: String,
+    page: u32,
+}
+
+impl BeatSaverUserPlaylistsRequest {
+    pub fn new<S: AsRef<str>>(user_name: S, page: u32) -> Self {
+        Self {
+            user_name: user_name.as_ref().trim().to_string(),
+            page,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BeatSaverPlaylistError {
+    Fetch(reqwest_Error),
+    UserNotFound,
+    NotFound,
+    Invalid,
+}
+
+impl From<reqwest_Error> for BeatSaverPlaylistError {
+    fn from(value: reqwest_Error) -> Self {
+        BeatSaverPlaylistError::Fetch(value)
+    }
+}
+
+impl std::fmt::Display for BeatSaverPlaylistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BeatSaverPlaylistError::Fetch(e) => write!(f, "Netzwerkfehler: {}", e),
+            BeatSaverPlaylistError::UserNotFound => write!(f, "Benutzer nicht gefunden"),
+            BeatSaverPlaylistError::NotFound => write!(f, "Playlist nicht gefunden"),
+            BeatSaverPlaylistError::Invalid => write!(f, "Ungültige Antwort von BeatSaver"),
+        }
+    }
+}
+
+pub struct BeatSaverUserPlaylistsResponse {
+    pub user: BeatSaverUser,
+    pub playlists: Vec<BeatSaverPlaylist>,
+}
+
+impl Request for BeatSaverUserPlaylistsRequest {
+    type Response = BeatSaverUserPlaylistsResponse;
+    type Error = BeatSaverPlaylistError;
+
+    async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
+        if self.user_name.is_empty() {
+            return Err(BeatSaverPlaylistError::UserNotFound);
+        }
+
+        let mut url = API.clone();
+        url.path_segments_mut().map_err(|_| BeatSaverPlaylistError::Invalid)?.pop_if_empty().extend(["users", "name", self.user_name.as_str()]);
+
+        let response = client.get(url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(BeatSaverPlaylistError::UserNotFound);
+        }
+        let user: BeatSaverUser = parse_user(&response.error_for_status()?.text().await?).ok_or(BeatSaverPlaylistError::UserNotFound)?;
+
+        let url = API.join(&format!("playlists/user/{}/{}", user.id, self.page)).expect("Invalid url");
+        let text = client.get(url).send().await?.error_for_status()?.text().await?;
+        let playlists = parse_playlists(&text).ok_or(BeatSaverPlaylistError::Invalid)?;
+
+        Ok(BeatSaverUserPlaylistsResponse {
+            user,
+            playlists,
+        })
+    }
+}
+
+// Page of the maps of a playlist (GET playlists/id/{id}/{page}): the playlist and its maps in
+// their order.
+pub struct BeatSaverPlaylistRequest {
+    id: u64,
+    page: u32,
+}
+
+impl BeatSaverPlaylistRequest {
+    pub fn new(id: u64, page: u32) -> Self {
+        Self {
+            id,
+            page,
+        }
+    }
+}
+
+pub struct BeatSaverPlaylistPage {
+    pub playlist: BeatSaverPlaylist,
+    pub maps: Vec<BeatSaverSong>,
+}
+
+impl Request for BeatSaverPlaylistRequest {
+    type Response = BeatSaverPlaylistPage;
+    type Error = BeatSaverPlaylistError;
+
+    async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
+        let url = API.join(&format!("playlists/id/{}/{}", self.id, self.page)).expect("Invalid url");
+
+        let response = client.get(url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(BeatSaverPlaylistError::NotFound);
+        }
+
+        parse_playlist_page(&response.error_for_status()?.text().await?).ok_or(BeatSaverPlaylistError::Invalid)
+    }
+}
+
+// The playlist as .bplist of BeatSaver (GET playlists/id/{id}/download, with the cover and
+// customData.syncURL like the PlaylistManager mod expects).
+pub struct BeatSaverPlaylistFileRequest {
+    url: Url,
+}
+
+impl BeatSaverPlaylistFileRequest {
+    pub fn new(playlist: &BeatSaverPlaylist) -> Self {
+        let url = playlist.download_url.clone()
+            .unwrap_or_else(|| API.join(&format!("playlists/id/{}/download", playlist.id)).expect("Invalid url"));
+
+        Self {
+            url,
+        }
+    }
+}
+
+impl Request for BeatSaverPlaylistFileRequest {
+    type Response = Value;
+    type Error = BeatSaverPlaylistError;
+
+    async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
+        let response = client.get(self.url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(BeatSaverPlaylistError::NotFound);
+        }
+
+        let buf = response.error_for_status()?.bytes().await?;
+        serde_json::from_slice::<Value>(buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf)).ok()
+            .filter(|value| value.get("songs").is_some_and(Value::is_array))
+            .ok_or(BeatSaverPlaylistError::Invalid)
+    }
+}
+
+// Results per page of the playlists of a user and of the maps of a playlist (BeatSaver: 20 and
+// 100, the "more" arrow is shown for a full page).
+pub const PLAYLISTS_PAGE_SIZE: usize = 20;
+pub const PLAYLIST_MAPS_PAGE_SIZE: usize = 100;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BeatSaverUser {
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BeatSaverPlaylistStats {
+    #[serde(rename = "totalMaps", default)]
+    pub total_maps: u32,
+    #[serde(rename = "mapperCount", default)]
+    pub mapper_count: u32,
+    #[serde(rename = "totalDuration", default)]
+    pub total_duration: u64, // [s]
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BeatSaverPlaylist {
+    #[serde(rename = "playlistId")]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(rename = "playlistImage", default)]
+    pub image_url: Option<Url>,
+    #[serde(rename = "playlistImage512", default)]
+    pub image512_url: Option<Url>,
+    #[serde(default)]
+    pub owner: Option<BeatSaverUser>,
+    #[serde(default)]
+    pub curator: Option<BeatSaverUser>,
+    #[serde(default)]
+    pub stats: Option<BeatSaverPlaylistStats>,
+    #[serde(rename = "downloadURL", default)]
+    pub download_url: Option<Url>,
+    #[serde(rename = "type", default)]
+    pub kind: String, // Public, Private, System, Search
+}
+
+impl BeatSaverPlaylist {
+    pub fn get_total_maps(&self) -> u32 {
+        self.stats.as_ref().map_or(0, |stats| stats.total_maps)
+    }
+
+    // Cover for the list: the small image (the 512 one as fallback).
+    pub fn get_cover_url(&self) -> Option<&Url> {
+        self.image_url.as_ref().or(self.image512_url.as_ref())
+    }
+}
+
+fn parse_user(text: &str) -> Option<BeatSaverUser> {
+    serde_json::from_str(text).ok()
+}
+
+// Playlists of a page: {"docs": [...]} (unparsable entries are skipped).
+fn parse_playlists(text: &str) -> Option<Vec<BeatSaverPlaylist>> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let docs = value.get("docs")?.as_array()?;
+
+    Some(docs.iter().filter_map(|doc| serde_json::from_value::<BeatSaverPlaylist>(doc.clone()).ok()).collect())
+}
+
+// {"playlist": {...}, "maps": [{"map": {...}, "order": 1.0}, ...]}, maps sorted by their order.
+fn parse_playlist_page(text: &str) -> Option<BeatSaverPlaylistPage> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let playlist = serde_json::from_value::<BeatSaverPlaylist>(value.get("playlist")?.clone()).ok()?;
+
+    let mut maps: Vec<(f64, BeatSaverSong)> = value.get("maps").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|entry| {
+            let song = serde_json::from_value::<BeatSaverSong>(entry.get("map")?.clone()).ok()?;
+            Some((entry.get("order").and_then(Value::as_f64).unwrap_or(f64::MAX), song))
+        })
+        .collect();
+    maps.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    Some(BeatSaverPlaylistPage {
+        playlist,
+        maps: maps.into_iter().map(|(_, song)| song).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = include_str!("testdata/beatsaver_user.json");
+    const PLAYLISTS: &str = include_str!("testdata/beatsaver_playlists.json");
+    const PLAYLIST_PAGE: &str = include_str!("testdata/beatsaver_playlist_page.json");
+
+    #[test]
+    fn user() {
+        let user = parse_user(USER).unwrap();
+        assert_eq!(user.id, 4284201);
+        assert_eq!(user.name, "Tester");
+    }
+
+    #[test]
+    fn playlists() {
+        let playlists = parse_playlists(PLAYLISTS).unwrap();
+        assert_eq!(playlists.len(), 2); // The broken third entry is skipped.
+
+        let playlist = &playlists[0];
+        assert_eq!(playlist.id, 12345);
+        assert_eq!(playlist.name, "Favorite Bangers");
+        assert_eq!(playlist.get_total_maps(), 42);
+        assert_eq!(playlist.owner.as_ref().unwrap().name, "Tester");
+        assert_eq!(playlist.get_cover_url().unwrap().as_str(), "https://cdn.beatsaver.com/playlist/12345.jpg");
+        assert_eq!(playlist.download_url.as_ref().unwrap().as_str(), "https://api.beatsaver.com/playlists/id/12345/download");
+        assert_eq!(playlist.kind, "Public");
+
+        // Minimal entry: no stats, no images, no download url.
+        let playlist = &playlists[1];
+        assert_eq!(playlist.id, 678);
+        assert_eq!(playlist.get_total_maps(), 0);
+        assert!(playlist.get_cover_url().is_none());
+        assert_eq!(BeatSaverPlaylistFileRequest::new(playlist).url.as_str(), "https://beatsaver.com/api/playlists/id/678/download");
+    }
+
+    #[test]
+    fn playlist_page() {
+        let page = parse_playlist_page(PLAYLIST_PAGE).unwrap();
+        assert_eq!(page.playlist.id, 12345);
+
+        // Sorted by their order (not the order of the response).
+        let keys: Vec<&str> = page.maps.iter().map(|song| song.get_key()).collect();
+        assert_eq!(keys, ["1a2b", "3c4d"]);
+        assert_eq!(page.maps[0].get_published_version().unwrap().get_hash(), "abcdef0123456789abcdef0123456789abcdef01");
+    }
+
+    #[test]
+    fn broken_responses() {
+        assert!(parse_user("{}").is_none());
+        assert!(parse_playlists("[]").is_none());
+        assert!(parse_playlist_page("{\"maps\": []}").is_none());
+    }
+}

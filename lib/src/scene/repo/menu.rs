@@ -11,7 +11,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
 use crate::audio::{AudioEngineRc, SongPreviewPlayer};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverSearchRequest, BeatSaverSong, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, PAGE_SIZE, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
+use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverPlaylistRequest, BeatSaverSearchRequest, BeatSaverSong, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, PAGE_SIZE, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -19,7 +19,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
 use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
 use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
-use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -93,6 +93,39 @@ struct LastLevel {
 }
 
 static LAST_LEVEL: Mutex<Option<LastLevel>> = Mutex::new(None);
+
+// Playlists of a BeatSaver user in the BeatSaver tab ("PLAYLISTS"): the playlists of the shown
+// page, the opened playlist and the requests of "ÜBERNEHMEN" (kept until they are done).
+struct BsState {
+    user_name: String, // Name of the user as BeatSaver knows it.
+    user_page: i32, // Page of the user's playlists (restored by "ZURÜCK").
+    playlists: Vec<BeatSaverPlaylist>,
+    open_opt: Option<BeatSaverPlaylist>,
+    import_handles: Vec<Handle>,
+}
+
+static BS_STATE: Mutex<BsState> = Mutex::new(BsState {
+    user_name: String::new(),
+    user_page: 0,
+    playlists: Vec::new(),
+    open_opt: None,
+    import_handles: Vec::new(),
+});
+
+// Number of remembered BeatSaver users (Settings::beatsaver_users).
+const BS_RECENT_USERS: usize = 5;
+
+// Adds a BeatSaver user to the recent users (newest first, without duplicates).
+fn remember_bs_user(users: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+
+    users.retain(|other| !other.eq_ignore_ascii_case(name));
+    users.insert(0, name.to_string());
+    users.truncate(BS_RECENT_USERS);
+}
 
 // Cover of the level started last (for the level bar of the pause menu).
 pub(crate) fn last_level_cover() -> Option<slintimpl::SharedPixelBuffer<slintimpl::Rgba8Pixel>> {
@@ -209,6 +242,8 @@ enum Remote {
     None,
     Search,
     Maps(Vec<PlaylistSong>),
+    UserPlaylists(String), // Playlists of a BeatSaver user.
+    BsPlaylist(u64), // Maps of a BeatSaver playlist.
 }
 
 enum RemoteEntry<'a> {
@@ -590,6 +625,8 @@ impl Menu {
             move || {
                 let window = SearchWindow::new().unwrap();
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                window.set_bs_playlists(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                Self::update_bs_recent_users(&window);
 
                 // Icons of the level params (Beat Saber's LevelParamsPanel sprites), if imported.
                 if let (Some(nps), Some(notes), Some(walls), Some(bombs)) = (Self::ui_icon("NPSIcon"), Self::ui_icon("GameNoteIcon"), Self::ui_icon("ObstacleIcon"), Self::ui_icon("BombIcon")) {
@@ -751,13 +788,35 @@ impl Menu {
                                 let list_title = if query.trim().is_empty() { "Alle Level".to_string() } else { format!("Suche: {}", query) };
                                 (local_songs, Remote::None, list_title, "Keine Level gefunden. Neue Songs gibt es im BeatSaver-Tab.")
                             },
-                            _ => {
-                                // BeatSaver browser.
+                            _ => match window.get_bs_mode() {
+                                1 => {
+                                    // Playlists of a BeatSaver user.
 
-                                let list_title = if query.trim().is_empty() { "BeatSaver".to_string() } else { format!("BeatSaver: {}", query) };
-                                (Vec::new(), Remote::Search, list_title, "Keine Level gefunden")
+                                    let user = window.get_bs_user().trim().to_string();
+                                    let list_title = if user.is_empty() { "BeatSaver-Playlists".to_string() } else { format!("Playlists: {}", user) };
+                                    BS_STATE.lock().unwrap().user_page = window.get_page();
+                                    (Vec::new(), Remote::UserPlaylists(user), list_title, "Gib im Suchfeld den Namen eines BeatSaver-Benutzers ein, um seine Playlists zu sehen.")
+                                },
+                                2 => {
+                                    // Maps of the opened playlist.
+
+                                    let open_opt = BS_STATE.lock().unwrap().open_opt.clone();
+
+                                    match open_opt {
+                                        Some(playlist) => (Vec::new(), Remote::BsPlaylist(playlist.id), format!("Playlist: {}", playlist.name), "Diese Playlist ist leer."),
+                                        None => (Vec::new(), Remote::None, "BeatSaver-Playlists".to_string(), "Keine Playlist geöffnet."),
+                                    }
+                                },
+                                _ => {
+                                    // BeatSaver browser.
+
+                                    let list_title = if query.trim().is_empty() { "BeatSaver".to_string() } else { format!("BeatSaver: {}", query) };
+                                    (Vec::new(), Remote::Search, list_title, "Keine Level gefunden")
+                                },
                             },
                         };
+
+                        Self::set_bs_playlists(&window, Vec::new());
 
                         window.set_list_title(list_title.into());
                         window.set_in_playlist(in_playlist);
@@ -807,6 +866,23 @@ impl Menu {
                             }
                         }
 
+                        // Playlists of a BeatSaver user and the maps of one of them.
+
+                        let remote = match remote {
+                            Remote::UserPlaylists(user) => {
+                                if let Some(handle) = Self::submit_user_playlists(&window, user, empty_message, &net_manager_exec, &handles_mutex_weak) {
+                                    handles.push(handle);
+                                }
+
+                                return;
+                            },
+                            Remote::BsPlaylist(id) => {
+                                handles.push(Self::submit_bs_playlist(&window, id, empty_message, &net_manager_exec, &handles_mutex_weak));
+                                return;
+                            },
+                            remote => remote,
+                        };
+
                         let missing = match remote {
                             Remote::None => {
                                 if !has_items {
@@ -829,6 +905,7 @@ impl Menu {
                                 Some(missing)
                             },
                             Remote::Search => None,
+                            Remote::UserPlaylists(_) | Remote::BsPlaylist(_) => return, // Handled above.
                         };
 
                         // Songs of the playlist which are not downloaded: details from BeatSaver
@@ -2471,6 +2548,234 @@ impl Menu {
     // PlaylistManager mod of Beat Saber). Own function: keeps Menu::new small for the compiler.
     #[inline(never)]
     fn setup_library_handlers(window: &SearchWindow, ctx: LibraryCtx) {
+        // Playlists of BeatSaver users (BeatSaver tab, "PLAYLISTS").
+
+        window.on_set_bs_mode({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move |mode| {
+                let window = window_weak.unwrap();
+                let current = window.get_bs_mode();
+
+                let page = match (current, mode) {
+                    (2, 1) => BS_STATE.lock().unwrap().user_page, // "ZURÜCK": the page of the playlists.
+                    (current, mode) if current == mode => return,
+                    _ => 0,
+                };
+
+                // The playlists of the last user, if no user was entered yet.
+                if mode == 1 && window.get_bs_user().trim().is_empty() {
+                    let users = Settings::get().beatsaver_users;
+                    if let Some(user) = users.first() {
+                        window.set_bs_user(user.as_str().into());
+                    }
+                }
+
+                window.set_bs_mode(mode);
+                window.set_page(page);
+                window.set_bs_status("".into());
+                (ctx.search)();
+            }
+        });
+
+        window.on_change_bs_user({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move || {
+                let window = window_weak.unwrap();
+
+                let Some(vkbd_window) = ctx.vkbd_window_weak.upgrade() else {
+                    return;
+                };
+
+                vkbd_window.set_shift(false);
+                vkbd_window.set_value(window.get_bs_user());
+                vkbd_window.handle_key_end(); // Move cursor to the end of the string.
+
+                // Searched on every change (like the map search).
+
+                *ctx.vkbd_window_func_opt_mutex.lock().unwrap() = Some(Arc::new({
+                    let window_weak = window_weak.clone();
+                    let search = Arc::clone(&ctx.search);
+
+                    move |user: String| {
+                        let Some(window) = window_weak.upgrade() else {
+                            return;
+                        };
+
+                        window.set_bs_user(user.into());
+                        window.set_bs_mode(1);
+                        window.set_page(0);
+                        search();
+                    }
+                }));
+
+                ctx.vkbd_window_tx.send(VirtualKeyboardMessage::Open).unwrap();
+            }
+        });
+
+        window.on_pick_bs_user({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move |user| {
+                let window = window_weak.unwrap();
+
+                window.set_bs_user(user);
+                window.set_bs_mode(1);
+                window.set_page(0);
+                (ctx.search)();
+            }
+        });
+
+        window.on_open_bs_playlist({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move |index| {
+                let window = window_weak.unwrap();
+
+                let user_name = {
+                    let mut bs_state = BS_STATE.lock().unwrap();
+                    let Some(playlist) = usize::try_from(index).ok().and_then(|index| bs_state.playlists.get(index)).cloned() else {
+                        return;
+                    };
+
+                    bs_state.open_opt = Some(playlist);
+                    bs_state.user_name.clone()
+                };
+
+                // The user is remembered, once one of their playlists is opened.
+                Settings::update(|settings| remember_bs_user(&mut settings.beatsaver_users, &user_name));
+                Self::update_bs_recent_users(&window);
+
+                window.set_bs_mode(2);
+                window.set_page(0);
+                window.set_bs_status("".into());
+                (ctx.search)();
+            }
+        });
+
+        window.on_import_bs_playlist({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move |download| {
+                let window = window_weak.unwrap();
+
+                let Some(playlist) = BS_STATE.lock().unwrap().open_opt.clone() else {
+                    return;
+                };
+
+                window.set_bs_status("Lade Playlist ...".into());
+
+                let handle = ctx.net_manager_exec.submit(BeatSaverPlaylistFileRequest::new(&playlist), {
+                    let ctx = ctx.clone();
+                    let window_weak = window_weak.clone();
+
+                    move |r| {
+                        let Some(window) = window_weak.upgrade() else {
+                            return;
+                        };
+
+                        let value = match r {
+                            Ok(value) => value,
+                            Err(e) => {
+                                window.set_bs_status(format!("Fehler: {}", e).into());
+                                return;
+                            },
+                        };
+
+                        let Some(local) = Playlist::import(value) else {
+                            window.set_bs_status("Die Playlist konnte nicht gespeichert werden.".into());
+                            return;
+                        };
+
+                        let title = local.get_title();
+                        let (_, missing) = Self::get_playlist_songs(&local);
+
+                        if !download || missing.is_empty() {
+                            window.set_bs_status(match (download, missing.len()) {
+                                (true, _) => format!("\"{}\" gespeichert, alle Songs sind schon heruntergeladen.", title),
+                                (false, 0) => format!("\"{}\" gespeichert (bei den eigenen Playlists).", title),
+                                (false, len) => format!("\"{}\" gespeichert, {} Songs fehlen noch.", title, len),
+                            }.into());
+                            return;
+                        }
+
+                        window.set_bs_status(format!("\"{}\" gespeichert, suche {} fehlende Songs ...", title, missing.len()).into());
+
+                        // Missing maps: details from BeatSaver, then downloaded one after another
+                        // (like "FEHLENDE LADEN").
+
+                        let keys = missing.iter().filter_map(|song| song.key_opt.clone()).collect();
+                        let hashes = missing.iter().filter(|song| song.key_opt.is_none()).filter_map(|song| song.hash_opt.clone()).collect();
+
+                        let handle = ctx.net_manager_exec.submit(BeatSaverMapsRequest::new(keys, hashes), {
+                            let ctx = ctx.clone();
+                            let window_weak = window_weak.clone();
+
+                            move |r| {
+                                let Some(window) = window_weak.upgrade() else {
+                                    return;
+                                };
+
+                                let songs = match r {
+                                    Ok(songs) => songs,
+                                    Err(e) => {
+                                        window.set_bs_status(format!("\"{}\" gespeichert, Fehler beim Laden der Songs: {}", title, e).into());
+                                        return;
+                                    },
+                                };
+
+                                let local_urls: HashMap<String, Url> = LocalSong::scan("").into_iter()
+                                    .filter_map(|local_song| local_song.get_key_opt().map(|key| (key.to_string(), local_song.get_url().clone())))
+                                    .collect();
+                                let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1));
+
+                                let jobs: Vec<_> = {
+                                    let download_state = ctx.download_state.lock().unwrap();
+
+                                    songs.iter()
+                                        .filter_map(|song| song.get_published_version().map(|version| Self::create_beatsaver_item(song, version, &local_urls, &[], &empty_img)))
+                                        .filter(|item| item.beatsaver && !item.key.is_empty())
+                                        .filter(|item| !download_state.queue.iter().any(|job| job.key.as_str() == item.key.as_str()))
+                                        .filter_map(|item| Url::parse(item.download_url.as_str()).ok().map(|url| DownloadJob {
+                                            url,
+                                            filename: Self::get_map_filename(&item),
+                                            key: item.key.to_string(),
+                                            refresh: false,
+                                        }))
+                                        .collect()
+                                };
+
+                                let not_found = missing.len().saturating_sub(songs.len());
+
+                                window.set_bs_status(match (jobs.len(), not_found) {
+                                    (0, _) => format!("\"{}\" gespeichert, keine Songs zum Herunterladen gefunden.", title),
+                                    (len, 0) => format!("\"{}\" gespeichert, lade {} Songs ...", title, len),
+                                    (len, not_found) => format!("\"{}\" gespeichert, lade {} Songs ({} nicht auf BeatSaver) ...", title, len, not_found),
+                                }.into());
+
+                                if !jobs.is_empty() {
+                                    ctx.download_state.lock().unwrap().queue.extend(jobs);
+                                    Self::run_downloads(&ctx, window_weak.clone());
+                                }
+                            }
+                        });
+
+                        BS_STATE.lock().unwrap().import_handles.push(handle);
+                    }
+                });
+
+                let mut bs_state = BS_STATE.lock().unwrap();
+                bs_state.import_handles.clear(); // A new import replaces the previous one (not the downloads).
+                bs_state.import_handles.push(handle);
+            }
+        });
+
         window.on_download({
             let ctx = ctx.clone();
             let window_weak = window.as_weak();
@@ -3065,6 +3370,173 @@ impl Menu {
         item
     }
 
+    // Playlists of a BeatSaver user (mode 1 of the BeatSaver tab).
+    fn set_bs_playlists(window: &SearchWindow, rows: Vec<SearchWindowBsPlaylist>) {
+        let model = window.get_bs_playlists();
+        if let Some(model) = model.as_any().downcast_ref::<slintimpl::VecModel<SearchWindowBsPlaylist>>() {
+            model.set_vec(rows);
+        }
+    }
+
+    fn update_bs_recent_users(window: &SearchWindow) {
+        let users: Vec<slintimpl::SharedString> = Settings::get().beatsaver_users.iter().map(|user| user.as_str().into()).collect();
+        window.set_bs_recent_users(slintimpl::ModelRc::new(slintimpl::VecModel::from(users)));
+    }
+
+    fn set_bs_playlist_img(window: &SearchWindow, index: usize, img_raw: &ImageResponse) {
+        let width = img_raw.get_width();
+        let height = img_raw.get_height();
+
+        if width > 0 && height > 0 {
+            let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+            buf.make_mut_bytes().copy_from_slice(img_raw.get_data());
+
+            let model = window.get_bs_playlists();
+
+            if let Some(mut row) = model.row_data(index) {
+                row.cover_img = slintimpl::Image::from_rgba8(buf);
+                row.has_cover = true;
+                model.set_row_data(index, row);
+            }
+        }
+    }
+
+    // Info line of a playlist: number of maps and the owner (curator, if curated).
+    fn get_bs_playlist_info(playlist: &BeatSaverPlaylist) -> String {
+        let mut info = vec![match playlist.get_total_maps() {
+            1 => "1 Song".to_string(),
+            count => format!("{} Songs", count),
+        }];
+
+        if let Some(owner) = &playlist.owner && !owner.name.is_empty() {
+            info.push(format!("von {}", owner.name));
+        }
+        if let Some(curator) = &playlist.curator && !curator.name.is_empty() {
+            info.push(format!("kuratiert von {}", curator.name));
+        }
+
+        info.join(" · ")
+    }
+
+    // Looks up the user and shows a page of their playlists (with covers).
+    fn submit_user_playlists(window: &SearchWindow, user: String, empty_message: &str, net_manager_exec: &NetManagerExecutor<UILoop>, handles_mutex_weak: &ArcWeak<Mutex<Vec<Handle>>>) -> Option<Handle> {
+        if user.is_empty() {
+            window.set_mode(SearchWindowMode::Message);
+            window.set_message(empty_message.into());
+            return None;
+        }
+
+        let page = window.get_page().max(0) as u32;
+        let empty_message = format!("{} hat keine öffentlichen Playlists{}.", user, if page > 0 { " auf dieser Seite" } else { "" });
+
+        Some(net_manager_exec.submit(BeatSaverUserPlaylistsRequest::new(&user, page), {
+            let net_manager_exec = net_manager_exec.clone();
+            let window_weak = window.as_weak();
+            let handles_mutex_weak = handles_mutex_weak.clone();
+
+            move |r| {
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        window.set_mode(SearchWindowMode::Message);
+                        window.set_message(e.to_string().into());
+                        return;
+                    },
+                };
+
+                window.set_has_more(r.playlists.len() >= PLAYLISTS_PAGE_SIZE);
+                window.set_list_title(format!("Playlists: {}", r.user.name).into());
+
+                let empty_img = slintimpl::Image::from_rgba8(slintimpl::SharedPixelBuffer::new(1, 1));
+                let rows: Vec<_> = r.playlists.iter().map(|playlist| SearchWindowBsPlaylist {
+                    name: playlist.name.as_str().into(),
+                    info: Self::get_bs_playlist_info(playlist).into(),
+                    cover_img: empty_img.clone(),
+                    has_cover: false,
+                }).collect();
+                let covers: Vec<_> = r.playlists.iter().enumerate().filter_map(|(index, playlist)| playlist.get_cover_url().map(|url| (index, url.clone()))).collect();
+
+                {
+                    let mut bs_state = BS_STATE.lock().unwrap();
+                    bs_state.user_name = r.user.name.clone();
+                    bs_state.playlists = r.playlists;
+                }
+
+                if rows.is_empty() {
+                    Self::set_bs_playlists(&window, rows);
+                    window.set_mode(SearchWindowMode::Message);
+                    window.set_message(empty_message.into());
+                    return;
+                }
+
+                Self::set_bs_playlists(&window, rows);
+                window.set_mode(SearchWindowMode::Item);
+
+                let Some(handles_mutex) = handles_mutex_weak.upgrade() else {
+                    return;
+                };
+                let mut handles = handles_mutex.lock().unwrap();
+
+                for (index, url) in covers {
+                    handles.push(net_manager_exec.submit(ImageRequest::new(url), {
+                        let window_weak = window.as_weak();
+
+                        move |r| {
+                            if let Ok(img_raw) = r && let Some(window) = window_weak.upgrade() {
+                                Self::set_bs_playlist_img(&window, index, &img_raw);
+                            }
+                        }
+                    }));
+                }
+            }
+        }))
+    }
+
+    // Shows a page of the maps of a BeatSaver playlist (like the results of the map search).
+    fn submit_bs_playlist(window: &SearchWindow, id: u64, empty_message: &str, net_manager_exec: &NetManagerExecutor<UILoop>, handles_mutex_weak: &ArcWeak<Mutex<Vec<Handle>>>) -> Handle {
+        let page = window.get_page().max(0) as u32;
+        let empty_message = empty_message.to_string();
+
+        net_manager_exec.submit(BeatSaverPlaylistRequest::new(id, page), {
+            let net_manager_exec = net_manager_exec.clone();
+            let window_weak = window.as_weak();
+            let handles_mutex_weak = handles_mutex_weak.clone();
+
+            move |r| {
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+
+                match r {
+                    Ok(r) => {
+                        window.set_has_more(r.maps.len() >= PLAYLIST_MAPS_PAGE_SIZE);
+                        window.set_list_title(format!("Playlist: {}", r.playlist.name).into());
+
+                        let entries: Vec<_> = r.maps.iter().map(RemoteEntry::Song).collect();
+
+                        if let Some(handles_mutex) = handles_mutex_weak.upgrade() {
+                            let mut handles = handles_mutex.lock().unwrap();
+                            Self::set_remote_items(&window, 0, &entries, &net_manager_exec, &mut handles);
+                        }
+
+                        if window.get_items().row_count() == 0 {
+                            window.set_mode(SearchWindowMode::Message);
+                            window.set_message(empty_message.into());
+                        }
+                    },
+                    Err(e) => {
+                        window.set_mode(SearchWindowMode::Message);
+                        window.set_message(e.to_string().into());
+                    },
+                }
+            }
+        })
+    }
+
     fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {
         let width = img_raw.get_width();
         let height = img_raw.get_height();
@@ -3390,6 +3862,22 @@ fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_bs_users() {
+        let mut users = Vec::new();
+        remember_bs_user(&mut users, " Alice ");
+        remember_bs_user(&mut users, "bob");
+        remember_bs_user(&mut users, "ALICE");
+        remember_bs_user(&mut users, "");
+        assert_eq!(users, ["ALICE", "bob"]);
+
+        for index in 0..10 {
+            remember_bs_user(&mut users, &format!("u{}", index));
+        }
+        assert_eq!(users.len(), BS_RECENT_USERS);
+        assert_eq!(users[0], "u9");
+    }
 
     #[test]
     fn solo_starts_with_the_music_packs() {
