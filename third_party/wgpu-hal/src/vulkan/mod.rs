@@ -53,7 +53,8 @@ use semaphore_list::SemaphoreList;
 
 use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
-const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
+// rsaber patch: + 1 for the fragment density map.
+const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1 + 1;
 
 #[derive(Clone, Debug)]
 pub struct Api;
@@ -500,6 +501,25 @@ struct RenderPassKey {
     depth_stencil: Option<DepthStencilAttachmentKey>,
     sample_count: u32,
     multiview_mask: Option<NonZeroU32>,
+    /// rsaber patch: the render pass has a fragment density map attachment (always
+    /// [`FRAGMENT_DENSITY_MAP_FORMAT`], placed after all other attachments).
+    fragment_density_map: bool,
+}
+
+/// rsaber patch: format of all fragment density maps (two channels: the density in x and y).
+pub const FRAGMENT_DENSITY_MAP_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
+
+/// rsaber patch: fragment density maps (VK_EXT_fragment_density_map) for foveated rendering.
+///
+/// Once enabled (see [`Device::enable_fragment_density_map`]), every multiview render pass and
+/// every multiview pipeline gets a fragment density map attachment, so they stay compatible with
+/// each other. A render pass uses the map registered for the image of its first color
+/// attachment (or of its resolve target), otherwise the neutral map (full density everywhere).
+#[derive(Default)]
+struct FragmentDensityMaps {
+    neutral: Option<IdentifiedTextureView>,
+    bindings: FastHashMap<vk::Image, IdentifiedTextureView>,
+    identities: FastHashMap<vk::ImageView, ResourceIdentity<vk::ImageView>>,
 }
 
 struct DeviceShared {
@@ -518,6 +538,8 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    /// rsaber patch, see [`FragmentDensityMaps`].
+    fragment_density_maps: Mutex<FragmentDensityMaps>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 

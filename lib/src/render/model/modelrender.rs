@@ -860,8 +860,10 @@ impl RenderNodeExec for ModelRenderer {
 
         let multisample_view_opt = if sample_count > 1 {
             let texture = self.output_device.create_texture(width, height, view_len, sample_count, color_format);
+            self.output_device.set_foveated_target("scene-msaa", Some(&texture)); // Foveated rendering (XR).
             Some(texture.create_view(&Default::default()))
         } else {
+            self.output_device.set_foveated_target("scene-msaa", None);
             None
         };
 

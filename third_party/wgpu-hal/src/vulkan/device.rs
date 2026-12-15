@@ -85,6 +85,7 @@ impl super::DeviceShared {
                     ref depth_stencil,
                     sample_count,
                     multiview_mask,
+                    fragment_density_map,
                 } = *e.key();
 
                 let mut vk_attachments = Vec::new();
@@ -203,9 +204,35 @@ impl super::DeviceShared {
                     vk_subpass
                 }];
 
+                // rsaber patch: fragment density map attachment (after all other attachments).
+                let fdm_ref = vk::AttachmentReference {
+                    attachment: vk_attachments.len() as u32,
+                    layout: vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
+                };
+                if fragment_density_map {
+                    vk_attachments.push(
+                        vk::AttachmentDescription::default()
+                            .format(super::FRAGMENT_DENSITY_MAP_FORMAT)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                            .initial_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+                            .final_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT),
+                    );
+                }
+
                 let mut vk_info = vk::RenderPassCreateInfo::default()
                     .attachments(&vk_attachments)
                     .subpasses(&vk_subpasses);
+
+                let mut fdm_info;
+                if fragment_density_map {
+                    fdm_info = vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
+                        .fragment_density_map_attachment(fdm_ref);
+                    vk_info = vk_info.push_next(&mut fdm_info);
+                }
 
                 let mut multiview_info;
                 let mask;
@@ -1941,6 +1968,9 @@ impl crate::Device for super::Device {
         let mut compatible_rp_key = super::RenderPassKey {
             sample_count: desc.multisample.count,
             multiview_mask: desc.multiview_mask,
+            // rsaber patch: see FragmentDensityMaps.
+            fragment_density_map: desc.multiview_mask.is_some()
+                && self.shared.fragment_density_map_enabled(),
             ..Default::default()
         };
         let mut stages = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
@@ -3113,4 +3143,103 @@ impl super::DeviceShared {
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+/// rsaber patch: fragment density maps (VK_EXT_fragment_density_map), see `FragmentDensityMaps`.
+impl super::DeviceShared {
+    pub(super) fn fragment_density_map_enabled(&self) -> bool {
+        self.fragment_density_maps.lock().neutral.is_some()
+    }
+
+    fn fragment_density_map_view(
+        &self,
+        maps: &mut super::FragmentDensityMaps,
+        view: vk::ImageView,
+    ) -> super::IdentifiedTextureView {
+        let identity = *maps
+            .identities
+            .entry(view)
+            .or_insert_with(|| self.texture_view_identity_factory.next());
+        super::IdentifiedTextureView {
+            raw: view,
+            identity,
+        }
+    }
+
+    /// The fragment density map of a multiview render pass whose first color attachment (or
+    /// its resolve target) is one of `images`, `None` if fragment density maps are not enabled.
+    pub(super) fn fragment_density_map_for(
+        &self,
+        images: &[vk::Image],
+    ) -> Option<super::IdentifiedTextureView> {
+        let maps = self.fragment_density_maps.lock();
+        let neutral = maps.neutral?;
+        Some(
+            images
+                .iter()
+                .find_map(|image| maps.bindings.get(image).copied())
+                .unwrap_or(neutral),
+        )
+    }
+}
+
+/// rsaber patch: fragment density maps (VK_EXT_fragment_density_map) for foveated rendering.
+impl super::Device {
+    /// Whether the device was created with VK_EXT_fragment_density_map enabled (the
+    /// `fragmentDensityMap` feature must have been enabled as well, which isn't checked here).
+    pub fn fragment_density_map_extension_enabled(&self) -> bool {
+        self.shared
+            .enabled_extensions
+            .contains(&ext::fragment_density_map::NAME)
+    }
+
+    /// Enables fragment density maps: from now on, every multiview render pass and pipeline has a
+    /// fragment density map attachment ([`super::FRAGMENT_DENSITY_MAP_FORMAT`], layout
+    /// `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT`). `neutral_view` is used for render passes without a
+    /// registered map (it should have full density everywhere, cover the largest render target
+    /// and have as many layers as views).
+    ///
+    /// # Safety
+    ///
+    /// - Must be called before any multiview pipeline or render pass is created.
+    /// - The device must have VK_EXT_fragment_density_map and the `fragmentDensityMap` feature
+    ///   enabled (and `fragmentDensityMapNonSubsampledImages`, since wgpu's images aren't
+    ///   subsampled).
+    /// - `neutral_view` must stay valid as long as the device is used.
+    pub unsafe fn enable_fragment_density_map(&self, neutral_view: vk::ImageView) {
+        let shared = &self.shared;
+        let mut maps = shared.fragment_density_maps.lock();
+        let view = shared.fragment_density_map_view(&mut maps, neutral_view);
+        maps.neutral = Some(view);
+    }
+
+    /// Whether [`Self::enable_fragment_density_map`] was called.
+    pub fn fragment_density_map_enabled(&self) -> bool {
+        self.shared.fragment_density_map_enabled()
+    }
+
+    /// Registers (`Some`) or removes (`None`) the fragment density map used by render passes
+    /// whose first color attachment or its resolve target is `target`. Takes effect for the
+    /// render passes recorded (by wgpu-core, which records at the end of a command encoder)
+    /// after this call.
+    ///
+    /// # Safety
+    ///
+    /// `view` must be a view of an image created with `FRAGMENT_DENSITY_MAP_BIT_EXT` usage and
+    /// [`super::FRAGMENT_DENSITY_MAP_FORMAT`], in layout `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT`, large
+    /// enough for the render target (see the Vulkan spec) and with as many layers as views. It
+    /// must stay valid while command buffers using it are pending.
+    pub unsafe fn set_fragment_density_map(&self, target: vk::Image, view: Option<vk::ImageView>) {
+        let shared = &self.shared;
+        let mut maps = shared.fragment_density_maps.lock();
+        match view {
+            Some(view) => {
+                let view = shared.fragment_density_map_view(&mut maps, view);
+                maps.bindings.insert(target, view);
+            }
+            None => {
+                maps.bindings.remove(&target);
+            }
+        }
+    }
 }

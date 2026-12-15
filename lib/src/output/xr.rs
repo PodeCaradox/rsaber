@@ -17,6 +17,8 @@ use android_activity::AndroidApp;
 use crate::{APP_NAME, APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, Main};
 use crate::scene::{SceneInput, ScenePose, ScenePoseScroll};
 use crate::output::saberpose::{ControllerKind, saber_pose};
+use crate::output::fdmpattern::{self, FoveationLevel};
+use crate::output::xrfdm::{FdmChoice, FdmSupport, Foveation};
 use crate::output::{DEPTH_FORMAT, NEAR_Z, FAR_Z, Frame, OutputDevice, OutputDeviceRc, OutputInfo, ViewMat, get_default_features, get_default_limits, get_sample_count};
 
 type OutputViewMat = [ViewMat; 2];
@@ -36,6 +38,7 @@ const TRIGGER_RELEASE: f32 = 0.2;
 const ENV_RESOLUTION: &str = "RSABER_RESOLUTION";
 const ENV_SABER_POSE: &str = "RSABER_SABER_POSE"; // "aim": older rsaber saber pose (aim pose, 45 degrees).
 const ENV_REFRESH_RATE: &str = "RSABER_REFRESH_RATE";
+const ENV_FOVEATION: &str = "RSABER_FOVEATION"; // "0": no foveated rendering, "own": own density maps (not the runtime's).
 
 const WGPU_FORMATS: [TextureFormat; 2] = [TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb];
 const NOTRUNNING_SLEEP: f32 = 0.1; // [s]
@@ -73,6 +76,13 @@ pub struct XROutput {
     legacy_pose: bool,
     profile_kinds: [(openxr::Path, ControllerKind); 3],
     hand_paths: [openxr::Path; 2],
+    // Foveated rendering (see xrfdm.rs).
+    wgpu_device: wgpu::Device,
+    swapchain_images: Vec<ash::vk::Image>,
+    foveation: RefCell<Option<Foveation>>,
+    fb_profiles: Vec<openxr::FoveationProfileFB>, // Runtime maps: profile per level (Off .. HighTop).
+    fb_level: Cell<Option<FoveationLevel>>, // Level of the runtime maps that is set.
+    xr_eye_gaze: Option<(openxr::Action<openxr::Posef>, openxr::Space)>,
 }
 
 struct Inner {
@@ -148,7 +158,7 @@ impl XROutput {
         // - https://openxr-tutorial.com/index.html
         // - https://github.com/rust-mobile/rust-android-examples/blob/main/na-openxr-wgpu/src/lib.rs
         // - https://github.com/philpax/wgpu-openxr-example
-        // TODO: Implement (Eye-Tracked) Foveated Rendering.
+        // Foveated rendering (also eye tracked): see xrfdm.rs.
 
         let app_version_major: u8 = APP_VERSION_MAJOR.parse().unwrap();
         let app_version_minor: u8 = APP_VERSION_MINOR.parse().unwrap();
@@ -182,10 +192,9 @@ impl XROutput {
         let xr_ext_avail = xr_entry.enumerate_extensions().expect("Unable to query OpenXR extensions");
 
         // Foveated rendering: which ways does the runtime offer (for the diagnostics, see below)?
-        // rsaber can't use the OpenXR foveation extensions itself: with Vulkan they hand out
-        // fragment density maps that the app has to attach to its render passes, which wgpu
-        // doesn't support. On the Steam Frame the runtime injects fragment density maps with its
-        // Vulkan layer (fdm_injection) instead.
+        // rsaber attaches fragment density maps to its render passes with a patched wgpu-hal
+        // (see xrfdm.rs): the runtime's maps (XR_FB_foveation_vulkan) or its own maps, the
+        // Steam Frame runtime may also inject maps with its Vulkan layer (fdm_injection).
         let xr_foveation: Vec<&str> = [
             (xr_ext_avail.fb_foveation, "XR_FB_foveation"),
             (xr_ext_avail.fb_foveation_vulkan, "XR_FB_foveation_vulkan"),
@@ -200,6 +209,22 @@ impl XROutput {
 
         if xr_ext_avail.fb_display_refresh_rate {
             xr_ext.fb_display_refresh_rate = true;
+        }
+
+        // Foveated rendering: the runtime's fragment density maps (if offered) and eye gaze.
+
+        let foveation_env = env::var(ENV_FOVEATION).unwrap_or_default();
+        let foveation_wanted = foveation_env.trim() != "0";
+        let fb_foveation = foveation_wanted && foveation_env.trim() != "own" && xr_ext_avail.fb_foveation && xr_ext_avail.fb_foveation_vulkan && xr_ext_avail.fb_swapchain_update_state;
+
+        if fb_foveation {
+            xr_ext.fb_foveation = true;
+            xr_ext.fb_foveation_vulkan = true;
+            xr_ext.fb_swapchain_update_state = true;
+        }
+
+        if foveation_wanted && xr_ext_avail.ext_eye_gaze_interaction {
+            xr_ext.ext_eye_gaze_interaction = true;
         }
 
         // Used to request sustained high CPU/GPU clock levels, see below.
@@ -299,6 +324,7 @@ impl XROutput {
 
         // Fragment density maps of the Vulkan driver and foveation layers (diagnostics).
         let vk_fdm = unsafe { vk_inst.enumerate_device_extension_properties(vk_phys_dev) }.map(|props| props.iter().any(|prop| prop.extension_name_as_c_str().is_ok_and(|name| name == ash::ext::fragment_density_map::NAME))).unwrap_or(false);
+        let fdm_support = if foveation_wanted { FdmSupport::query(&vk_inst, vk_phys_dev) } else { Err("ausgeschaltet (RSABER_FOVEATION=0)") };
         let vk_fovea_layers: Vec<String> = unsafe { vk_entry.enumerate_instance_layer_properties() }.unwrap_or_default().iter()
             .filter_map(|prop| prop.layer_name_as_c_str().ok().map(|name| name.to_string_lossy().into_owned()))
             .filter(|name| { let name = name.to_lowercase(); name.contains("fdm") || name.contains("fovea") || name.contains("density") })
@@ -358,6 +384,10 @@ impl XROutput {
 
         let mut exts: HashSet<_> = HashSet::from_iter(wgpu_exts.chain(xr_exts)); // Deduplicate.
         exts.insert(ash::khr::multiview::NAME.to_str().unwrap()); // TODO: Why do we need it to put multiview into exts, since we have it in wgpu_features?
+
+        if fdm_support.is_ok() {
+            exts.insert(FdmSupport::extension_name().to_str().unwrap());
+        }
         let exts_c: Box<[_]> = exts.iter().map(|s| CString::new(*s).unwrap()).collect();
         let exts_c_ptr: Box<[_]> = exts_c.iter().map(|s| s.as_ptr()).collect();
 
@@ -368,6 +398,8 @@ impl XROutput {
         let wgpu_phys_exts: Box<[_]> = exts_c.into_iter().map(|s| Box::leak(Box::new(s)).as_c_str()).collect(); // TODO: How to do it without leak?
         let mut wgpu_phys_features = wgpu_hal_adapter.adapter.physical_device_features(&wgpu_phys_exts, wgpu_features);
         let vk_dev_create_info2 = wgpu_phys_features.add_to_device_create(vk_dev_create_info);
+        let mut fdm_features = FdmSupport::device_features();
+        let vk_dev_create_info2 = if fdm_support.is_ok() { vk_dev_create_info2.push_next(&mut fdm_features) } else { vk_dev_create_info2 };
 
         let vk_dev = unsafe { vk_inst.create_device(vk_phys_dev, &vk_dev_create_info2, None) }.expect("Vulkan create_device() failed");
         drop_guard.lock().unwrap().set_vk_dev(vk_dev.clone());
@@ -535,8 +567,19 @@ impl XROutput {
             mip_count: 1,
         };
 
-        let xr_swapchain = xr_session.create_swapchain(&xr_swapchain_create_info).expect("OpenXR create_swapchain() failed");
-        let xr_swapchain_imgs = xr_swapchain.enumerate_images().expect("OpenXR enumerate_images() failed");
+        // With the runtime's fragment density maps, the swapchain is created with foveation
+        // (falls back to a normal swapchain and own maps).
+        let foveated_swapchain_opt = if fb_foveation && fdm_support.is_ok() { create_foveated_swapchain(&xr_session, &xr_swapchain_create_info).ok() } else { None };
+
+        let (xr_swapchain, xr_swapchain_imgs, fb_maps) = match foveated_swapchain_opt {
+            Some(swapchain) => swapchain,
+            None => {
+                let xr_swapchain = xr_session.create_swapchain(&xr_swapchain_create_info).expect("OpenXR create_swapchain() failed");
+                let xr_swapchain_imgs = xr_swapchain.enumerate_images().expect("OpenXR enumerate_images() failed");
+                (xr_swapchain, xr_swapchain_imgs, Vec::new())
+            },
+        };
+        let swapchain_images: Vec<ash::vk::Image> = xr_swapchain_imgs.iter().map(|raw| ash::vk::Image::from_raw(*raw)).collect();
 
         let wgpu_color_descr_hal = wgpu::hal::TextureDescriptor {
             label: None,
@@ -570,6 +613,33 @@ impl XROutput {
         };
 
         let wgpu_hal_dev = unsafe { device.as_hal::<wgpu::hal::vulkan::Api>().unwrap() };
+
+        // Foveated rendering: enable the fragment density maps in wgpu-hal (before any pipeline
+        // is created).
+
+        let mut fb_profiles = Vec::new();
+
+        let foveation_opt = match &fdm_support {
+            Ok(support) if wgpu_hal_dev.fragment_density_map_extension_enabled() => {
+                let keep_alive: Box<dyn std::any::Any> = Box::new(Arc::clone(&drop_guard));
+
+                match Foveation::new(&vk_inst, &vk_dev, vk_phys_dev, vk_queue_family_index, support, [width, height], &wgpu_hal_dev, keep_alive) {
+                    Ok(mut foveation) => {
+                        if !fb_maps.is_empty() && foveation.set_runtime_maps(&fb_maps).is_ok() {
+                            fb_profiles = fdmpattern::FOVEATION_LEVELS.iter().filter_map(|level| xr_session.create_foveation_profile(Some(fb_level_profile(*level))).ok()).collect();
+
+                            if fb_profiles.len() != fdmpattern::FOVEATION_LEVELS.len() {
+                                fb_profiles.clear(); // Own maps then.
+                            }
+                        }
+
+                        Some(foveation)
+                    },
+                    Err(_) => None,
+                }
+            },
+            _ => None,
+        };
 
         let color_views = xr_swapchain_imgs.into_iter().map(|texture_raw| {
             let texture_handle = ash::vk::Image::from_raw(texture_raw);
@@ -607,6 +677,14 @@ impl XROutput {
         // pause, so it can't interrupt the play.
 
         let xr_pause = xr_action_set.create_action::<bool>("pause", "Pause", &[]).expect("OpenXR create_action() failed");
+
+        // Eye gaze (eye tracked foveated rendering), if the runtime supports it.
+
+        let xr_eye_gaze_action_opt = if xr_ext.ext_eye_gaze_interaction && foveation_opt.is_some() && eye_gaze_supported(&xr_inst, xr_system) {
+            xr_action_set.create_action::<openxr::Posef>("eye_gaze", "Eye Gaze", &[]).ok()
+        } else {
+            None
+        };
 
         let xr_left_haptic = xr_action_set.create_action::<openxr::Haptic>("left_haptic", "Left Haptic", &[]).expect("OpenXR create_action() failed");
         let xr_right_haptic = xr_action_set.create_action::<openxr::Haptic>("right_haptic", "Right Haptic", &[]).expect("OpenXR create_action() failed");
@@ -771,6 +849,12 @@ impl XROutput {
             panic!("No supported OpenXR interaction profile found");
         }
 
+        let xr_eye_gaze_action_opt = xr_eye_gaze_action_opt.filter(|action| {
+            let profile = xr_inst.string_to_path("/interaction_profiles/ext/eye_gaze_interaction").expect("OpenXR string_to_path() failed");
+            let path = xr_inst.string_to_path("/user/eyes_ext/input/gaze_ext/pose").expect("OpenXR string_to_path() failed");
+            xr_inst.suggest_interaction_profile_bindings(profile, &[openxr::Binding::new(action, path)]).is_ok()
+        });
+
         let xr_left_scroll = XRScroll {
             x: xr_left_scroll_x,
             y: xr_left_scroll_y,
@@ -785,6 +869,10 @@ impl XROutput {
 
         let xr_left_space = xr_left_action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).expect("OpenXR create_space() failed");
         let xr_right_space = xr_right_action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).expect("OpenXR create_space() failed");
+        let xr_eye_gaze = xr_eye_gaze_action_opt.and_then(|action| {
+            let space = action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).ok()?;
+            Some((action, space))
+        });
 
         diags.push(format!("Hardware profile: {}", xr_hardware.get_name()));
         diags.push(format!(
@@ -794,6 +882,24 @@ impl XROutput {
             if vk_fovea_layers.is_empty() { "none".to_string() } else { vk_fovea_layers.join("/") },
             if sample_count > 1 { "separate from the swapchain (resolved into it)" } else { "none (drawn into the swapchain)" },
         ));
+        diags.push(match (&foveation_opt, &fdm_support) {
+            (Some(foveation), _) => {
+                let [map_w, map_h] = foveation.get_map_size();
+                let [texel_w, texel_h] = foveation.get_texel();
+
+                format!(
+                    "Foveated Rendering: {}, Eye-Tracking: {}",
+                    if fb_profiles.is_empty() {
+                        format!("eigene Dichtekarten (VK_EXT_fragment_density_map, {map_w}x{map_h} Texel zu {texel_w}x{texel_h} px)")
+                    } else {
+                        "Dichtekarten der Laufzeit (XR_FB_foveation)".to_string()
+                    },
+                    if xr_eye_gaze.is_some() { "verfügbar" } else { "nicht verfügbar" },
+                )
+            },
+            (None, Err(reason)) => format!("Foveated Rendering nicht aktiv: {reason}"),
+            (None, Ok(_)) => "Foveated Rendering nicht aktiv: Dichtekarten konnten nicht erstellt werden".to_string(),
+        });
         diags.push(format!("Render size: {}x{} per eye (recommended: {}x{}), MSAA: {}x", width, height, xr_view.recommended_image_rect_width, xr_view.recommended_image_rect_height, sample_count));
         diags.push(format!(
             "Refresh rate: {}, CPU/GPU level: {}",
@@ -842,6 +948,12 @@ impl XROutput {
             legacy_pose,
             profile_kinds,
             hand_paths,
+            wgpu_device: device,
+            swapchain_images,
+            foveation: RefCell::new(foveation_opt),
+            fb_profiles,
+            fb_level: Cell::new(None),
+            xr_eye_gaze,
         }
     }
 
@@ -1092,8 +1204,82 @@ impl XROutput {
         let pose_r_opt = self.calc_pose(focused, origin, &right_location, (click_r, firm_r), pause, scroll_r, &self.xr_right_haptic, 1);
 
         
+        self.update_foveation(xr_swapchain.as_raw(), color_index as usize, &views, display_t);
+
         let frame = XRFrame::new(xr_swapchain, xr_stream, &self.xr_space, self.width, self.height, display_t, views, color_view, view_m, cam_pos, head_m);
         Begin::Frame((frame, pose_l_opt, pose_r_opt, display_instant_opt))
+    }
+
+    // Foveated rendering: chooses the fragment density map of this frame (level of the gameplay
+    // or the menu, runtime maps or own maps, eye gaze) and registers it for the render targets.
+    fn update_foveation(&self, swapchain_raw: openxr::sys::Swapchain, color_index: usize, views: &[openxr::View], display_t: openxr::Time) {
+        let mut foveation_opt = self.foveation.borrow_mut();
+
+        let Some(foveation) = foveation_opt.as_mut() else {
+            return;
+        };
+
+        let (level_gameplay, level_menu, eye_tracked) = crate::settings::Settings::get_foveation();
+        let gameplay = crate::output::GAMEPLAY_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        let level = FoveationLevel::from_index(if gameplay { level_gameplay } else { level_menu });
+
+        // Gaze direction in the reference space (-z of the gaze pose).
+
+        let gaze_opt = if eye_tracked && let Some((_, space)) = &self.xr_eye_gaze {
+            space.locate(&self.xr_space, display_t).ok()
+                .filter(|location| location.location_flags.contains(openxr::SpaceLocationFlags::ORIENTATION_VALID | openxr::SpaceLocationFlags::ORIENTATION_TRACKED))
+                .map(|location| {
+                    let rot = location.pose.orientation;
+                    Quaternion::new(rot.w, rot.x, rot.y, rot.z) * Vector3::new(0.0, 0.0, -1.0)
+                })
+        } else {
+            None
+        };
+
+        let choice = if level == FoveationLevel::Off {
+            None
+        } else if gaze_opt.is_none() && !self.fb_profiles.is_empty() && foveation.has_runtime_maps() {
+            if self.fb_level.get() != Some(level) {
+                let index = fdmpattern::FOVEATION_LEVELS.iter().position(|l| *l == level).unwrap_or(0);
+
+                if set_fb_profile(&self.xr_inst, swapchain_raw, &self.fb_profiles[index]) {
+                    self.fb_level.set(Some(level));
+                }
+            }
+
+            Some(FdmChoice::Runtime(color_index))
+        } else {
+            // Own maps: centered where the player looks, otherwise straight ahead.
+
+            let mut centers = [[0.5, 0.5]; 2];
+
+            for (view, center) in views.iter().zip(centers.iter_mut()) {
+                let rot = view.pose.orientation;
+                let view_rot = Quaternion::new(rot.w, rot.x, rot.y, rot.z);
+                let dir = gaze_opt.map_or(Vector3::new(0.0, 0.0, -1.0), |gaze| view_rot.conjugate() * gaze);
+                let fov = [view.fov.angle_left, view.fov.angle_right, view.fov.angle_up, view.fov.angle_down];
+
+                if let Some(view_center) = fdmpattern::view_center([dir.x, dir.y, dir.z], fov) {
+                    *center = view_center;
+                }
+            }
+
+            Some(FdmChoice::Own(level, centers))
+        };
+
+        // Render targets: the swapchain images and the registered targets (multisample buffer).
+
+        let mut targets = self.swapchain_images.clone();
+
+        for texture in self.output_device.get_foveated_targets() {
+            if let Some(texture_hal) = unsafe { texture.as_hal::<wgpu::hal::vulkan::Api>() } {
+                targets.push(unsafe { texture_hal.raw_handle() });
+            }
+        }
+
+        if let Some(hal_dev) = unsafe { self.wgpu_device.as_hal::<wgpu::hal::vulkan::Api>() } {
+            foveation.update(&hal_dev, &targets, choice);
+        }
     }
 
     fn calc_display_instant(&self, display_t: openxr::Time) -> Option<Instant> {
@@ -1407,4 +1593,119 @@ fn perspective(fov: &openxr::Fovf, near: f32, far: f32) -> Matrix4<f32> {
         (tan_right + tan_left) / tan_width, (tan_up + tan_down) / tan_height, near / (far - near), -1.0,
         0.0, 0.0, (far * near) / (far - near), 0.0
     )
+}
+
+// Foveated rendering with the runtime's fragment density maps (XR_FB_foveation_vulkan): creates
+// the swapchain with foveation and returns it with its images and the density map (image and
+// size) of each swapchain image.
+#[expect(clippy::type_complexity)]
+fn create_foveated_swapchain(session: &openxr::Session<openxr::Vulkan>, info: &openxr::SwapchainCreateInfo<openxr::Vulkan>) -> Result<(openxr::Swapchain<openxr::Vulkan>, Vec<u64>, Vec<(ash::vk::Image, [u32; 2])>), openxr::sys::Result> {
+    let fp = session.instance().fp();
+
+    let mut foveation_info = openxr::sys::SwapchainCreateInfoFoveationFB {
+        ty: openxr::sys::SwapchainCreateInfoFoveationFB::TYPE,
+        next: std::ptr::null_mut(),
+        flags: openxr::sys::SwapchainCreateFoveationFlagsFB::FRAGMENT_DENSITY_MAP,
+    };
+
+    let create_info = openxr::sys::SwapchainCreateInfo {
+        ty: openxr::sys::SwapchainCreateInfo::TYPE,
+        next: &mut foveation_info as *mut _ as *const _,
+        create_flags: info.create_flags,
+        usage_flags: info.usage_flags,
+        format: info.format as i64,
+        sample_count: info.sample_count,
+        width: info.width,
+        height: info.height,
+        face_count: info.face_count,
+        array_size: info.array_size,
+        mip_count: info.mip_count,
+    };
+
+    let mut handle = <openxr::sys::Swapchain as openxr::sys::Handle>::NULL;
+    let result = unsafe { (fp.create_swapchain)(session.as_raw(), &create_info, &mut handle) };
+
+    if result != openxr::sys::Result::SUCCESS {
+        return Err(result);
+    }
+
+    let swapchain = unsafe { openxr::Swapchain::from_raw(session.clone(), handle) };
+
+    let mut count = 0;
+    let result = unsafe { (fp.enumerate_swapchain_images)(handle, 0, &mut count, std::ptr::null_mut()) };
+
+    if result != openxr::sys::Result::SUCCESS || count == 0 {
+        return Err(result);
+    }
+
+    let mut foveation_imgs: Vec<openxr::sys::SwapchainImageFoveationVulkanFB> = (0..count).map(|_| openxr::sys::SwapchainImageFoveationVulkanFB {
+        ty: openxr::sys::SwapchainImageFoveationVulkanFB::TYPE,
+        next: std::ptr::null_mut(),
+        image: 0,
+        width: 0,
+        height: 0,
+    }).collect();
+
+    let mut imgs: Vec<openxr::sys::SwapchainImageVulkanKHR> = foveation_imgs.iter_mut().map(|foveation_img| openxr::sys::SwapchainImageVulkanKHR {
+        ty: openxr::sys::SwapchainImageVulkanKHR::TYPE,
+        next: foveation_img as *mut _ as *mut _,
+        image: 0,
+    }).collect();
+
+    let result = unsafe { (fp.enumerate_swapchain_images)(handle, count, &mut count, imgs.as_mut_ptr() as *mut openxr::sys::SwapchainImageBaseHeader) };
+
+    if result != openxr::sys::Result::SUCCESS || foveation_imgs.iter().any(|img| img.image == 0) {
+        return Err(result);
+    }
+
+    let images = imgs.iter().map(|img| img.image as u64).collect();
+    let maps = foveation_imgs.iter().map(|img| (ash::vk::Image::from_raw(img.image as u64), [img.width, img.height])).collect();
+
+    Ok((swapchain, images, maps))
+}
+
+// Foveation profile of the runtime for a level (Meta: HighTop is High with the center moved up).
+fn fb_level_profile(level: FoveationLevel) -> openxr::FoveationLevelProfile {
+    openxr::FoveationLevelProfile {
+        level: match level {
+            FoveationLevel::Off => openxr::FoveationLevelFB::NONE,
+            FoveationLevel::Low => openxr::FoveationLevelFB::LOW,
+            FoveationLevel::Medium => openxr::FoveationLevelFB::MEDIUM,
+            FoveationLevel::High | FoveationLevel::HighTop => openxr::FoveationLevelFB::HIGH,
+        },
+        vertical_offset: if level == FoveationLevel::HighTop { 10.0 } else { 0.0 },
+        dynamic: openxr::FoveationDynamicFB::DISABLED,
+    }
+}
+
+fn set_fb_profile(xr_inst: &openxr::Instance, swapchain: openxr::sys::Swapchain, profile: &openxr::FoveationProfileFB) -> bool {
+    let Some(fp) = xr_inst.exts().fb_swapchain_update_state.as_ref() else {
+        return false;
+    };
+
+    let state = openxr::sys::SwapchainStateFoveationFB {
+        ty: openxr::sys::SwapchainStateFoveationFB::TYPE,
+        next: std::ptr::null_mut(),
+        flags: openxr::sys::SwapchainStateFoveationFlagsFB::EMPTY,
+        profile: profile.as_raw(),
+    };
+
+    let result = unsafe { (fp.update_swapchain)(swapchain, &state as *const _ as *const openxr::sys::SwapchainStateBaseHeaderFB) };
+    result == openxr::sys::Result::SUCCESS
+}
+
+// XR_EXT_eye_gaze_interaction: does the system support eye gaze?
+fn eye_gaze_supported(xr_inst: &openxr::Instance, system: openxr::SystemId) -> bool {
+    let mut gaze = openxr::sys::SystemEyeGazeInteractionPropertiesEXT {
+        ty: openxr::sys::SystemEyeGazeInteractionPropertiesEXT::TYPE,
+        next: std::ptr::null_mut(),
+        supports_eye_gaze_interaction: false.into(),
+    };
+
+    let mut props: openxr::sys::SystemProperties = unsafe { std::mem::zeroed() };
+    props.ty = openxr::sys::SystemProperties::TYPE;
+    props.next = &mut gaze as *mut _ as *mut _;
+
+    let result = unsafe { (xr_inst.fp().get_system_properties)(xr_inst.as_raw(), system, &mut props) };
+    result == openxr::sys::Result::SUCCESS && bool::from(gaze.supports_eye_gaze_interaction)
 }

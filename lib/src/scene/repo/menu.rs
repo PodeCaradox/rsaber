@@ -429,6 +429,7 @@ impl Menu {
                 window.set_override_colors(settings.override_colors);
                 window.set_bloom(settings.bloom);
                 window.set_split_scene(settings.split_scene_profile);
+                window.set_foveation_eye_tracked(settings.foveation_eye_tracked);
                 window.set_left_handed(settings.left_handed);
                 window.set_auto_height(settings.auto_player_height);
                 window.set_no_huds(settings.no_texts_and_huds);
@@ -470,6 +471,7 @@ impl Menu {
                             settings.override_colors = window.get_override_colors();
                             settings.bloom = window.get_bloom();
                             settings.split_scene_profile = window.get_split_scene();
+                            settings.foveation_eye_tracked = window.get_foveation_eye_tracked();
                             settings.left_handed = window.get_left_handed();
                             settings.auto_player_height = window.get_auto_height();
                             settings.no_texts_and_huds = window.get_no_huds();
@@ -508,6 +510,9 @@ impl Menu {
                                     let current = LEVELS.iter().position(|level| *level == settings.antialiasing).unwrap_or(2) as i32;
                                     settings.antialiasing = LEVELS[(current + dir as i32).clamp(0, LEVELS.len() as i32 - 1) as usize];
                                 },
+                                // Foveated rendering levels like Beat Saber on Quest (Off .. HighTop).
+                                "fov-game" => settings.foveation_gameplay = (settings.foveation_gameplay as i32 + dir as i32).clamp(0, crate::output::fdmpattern::FOVEATION_LEVELS.len() as i32 - 1) as u32,
+                                "fov-menu" => settings.foveation_menu = (settings.foveation_menu as i32 + dir as i32).clamp(0, crate::output::fdmpattern::FOVEATION_LEVELS.len() as i32 - 1) as u32,
                                 // Beat Saber render scale 0.8 .. 1.8 (after a restart).
                                 "render-scale" => {
                                     let levels = crate::settings::RENDER_SCALES;
@@ -2036,6 +2041,8 @@ impl Menu {
             1 => "Aus".to_string(),
             level => format!("{level}x MSAA"),
         }.into());
+        window.set_foveation_gameplay_text(crate::output::fdmpattern::FoveationLevel::from_index(settings.foveation_gameplay).get_name().into());
+        window.set_foveation_menu_text(crate::output::fdmpattern::FoveationLevel::from_index(settings.foveation_menu).get_name().into());
         window.set_render_scale_text(match crate::settings::BASE_RENDER_SIZE.get() {
             Some((base, max)) => {
                 let [width, height] = crate::settings::scaled_render_size(*base, *max, settings.render_scale);
@@ -3605,6 +3612,8 @@ impl Menu {
 
 impl Scene for Menu {
     fn update(&self, scene_mgr: &SceneManager, scene_input: &SceneInput) {
+        crate::output::set_gameplay_active(false); // Foveated rendering level (gameplay or menu).
+
         let inner = &mut *self.inner.borrow_mut();
 
         // Remember the head height for the "MESSEN" button of the settings window.

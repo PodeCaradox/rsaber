@@ -1800,6 +1800,8 @@ impl Game {
 
 impl Scene for Game {
     fn update(&self, scene_mgr: &SceneManager, scene_input: &SceneInput) {
+        crate::output::set_gameplay_active(true); // Foveated rendering level (gameplay or menu).
+
         let inner = &mut *self.inner.borrow_mut();
         let mut done = false;
         let mut results = false; // Show the results in the menu (end of the level, or failed).

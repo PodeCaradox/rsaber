@@ -142,6 +142,13 @@ pub struct Settings {
     // Performance display: the scene is drawn in several measured render passes (objects,
     // environment, background, glows, transparent), costs extra GPU time.
     pub split_scene_profile: bool,
+    // Foveated rendering like Beat Saber on Quest (QuestSettings.foveatedRenderingGameplay /
+    // foveatedRenderingMenu, FoveatedRenderingLevel 0 Off .. 4 HighTop, defaults 4 and 0, see
+    // output/fdmpattern.rs) and eye tracked foveation (eyeTrackedFoveatedRendering, default off).
+    // Takes effect immediately (XR output with Vulkan fragment density maps).
+    pub foveation_gameplay: u32,
+    pub foveation_menu: u32,
+    pub foveation_eye_tracked: bool,
     // Beat Saber PlayerData.lastSelectedBeatmapDifficulty / lastSelectedBeatmapCharacteristic:
     // stored when the player changes the difficulty or characteristic of a level
     // (StandardLevelDetailViewController.HandleDidChangeDifficultyBeatmap), used when a level is
@@ -195,6 +202,9 @@ impl Default for Settings {
             antialiasing: 4,
             render_scale: 1.0,
             split_scene_profile: false,
+            foveation_gameplay: crate::output::fdmpattern::DEFAULT_GAMEPLAY_LEVEL,
+            foveation_menu: crate::output::fdmpattern::DEFAULT_MENU_LEVEL,
+            foveation_eye_tracked: false,
             last_difficulty: 1,
             last_characteristic: crate::songdef::CHAR_STANDARD.to_string(),
             version: SETTINGS_VERSION,
@@ -225,6 +235,12 @@ impl Settings {
 
     pub fn get() -> Settings {
         SETTINGS.lock().unwrap().clone()
+    }
+
+    // Foveated rendering levels (gameplay, menu) and eye tracking, needed every frame.
+    pub fn get_foveation() -> (u32, u32, bool) {
+        let settings = SETTINGS.lock().unwrap();
+        (settings.foveation_gameplay, settings.foveation_menu, settings.foveation_eye_tracked)
     }
 
     pub fn get_play_space() -> PlaySpace {

@@ -424,6 +424,9 @@ export component SettingsWindow inherits WindowBase {
     in property<string> volume-text: "100 %";
     in property<string> antialiasing-text: "4x MSAA";
     in property<string> render-scale-text: "1,0";
+    in property<string> foveation-gameplay-text: "Hoch (oben)";
+    in property<string> foveation-menu-text: "Aus";
+    in-out property<bool> foveation-eye-tracked: false;
     in-out property<bool> bs-environment: true;
     in-out property<bool> env-colors: true;
     // Colors (Beat Saber: color scheme selection and editor)
@@ -959,6 +962,35 @@ export component SettingsWindow inherits WindowBase {
 
                     step(dir) => {
                         root.step("render-scale", dir);
+                    }
+                }
+
+                // Beat Saber (Quest): foveated rendering in the gameplay and in the menu, eye
+                // tracked foveated rendering.
+                StepperRow {
+                    label: "Foveated Rendering (Spiel)";
+                    value: root.foveation-gameplay-text;
+
+                    step(dir) => {
+                        root.step("fov-game", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Foveated Rendering (Menü)";
+                    value: root.foveation-menu-text;
+
+                    step(dir) => {
+                        root.step("fov-menu", dir);
+                    }
+                }
+
+                ToggleRow {
+                    label: "Eye-Tracking-Foveation";
+                    checked <=> root.foveation-eye-tracked;
+
+                    toggled => {
+                        root.changed();
                     }
                 }
 

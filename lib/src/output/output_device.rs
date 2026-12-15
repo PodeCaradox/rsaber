@@ -27,6 +27,7 @@ struct Inner {
     pipeline_layouts: HashMap<OutputPipelineLayoutKey, PipelineLayout>,
     shader_modules: HashMap<OutputShaderModuleKey, ShaderModule>,
     pipelines: HashMap<OutputRenderPipelineKey, RenderPipeline>,
+    foveated_targets: HashMap<&'static str, Texture>, // See set_foveated_target().
 }
 
 // Manual hashing is implemented for *Desc and its *Key structs to ensure that
@@ -403,6 +404,7 @@ impl OutputDevice {
                 pipeline_layouts: HashMap::new(),
                 shader_modules: HashMap::new(),
                 pipelines: HashMap::new(),
+                foveated_targets: HashMap::new(),
             }),
         }
     }
@@ -451,6 +453,27 @@ impl OutputDevice {
         // expose the needed functionality through OutputTextureWriter.
 
         OutputTextureWriter::new(self.queue.clone())
+    }
+
+    // Render targets drawn with foveated rendering (XR output, see xrfdm.rs): e.g. the multisample
+    // buffer of the scene. Besides them, the swapchain images are foveated. owner: replaces the
+    // previous target of the same owner (None: removes it).
+    pub fn set_foveated_target(&self, owner: &'static str, texture_opt: Option<&Texture>) {
+        let mut inner = self.inner.borrow_mut();
+
+        match texture_opt {
+            Some(texture) => {
+                inner.foveated_targets.insert(owner, texture.clone());
+            },
+            None => {
+                inner.foveated_targets.remove(owner);
+            },
+        }
+    }
+
+    #[cfg_attr(not(feature = "xr"), expect(dead_code))]
+    pub(crate) fn get_foveated_targets(&self) -> Vec<Texture> {
+        self.inner.borrow().foveated_targets.values().cloned().collect()
     }
 
     pub fn create_texture(&self, width: u32, height: u32, layers: u32, sample_count: u32, format: TextureFormat) -> Texture {

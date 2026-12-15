@@ -790,6 +790,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             depth_stencil: None,
             sample_count: desc.sample_count,
             multiview_mask: desc.multiview_mask,
+            fragment_density_map: false,
         };
         let mut fb_key = super::FramebufferKey {
             raw_pass: vk::RenderPass::null(),
@@ -847,6 +848,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 stencil_ops: ds.stencil_ops,
             });
             fb_key.push_view(ds.target.view.identified_raw_view());
+        }
+
+        // rsaber patch: fragment density map of multiview render passes (see FragmentDensityMaps),
+        // found by the image of the first color attachment or its resolve target.
+        if desc.multiview_mask.is_some() {
+            let mut images = ArrayVec::<vk::Image, 2>::new();
+            if let Some(Some(cat)) = desc.color_attachments.first() {
+                images.push(cat.target.view.raw_texture);
+                if let Some(ref at) = cat.resolve_target {
+                    images.push(at.view.raw_texture);
+                }
+            }
+            if let Some(fdm_view) = self.device.fragment_density_map_for(&images) {
+                rp_key.fragment_density_map = true;
+                vk_clear_values.push(unsafe { mem::zeroed() });
+                fb_key.push_view(fdm_view);
+            }
         }
 
         let render_area = vk::Rect2D {

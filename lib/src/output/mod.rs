@@ -11,6 +11,17 @@ pub use output_device::*;
 #[cfg_attr(not(feature = "xr"), allow(dead_code))]
 mod saberpose;
 
+#[cfg_attr(not(feature = "xr"), allow(dead_code))]
+pub mod fdmpattern;
+
+// Whether a level is played (foveated rendering uses the gameplay level then, otherwise the menu
+// level, like Beat Saber's foveatedRenderingGameplay / foveatedRenderingMenu).
+pub static GAMEPLAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_gameplay_active(active: bool) {
+    GAMEPLAY_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
 cfg_select! {
     feature = "window" => {
         mod window;
@@ -22,6 +33,7 @@ cfg_select! {
 cfg_select! {
     feature = "xr" => {
         mod xr;
+        mod xrfdm;
         pub use xr::XROutput;
     },
     _ => {},
