@@ -146,6 +146,39 @@ impl Playlist {
         Some(playlist)
     }
 
+    // Playlist of BeatSaver (the .bplist of playlists/id/{id}/download): saved in the playlists
+    // folder, a playlist with the same customData.syncURL (imported before) is replaced, so the
+    // import updates it like the sync of the PlaylistManager mod.
+    pub fn import(value: Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+
+        let sync_url_opt = sync_url(&value);
+
+        let existing_opt = sync_url_opt.and_then(|sync_url| Self::list().into_iter().find(|playlist| playlist.get_sync_url() == Some(sync_url)));
+
+        let playlist = match existing_opt {
+            Some(existing) => Self {
+                path: existing.path,
+                value,
+            },
+            None => {
+                let title = value.get("playlistTitle").and_then(Value::as_str).filter(|title| !title.trim().is_empty()).unwrap_or("BeatSaver").to_string();
+                let mut playlist = Self::create(&title)?;
+                playlist.value = value;
+                playlist
+            },
+        };
+
+        playlist.save().ok()?;
+        Some(playlist)
+    }
+
+    pub fn get_sync_url(&self) -> Option<&str> {
+        sync_url(&self.value)
+    }
+
     // Title for a new playlist ("Playlist 1", "Playlist 2", ...).
     pub fn new_title() -> String {
         let titles: Vec<String> = Self::list().iter().map(|playlist| playlist.get_title()).collect();
@@ -221,6 +254,11 @@ impl Playlist {
     pub fn delete(self) -> io::Result<()> {
         fs::remove_file(&self.path)
     }
+}
+
+// Url the playlist was downloaded from (PlaylistManager: customData.syncURL).
+fn sync_url(value: &Value) -> Option<&str> {
+    value.get("customData").and_then(|custom_data| custom_data.get("syncURL")).and_then(Value::as_str).map(str::trim).filter(|url| !url.is_empty())
 }
 
 // Cover of a playlist: decoded for the UI.
@@ -343,6 +381,14 @@ pub(super) fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sync_url() {
+        let value = json!({"playlistTitle": "A", "songs": [], "customData": {"syncURL": " https://api.beatsaver.com/playlists/id/1/download "}});
+        assert_eq!(sync_url(&value), Some("https://api.beatsaver.com/playlists/id/1/download"));
+        assert_eq!(sync_url(&json!({"customData": {"syncURL": ""}})), None);
+        assert_eq!(sync_url(&json!({"songs": []})), None);
+    }
 
     #[test]
     fn test_sha1() {

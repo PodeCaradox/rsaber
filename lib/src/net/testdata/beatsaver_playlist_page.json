@@ -1,0 +1,56 @@
+{
+  "playlist": {
+    "playlistId": 12345,
+    "name": "Favorite Bangers",
+    "description": "Songs I like",
+    "playlistImage": "https://cdn.beatsaver.com/playlist/12345.jpg",
+    "owner": {"id": 4284201, "name": "Tester"},
+    "stats": {"totalMaps": 2, "mapperCount": 2, "totalDuration": 360},
+    "downloadURL": "https://api.beatsaver.com/playlists/id/12345/download",
+    "type": "Public"
+  },
+  "maps": [
+    {
+      "map": {
+        "id": "3c4d",
+        "name": "Second Song",
+        "uploader": {"id": 1, "name": "MapperB"},
+        "metadata": {"bpm": 128.0, "duration": 200, "songName": "Second Song", "songSubName": "", "songAuthorName": "ArtistB", "levelAuthorName": "MapperB"},
+        "stats": {"plays": 0, "downloads": 10, "upvotes": 5, "downvotes": 1, "score": 0.8},
+        "ranked": false,
+        "versions": [
+          {
+            "hash": "0123456789abcdef0123456789abcdef01234567",
+            "state": "Published",
+            "coverURL": "https://cdn.beatsaver.com/0123456789abcdef0123456789abcdef01234567.jpg",
+            "previewURL": "https://cdn.beatsaver.com/0123456789abcdef0123456789abcdef01234567.mp3",
+            "downloadURL": "https://r2cdn.beatsaver.com/0123456789abcdef0123456789abcdef01234567.zip",
+            "diffs": [{"characteristic": "Standard", "difficulty": "Hard", "notes": 400, "bombs": 0, "obstacles": 10, "nps": 2.0}]
+          }
+        ]
+      },
+      "order": 2.0
+    },
+    {
+      "map": {
+        "id": "1a2b",
+        "name": "First Song",
+        "uploader": {"id": 2, "name": "MapperA"},
+        "metadata": {"bpm": 160.0, "duration": 160, "songName": "First Song", "songSubName": "Remix", "songAuthorName": "ArtistA", "levelAuthorName": "MapperA"},
+        "stats": {"plays": 0, "downloads": 20, "upvotes": 9, "downvotes": 0, "score": 0.95},
+        "ranked": true,
+        "versions": [
+          {
+            "hash": "abcdef0123456789abcdef0123456789abcdef01",
+            "state": "Published",
+            "coverURL": "https://cdn.beatsaver.com/abcdef0123456789abcdef0123456789abcdef01.jpg",
+            "previewURL": "https://cdn.beatsaver.com/abcdef0123456789abcdef0123456789abcdef01.mp3",
+            "downloadURL": "https://r2cdn.beatsaver.com/abcdef0123456789abcdef0123456789abcdef01.zip",
+            "diffs": [{"characteristic": "Standard", "difficulty": "ExpertPlus", "notes": 900, "bombs": 4, "obstacles": 2, "nps": 5.6}]
+          }
+        ]
+      },
+      "order": 1.0
+    }
+  ]
+}

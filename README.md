@@ -147,6 +147,13 @@ beatsaver.com, or an unzipped map folder (as in Beat Saber's CustomLevels), into
 or point `RSABER_MAPS` to your own directories. Local maps are shown on top of the search results with a `[Local]` prefix,
 filtered by the query (title, artist and mapper). Only maps which rsaber can read are listed.
 
+## BeatSaver Playlists
+
+In the BeatSaver tab of the level selection, "PLAYLISTS" shows the public playlists of a BeatSaver user (enter the
+user name in the search field, the last users are remembered). Open a playlist to see its maps; "ÜBERNEHMEN" saves it
+as `.bplist` into the playlists folder (an already imported playlist is updated), "ÜBERNEHMEN + LADEN" also downloads
+its maps which are not in the maps folder yet. The playlist then appears with the own playlists.
+
 ## Suggested Reading
 
 - [Essence of linear algebra (excellent stuff, highly recommended)](https://www.youtube.com/watch?v=fNk_zzaMoSs&list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab)
