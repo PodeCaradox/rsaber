@@ -3379,7 +3379,7 @@ impl Menu {
     }
 
     fn update_bs_recent_users(window: &SearchWindow) {
-        let users: Vec<slintimpl::SharedString> = Settings::get().beatsaver_users.iter().map(|user| user.as_str().into()).collect();
+        let users: Vec<slint::SharedString> = Settings::get().beatsaver_users.iter().map(|user| user.as_str().into()).collect();
         window.set_bs_recent_users(slintimpl::ModelRc::new(slintimpl::VecModel::from(users)));
     }
 
