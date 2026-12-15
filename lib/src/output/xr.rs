@@ -181,6 +181,20 @@ impl XROutput {
 
         let xr_ext_avail = xr_entry.enumerate_extensions().expect("Unable to query OpenXR extensions");
 
+        // Foveated rendering: which ways does the runtime offer (for the diagnostics, see below)?
+        // rsaber can't use the OpenXR foveation extensions itself: with Vulkan they hand out
+        // fragment density maps that the app has to attach to its render passes, which wgpu
+        // doesn't support. On the Steam Frame the runtime injects fragment density maps with its
+        // Vulkan layer (fdm_injection) instead.
+        let xr_foveation: Vec<&str> = [
+            (xr_ext_avail.fb_foveation, "XR_FB_foveation"),
+            (xr_ext_avail.fb_foveation_vulkan, "XR_FB_foveation_vulkan"),
+            (xr_ext_avail.meta_foveation_eye_tracked, "XR_META_foveation_eye_tracked"),
+            (xr_ext_avail.varjo_foveated_rendering, "XR_VARJO_foveated_rendering"),
+            (xr_ext_avail.htc_foveation, "XR_HTC_foveation"),
+            (xr_ext_avail.ext_eye_gaze_interaction, "XR_EXT_eye_gaze_interaction"),
+        ].into_iter().filter_map(|(avail, name)| avail.then_some(name)).collect();
+
         let mut xr_ext = openxr::ExtensionSet::default();
         xr_ext.khr_vulkan_enable = true;
 
@@ -282,6 +296,13 @@ impl XROutput {
 
         let vk_phys_dev_handle = unsafe { xr_inst.vulkan_graphics_device(xr_system, vk_inst.handle().as_raw() as _) }.expect("OpenXR vulkan_graphics_device() failed");
         let vk_phys_dev = ash::vk::PhysicalDevice::from_raw(vk_phys_dev_handle as _);
+
+        // Fragment density maps of the Vulkan driver and foveation layers (diagnostics).
+        let vk_fdm = unsafe { vk_inst.enumerate_device_extension_properties(vk_phys_dev) }.map(|props| props.iter().any(|prop| prop.extension_name_as_c_str().is_ok_and(|name| name == ash::ext::fragment_density_map::NAME))).unwrap_or(false);
+        let vk_fovea_layers: Vec<String> = unsafe { vk_entry.enumerate_instance_layer_properties() }.unwrap_or_default().iter()
+            .filter_map(|prop| prop.layer_name_as_c_str().ok().map(|name| name.to_string_lossy().into_owned()))
+            .filter(|name| { let name = name.to_lowercase(); name.contains("fdm") || name.contains("fovea") || name.contains("density") })
+            .collect();
 
         // Find graphics queue.
 
@@ -766,12 +787,23 @@ impl XROutput {
         let xr_right_space = xr_right_action.create_space(&xr_session, openxr::Path::NULL, openxr::Posef::IDENTITY).expect("OpenXR create_space() failed");
 
         diags.push(format!("Hardware profile: {}", xr_hardware.get_name()));
+        diags.push(format!(
+            "Foveation: OpenXR {}, Vulkan fragment density map: {}, layers: {}, MSAA target {}",
+            if xr_foveation.is_empty() { "none".to_string() } else { xr_foveation.join("/") },
+            if vk_fdm { "yes" } else { "no" },
+            if vk_fovea_layers.is_empty() { "none".to_string() } else { vk_fovea_layers.join("/") },
+            if sample_count > 1 { "separate from the swapchain (resolved into it)" } else { "none (drawn into the swapchain)" },
+        ));
         diags.push(format!("Render size: {}x{} per eye (recommended: {}x{}), MSAA: {}x", width, height, xr_view.recommended_image_rect_width, xr_view.recommended_image_rect_height, sample_count));
         diags.push(format!(
             "Refresh rate: {}, CPU/GPU level: {}",
             refresh_rate_opt.map_or_else(|| "unknown".to_string(), |rate| format!("{rate:.0} Hz")),
             if perf_level_set { "sustained high" } else { "runtime default" },
         ));
+
+        for diag in diags.iter() {
+            eprintln!("rsaber: {diag}");
+        }
 
         let output_info = OutputInfo::new(color_format, DEPTH_FORMAT, sample_count, 2, diags);
         let output_device = Rc::new(OutputDevice::new(&device, &queue, output_info));
