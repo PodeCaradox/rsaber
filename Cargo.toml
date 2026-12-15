@@ -31,3 +31,9 @@ unreachable = "warn"
 strip = true
 lto = "fat"
 codegen-units = 1
+
+# Patched wgpu-hal: fragment density maps (foveated rendering) on Vulkan, see
+# third_party/README.md.
+[patch.crates-io]
+
+wgpu-hal = {path = "third_party/wgpu-hal"}
