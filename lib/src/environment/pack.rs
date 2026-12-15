@@ -14,6 +14,26 @@ const PACK_BIN_FILE: &str = "env.bin";
 const VERTEX_SIZE: usize = 6 * 4; // VertexPosNormal
 const VERTEX_EXT_SIZE: usize = 4 * 4 + 4; // uv0, uv1, color (RGBA8)
 
+// Beat Saber: EnvironmentSizeData of the environment.
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+pub struct PackSize {
+    #[serde(default)]
+    pub floor_type: u32,
+    #[serde(default)]
+    pub ceiling_type: u32,
+    #[serde(default)]
+    pub track_lane_type: u32,
+}
+
+impl PackSize {
+    // Beat Saber: EnvironmentSceneSetup.InstallBindings sets the global _TrackLaneYPosition to
+    // -100 for track lane type 0 and 0 for type 1. The arc shader squeezes the arc heights into
+    // the space above the track lane (_Width .. 3 m), when it is not negative.
+    pub fn squeeze_arc_heights(&self) -> bool {
+        self.track_lane_type == 1
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Pack {
     pub format: u32,
@@ -48,6 +68,8 @@ pub struct Pack {
     pub sdf_points: Vec<PackSdfPoint>,
     #[serde(default)]
     pub fog: Option<PackFog>,
+    #[serde(default)]
+    pub size: Option<PackSize>, // EnvironmentInfoSO._environmentSizeData (older packs: none)
     #[serde(default)]
     pub sky: Option<PackSky>,
     #[serde(default)]

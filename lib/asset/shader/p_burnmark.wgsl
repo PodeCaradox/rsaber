@@ -8,6 +8,8 @@
 //   VERTEX_COLOR): a soft disk in the color of the saber, added to the frame.
 // - Glow where the sabers clash (SaberClashEffect, material SaberClashBurn): the same, facing the
 //   eye and moved 4 cm towards it.
+// - Glow where a saber enters a wall (ObstacleSaberSparkleEffect, BurnPS with the material
+//   SaberBurnMarkCenter): the same, lying on the wall face.
 
 #COMMON#
 
@@ -32,6 +34,8 @@ struct VertexIn {
 
 const MODE_AREA: f32 = 0.0; // See BURNMARK_MODE_*.
 const MODE_BILLBOARD: f32 = 2.0;
+const MODE_WALL_X: f32 = 3.0; // Lying on a wall face with the normal along x.
+const MODE_WALL_Y: f32 = 4.0; // Lying on a wall face with the normal along y.
 const BILLBOARD_OFFSET: f32 = 0.04; // [m]
 
 // Beat Saber: extents of the area (PlayersPlaceCore) and _AlphaMultiplier of SaberBurnMarks.
@@ -62,6 +66,10 @@ struct VertexOut {
 
         let center = in.pos_mode.xyz + n * BILLBOARD_OFFSET;
         world = center + right * (in.pos.x * in.size.x) + up * (in.pos.y * in.size.y);
+    } else if in.pos_mode.w == MODE_WALL_X {
+        world = in.pos_mode.xyz + vec3<f32>(0.0, in.pos.x * in.size.x, in.pos.y * in.size.y);
+    } else if in.pos_mode.w == MODE_WALL_Y {
+        world = in.pos_mode.xyz + vec3<f32>(in.pos.x * in.size.x, 0.0, in.pos.y * in.size.y);
     } else {
         world = vec3<f32>(in.pos_mode.xy + in.pos.xy * in.size.xy, in.pos_mode.z);
     }

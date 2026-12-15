@@ -1105,6 +1105,8 @@ const INST_BURNMARK_ATTRS: [VertexAttribute; 3] = vertex_attr_array![ // See ver
 pub const BURNMARK_MODE_AREA: f32 = 0.0;
 pub const BURNMARK_MODE_GLOW: f32 = 1.0; // Lying on the floor.
 pub const BURNMARK_MODE_BILLBOARD: f32 = 2.0; // Glow facing the eye, moved towards it by 4 cm.
+pub const BURNMARK_MODE_WALL_X: f32 = 3.0; // Glow on a wall face with the normal along x.
+pub const BURNMARK_MODE_WALL_Y: f32 = 4.0; // Glow on a wall face with the normal along y.
 
 pub struct InstBurnMark {
     texture_opt: Option<(Sampler, TextureView)>,

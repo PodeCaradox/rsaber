@@ -393,6 +393,30 @@ def find_color_scheme(env, wanted_name=None):
     return None
 
 
+# EnvironmentInfoSO._environmentSizeData of the environment (floor, ceiling and track lane
+# type). Beat Saber: EnvironmentSceneSetup.InstallBindings sets the global _TrackLaneYPosition
+# to -100 for track lane type 0 and to 0 for type 1 (arcs are squeezed into 0.15..3 m then).
+def find_env_size(env, serialized_name):
+    found = None
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != CLASS_MONOBEHAVIOUR:
+                continue
+            try:
+                mb = sf.read(path_id)
+            except Exception:
+                continue
+            size = mb.get("_environmentSizeData")
+            if not isinstance(size, dict) or "_serializedName" not in mb:
+                continue
+            entry = {"floor_type": int(size.get("_floorType", 0)), "ceiling_type": int(size.get("_ceilingType", 0)), "track_lane_type": int(size.get("_trackLaneType", 0))}
+            if mb.get("_serializedName") == serialized_name:
+                return entry
+            if found is None:
+                found = entry
+    return found
+
+
 # Default colors of Beat Saber's default color scheme (from bsmg.wiki).
 FALLBACK_COLORS = {
     "saber_a": [0.7843137, 0.07843138, 0.07843138],
@@ -2013,10 +2037,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     _GLOW_TEXTURES.update({"env": env, "list": [], "index": {}})
 
     colors = None
+    env_size = None
     if assets_bundle:
         env_assets = Environment()
         env_assets.load_bundle(assets_bundle)
         colors = find_color_scheme(env_assets)
+        env_size = find_env_size(env_assets, scene_name)
     if colors is None:
         colors = dict(FALLBACK_COLORS)
 
@@ -2294,6 +2320,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     pack_dir = os.path.join(out_dir, scene_name)
     os.makedirs(pack_dir, exist_ok=True)
+
+    if env_size is not None:
+        pack["size"] = env_size
 
     baked = export_baked(scene, pack_dir)
     if baked is not None:

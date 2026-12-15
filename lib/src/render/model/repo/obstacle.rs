@@ -264,7 +264,7 @@ impl Obstacle {
 
     // Segment a..b (e.g. a saber blade) against the box. None: no intersection, otherwise the
     // point where the segment crosses the surface (None, if the segment is completely inside).
-    pub fn intersect_segment(&self, a: &Vector3<f32>, b: &Vector3<f32>) -> Option<Option<Vector3<f32>>> {
+    pub fn intersect_segment(&self, a: &Vector3<f32>, b: &Vector3<f32>) -> Option<Option<(Vector3<f32>, Vector3<f32>)>> {
         let inner = self.inner.borrow();
 
         if !self.handle.get_visible(0) {
@@ -311,7 +311,10 @@ impl Obstacle {
             (true, false) => Some(t1),
         };
 
-        Some(t_opt.map(|t| a + (b - a) * t))
+        Some(t_opt.map(|t| {
+            let local = la + d * t;
+            (a + (b - a) * t, inner.rot * box_face_normal(&local, &half))
+        }))
     }
 
     // Is the point inside the (visible) obstacle? Beat Saber: PlayerHeadAndObstacleInteraction
@@ -370,5 +373,42 @@ impl Model for Obstacle {
         let half = |size: f32| (size + GLOW_OFFSET) * 0.5;
         let size = [half(inner.scale.0), half(inner.scale.1), half(inner.scale.2), self.param.edge_size * GLOW_EDGE_SIZE];
         InstFakeGlowBuf::fill(&self.glow_color, &size, &inner.rot, &inner.pos)
+    }
+}
+
+// Outer normal of the face of the box (half extents half, centered) that the point on its surface
+// lies on, like Beat Saber's ObstacleSaberSparkleEffectManager.FindBoxSurfaceRotation: the axis
+// where |p| - extent is largest, the forward axis first, then up, then the side (Beat Saber z, y,
+// x; here y is forward, z up).
+pub fn box_face_normal(p: &Vector3<f32>, half: &[f32; 3]) -> Vector3<f32> {
+    let d = [p.x.abs() - half[0], p.y.abs() - half[1], p.z.abs() - half[2]];
+    let sign = |v: f32| if v < 0.0 { -1.0 } else { 1.0 };
+
+    if d[1] >= d[2] {
+        if d[1] >= d[0] {
+            Vector3::new(0.0, sign(p.y), 0.0)
+        } else {
+            Vector3::new(sign(p.x), 0.0, 0.0)
+        }
+    } else if d[2] >= d[0] {
+        Vector3::new(0.0, 0.0, sign(p.z))
+    } else {
+        Vector3::new(sign(p.x), 0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_normals() {
+        let half = [0.5, 1.0, 1.5];
+        assert_eq!(box_face_normal(&Vector3::new(0.5, 0.2, 0.3), &half), Vector3::new(1.0, 0.0, 0.0));
+        assert_eq!(box_face_normal(&Vector3::new(-0.5, 0.2, 0.3), &half), Vector3::new(-1.0, 0.0, 0.0));
+        assert_eq!(box_face_normal(&Vector3::new(0.1, -1.0, 0.3), &half), Vector3::new(0.0, -1.0, 0.0));
+        assert_eq!(box_face_normal(&Vector3::new(0.1, 0.2, 1.5), &half), Vector3::new(0.0, 0.0, 1.0));
+        // Edge (forward and side face equally far): forward wins like in Beat Saber.
+        assert_eq!(box_face_normal(&Vector3::new(0.5, 1.0, 0.0), &half), Vector3::new(0.0, 1.0, 0.0));
     }
 }

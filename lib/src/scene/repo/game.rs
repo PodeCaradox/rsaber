@@ -59,6 +59,11 @@ const ARC_MID_MOD_Z: f32 = 0.15;
 const ARC_MID_MOD_Y: f32 = 0.25;
 const ARC_MID_MOD_X: f32 = 0.25;
 const ARC_WIDTH: f32 = 0.15; // [m]
+// Beat Saber: global _BaseColorBoost (threshold 0) of the main effect of the camera
+// (MainCameraMainEffectContainer: NoPostProcessMainEffect, _baseColorBoost 1.05,
+// _baseColorBoostThreshold 0, set by MainEffectCore.SetGlobalShaderValues), white boost of the
+// arcs (_WHITEBOOSTTYPE_ALWAYS).
+const ARC_BASE_COLOR_BOOST: f32 = 1.05;
 // Beat Saber: SliderShaderHelper.SetInitialProperties, fade at an end of the arc [m] (with a note
 // there / without), only at ends without a connected arc (_FadeoutMode).
 const ARC_FADE_WITH_NOTE: f32 = 0.4;
@@ -328,6 +333,7 @@ struct ArcInfo {
     len: f32, // Length of the path [m]
     fade: [f32; 2], // Fade lengths at the head and the tail [m] (0: none)
     random: f32, // Offset of the noise texture
+    squeeze_heights: bool, // Heights squeezed above the track lane (see PackSize::squeeze_arc_heights)
     arc: Rc<ArcRibbon>,
 }
 
@@ -769,6 +775,10 @@ impl Game {
 
         // Setup arcs (Beat Saber: SliderMeshController.CreateBezierPathAndMesh).
 
+        // Track lane type of the environment (Beat Saber: _TrackLaneYPosition). Without an
+        // imported environment (or an older import) like Beat Saber's default environment (type 1).
+        let squeeze_arc_heights = pack_data_opt.as_ref().and_then(|pack_data| pack_data.pack.size).map_or(true, |size| size.squeeze_arc_heights());
+
         let mut arc_infos = Vec::new();
 
         for slider in sliders {
@@ -844,6 +854,7 @@ impl Game {
                 len,
                 fade,
                 random,
+                squeeze_heights: squeeze_arc_heights,
                 arc,
             }));
         }
@@ -2594,6 +2605,10 @@ impl Obj for ArcObj {
         }
 
         self.intensity.update(audio_ts, arc_info.head_ts);
+
+        // Beat Saber: SliderShaderHelper.UpdateMaterialPropertyBlock sets _Color to initColor *
+        // colorIntensity (all four channels): the alpha is scaled too (so the color and the white
+        // boost of the shader grow faster than linear with the intensity).
         let intensity = self.intensity.color_intensity();
 
         // Beat Saber: the saber interaction point (70 % along the blade of the saber of the arc
@@ -2625,9 +2640,9 @@ impl Obj for ArcObj {
                 [p[0][0], p[0][1], p[0][2], arc_info.head_ts - audio_ts],
                 [p[1][0], p[1][1], p[1][2], jv.njs],
                 [p[2][0], p[2][1], p[2][2], jv.half_jump_duration],
-                [p[3][0], p[3][1], p[3][2], 0.0],
-                [p[4][0], p[4][1], p[4][2], 0.0],
-                [p[5][0], p[5][1], p[5][2], 0.0],
+                [p[3][0], p[3][1], p[3][2], intensity],
+                [p[4][0], p[4][1], p[4][2], if arc_info.squeeze_heights { 1.0 } else { 0.0 }],
+                [p[5][0], p[5][1], p[5][2], ARC_BASE_COLOR_BOOST],
                 [p[6][0], p[6][1], p[6][2], if arc_info.two_segments { 1.0 } else { 0.0 }],
                 [color[0] * intensity, color[1] * intensity, color[2] * intensity, ARC_WIDTH],
                 [head_dist, arc_info.rise + jump_offset_y, arc_info.random, arc_info.len],
@@ -2725,8 +2740,9 @@ impl Obj for ObstacleObj {
             if let Some(point_opt) = obstacle_info.obstacle.intersect_segment(&bottom, &top) {
                 pose.apply_haptic_preset(HAPTIC_RUMBLE.0, HAPTIC_RUMBLE.1);
 
-                if let Some(point) = point_opt {
-                    game_stats.wall_sparkles(index, &point, &obstacle_info.color);
+                // Beat Saber: the first wall with a surface point per saber and frame.
+                if let Some((point, normal)) = point_opt {
+                    game_stats.wall_sparkles(index, &point, &normal, &obstacle_info.color);
                 }
             }
         }
@@ -2853,6 +2869,7 @@ struct GameStats {
     movements: [SaberMovement; 2],
     cut_rects: [Option<CutRect>; 2],
     clash_opt: Option<Vector3<f32>>,
+    wall_hits: [Option<(Vector3<f32>, Vector3<f32>, [f32; 3])>; 2], // Saber in a wall this frame: point, face normal, effect color
     time: f32, // Play time (without pauses) [s].
     dt: f32, // [s]
     last_instant_opt: Option<Instant>,
@@ -2893,6 +2910,7 @@ impl GameStats {
             movements: [SaberMovement::new(), SaberMovement::new()],
             cut_rects: [None, None],
             clash_opt: None,
+            wall_hits: [None; 2],
             time: 0.0,
             dt: 0.0,
             last_instant_opt: None,
@@ -3016,8 +3034,10 @@ impl GameStats {
         self.head_in_obstacle = inside;
     }
 
-    fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, color: &Color) {
-        self.cut_fx.spawn_wall_sparkles(saber, point, color, self.dt);
+    fn wall_sparkles(&mut self, saber: usize, point: &Vector3<f32>, normal: &Vector3<f32>, color: &Color) {
+        if self.wall_hits[saber].is_none() {
+            self.wall_hits[saber] = Some((*point, *normal, obstacle_effect_color(color)));
+        }
     }
 
     // Adds a sample of the saber blades (every frame, like in Beat Saber).
@@ -3061,6 +3081,8 @@ impl GameStats {
     fn pause(&mut self) {
         self.cut_fx.update_clash(None, 0.0);
         self.cut_fx.stop_burn();
+        self.cut_fx.stop_wall();
+        self.wall_hits = [None; 2];
 
         if let Some((_, handle)) = &self.hit_sounds_opt {
             handle.stop_all();
@@ -3215,6 +3237,14 @@ impl GameStats {
         }
 
         self.cut_fx.update_clash(self.clash_opt, self.dt);
+
+        for saber in 0..2 {
+            match self.wall_hits[saber].take() {
+                Some((point, normal, color)) => self.cut_fx.update_wall(saber, Some((point, normal)), &color, self.dt),
+                None => self.cut_fx.update_wall(saber, None, &[0.0; 3], self.dt),
+            }
+        }
+
         let blades = [self.get_blade(0), self.get_blade(1)];
         self.cut_fx.update_burn(&blades, self.dt);
         self.cut_fx.update(self.dt);
@@ -3369,4 +3399,14 @@ fn difficulty_name(difficulty: SongDifficulty) -> &'static str {
         SongDifficulty::Expert => "Expert",
         SongDifficulty::ExpertPlus => "Expert+",
     }
+}
+
+// Beat Saber: ColorManager.GetObstacleEffectColor, the wall color with the value (HSV) 1.
+fn obstacle_effect_color(color: &Color) -> [f32; 3] {
+    let [r, g, b] = color.0;
+    let max = r.max(g).max(b);
+    if max <= 0.0 {
+        return [1.0, 1.0, 1.0]; // Black: hue 0, saturation 0, value 1 is white.
+    }
+    [r / max, g / max, b / max]
 }

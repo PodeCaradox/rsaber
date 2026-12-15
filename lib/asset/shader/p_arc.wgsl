@@ -21,9 +21,9 @@ struct VertexIn {
     @location(1) p0: vec4<f32>, // w: time until the head arrives [s]
     @location(2) p1: vec4<f32>, // w: speed (NJS) [m/s]
     @location(3) p2: vec4<f32>, // w: half jump duration [s]
-    @location(4) p3: vec4<f32>, // w: unused
-    @location(5) p4: vec4<f32>, // w: unused
-    @location(6) p5: vec4<f32>, // w: unused
+    @location(4) p3: vec4<f32>, // w: color intensity (alpha of _Color, the rgb carries it too)
+    @location(5) p4: vec4<f32>, // w: 1 = heights squeezed above the track lane (_TrackLaneYPosition >= 0), 0 = not
+    @location(6) p5: vec4<f32>, // w: white boost (_BaseColorBoost)
     @location(7) p6: vec4<f32>, // w: 1 = two segments (p0..p3, p3..p6), 0 = one (p0..p3)
     @location(8) color: vec4<f32>, // rgb times the color intensity, width [m] (_Width)
     @location(9) param: vec4<f32>, // depth of the head at its time, rise of the head (with the jump offset), random (_Random), length of the path [m] (_SliderLength)
@@ -62,6 +62,34 @@ struct VertexOut {
     @location(0) color: vec4<f32>, // rgb, alpha of the vertex
     @location(1) uv: vec2<f32>, // Noise texture
     @location(2) side: f32, // 0..1 across the strip
+    @location(3) boost: f32, // _BaseColorBoost
+}
+
+// Beat Saber (vertex shader, _TrackLaneYPosition >= 0): the height is squeezed into the space
+// between the strip width and 3 m with a smoothstep: h' = w + s(sat((h - w) * 2/3 / (3 - w) + 1/6))
+// * (3 - w).
+fn squeeze_height(h: f32, w: f32) -> f32 {
+    let range = 3.0 - w;
+    let x = clamp((h - w) * 0.6666667 / range + 0.1666667, 0.0, 1.0);
+    return w + x * x * (3.0 - 2.0 * x) * range;
+}
+
+// Beat Saber (VertexPath.SplitBezierPathIntoFixNumberOfSegments, AddVertex,
+// SliderMeshConstructorCrossedStrips): the strips are built along the unmoved path; the normal of
+// the first strip is cross(back, tangent) (back = -forward), carried along the path by projection
+// and turned back to cross(back, tangent) at the end (UpdateByBezierPath), for the planar paths of
+// the arcs cross(back, tangent) itself; up or right as fallback when the tangent is (nearly)
+// forward. The second strip: cross(normal, tangent). In the space of the arc: x right, y height,
+// z distance (Beat Saber's forward).
+fn strip_normal(tangent: vec3<f32>) -> vec3<f32> {
+    var n = cross(vec3<f32>(0.0, 0.0, -1.0), tangent);
+    if dot(n, n) < 1e-4 {
+        n = cross(vec3<f32>(0.0, 1.0, 0.0), tangent);
+        if dot(n, n) < 1e-4 {
+            n = cross(vec3<f32>(1.0, 0.0, 0.0), tangent);
+        }
+    }
+    return normalize(n);
 }
 
 fn bezier(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
@@ -114,24 +142,18 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     let p = path(arc, t);
     let m = move_point(arc, p);
 
-    // Direction of the path in the world (the movement is not linear).
+    // Strip directions from the unmoved path (in the space of the arc, then to the world: x, z
+    // distance -> y, y height -> z).
     let eps = 0.002;
-    let m2 = move_point(arc, path(arc, min(t + eps, 1.0)));
-    let m1 = move_point(arc, path(arc, max(t - eps, 0.0)));
-    var tangent = m2.pos - m1.pos;
+    var tangent = path(arc, min(t + eps, 1.0)) - path(arc, max(t - eps, 0.0));
     if dot(tangent, tangent) < 1e-10 {
-        tangent = vec3<f32>(0.0, -1.0, 0.0);
+        tangent = vec3<f32>(0.0, 0.0, 1.0);
     }
     tangent = normalize(tangent);
-
-    // Crossed strips: one horizontal, one vertical to the path.
-    var n1 = cross(tangent, vec3<f32>(0.0, 0.0, 1.0));
-    if dot(n1, n1) < 1e-6 {
-        n1 = vec3<f32>(1.0, 0.0, 0.0);
-    }
-    n1 = normalize(n1);
-    let n2 = normalize(cross(n1, tangent));
-    let normal = select(n1, n2, in.pos.z > 0.5);
+    let s1 = strip_normal(tangent);
+    let s2 = normalize(cross(s1, tangent));
+    let sn = select(s1, s2, in.pos.z > 0.5);
+    let normal = vec3<f32>(sn.x, sn.z, sn.y);
 
     let v = in.p1.w;
     let hjd = in.p2.w;
@@ -147,7 +169,11 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     var w = (1.0 - behind / max(zlen - a_z, 1.0)) * (1.0 - min(behind, half_jump_dist) / half_jump_dist);
     w *= clamp(a_z / v / ATTRACTOR_ATTACK, 0.0, 1.0);
     w = w * w * in.attract.w;
-    let center = m.pos + (a - m.pos) * w;
+    var moved = m.pos;
+    if in.p4.w > 0.5 {
+        moved.z = squeeze_height(moved.z, in.color.w);
+    }
+    let center = moved + (a - moved) * w;
 
     // Beat Saber: the width shrinks behind the player, the strips fade in during the first half
     // of the jump of each point (half of the half jump duration) and fade out just before the
@@ -183,9 +209,10 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
 
     var out: VertexOut;
     out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4<f32>(pos, 1.0);
-    out.color = vec4<f32>(in.color.rgb, fade_in * fade_out * ends * near);
+    out.color = vec4<f32>(in.color.rgb, in.p3.w * fade_in * fade_out * ends * near);
     out.uv = uv;
     out.side = 1.0 - in.pos.y;
+    out.boost = in.p5.w;
 
     return out;
 }
@@ -196,5 +223,7 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     let noise = textureSample(noise_tex, noise_smp, in.uv).r;
     let alpha = edge * edge * noise * in.color.a;
 
-    return vec4<f32>(clamp(in.color.rgb * alpha, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+    // Beat Saber (_WHITEBOOSTTYPE_ALWAYS): rgb * alpha + alpha^2 * _BaseColorBoost -
+    // _BaseColorBoostThreshold (0), saturated.
+    return vec4<f32>(clamp(in.color.rgb * alpha + vec3<f32>(alpha * alpha * in.boost), vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
 }

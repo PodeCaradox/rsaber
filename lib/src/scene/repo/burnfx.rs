@@ -83,6 +83,11 @@ impl GlowEmitter {
         self.pos = *pos;
     }
 
+    // Plane of the glows (BURNMARK_MODE_*).
+    pub fn set_mode(&mut self, mode: f32) {
+        self.mode = mode;
+    }
+
     // Starts the emission (if not started yet).
     pub fn start(&mut self) {
         self.emit = true;

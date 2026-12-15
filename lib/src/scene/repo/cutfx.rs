@@ -14,7 +14,7 @@ use std::rc::Rc;
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::render::burnmark::BurnMarkSharedRc;
-use crate::render::model::{BURNMARK_MODE_BILLBOARD, BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
+use crate::render::model::{BURNMARK_MODE_BILLBOARD, BURNMARK_MODE_GLOW, BURNMARK_MODE_WALL_X, BURNMARK_MODE_WALL_Y, BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
 
 use super::bombfx::BombFx;
 use super::burnfx::{BurnFx, GlowEmitter, clash_color};
@@ -24,7 +24,7 @@ type V3 = Vector3<f32>;
 
 // Beat Saber: the particle systems of the sparkles and the explosion hold 500 particles each
 // (maxNumParticles), the core 10, plus the burn mark sparkles.
-const MAX_PARTICLES: usize = 500 + 500 + 10 + BURN_SPARKLE_MAX;
+const MAX_PARTICLES: usize = 500 + 500 + 10 + BURN_SPARKLE_MAX + 2 * WALL_MAX;
 
 // Stretched particles: length = size * length scale + speed * velocity scale.
 const VELOCITY_SCALE: f32 = 0.05;
@@ -81,10 +81,21 @@ const CLASH_RADIUS: f32 = 0.01; // [m] (sphere, moving outwards)
 const CLASH_VELOCITY_SCALE: f32 = 0.06;
 const CLASH_GRAVITY: f32 = 9.81; // [m/s^2]
 
-// Saber in a wall.
-const WALL_RATE: f32 = 60.0; // [particles/s]
-const WALL_SPEED: (f32, f32) = (1.0, 3.0); // [m/s]
-const WALL_LIFETIME: (f32, f32) = (0.15, 0.45); // [s]
+// Saber in a wall (Beat Saber: ObstacleSaberSparkleEffect, particle system SparklePS with the
+// material SaberBurnMarkSparkle, simulated in the world): 200 per second from the point where the
+// blade enters the wall, in random directions of the hemisphere outside the wall face, falling
+// (gravity modifier 0.5), speed limited to 1 m/s (dampen 0.5), stretched along the velocity
+// (velocity scale 0.05), in the effect color of the walls. Plus the glow BurnPS (like the glows
+// of the burn marks, see GlowEmitter) lying on the wall face, 1 mm in front of it.
+const WALL_RATE: f32 = 200.0; // [particles/s]
+const WALL_SPEED: (f32, f32) = (5.0, 10.0); // [m/s]
+const WALL_LIFETIME: (f32, f32) = (0.2, 0.4); // [s]
+const WALL_SIZE: (f32, f32) = (0.005, 0.015); // [m]
+const WALL_VELOCITY_SCALE: f32 = 0.05;
+const WALL_GRAVITY: f32 = 0.5 * 9.81; // [m/s^2]
+const WALL_LIMIT: (f32, f32) = (1.0, 0.5); // Speed limit [m/s], dampen
+const WALL_MAX: usize = 150; // maxNumParticles (per saber)
+const WALL_GLOW_OFFSET: f32 = 0.001; // [m]
 
 // Sparkles of the burn marks (Beat Saber: SaberBurnMarkSparkles, its particle system with the
 // material SaberBurnMarkSparkle): emitted every 5 cm along the path on the floor, in random
@@ -98,6 +109,11 @@ const BURN_SPARKLE_SIZE: (f32, f32) = (0.01, 0.02); // [m]
 const BURN_SPARKLE_VELOCITY_SCALE: f32 = 0.06;
 const BURN_SPARKLE_GRAVITY: f32 = 0.5 * 9.81; // [m/s^2]
 const BURN_SPARKLE_ALPHA: f32 = 0.984; // Alpha over the lifetime: 0.984 -> 0 (squared)
+const BURN_SPARKLE_LIMIT: (f32, f32) = (0.1, 0.3); // Speed limit [m/s], dampen
+
+// Unity's Limit Velocity over Lifetime module: the part of the speed above the limit is reduced by
+// the fraction "dampen"; frame rate independent (rsaber's assumption: per 1/30 s).
+const LIMIT_DAMPEN_RATE: f32 = 30.0; // [1/s]
 
 // Beat Saber: the particle colors have an alpha of 0.5.
 const GAIN: f32 = 0.5;
@@ -113,7 +129,7 @@ enum Kind {
     Sparkle, // Cut sparkles: moves with noise, alpha 0 -> 1 (3 %) -> 0.
     Explosion, // Cut explosion: alpha 0 until 4.1 %, 1 at 6.8 %, then -> 0.
     Core, // Cut core: alpha 1 -> 0.251 (49.1 %) -> 0.
-    Cut, // Moves straight, fades out linearly (saber in a wall).
+    WallSparkle, // Saber in a wall: falls, limited speed, alpha 0 until 8.8 %, 1 at 9.7 %, -> 0 (squared).
     Bomb, // Moves straight, fades in and out (squared alpha).
     BurnSparkle, // Falls, stretched along the velocity, fades out squared.
     ClashSparkle, // Like BurnSparkle.
@@ -125,7 +141,17 @@ impl Kind {
         match self {
             Kind::BurnSparkle => Some((BURN_SPARKLE_GRAVITY, BURN_SPARKLE_VELOCITY_SCALE)),
             Kind::ClashSparkle => Some((CLASH_GRAVITY, CLASH_VELOCITY_SCALE)),
-            Kind::Sparkle | Kind::Explosion | Kind::Core | Kind::Cut | Kind::Bomb => None,
+            Kind::WallSparkle => Some((WALL_GRAVITY, WALL_VELOCITY_SCALE)),
+            Kind::Sparkle | Kind::Explosion | Kind::Core | Kind::Bomb => None,
+        }
+    }
+
+    // Limit Velocity over Lifetime module: speed limit [m/s], dampen.
+    fn limit(self) -> Option<(f32, f32)> {
+        match self {
+            Kind::BurnSparkle => Some(BURN_SPARKLE_LIMIT),
+            Kind::WallSparkle => Some(WALL_LIMIT),
+            _ => None,
         }
     }
 }
@@ -142,6 +168,7 @@ struct Particle {
     width: f32,
     length: f32,
     color: [f32; 3],
+    owner: usize, // Saber of a wall sparkle
 }
 
 pub struct CutFx {
@@ -153,6 +180,9 @@ pub struct CutFx {
     clash_color: [f32; 3],
     clash_acc: f32,
     wall_acc: [f32; 2],
+    wall_glows: [GlowEmitter; 2],
+    wall_glow_modes: [f32; 2], // Plane of the glow (BURNMARK_MODE_*), by the wall face
+    wall_sparkles: [usize; 2], // Alive
     debris_opt: Option<DebrisFx>, // With the imported note models.
     bomb_opt: Option<BombFx>, // With the imported bomb debris.
     burn: BurnFx,
@@ -181,6 +211,9 @@ impl CutFx {
             clash_color: clash_color(saber_colors[0], saber_colors[1]),
             clash_acc: 0.0,
             wall_acc: [0.0; 2],
+            wall_glows: [0x1B87_3593, 0x6B43_A9B5].map(|seed| GlowEmitter::new(model_reg, burn_marks.get_view(), BURNMARK_MODE_GLOW, seed)),
+            wall_glow_modes: [BURNMARK_MODE_GLOW; 2],
+            wall_sparkles: [0; 2],
             debris_opt: models_opt.and_then(|models| DebrisFx::new(model_reg, models)),
             bomb_opt: models_opt.and_then(|models| BombFx::new(model_reg, models)),
             burn,
@@ -229,8 +262,12 @@ impl CutFx {
         let len = self.particles.len();
         let index = (0..len).map(|i| (self.next + i) % len).find(|&i| self.particles[i].is_none()).unwrap_or(self.next);
 
-        if let Some(old) = &self.particles[index] && old.kind == Kind::BurnSparkle {
-            self.burn_sparkles -= 1;
+        if let Some(old) = &self.particles[index] {
+            match old.kind {
+                Kind::BurnSparkle => self.burn_sparkles -= 1,
+                Kind::WallSparkle => self.wall_sparkles[old.owner] -= 1,
+                _ => (),
+            }
         }
 
         if particle.kind == Kind::BurnSparkle {
@@ -257,6 +294,7 @@ impl CutFx {
             width: size,
             length: size * length_scale + speed * VELOCITY_SCALE,
             color,
+            owner: 0,
         });
     }
 
@@ -309,6 +347,7 @@ impl CutFx {
             width: CORE_WIDTH,
             length: CORE_LENGTH,
             color,
+            owner: 0,
         });
     }
 
@@ -330,6 +369,7 @@ impl CutFx {
                 width: BOMB_SIZE,
                 length: BOMB_SIZE * BOMB_LENGTH_SCALE + speed * VELOCITY_SCALE,
                 color: [1.0; 3],
+                owner: 0,
             });
         }
 
@@ -374,23 +414,74 @@ impl CutFx {
                 width: size,
                 length: speed * CLASH_VELOCITY_SCALE,
                 color,
+                owner: 0,
             });
         }
     }
 
-    // Saber in a wall: sparkles in the color of the wall where the blade enters the wall.
-    pub fn spawn_wall_sparkles(&mut self, saber: usize, point: &V3, color: &Color, dt: f32) {
+    // Saber in a wall (Beat Saber: ObstacleSaberSparkleEffectManager.Update, once per frame and
+    // saber): hit_opt is the point where the blade enters the first wall it intersects and the
+    // outer normal of that wall face (None: no wall; the emission stops, the glows are cleared,
+    // the sparkles fly on). color: the effect color of the walls.
+    pub fn update_wall(&mut self, saber: usize, hit_opt: Option<(V3, V3)>, color: &[f32; 3], dt: f32) {
+        let Some((point, normal)) = hit_opt else {
+            self.wall_glows[saber].stop();
+            self.wall_acc[saber] = 0.0;
+            return;
+        };
+
+        let mode = wall_glow_mode(&normal);
+        if mode != self.wall_glow_modes[saber] {
+            self.wall_glows[saber].stop();
+            self.wall_glows[saber].set_mode(mode);
+            self.wall_glow_modes[saber] = mode;
+        }
+
+        self.wall_glows[saber].set_pos(&(point + normal * WALL_GLOW_OFFSET));
+        self.wall_glows[saber].start();
+        self.wall_glows[saber].update(color, dt);
+
         self.wall_acc[saber] += dt * WALL_RATE;
 
         while self.wall_acc[saber] >= 1.0 {
             self.wall_acc[saber] -= 1.0;
 
-            let dir = self.rand_dir();
+            if self.wall_sparkles[saber] >= WALL_MAX {
+                continue;
+            }
+
+            // Hemisphere around the normal.
+            let mut dir = self.rand_dir();
+            if dir.dot(normal) < 0.0 {
+                dir -= normal * (2.0 * dir.dot(normal));
+            }
+
             let speed = self.rand_range(WALL_SPEED);
             let lifetime = self.rand_range(WALL_LIFETIME);
-            let c = color.0;
+            let size = self.rand_range(WALL_SIZE);
 
-            self.spawn_streak(Kind::Cut, *point, dir * speed, lifetime, SPARKLE_SIZE, 1.0, [c[0] * 1.5, c[1] * 1.5, c[2] * 1.5]);
+            self.wall_sparkles[saber] += 1;
+            self.spawn(Particle {
+                kind: Kind::WallSparkle,
+                shape: Shape::Streak,
+                pos: point,
+                vel: dir * speed,
+                dir,
+                age: 0.0,
+                lifetime,
+                width: size,
+                length: speed * WALL_VELOCITY_SCALE,
+                color: *color,
+                owner: saber,
+            });
+        }
+    }
+
+    // Pause: no saber in a wall.
+    pub fn stop_wall(&mut self) {
+        for saber in 0..2 {
+            self.wall_glows[saber].stop();
+            self.wall_acc[saber] = 0.0;
         }
     }
 
@@ -446,6 +537,7 @@ impl CutFx {
             width: size,
             length: speed * BURN_SPARKLE_VELOCITY_SCALE,
             color,
+            owner: 0,
         });
     }
 
@@ -469,8 +561,10 @@ impl CutFx {
             particle.age += dt;
 
             if particle.age >= particle.lifetime {
-                if particle.kind == Kind::BurnSparkle {
-                    self.burn_sparkles -= 1;
+                match particle.kind {
+                    Kind::BurnSparkle => self.burn_sparkles -= 1,
+                    Kind::WallSparkle => self.wall_sparkles[particle.owner] -= 1,
+                    _ => (),
                 }
 
                 *slot = None;
@@ -480,6 +574,10 @@ impl CutFx {
 
             if let Some((gravity, velocity_scale)) = particle.kind.falling() {
                 particle.vel.z -= gravity * dt;
+
+                if let Some((limit, dampen)) = particle.kind.limit() {
+                    particle.vel = limit_velocity(particle.vel, limit, dampen, dt);
+                }
 
                 let speed = particle.vel.magnitude();
                 if speed > 1.0e-6 {
@@ -500,7 +598,10 @@ impl CutFx {
             let t = particle.age / particle.lifetime;
             let fade = match particle.kind {
                 Kind::Sparkle | Kind::Explosion | Kind::Core => cut_alpha(particle.kind, t) * GAIN,
-                Kind::Cut => (1.0 - t) * GAIN,
+                Kind::WallSparkle => {
+                    let a = cut_alpha(Kind::WallSparkle, t);
+                    a * a
+                },
                 Kind::Bomb => {
                     let alpha = if t < BOMB_ALPHA_PEAK { t / BOMB_ALPHA_PEAK } else { (1.0 - t) / (1.0 - BOMB_ALPHA_PEAK) };
                     let a = BOMB_ALPHA_MULTIPLIER * alpha;
@@ -560,7 +661,34 @@ fn cut_alpha(kind: Kind, t: f32) -> f32 {
         Kind::Sparkle => keys(t, &[(0.0, 0.0), (0.03, 1.0), (1.0, 0.0)]),
         Kind::Explosion => keys(t, &[(0.041, 0.0), (0.068, 1.0), (1.0, 0.0)]),
         Kind::Core => keys(t, &[(0.0, 1.0), (0.491, 0.251), (1.0, 0.0)]),
+        // ObstacleSaberSparkleEffect SparklePS: color over lifetime.
+        Kind::WallSparkle => keys(t, &[(0.088, 0.0), (0.097, 1.0), (1.0, 0.0)]),
         _ => 1.0 - t,
+    }
+}
+
+// Unity's Limit Velocity over Lifetime: the speed above the limit is reduced by the fraction
+// dampen (per 1/30 s, see LIMIT_DAMPEN_RATE).
+fn limit_velocity(vel: V3, limit: f32, dampen: f32, dt: f32) -> V3 {
+    let speed = vel.magnitude();
+    if speed <= limit || speed < 1.0e-9 {
+        return vel;
+    }
+
+    let keep = (1.0 - dampen).powf(dt * LIMIT_DAMPEN_RATE);
+    vel * ((limit + (speed - limit) * keep) / speed)
+}
+
+// Plane of the glow of a saber in a wall by the outer normal of the face (the walls have the axes
+// of the world, rotated walls: the nearest axis).
+fn wall_glow_mode(normal: &V3) -> f32 {
+    let a = normal.map(f32::abs);
+    if a.z >= a.x && a.z >= a.y {
+        BURNMARK_MODE_GLOW
+    } else if a.x >= a.y {
+        BURNMARK_MODE_WALL_X
+    } else {
+        BURNMARK_MODE_WALL_Y
     }
 }
 
@@ -606,6 +734,30 @@ mod tests {
         assert!((cut_alpha(Kind::Explosion, 0.068) - 1.0).abs() < 1.0e-6);
         assert!((cut_alpha(Kind::Core, 0.491) - 0.251).abs() < 1.0e-6);
         assert!(cut_alpha(Kind::Core, 1.0).abs() < 1.0e-6);
+        assert_eq!(cut_alpha(Kind::WallSparkle, 0.05), 0.0);
+        assert!((cut_alpha(Kind::WallSparkle, 0.097) - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn velocity_limit() {
+        // Below the limit: unchanged.
+        let v = V3::new(0.5, 0.0, 0.0);
+        assert_eq!(limit_velocity(v, 1.0, 0.5, 0.01), v);
+
+        // Above: the excess is halved per 1/30 s, the direction kept.
+        let v = limit_velocity(V3::new(0.0, 3.0, 0.0), 1.0, 0.5, 1.0 / 30.0);
+        assert!((v.y - 2.0).abs() < 1.0e-5 && v.x == 0.0);
+
+        // Two half steps are one full step (frame rate independent).
+        let h = limit_velocity(limit_velocity(V3::new(0.0, 3.0, 0.0), 1.0, 0.5, 1.0 / 60.0), 1.0, 0.5, 1.0 / 60.0);
+        assert!((h.y - 2.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn wall_glow_planes() {
+        assert_eq!(wall_glow_mode(&V3::new(1.0, 0.0, 0.0)), BURNMARK_MODE_WALL_X);
+        assert_eq!(wall_glow_mode(&V3::new(0.0, -1.0, 0.0)), BURNMARK_MODE_WALL_Y);
+        assert_eq!(wall_glow_mode(&V3::new(0.0, 0.0, 1.0)), BURNMARK_MODE_GLOW);
     }
 
     #[test]
