@@ -355,7 +355,7 @@ impl Menu {
 
         let leaderboard_weak: Arc<Mutex<Option<slintimpl::Weak<LeaderboardWindow>>>> = Arc::new(Mutex::new(None));
 
-        let window_param = WindowParam::new(640, 900, {
+        let window_param = WindowParam::new(1200, 800, {
             let leaderboard_weak = Arc::clone(&leaderboard_weak);
 
             move || {
@@ -368,7 +368,7 @@ impl Menu {
         let leaderboard_window = model_reg.create(window_param);
         leaderboard_window.set_visible(true);
         // Beat Saber's RightScreen (ScreenContainer, anchored x +140 units).
-        set_screen_size(&leaderboard_window, 640, 900);
+        set_screen_size(&leaderboard_window, 1200, 800); // RightScreen / PlatformLeaderboardViewController 120 x 80 units.
         place_on_screen_cylinder(&leaderboard_window, -SIDE_SCREEN_X / SCREEN_CURVE_RADIUS, SCREEN_HEIGHT);
 
         // Setup settings window (player options, like in Beat Saber).
@@ -580,7 +580,7 @@ impl Menu {
             to_default: false,
         }));
 
-        let window_param = WindowParam::new(1500, 850, {
+        let window_param = WindowParam::new(1600, 800, {
             let net_manager_exec = net_manager.create_executor(ui_loop.clone());
             let ui_loop = ui_loop.clone();
             let vkbd_window_weak = vkbd_window.as_weak::<VirtualKeyboardWindow>();
@@ -1607,7 +1607,7 @@ impl Menu {
         let search_window = model_reg.create(window_param);
         search_window.set_visible(in_solo && !has_results); // Results first (see below).
         leaderboard_window.set_visible(in_solo && !has_results);
-        set_screen_size(&search_window, 1500, 850);
+        set_screen_size(&search_window, 1600, 800); // MainScreen 160 x 80 units (level selection).
         place_on_screen_cylinder(&search_window, 0.0, SCREEN_HEIGHT);
 
         // Setup results window: after a level like in Beat Saber, in place of the level
@@ -1632,7 +1632,7 @@ impl Menu {
             update_highscore(&key, results.score).is_none_or(|prev| results.score > prev)
         });
 
-        let window_param = WindowParam::new(1000, 760, move || {
+        let window_param = WindowParam::new(1600, 800, move || {
             let window = ResultsWindow::new().unwrap();
             window.set_new_highscore(new_highscore);
 
@@ -1684,7 +1684,7 @@ impl Menu {
 
         let results_window = model_reg.create(window_param);
         results_window.set_visible(has_results);
-        set_screen_size(&results_window, 1000, 760);
+        set_screen_size(&results_window, 1600, 800); // MainScreen (StandardLevelResultsViewController 160 x 80 units).
         place_on_screen_cylinder(&results_window, 0.0, SCREEN_HEIGHT);
 
         // Setup main menu window.

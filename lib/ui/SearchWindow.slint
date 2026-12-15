@@ -18,7 +18,7 @@ global LocalConst {
     out property<length> row-height: 80px;
     out property<length> cover-wh: 77px; // Beat Saber: CoverImage 7.7 units of the 8 units high cell.
     out property<length> detail-cover-wh: 140px; // Beat Saber: LevelBarBig SongArtwork 14 x 14 units.
-    out property<length> pack-cover-wh: 430px;
+    out property<length> pack-cover-wh: 380px; // Beat Saber: PackImage 56 units, here smaller, the tabs and the grid above are higher than in Beat Saber.
 }
 
 export enum SearchWindowMode { // TODO: Add progress indicator.
@@ -593,7 +593,8 @@ export component SearchWindow inherits WindowBase {
     property<length> grid-x: 18px + LocalConst.tabs-width + LocalConst.spacing;
     property<length> grid-y: 18px + 64px + LocalConst.spacing;
     property<length> grid-width: root.width - root.grid-x - 18px;
-    property<int> grid-cols: Math.max(1, Math.floor((root.grid-width + 8px) / LocalConst.tile-step));
+    // Beat Saber: 8 columns (AnnotatedBeatmapLevelCollectionsGridView).
+    property<int> grid-cols: Math.max(1, Math.min(8, Math.floor((root.grid-width + 8px) / LocalConst.tile-step)));
     property<int> grid-rows: Math.max(1, Math.ceil(root.pack-count / root.grid-cols));
     property<int> selected-row: Math.floor(root.selected-pack.pos / root.grid-cols);
     // Beat Saber opens the whole grid (AnnotatedBeatmapLevelCollectionsGridViewAnimator.AnimateOpen:
