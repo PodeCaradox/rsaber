@@ -67,6 +67,16 @@ export struct SearchWindowItem {
     can-playlist: bool,
     info: string, // E.g. ranked, curated, votes.
     modes: string, // Characteristics of the map (only Standard is playable for now).
+    checked: bool, // Selected for downloading (BeatSaver tab, "AUSWAHL").
+    queued: bool, // In the download queue.
+}
+
+// Row of the filter panel of the BeatSaver search (like the BetterSongSearch mod): label, choices
+// and the selected one.
+export struct SearchWindowFilterRow {
+    label: string,
+    choices: [string],
+    index: int,
 }
 
 // Playlist of a BeatSaver user (BeatSaver tab, "PLAYLISTS").
@@ -188,10 +198,19 @@ component PackTile {
 
 component Song {
     in property<SearchWindowItem> item;
+    in property<bool> select-mode; // Check boxes for downloading several maps.
 
     callback select();
+    callback download();
 
     height: LocalConst.row-height;
+
+    // Below the buttons of the row (download), so these get their clicks.
+    touch := TouchArea {
+        clicked => {
+            root.select();
+        }
+    }
 
     Rectangle {
         border-radius: 6px;
@@ -208,6 +227,26 @@ component Song {
             padding-right: 20px; // Beat Saber: time at 2 units from the right.
             spacing: 12px;
             alignment: stretch;
+
+            if (root.select-mode) : Rectangle {
+                width: 40px;
+
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 5px;
+                    border-width: 3px;
+                    border-color: root.item.beatsaver && !root.item.downloaded ? #ffffff : #ffffff40;
+                    background: root.item.checked ? Const.bs-cell-selected : #00000000;
+
+                    if (root.item.checked) : Image {
+                        width: 26px;
+                        source: @image-url("image/bs-check.svg");
+                        colorize: #000000;
+                        image-fit: contain;
+                    }
+                }
+            }
 
             Rectangle {
                 width: LocalConst.cover-wh;
@@ -284,11 +323,27 @@ component Song {
                 image-fit: contain;
             }
 
-            if (root.item.beatsaver && !root.item.downloaded) : Image {
-                width: 24px;
-                source: @image-url("image/bs-download.svg");
-                colorize: root.item.active ? #ffffff : Const.bs-text-dim;
-                image-fit: contain;
+            // Download button of the row (BeatSaver maps which are not downloaded), like the
+            // BetterSongSearch mod; cyan while it is in the download queue.
+            if (root.item.beatsaver && !root.item.downloaded) : Rectangle {
+                width: 56px;
+                border-radius: 6px;
+                background: download-touch.has-hover && !root.item.queued ? #ffffff30 : #ffffff10;
+
+                Image {
+                    width: 30px;
+                    source: @image-url("image/bs-download.svg");
+                    colorize: root.item.queued ? Const.bs-cell-selected : (download-touch.has-hover || root.item.active ? #ffffff : Const.bs-text-dim);
+                    image-fit: contain;
+                }
+
+                download-touch := TouchArea {
+                    clicked => {
+                        if (!root.item.queued) {
+                            root.download();
+                        }
+                    }
+                }
             }
 
             VerticalLayout {
@@ -328,11 +383,6 @@ component Song {
         }
     }
 
-    touch := TouchArea {
-        clicked => {
-            root.select();
-        }
-    }
 }
 
 // One value of Beat Saber's LevelParamsPanel (StandardLevelDetailView BeatmapParamsPanel): 18 x 6
@@ -652,6 +702,87 @@ component SearchField {
     }
 }
 
+// Row of the filter panel: label, "<", the choice, ">" (like the steppers of Beat Saber's settings).
+component FilterStepper {
+    in property<SearchWindowFilterRow> entry;
+
+    callback step(int); // New choice.
+
+    height: 52px;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        BsText {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.entry.label;
+            font-size: 28px;
+            color: root.entry.index != 0 ? #ffffff : Const.bs-text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            width: 52px;
+            border-radius: 6px;
+            background: prev-touch.has-hover && root.entry.index > 0 ? #ffffff30 : #ffffff12;
+
+            Image {
+                width: 22px;
+                source: @image-url("image/chevron-left.svg");
+                colorize: root.entry.index > 0 ? #ffffff : #ffffff40;
+                image-fit: contain;
+            }
+
+            prev-touch := TouchArea {
+                clicked => {
+                    if (root.entry.index > 0) {
+                        root.step(root.entry.index - 1);
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            width: 190px;
+            border-radius: 6px;
+            background: root.entry.index != 0 ? #00c0ff30 : #ffffff08;
+
+            BsText {
+                text: root.entry.choices[root.entry.index];
+                font-size: 28px;
+                color: root.entry.index != 0 ? Const.bs-cell-selected : #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            width: 52px;
+            border-radius: 6px;
+            background: next-touch.has-hover && root.entry.index < root.entry.choices.length - 1 ? #ffffff30 : #ffffff12;
+
+            Image {
+                width: 22px;
+                source: @image-url("image/chevron-left.svg");
+                rotation-angle: 180deg;
+                colorize: root.entry.index < root.entry.choices.length - 1 ? #ffffff : #ffffff40;
+                image-fit: contain;
+            }
+
+            next-touch := TouchArea {
+                clicked => {
+                    if (root.entry.index < root.entry.choices.length - 1) {
+                        root.step(root.entry.index + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component SearchWindow inherits WindowBase {
     default-font-family: Const.bs-font-slanted;
     default-font-size: 28px;
@@ -661,9 +792,12 @@ export component SearchWindow inherits WindowBase {
     out property<int> order-index <=> order.current-index; // Sort of the BeatSaver search.
     property<int> orig-order-index;
     out property<bool> ascending <=> ascending.checked;
-    out property<bool> ranked-only <=> ranked.checked;
-    out property<int> nps-index <=> nps.current-index;
-    out property<int> duration-index <=> duration.current-index;
+    in property<[SearchWindowFilterRow]> bs-filter-rows; // Filters of the BeatSaver search.
+    in-out property<bool> show-bs-filter: false; // Filter panel.
+    in property<string> bs-filter-summary; // Active filters ("" if none).
+    in-out property<bool> select-mode: false; // Check boxes for downloading several maps.
+    in property<int> checked-count; // Checked maps.
+    in property<int> download-queued; // Downloads waiting in the queue (after the running one).
     in-out property<int> page; // Page of the BeatSaver search.
     in property<bool> has-more;
     in property<float> download-progress: -1; // [0..1], negative: no download.
@@ -773,6 +907,13 @@ export component SearchWindow inherits WindowBase {
     callback pick-bs-user(string); // One of the recent users.
     callback open-bs-playlist(int); // Index into bs-playlists.
     callback import-bs-playlist(bool); // Saves the open playlist (mode 2) as .bplist, true: also downloads its missing maps.
+    callback bs-filter-step(int, int); // Row of the filter panel, new choice.
+    callback bs-filter-reset();
+    callback bs-filter-done(); // Closes the panel and searches with the filters.
+    callback download-item(int); // Download button of a row.
+    callback toggle-check(int); // Check box of a row (select mode).
+    callback download-checked();
+    callback download-all(); // All maps of the list which are not downloaded.
 
     changed pack-index => {
         root.confirm-delete-playlist = false;
@@ -1015,40 +1156,53 @@ export component SearchWindow inherits WindowBase {
                     HorizontalLayout {
                         spacing: 12px;
 
-                        ranked := Switch {
-                            visible: root.bs-mode == 0;
-                            text: "Nur Ranked";
-                            checked: false;
-                            width: root.bs-mode == 0 ? 170px : 0px;
+                        // Filters (panel like the BetterSongSearch mod) and downloads of several maps.
 
-                            toggled => {
-                                root.page = 0;
-                                root.change-other();
+                        if (root.bs-mode == 0) : BsSmallButton {
+                            text: "FILTER";
+                            active: root.bs-filter-summary != "";
+
+                            clicked => {
+                                root.show-bs-filter = true;
                             }
                         }
 
-                        nps := ComboBox {
-                            visible: root.bs-mode == 0;
-                            model: ["Alle NPS", "NPS < 4", "NPS 4 - 7", "NPS > 7"];
-                            current-index: 0;
-                            width: root.bs-mode == 0 ? 180px : 0px;
+                        if (root.bs-mode == 0) : BsSmallButton {
+                            text: "AUSWAHL";
+                            active: root.select-mode;
 
-                            selected => {
-                                root.page = 0;
-                                root.change-other();
+                            clicked => {
+                                root.select-mode = !root.select-mode;
                             }
                         }
 
-                        duration := ComboBox {
-                            visible: root.bs-mode == 0;
-                            model: ["Alle Längen", "< 2 min", "2 - 4 min", "> 4 min"];
-                            current-index: 0;
-                            width: root.bs-mode == 0 ? 180px : 0px;
+                        if (root.bs-mode == 0 && root.select-mode) : BsSmallButton {
+                            text: "LADEN (" + root.checked-count + ")";
+                            enabled: root.checked-count > 0;
 
-                            selected => {
-                                root.page = 0;
-                                root.change-other();
+                            clicked => {
+                                root.download-checked();
                             }
+                        }
+
+                        if (root.bs-mode == 0 && root.select-mode) : BsSmallButton {
+                            text: "ALLE LADEN";
+
+                            clicked => {
+                                root.download-all();
+                            }
+                        }
+
+                        if (root.bs-mode == 0) : BsText {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.download-progress >= 0
+                                ? "Download " + Math.round(root.download-progress * 100) + " %" + (root.download-queued > 0 ? " · noch " + root.download-queued : "")
+                                : root.bs-filter-summary;
+                            font-size: 26px;
+                            color: root.download-progress >= 0 ? Const.bs-cell-selected : Const.bs-text-dim;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
 
                         // Playlists of a user: the last searched users.
@@ -1109,10 +1263,6 @@ export component SearchWindow inherits WindowBase {
                                 color: Const.bs-text-dim;
                                 vertical-alignment: center;
                             }
-                        }
-
-                        if (root.bs-mode == 0) : Rectangle {
-                            horizontal-stretch: 1;
                         }
 
                         Rectangle {
@@ -1257,9 +1407,18 @@ export component SearchWindow inherits WindowBase {
                             y: index * LocalConst.row-height;
                             width: list.width;
                             item: item;
+                            select-mode: root.select-mode && root.tab == 4;
 
                             select => {
-                                root.select(index);
+                                if (root.select-mode && root.tab == 4) {
+                                    root.toggle-check(index);
+                                } else {
+                                    root.select(index);
+                                }
+                            }
+
+                            download => {
+                                root.download-item(index);
                             }
                         }
 
@@ -1901,6 +2060,89 @@ export component SearchWindow inherits WindowBase {
 
                     clicked => {
                         root.show-playlists = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Filters of the BeatSaver search (like the BetterSongSearch mod of Beat Saber), over the
+    // whole screen. The search runs when the panel is closed.
+
+    if (root.show-bs-filter) : Rectangle {
+        x: 40px;
+        y: 30px;
+        width: root.width - 80px;
+        height: root.height - 60px;
+        border-radius: 8px;
+        background: #0d1428f8;
+
+        TouchArea {} // Block the list below.
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            BsText {
+                height: 56px;
+                text: "Filter: neue Songs auf BeatSaver";
+                font-size: 40px;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 40px;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    for row[index] in root.bs-filter-rows : FilterStepper {
+                        visible: index < 10;
+                        height: index < 10 ? 52px : 0px;
+                        entry: row;
+
+                        step(choice) => {
+                            root.bs-filter-step(index, choice);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    for row[index] in root.bs-filter-rows : FilterStepper {
+                        visible: index >= 10;
+                        height: index >= 10 ? 52px : 0px;
+                        entry: row;
+
+                        step(choice) => {
+                            root.bs-filter-step(index, choice);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: end;
+
+                SmallButton {
+                    text: "ZURÜCKSETZEN";
+
+                    clicked => {
+                        root.bs-filter-reset();
+                    }
+                }
+
+                SmallButton {
+                    text: "FERTIG";
+
+                    clicked => {
+                        root.show-bs-filter = false;
+                        root.bs-filter-done();
                     }
                 }
             }

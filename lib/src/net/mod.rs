@@ -4,6 +4,9 @@ pub use assetfile::*;
 mod beatsaver;
 pub use beatsaver::*;
 
+mod bsfilter;
+pub use bsfilter::*;
+
 mod image;
 pub use image::*;
 

@@ -11,7 +11,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
 use crate::audio::{AudioEngineRc, SongPreviewPlayer};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverPlaylistRequest, BeatSaverSearchRequest, BeatSaverSong, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, PAGE_SIZE, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
+use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -19,7 +19,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, cre
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
 use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
 use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
-use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowFilterRow, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -102,6 +102,9 @@ struct BsState {
     playlists: Vec<BeatSaverPlaylist>,
     open_opt: Option<BeatSaverPlaylist>,
     import_handles: Vec<Handle>,
+    // Pages of BeatSaver where the pages of the filtered search start (a page of the results can
+    // span several pages of BeatSaver, see BeatSaverFilteredSearchRequest).
+    search_page_starts: Vec<u32>,
 }
 
 static BS_STATE: Mutex<BsState> = Mutex::new(BsState {
@@ -110,7 +113,11 @@ static BS_STATE: Mutex<BsState> = Mutex::new(BsState {
     playlists: Vec::new(),
     open_opt: None,
     import_handles: Vec::new(),
+    search_page_starts: Vec::new(),
 });
+
+// Keys of the maps in the download queue (and the running download), marked in the list.
+static QUEUED_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 // Number of remembered BeatSaver users (Settings::beatsaver_users).
 const BS_RECENT_USERS: usize = 5;
@@ -643,6 +650,7 @@ impl Menu {
                 }
                 window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
+                Self::set_bs_filter_rows(&window);
 
                 let handles_mutex = Arc::new(Mutex::new(Vec::new()));
 
@@ -947,22 +955,18 @@ impl Menu {
                             return;
                         }
 
-                        // Filters of the BeatSaver browser.
+                        // Filters of the BeatSaver browser (Settings::beatsaver_filter): the page of
+                        // the results starts at the BeatSaver page after the previous one.
 
-                        let nps = match window.get_nps_index() {
-                            1 => (None, Some(4.0)),
-                            2 => (Some(4.0), Some(7.0)),
-                            3 => (Some(7.0), None),
-                            _ => (None, None),
+                        let page = window.get_page().max(0) as usize;
+                        let start_page = {
+                            let mut bs_state = BS_STATE.lock().unwrap();
+                            if page == 0 {
+                                bs_state.search_page_starts = vec![0];
+                            }
+                            bs_state.search_page_starts.get(page).copied().unwrap_or_else(|| bs_state.search_page_starts.last().copied().unwrap_or(0))
                         };
-                        let duration = match window.get_duration_index() {
-                            1 => (None, Some(120)),
-                            2 => (Some(120), Some(240)),
-                            3 => (Some(240), None),
-                            _ => (None, None),
-                        };
-                        let page = window.get_page().max(0) as u32;
-                        let req = BeatSaverSearchRequest::new(query.as_str(), order, ascending).with_page(page).with_filters(window.get_ranked_only(), nps, duration);
+                        let req = BeatSaverFilteredSearchRequest::new(query.as_str(), order, ascending, Settings::get().beatsaver_filter, start_page);
 
                         // Submit search.
 
@@ -976,14 +980,21 @@ impl Menu {
 
                                 match r {
                                     Ok(r) => {
-                                        let songs = r.get_songs();
-                                        window.set_has_more(songs.len() as u32 >= PAGE_SIZE);
+                                        window.set_has_more(!r.exhausted);
 
-                                        let entries: Vec<_> = songs.iter().map(RemoteEntry::Song).collect();
+                                        {
+                                            let mut bs_state = BS_STATE.lock().unwrap();
+                                            let starts = &mut bs_state.search_page_starts;
+                                            starts.truncate(page + 1);
+                                            starts.resize(page + 1, start_page);
+                                            starts.push(r.next_page);
+                                        }
+
+                                        let entries: Vec<_> = r.songs.iter().map(RemoteEntry::Song).collect();
 
                                         let handles_mutex = handles_mutex_weak.upgrade().unwrap();
                                         let mut handles = handles_mutex.lock().unwrap();
-                                        Self::set_remote_items(&window, local_len, &entries, &net_manager_exec, &mut handles);
+                                        Self::set_remote_items_owned(&window, local_len, &entries, Some(&r.owned), &net_manager_exec, &mut handles);
 
                                         if window.get_items().row_count() == 0 {
                                             window.set_mode(SearchWindowMode::Message);
@@ -2219,6 +2230,11 @@ impl Menu {
     // Level of BeatSaver (like the "More Songs" mods): downloaded maps are played from the maps
     // folder.
     fn create_beatsaver_item(song: &BeatSaverSong, version: &BeatSaverSongVersion, local_urls: &HashMap<String, Url>, favorites: &[String], empty_img: &slintimpl::Image) -> SearchWindowItem {
+        Self::create_beatsaver_item_owned(song, version, local_urls, None, favorites, empty_img)
+    }
+
+    // owned_opt: the downloaded maps (also the ones without BeatSaver key, found by their hash).
+    fn create_beatsaver_item_owned(song: &BeatSaverSong, version: &BeatSaverSongVersion, local_urls: &HashMap<String, Url>, owned_opt: Option<&OwnedMaps>, favorites: &[String], empty_img: &slintimpl::Image) -> SearchWindowItem {
         // Characteristics and difficulties (with the stats of the level details).
 
         let mut characteristic_names: Vec<&str> = version.get_variants().iter().map(|variant| variant.get_characteristic()).collect();
@@ -2297,8 +2313,13 @@ impl Menu {
         item.can_playlist = !key.is_empty();
         item.key = key.into();
         item.hash = version.get_hash().to_lowercase().into();
-        item.beatsaver = local_url_opt.is_none();
-        item.downloaded = local_url_opt.is_some();
+        // A map which is downloaded under another name (no key, same hash): marked as downloaded,
+        // but played like a map of BeatSaver (its local file isn't known here).
+        let owned_by_hash = local_url_opt.is_none() && owned_opt.is_some_and(|owned| owned.contains("", version.get_hash()));
+
+        item.beatsaver = local_url_opt.is_none() && !owned_by_hash;
+        item.downloaded = local_url_opt.is_some() || owned_by_hash;
+        item.queued = Self::is_queued(item.key.as_str());
         item.can_delete = local_url_opt.is_some();
         item.info = info.join(" · ").into();
         item.modes = modes.into();
@@ -2307,6 +2328,10 @@ impl Menu {
 
     // Sets the levels of BeatSaver after the local levels of the list (and loads their covers).
     fn set_remote_items(window: &SearchWindow, local_len: usize, entries: &[RemoteEntry<'_>], net_manager_exec: &NetManagerExecutor<UILoop>, handles: &mut Vec<Handle>) {
+        Self::set_remote_items_owned(window, local_len, entries, None, net_manager_exec, handles);
+    }
+
+    fn set_remote_items_owned(window: &SearchWindow, local_len: usize, entries: &[RemoteEntry<'_>], owned_opt: Option<&OwnedMaps>, net_manager_exec: &NetManagerExecutor<UILoop>, handles: &mut Vec<Handle>) {
         let model = window.get_items();
         let mut items: Vec<_> = (0..local_len).filter_map(|item_index| model.row_data(item_index)).collect();
 
@@ -2323,7 +2348,7 @@ impl Menu {
                 RemoteEntry::Song(song) => {
                     if let Some(version) = song.get_published_version() {
                         covers.push((items.len(), version.get_cover_url().clone()));
-                        items.push(Self::create_beatsaver_item(song, version, &local_urls, &favorites, &empty_img));
+                        items.push(Self::create_beatsaver_item_owned(song, version, &local_urls, owned_opt, &favorites, &empty_img));
                     }
                 },
                 RemoteEntry::Missing(song) => {
@@ -2444,6 +2469,22 @@ impl Menu {
         window.set_playlists(slintimpl::ModelRc::new(slintimpl::VecModel::from(playlists)));
     }
 
+    // Rows of the filter panel and the summary of the active filters (Settings::beatsaver_filter).
+    fn set_bs_filter_rows(window: &SearchWindow) {
+        let filter = Settings::get().beatsaver_filter;
+        let rows: Vec<_> = filter_rows(&filter).into_iter().map(|(label, choices, index)| {
+            let choices: Vec<slint::SharedString> = choices.into_iter().map(|choice| choice.into()).collect();
+            SearchWindowFilterRow {
+                label: label.into(),
+                choices: slintimpl::ModelRc::new(slintimpl::VecModel::from(choices)),
+                index: index as i32,
+            }
+        }).collect();
+
+        window.set_bs_filter_rows(slintimpl::ModelRc::new(slintimpl::VecModel::from(rows)));
+        window.set_bs_filter_summary(filter.describe().into());
+    }
+
     // Updates the levels of the list after a download (played from the maps folder now).
     fn mark_downloaded(window: &SearchWindow, key: &str, path: &Path) {
         let Ok(url) = Url::from_file_path(path) else {
@@ -2453,6 +2494,8 @@ impl Menu {
         let update = |item: &mut SearchWindowItem| {
             item.downloaded = true;
             item.beatsaver = false;
+            item.queued = false;
+            item.checked = false;
             item.can_delete = true;
             item.can_favorite = true;
             item.preview_url = url.as_str().into();
@@ -2475,6 +2518,77 @@ impl Menu {
         }
     }
 
+    fn is_queued(key: &str) -> bool {
+        !key.is_empty() && QUEUED_KEYS.lock().unwrap().iter().any(|queued_key| queued_key == key)
+    }
+
+    // Marks the maps of the list as queued (or not).
+    fn set_queued(window: &SearchWindow, keys: &[String], queued: bool) {
+        let model = window.get_items();
+
+        for index in 0..model.row_count() {
+            if let Some(mut item) = model.row_data(index) && keys.iter().any(|key| key.as_str() == item.key.as_str()) && item.queued != queued {
+                item.queued = queued;
+                if queued {
+                    item.checked = false;
+                }
+                model.set_row_data(index, item);
+            }
+        }
+
+        window.set_checked_count(Self::count_checked(window));
+    }
+
+    fn count_checked(window: &SearchWindow) -> i32 {
+        let model = window.get_items();
+        (0..model.row_count()).filter_map(|index| model.row_data(index)).filter(|item| item.checked).count() as i32
+    }
+
+    // Download job of a BeatSaver map of the list (None if it is downloaded, queued or not on
+    // BeatSaver).
+    fn create_job(item: &SearchWindowItem) -> Option<DownloadJob> {
+        if !item.beatsaver || item.downloaded || item.queued || item.key.is_empty() {
+            return None;
+        }
+
+        Url::parse(item.download_url.as_str()).ok().map(|url| DownloadJob {
+            url,
+            filename: Self::get_map_filename(item),
+            key: item.key.to_string(),
+            refresh: false,
+        })
+    }
+
+    // Adds downloads to the queue (without duplicates) and starts them.
+    fn enqueue(ctx: &LibraryCtx, window_weak: slintimpl::Weak<SearchWindow>, jobs: Vec<DownloadJob>) -> usize {
+        let Some(window) = window_weak.upgrade() else {
+            return 0;
+        };
+
+        let keys: Vec<String> = {
+            let mut download_state = ctx.download_state.lock().unwrap();
+            let mut queued_keys = QUEUED_KEYS.lock().unwrap();
+            let mut keys = Vec::new();
+
+            for job in jobs {
+                if queued_keys.contains(&job.key) || download_state.queue.iter().any(|queued| queued.key == job.key) {
+                    continue;
+                }
+
+                queued_keys.push(job.key.clone());
+                keys.push(job.key.clone());
+                download_state.queue.push_back(job);
+            }
+
+            window.set_download_queued(download_state.queue.len() as i32);
+            keys
+        };
+
+        Self::set_queued(&window, &keys, true);
+        Self::run_downloads(ctx, window_weak);
+        keys.len()
+    }
+
     // Starts the next download of the queue (if no download is running).
     fn run_downloads(ctx: &LibraryCtx, window_weak: slintimpl::Weak<SearchWindow>) {
         let Some(window) = window_weak.upgrade() else {
@@ -2489,10 +2603,12 @@ impl Menu {
 
         let Some(job) = download_state.queue.pop_front() else {
             window.set_download_progress(-1.0);
+            window.set_download_queued(0);
             return;
         };
 
         window.set_download_progress(0.0);
+        window.set_download_queued(download_state.queue.len() as i32);
 
         let key = job.key.clone();
         let refresh = job.refresh;
@@ -2532,9 +2648,14 @@ impl Menu {
                 return;
             };
 
+            QUEUED_KEYS.lock().unwrap().retain(|queued_key| queued_key != &key);
+
             match r {
                 Ok((path, _)) => Self::mark_downloaded(&window, &key, &path),
-                Err(e) => window.set_detail_message(format!("Download fehlgeschlagen: {:?}", e).into()),
+                Err(e) => {
+                    Self::set_queued(&window, &[key.clone()], false);
+                    window.set_detail_message(format!("Download fehlgeschlagen: {:?}", e).into());
+                },
             }
 
             if queue_empty {
@@ -2791,30 +2912,97 @@ impl Menu {
                 let window = window_weak.unwrap();
                 let item = window.get_detail_item();
 
-                if !item.beatsaver || item.key.is_empty() {
-                    return;
+                if let Some(job) = Self::create_job(&item) {
+                    Self::enqueue(&ctx, window_weak.clone(), vec![job]);
                 }
+            }
+        });
 
-                let Ok(url) = Url::parse(item.download_url.as_str()) else {
-                    return;
-                };
+        // Download button of a row, check boxes and downloads of several maps (BeatSaver tab,
+        // like the BetterSongSearch mod).
 
-                {
-                    let mut download_state = ctx.download_state.lock().unwrap();
+        window.on_download_item({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
 
-                    if download_state.queue.iter().any(|job| job.key.as_str() == item.key.as_str()) {
-                        return;
-                    }
+            move |index| {
+                let window = window_weak.unwrap();
 
-                    download_state.queue.push_back(DownloadJob {
-                        url,
-                        filename: Self::get_map_filename(&item),
-                        key: item.key.to_string(),
-                        refresh: false,
-                    });
+                if let Some(item) = usize::try_from(index).ok().and_then(|index| window.get_items().row_data(index)) && let Some(job) = Self::create_job(&item) {
+                    Self::enqueue(&ctx, window_weak.clone(), vec![job]);
                 }
+            }
+        });
 
-                Self::run_downloads(&ctx, window_weak.clone());
+        window.on_toggle_check({
+            let window_weak = window.as_weak();
+
+            move |index| {
+                let window = window_weak.unwrap();
+                let model = window.get_items();
+
+                if let Some(index) = usize::try_from(index).ok() && let Some(mut item) = model.row_data(index) && Self::create_job(&item).is_some() {
+                    item.checked = !item.checked;
+                    model.set_row_data(index, item);
+                    window.set_checked_count(Self::count_checked(&window));
+                }
+            }
+        });
+
+        window.on_download_checked({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move || {
+                let window = window_weak.unwrap();
+                let model = window.get_items();
+                let jobs: Vec<_> = (0..model.row_count()).filter_map(|index| model.row_data(index)).filter(|item| item.checked).filter_map(|item| Self::create_job(&item)).collect();
+                Self::enqueue(&ctx, window_weak.clone(), jobs);
+            }
+        });
+
+        window.on_download_all({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move || {
+                let window = window_weak.unwrap();
+                let model = window.get_items();
+                let jobs: Vec<_> = (0..model.row_count()).filter_map(|index| model.row_data(index)).filter_map(|item| Self::create_job(&item)).collect();
+                Self::enqueue(&ctx, window_weak.clone(), jobs);
+            }
+        });
+
+        // Filter panel of the BeatSaver search.
+
+        window.on_bs_filter_step({
+            let window_weak = window.as_weak();
+
+            move |row, choice| {
+                let window = window_weak.unwrap();
+                Settings::update(|settings| settings.beatsaver_filter.set_row(row.max(0) as usize, choice.max(0) as usize));
+                Self::set_bs_filter_rows(&window);
+            }
+        });
+
+        window.on_bs_filter_reset({
+            let window_weak = window.as_weak();
+
+            move || {
+                let window = window_weak.unwrap();
+                Settings::update(|settings| settings.beatsaver_filter = BsFilter::default());
+                Self::set_bs_filter_rows(&window);
+            }
+        });
+
+        window.on_bs_filter_done({
+            let ctx = ctx.clone();
+            let window_weak = window.as_weak();
+
+            move || {
+                let window = window_weak.unwrap();
+                window.set_page(0);
+                (ctx.search)();
             }
         });
 
@@ -2846,8 +3034,7 @@ impl Menu {
                     job.refresh = true;
                 }
 
-                ctx.download_state.lock().unwrap().queue.extend(jobs);
-                Self::run_downloads(&ctx, window_weak.clone());
+                Self::enqueue(&ctx, window_weak.clone(), jobs);
             }
         });
 
