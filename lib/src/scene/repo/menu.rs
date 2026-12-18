@@ -18,7 +18,7 @@ use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_saber};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
 use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
-use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
+use crate::settings::{AUDIO_LATENCY_MAX, AUDIO_LATENCY_STEP, EnvEffects, Settings, get_highscore, update_highscore};
 use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowFilterRow, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
@@ -429,6 +429,7 @@ impl Menu {
 
                 let settings = Settings::get();
                 window.set_reduce_debris(settings.reduce_debris);
+                window.set_audio_latency_override(settings.audio_latency_override);
                 window.set_env_effects(settings.env_effects.to_index());
                 window.set_bs_environment(settings.bs_environment);
                 window.set_env_colors(settings.env_colors_from_environment);
@@ -471,6 +472,7 @@ impl Menu {
 
                         Settings::update(|settings| {
                             settings.reduce_debris = window.get_reduce_debris();
+                            settings.audio_latency_override = window.get_audio_latency_override();
                             settings.env_effects = EnvEffects::from_index(window.get_env_effects());
                             settings.bs_environment = window.get_bs_environment();
                             settings.env_colors_from_environment = window.get_env_colors();
@@ -484,6 +486,8 @@ impl Menu {
                             settings.no_texts_and_huds = window.get_no_huds();
                             settings.advanced_hud = window.get_advanced_hud();
                         });
+
+                        Self::update_settings_texts(&window, &Settings::get()); // The audio latency depends on its override.
                     }
                 });
 
@@ -500,6 +504,11 @@ impl Menu {
                             match id.as_str() {
                                 "height" => settings.player_height = (settings.player_height + dir * 0.01).clamp(1.0, 2.5),
                                 "sfx" => settings.sfx_volume = Self::step_percent(settings.sfx_volume, dir),
+                                // Beat Saber "Audiolatenz" (0..300 ms), only with "Audiolatenz überschreiben".
+                                "latency" if settings.audio_latency_override => {
+                                    let steps = (settings.audio_latency / AUDIO_LATENCY_STEP).round() + dir;
+                                    settings.audio_latency = (steps * AUDIO_LATENCY_STEP).clamp(0.0, AUDIO_LATENCY_MAX);
+                                },
                                 "trail" => settings.saber_trail_intensity = Self::step_percent(settings.saber_trail_intensity, dir),
                                 // Custom sabers (imported .saber files), "" is the default saber.
                                 "saber" => {
@@ -2031,6 +2040,7 @@ impl Menu {
 
         window.set_height_text(meters(settings.player_height).into());
         window.set_sfx_text(percent(settings.sfx_volume).into());
+        window.set_audio_latency_text(format!("{} ms", (settings.effective_audio_latency() * 1000.0).round() as i32).into());
         window.set_trail_text(percent(settings.saber_trail_intensity).into());
         window.set_saber_text(match crate::environment::list_custom_sabers().into_iter().find(|(id, _, _)| *id == settings.custom_saber) {
             Some((_, name, author)) if !author.is_empty() => format!("{} ({})", name, author),

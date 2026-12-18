@@ -117,6 +117,12 @@ pub struct Settings {
     pub auto_player_height: bool, // Beat Saber "Automatische Spielerhöhe": measured while playing.
     pub left_handed: bool, // Beat Saber "Linkshänder": the map is mirrored (BeatmapDataMirrorTransform).
     pub sfx_volume: f32, // Beat Saber "Lautstärke der Soundeffekte" (0..1).
+    // Beat Saber "Audiolatenz überschreiben" / "Audiolatenz" (BeatSaber.Settings.AudioSettings
+    // overrideLatency / latency [s], 0..0.3): the song time is the audio time minus the latency, so
+    // a delay of the sound system (e.g. Bluetooth headphones) can be compensated. Without override
+    // the platform default is used (SettingPresets: 0 for standalone, Quest 0.09..0.112).
+    pub audio_latency_override: bool,
+    pub audio_latency: f32,
     pub volume: f32, // Beat Saber "Lautstärke" (audio settings, 0..1).
     pub saber_trail_intensity: f32, // Beat Saber "Intensität der Säbelspur" (0..1).
     pub custom_saber: String, // Imported custom saber (directory name in environments/sabers), empty: the default saber.
@@ -163,6 +169,10 @@ pub struct Settings {
     pub version: u32,
 }
 
+pub const AUDIO_LATENCY_MAX: f32 = 0.3; // [s]
+pub const AUDIO_LATENCY_DEFAULT: f32 = 0.0; // [s] SettingPresets.kStandalone / kStandaloneMobileGPU
+pub const AUDIO_LATENCY_STEP: f32 = 0.005; // [s]
+
 const SETTINGS_VERSION: u32 = 2;
 
 // Values needed every frame (room adjustment), without cloning all settings.
@@ -189,6 +199,8 @@ impl Default for Settings {
             auto_player_height: false,
             left_handed: false,
             sfx_volume: 0.7,
+            audio_latency_override: false,
+            audio_latency: 0.0,
             volume: 1.0,
             saber_trail_intensity: 0.5,
             custom_saber: String::new(),
@@ -234,6 +246,12 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Setting
 impl Settings {
     pub fn get_modifiers(&self) -> crate::modifiers::ModifierSet {
         crate::modifiers::ModifierSet::from_keys(&self.modifiers, self.no_fail)
+    }
+
+    // Audio latency used for the song time [s] (Beat Saber: SettingValidations.AdjustAudioSettings,
+    // the platform default without override, clamped to 0..0.3).
+    pub fn effective_audio_latency(&self) -> f32 {
+        if self.audio_latency_override { self.audio_latency.clamp(0.0, AUDIO_LATENCY_MAX) } else { AUDIO_LATENCY_DEFAULT }
     }
 
     pub fn get() -> Settings {

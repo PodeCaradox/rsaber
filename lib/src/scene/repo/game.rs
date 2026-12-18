@@ -152,6 +152,7 @@ pub struct Game {
     perf_hud_weak: slintimpl::Weak<PerfHud>,
     song_duration: f32,
     song_length_opt: Option<f32>, // [s] Length of the song (Ogg Vorbis).
+    audio_latency: f32, // [s] Beat Saber AudioTimeSyncController._audioLatency (settings, read at the start).
     stats: StatsRc,
     song_title: String, // For the results (like in Beat Saber).
     song_author: String,
@@ -1347,6 +1348,7 @@ impl Game {
             perf_hud_weak,
             song_duration,
             song_length_opt,
+            audio_latency: settings.effective_audio_latency(),
             stats,
             song_title: song_info.get_title().to_string(),
             song_author: song_info.get_author().to_string(),
@@ -1908,7 +1910,10 @@ impl Scene for Game {
                     //   as judder of fast moving objects at high refresh rates.
 
                     let lead = scene_input.display_instant_opt.map_or(0.0, |display_instant| display_instant.saturating_duration_since(Instant::now()).as_secs_f64());
-                    let audio_ts = ((ts + lead) * audio_info.speed as f64) as f32; // TODO: or use 64 bit ts?
+                    // Beat Saber (AudioTimeSyncController.Update): song time = audio time minus the
+                    // audio latency of the settings, so a delay of the sound system (Bluetooth
+                    // headphones) can be compensated and the cuts match what is heard.
+                    let audio_ts = ((ts + lead) * audio_info.speed as f64) as f32 - self.audio_latency; // TODO: or use 64 bit ts?
 
                     self.update_objs(inner, audio_ts, scene_input);
 
@@ -1983,6 +1988,9 @@ impl Scene for Game {
                 .collect::<Vec<_>>().join(" · ");
             let [width, height, samples] = stats.render_size;
             let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {} außer Sicht · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, stats.culled, width, height, samples, passes, categories);
+            // Cuts: good, bad by reason (saber, direction, speed), missed, frames without tracking, audio latency.
+            let diag = inner.game_stats.cut_diag;
+            let perf = format!("{}\nSchnitte {} · falsch: Säbel {} Richtung {} Tempo {} · verpasst {} · ohne Tracking L {} R {} · Audiolatenz {} ms", perf, diag.good, diag.bad_saber, diag.bad_dir, diag.bad_speed, diag.missed, diag.lost_frames[0], diag.lost_frames[1], (self.audio_latency * 1000.0).round() as i32);
 
             self.ui_loop.add_callback({
                 let perf_hud_weak = self.perf_hud_weak.clone();
@@ -2894,6 +2902,18 @@ struct GameStats {
     room_height: f32, // [m] Height offset of the room adjustment (settings).
     note_mods: NoteMods, // Small Notes, Pro Mode, Strict Angles.
     song_speed: f32, // Song speed modifiers: song time per real time.
+    cut_diag: CutDiag, // Counts for the debug view.
+}
+
+// Cut diagnostics for the debug view: why notes were not good cuts, and frames without tracking.
+#[derive(Default, Clone, Copy)]
+struct CutDiag {
+    good: u32,
+    bad_saber: u32, // Wrong color.
+    bad_dir: u32, // Wrong direction (or a stab).
+    bad_speed: u32, // Blade slower than 2 m/s.
+    missed: u32,
+    lost_frames: [u32; 2], // Frames without a tracked pose (left, right).
 }
 
 // Beat Saber: PlayerHeightSettingsController / PlayerHeightDetector (head position to player height).
@@ -2924,6 +2944,7 @@ impl GameStats {
             head_in_obstacle: false,
             ring: 0.0,
             arc_head_events: Vec::new(),
+            cut_diag: CutDiag::default(),
             ring_multiplier: 1,
             player_height: settings_height(),
             auto_player_height: Settings::get().auto_player_height,
@@ -3064,6 +3085,20 @@ impl GameStats {
                     self.cut_rects[index] = CutRect::new(&self.movements[index]);
                     self.scoring.process_blade_sample(index, &self.movements[index]);
                 },
+                None if self.movements[index].last().is_some() => {
+                    // Tracking lost for a moment: like in Beat Saber (VRController.Update keeps the
+                    // last tracked pose, Saber.ManualUpdate samples it every frame) the blade stays
+                    // where it was and its movement data goes on, so the blade speed isn't reset
+                    // and the first frame with tracking again sweeps from the held pose to the new
+                    // one (a reset would lose the cuts of fast swings for several frames).
+
+                    self.cut_diag.lost_frames[index] += 1;
+
+                    let last = *self.movements[index].last().expect("checked by the guard");
+                    self.movements[index].add(last.top, last.bottom, self.time);
+                    self.cut_rects[index] = CutRect::new(&self.movements[index]);
+                    self.scoring.process_blade_sample(index, &self.movements[index]);
+                },
                 _ => {
                     self.movements[index].reset();
                     self.cut_rects[index] = None;
@@ -3144,6 +3179,7 @@ impl GameStats {
     #[expect(clippy::too_many_arguments)]
     fn good_cut(&mut self, saber: usize, cut_info: &CutInfo, note_pos: &Vector3<f32>, note_rot: &Quaternion<f32>, voice: HitVoice, cube_info: &CubeInfo, saber_index: usize) {
         let (id, score) = self.scoring.good_cut(saber, &self.movements[saber], note_pos, note_rot, cut_info.center_dist, self.time, cube_info.ts, &cube_info.score_def);
+        self.cut_diag.good += 1;
 
         self.arc_head_event(cube_info, true);
 
@@ -3173,6 +3209,14 @@ impl GameStats {
     fn bad_cut(&mut self, cut_info: &CutInfo, voice: HitVoice, def: &ScoreDef, note_time: f32) {
         self.scoring.bad_cut_def(def, note_time);
 
+        if !cut_info.saber_type_ok {
+            self.cut_diag.bad_saber += 1;
+        } else if !cut_info.direction_ok {
+            self.cut_diag.bad_dir += 1;
+        } else {
+            self.cut_diag.bad_speed += 1;
+        }
+
         if let Some((bank, handle)) = &self.hit_sounds_opt {
             if let HitVoice::Playing(id) = voice {
                 handle.stop(id);
@@ -3189,6 +3233,7 @@ impl GameStats {
 
     fn miss(&mut self, voice: HitVoice, pos: &Vector3<f32>, def: &ScoreDef, note_time: f32) {
         self.scoring.miss_def(def, note_time);
+        self.cut_diag.missed += 1;
 
         if let Some((_, handle)) = &self.hit_sounds_opt && let HitVoice::Playing(id) = voice {
             handle.stop(id);

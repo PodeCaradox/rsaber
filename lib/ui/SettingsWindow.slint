@@ -408,6 +408,8 @@ export component SettingsWindow inherits WindowBase {
     in property<string> height-text: "1,80 m";
     in-out property<bool> auto-height: false;
     in property<string> sfx-text: "70 %";
+    in-out property<bool> audio-latency-override: false;
+    in property<string> audio-latency-text: "0 ms";
     in-out property<bool> reduce-debris: false;
     in-out property<bool> no-huds: false;
     in-out property<bool> advanced-hud: false;
@@ -638,6 +640,29 @@ export component SettingsWindow inherits WindowBase {
 
                     step(dir) => {
                         root.step("sfx", dir);
+                    }
+                }
+
+                Separator {}
+
+                // Beat Saber (Einstellungen, Audio): "Audiolatenz überschreiben" and "Audiolatenz".
+                ToggleRow {
+                    label: "Audiolatenz überschreiben";
+                    checked <=> root.audio-latency-override;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                StepperRow {
+                    label: "Audiolatenz";
+                    value: root.audio-latency-text;
+
+                    step(dir) => {
+                        root.step("latency", dir);
                     }
                 }
 

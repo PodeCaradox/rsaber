@@ -2207,4 +2207,109 @@ mod tests {
         assert_eq!(saber_interaction_point(V3::zero(), V3::new(0.0, 0.0, 1.0)), V3::new(0.0, 0.0, 0.7));
     }
 
+
+    // Result of a simulated stream: (good cuts, bad cuts, misses).
+    fn simulate_stream(fps: f32, amplitude_deg: f32, note_gap: f32, njs: f32, count: usize, dropout: Option<(usize, bool)>) -> (usize, usize, usize) {
+        // Left hand: the saber held forward, flicked up and down by the wrist (pitch
+        // -A sin(2 pi t / T)). A down note arrives each time the blade passes horizontal
+        // going down, an up note half a period later (B.O.B.: 1/2 beat at 153.8 BPM, 0.195 s).
+        let period = note_gap * 2.0;
+        let t0 = 1.0;
+        let hand = V3::new(-0.3, 0.4, 1.0);
+        let pitch = |t: f32| -amplitude_deg.to_radians() * (2.0 * std::f32::consts::PI * (t - t0) / period).sin();
+        let blade = |t: f32| {
+            let p = pitch(t);
+            let dir = V3::new(0.0, p.cos(), p.sin());
+            (hand + dir * SABER_LEN, hand)
+        };
+
+        // The notes fly along -y, their center arrives at y 0.9 (on the blade) at their time.
+        let note_times: Vec<f32> = (0..count).map(|i| t0 + i as f32 * note_gap).collect();
+        let up = Quaternion::from_angle_y(Deg(180.0));
+        let mut alive = vec![true; count];
+        let (mut good, mut bad) = (0, 0);
+
+        let mut movement = SaberMovement::new();
+        let dt = 1.0 / fps;
+        let mut t = t0 - 1.0;
+        let mut frame = 0;
+
+        while t < t0 + count as f32 * note_gap + 0.5 {
+            frame += 1;
+
+            // Tracking lost every n-th frame: hold the last pose (Beat Saber) or reset.
+            match dropout {
+                Some((n, hold)) if frame % n < 2 && movement.last().is_some() => {
+                    if hold {
+                        let last = *movement.last().unwrap();
+                        movement.add(last.top, last.bottom, t);
+                    } else {
+                        movement.reset();
+                    }
+                },
+                _ => {
+                    let (top, bottom) = blade(t);
+                    movement.add(top, bottom, t);
+                },
+            }
+
+            if let Some(rect) = CutRect::new(&movement) {
+                for (i, &ts) in note_times.iter().enumerate() {
+                    if !alive[i] || t > ts + MISSED_TIME_OFFSET || t < ts - 1.0 {
+                        continue;
+                    }
+
+                    let pos = V3::new(hand.x, 0.9 - (t - ts) * njs, hand.z);
+                    let rot = if i % 2 == 0 { identity() } else { up };
+                    let (big, small) = NoteMods::default().note_boxes(njs * dt);
+
+                    if !rect.overlaps_box(&pos, &rot, &big) && !rect.overlaps_box(&pos, &rot, &small) {
+                        continue;
+                    }
+
+                    let info = rect.calc_cut_info(&pos, &rot, false, true, CUT_ANGLE_TOLERANCE);
+
+                    if info.is_good() {
+                        good += 1;
+                    } else if rect.overlaps_box(&pos, &rot, &small) {
+                        bad += 1;
+                    } else {
+                        continue;
+                    }
+
+                    alive[i] = false;
+                }
+            }
+
+            t += dt;
+        }
+
+        (good, bad, alive.iter().filter(|a| **a).count())
+    }
+
+    #[test]
+    fn tracking_loss_reset_loses_cuts() {
+        // What rsaber did before: the movement data was reset when tracking was lost, a cut needed
+        // two tracked frames in a row again (and the blade speed started at 0). Here 2 of 3 frames
+        // are lost at 144 Hz: the held pose (Beat Saber) still cuts every note, the reset none.
+        let held = simulate_stream(144.0, 45.0, 0.195, 20.0, 40, Some((3, true)));
+        let reset = simulate_stream(144.0, 45.0, 0.195, 20.0, 40, Some((3, false)));
+        assert_eq!(held.0, 40);
+        assert!(reset.0 < held.0, "reset {:?}", reset);
+    }
+
+    #[test]
+    fn fast_stream_all_notes_cut() {
+        // B.O.B. (Bombs Over Baghdad), Expert+: 1/2 beat per hand at 153.8 BPM, NJS 20.
+        for fps in [144.0, 120.0, 90.0, 72.0] {
+            for amplitude in [25.0, 45.0, 70.0] {
+                let result = simulate_stream(fps, amplitude, 0.195, 20.0, 40, None);
+                assert_eq!(result, (40, 0, 0), "fps {fps}, amplitude {amplitude}");
+
+                // Tracking lost for 2 frames out of 9: the held pose keeps the cuts.
+                let result = simulate_stream(fps, amplitude, 0.195, 20.0, 40, Some((9, true)));
+                assert_eq!(result, (40, 0, 0), "fps {fps}, amplitude {amplitude}, held pose");
+            }
+        }
+    }
 }
