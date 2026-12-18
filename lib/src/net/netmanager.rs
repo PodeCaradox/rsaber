@@ -19,6 +19,10 @@ pub trait Request {
     type Response: Send;
     type Error: Send;
 
+    // A running request is dropped when its handle is dropped (false: it finishes, e.g. a
+    // download which writes a file; only its result is discarded).
+    const CANCEL_IN_FLIGHT: bool = true;
+
     fn exec(self, client: Client) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send; // TODO: Would be nice if we could use async fn.
 }
 
@@ -45,7 +49,7 @@ struct QueueInfo {
 impl NetManager {
     pub fn new(async_runtime: Arc<Runtime>) -> Self {
         let client = Client::builder() // TODO: add response limit: https://github.com/seanmonstar/reqwest/issues/1234
-            .user_agent(format!("{}/{}", APP_NAME, *APP_VERSION))
+            .user_agent(format!("{}/{} (+https://github.com/PodeCaradox/rsaber)", APP_NAME, *APP_VERSION)) // BeatSaver asks for an identifying User-Agent.
             .timeout(Duration::from_secs(TIMEOUT));
 
         // Android: according to https://github.com/seanmonstar/reqwest/pull/2891 , the
@@ -120,7 +124,17 @@ impl<T: NetManagerRunner + Clone + Send + 'static> NetManagerExecutor<T> {
                             return;
                         }
 
-                        let r = req.exec(client).await; // TODO: Drop future if cancelled during await.
+                        // Cancelled while running (e.g. a newer search): the request is dropped,
+                        // so it doesn't hold the BeatSaver API gate or a CDN slot any longer.
+
+                        let r = if R::CANCEL_IN_FLIGHT {
+                            let Some(r) = run_cancellable(req.exec(client), &cancel_flag).await else {
+                                return;
+                            };
+                            r
+                        } else {
+                            req.exec(client).await
+                        };
 
                         runner.exec_done(move || {
                             if !cancel_flag.load(Ordering::Relaxed) { // Cancel: after check.
@@ -160,6 +174,29 @@ impl<T: NetManagerRunner + Clone + Send + 'static> NetManagerExecutor<T> {
             queue_info.in_prog += 1;
         }
     }
+}
+
+// Runs fut until it is done or cancel_flag is set (checked every CANCEL_POLL).
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+async fn run_cancellable<F: Future>(fut: F, cancel_flag: &CancelFlag) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let mut tick = tokio::time::interval(CANCEL_POLL);
+
+    std::future::poll_fn(|cx| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(output) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(output));
+        }
+        while tick.poll_tick(cx).is_ready() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return std::task::Poll::Ready(None);
+            }
+        }
+        std::task::Poll::Pending
+    }).await
 }
 
 pub struct Handle {

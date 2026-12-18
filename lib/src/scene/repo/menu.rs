@@ -11,7 +11,7 @@ use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
 use crate::audio::{AudioEngineRc, SongPreviewPlayer};
 use crate::mailbox::{self, Receiver, TryRecvError};
-use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
+use crate::net::{DEBOUNCE, Debounce, rate_limited_message, AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
@@ -118,6 +118,9 @@ static BS_STATE: Mutex<BsState> = Mutex::new(BsState {
 
 // Keys of the maps in the download queue (and the running download), marked in the list.
 static QUEUED_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// Searches of the level selection (see search_debounced(), retry_search()).
+static SEARCH_DEBOUNCE: Debounce = Debounce::new();
 
 // Number of remembered BeatSaver users (Settings::beatsaver_users).
 const BS_RECENT_USERS: usize = 5;
@@ -669,6 +672,8 @@ impl Menu {
                     move || {
                         let window = window_weak.unwrap();
 
+                        SEARCH_DEBOUNCE.bump(); // A pending search of the keyboard is replaced by this one.
+
                         let query = window.get_query();
                         let order = BEATSAVER_ORDERS.get(window.get_order_index() as usize).copied().unwrap_or(BEATSAVER_ORDERS[0]);
                         let ascending = window.get_ascending();
@@ -1002,7 +1007,13 @@ impl Menu {
                                         }
                                     },
                                     Err(e) => {
-                                        if local_len == 0 {
+                                        if let Some(secs) = e.retry_after() {
+                                            if local_len == 0 {
+                                                window.set_mode(SearchWindowMode::Message);
+                                                window.set_message(rate_limited_message(secs).into());
+                                            }
+                                            Self::retry_search(&window, secs);
+                                        } else if local_len == 0 {
                                             window.set_mode(SearchWindowMode::Message);
                                             window.set_message(format!("Netzwerkfehler: {}", e).into());
                                         }
@@ -1080,7 +1091,7 @@ impl Menu {
 
                                 window.set_query(query.into());
                                 window.set_page(0);
-                                search();
+                                Self::search_debounced(&window, &search);
                             }
                         }));
 
@@ -2722,7 +2733,7 @@ impl Menu {
                 vkbd_window.set_value(window.get_bs_user());
                 vkbd_window.handle_key_end(); // Move cursor to the end of the string.
 
-                // Searched on every change (like the map search).
+                // Searched after typing (like the map search, see search_debounced()).
 
                 *ctx.vkbd_window_func_opt_mutex.lock().unwrap() = Some(Arc::new({
                     let window_weak = window_weak.clone();
@@ -2736,7 +2747,7 @@ impl Menu {
                         window.set_bs_user(user.into());
                         window.set_bs_mode(1);
                         window.set_page(0);
-                        search();
+                        Self::search_debounced(&window, &search);
                     }
                 }));
 
@@ -3638,6 +3649,9 @@ impl Menu {
                     Err(e) => {
                         window.set_mode(SearchWindowMode::Message);
                         window.set_message(e.to_string().into());
+                        if let Some(secs) = e.retry_after() {
+                            Self::retry_search(&window, secs);
+                        }
                         return;
                     },
                 };
@@ -3725,10 +3739,40 @@ impl Menu {
                     Err(e) => {
                         window.set_mode(SearchWindowMode::Message);
                         window.set_message(e.to_string().into());
+                        if let Some(secs) = e.retry_after() {
+                            Self::retry_search(&window, secs);
+                        }
                     },
                 }
             }
         })
+    }
+
+    // Search while typing on the keyboard: only after DEBOUNCE without a further key (every
+    // key used to start a search, which made BeatSaver answer "429 Too Many Requests").
+    fn search_debounced<F: Fn() + Send + Sync + ?Sized + 'static>(window: &SearchWindow, search: &Arc<F>) {
+        let generation = SEARCH_DEBOUNCE.bump();
+        let window_weak = window.as_weak();
+        let search = Arc::clone(search);
+
+        slint::Timer::single_shot(DEBOUNCE, move || {
+            if SEARCH_DEBOUNCE.is_current(generation) && window_weak.upgrade().is_some() {
+                search();
+            }
+        });
+    }
+
+    // BeatSaver's rate limit: the search is repeated after secs, unless another search was started
+    // meanwhile.
+    fn retry_search(window: &SearchWindow, secs: u64) {
+        let generation = SEARCH_DEBOUNCE.current();
+        let window_weak = window.as_weak();
+
+        slint::Timer::single_shot(std::time::Duration::from_secs(secs.max(1)), move || {
+            if SEARCH_DEBOUNCE.is_current(generation) && let Some(window) = window_weak.upgrade() {
+                window.invoke_refresh();
+            }
+        });
     }
 
     fn set_cover_img(window: &SearchWindow, item_index: usize, img_raw: &ImageResponse) {
