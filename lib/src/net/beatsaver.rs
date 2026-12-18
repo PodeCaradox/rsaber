@@ -10,7 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::asset::AssetManagerRc;
-use crate::net::{LocalSongError, Request};
+use crate::net::{BsApiError, LocalSongError, Request, api_get, batch_ids};
 use crate::net::localsong;
 use crate::songdef::SongDifficulty;
 
@@ -62,10 +62,10 @@ impl BeatSaverSearchRequest {
 
 impl Request for BeatSaverSearchRequest {
     type Response = BeatSaverSearchResponse;
-    type Error = reqwest_Error;
+    type Error = BsApiError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
-        let url = API.join(&format!("search/text/{}", self.page)).expect("Invalid url");
+        let mut url = API.join(&format!("search/text/{}", self.page)).expect("Invalid url");
 
         let mut query = vec![
             ("q", self.query.clone()),
@@ -91,14 +91,15 @@ impl Request for BeatSaverSearchRequest {
             query.push(("maxDuration", max_duration.to_string()));
         }
 
-        client.get(url)
-            .query(&query)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
+        url.query_pairs_mut().extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
+
+        parse_search_response(api_get(&client, url).await?.ok_body()?)
     }
+}
+
+// Search page of BeatSaver (an invalid response is reported like a HTTP error).
+pub(crate) fn parse_search_response(body: &[u8]) -> Result<BeatSaverSearchResponse, BsApiError> {
+    serde_json::from_slice(body).map_err(|_| BsApiError::Status(0))
 }
 
 // Results per page of the search.
@@ -381,22 +382,26 @@ impl BeatSaverMapsRequest {
 
 impl Request for BeatSaverMapsRequest {
     type Response = Vec<BeatSaverSong>;
-    type Error = reqwest_Error;
+    type Error = BsApiError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
         let mut songs = Vec::new();
 
+        // Batched: up to 50 ids per request (instead of one request per map).
+
         for (kind, ids) in [("ids", &self.keys), ("hash", &self.hashes)] {
-            for chunk in ids.chunks(50) {
-                let path = format!("maps/{}/{}", kind, chunk.join(","));
+            for batch in batch_ids(ids, 50) {
+                let path = format!("maps/{}/{}", kind, batch);
                 let url = API.join(&path).expect("Invalid url");
 
-                let response = client.get(url).send().await?;
-                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                let response = api_get(&client, url).await?;
+                if response.is_not_found() {
                     continue; // Single map which is not on BeatSaver (anymore).
                 }
 
-                let value: Value = response.error_for_status()?.json().await?;
+                let Ok(value) = serde_json::from_slice::<Value>(response.ok_body()?) else {
+                    continue;
+                };
 
                 if value.get("id").is_some() {
                     songs.extend(serde_json::from_value::<BeatSaverSong>(value).ok());
@@ -459,6 +464,8 @@ impl Request for BeatSaverDownloadRequest {
     type Response = (PathBuf, AssetManagerRc);
     type Error = BeatSaverDownloadError;
 
+    const CANCEL_IN_FLIGHT: bool = false; // Finish the file (no partial .part files).
+
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
         let dir = localsong::get_download_dir().ok_or(BeatSaverDownloadError::NoMapsDir)?;
         let path = dir.join(&self.filename);
@@ -520,6 +527,8 @@ impl BeatSaverUserPlaylistsRequest {
 #[derive(Debug)]
 pub enum BeatSaverPlaylistError {
     Fetch(reqwest_Error),
+    Status(u16),
+    RateLimited(u64), // Retry after [s].
     UserNotFound,
     NotFound,
     Invalid,
@@ -531,10 +540,31 @@ impl From<reqwest_Error> for BeatSaverPlaylistError {
     }
 }
 
+impl From<BsApiError> for BeatSaverPlaylistError {
+    fn from(value: BsApiError) -> Self {
+        match value {
+            BsApiError::Fetch(e) => BeatSaverPlaylistError::Fetch(e),
+            BsApiError::Status(status) => BeatSaverPlaylistError::Status(status),
+            BsApiError::RateLimited(secs) => BeatSaverPlaylistError::RateLimited(secs),
+        }
+    }
+}
+
+impl BeatSaverPlaylistError {
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            BeatSaverPlaylistError::RateLimited(secs) => Some(*secs),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for BeatSaverPlaylistError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BeatSaverPlaylistError::Fetch(e) => write!(f, "Netzwerkfehler: {}", e),
+            BeatSaverPlaylistError::Status(status) => write!(f, "Netzwerkfehler: HTTP {}", status),
+            BeatSaverPlaylistError::RateLimited(secs) => write!(f, "{}", crate::net::rate_limited_message(*secs)),
             BeatSaverPlaylistError::UserNotFound => write!(f, "Benutzer nicht gefunden"),
             BeatSaverPlaylistError::NotFound => write!(f, "Playlist nicht gefunden"),
             BeatSaverPlaylistError::Invalid => write!(f, "Ungültige Antwort von BeatSaver"),
@@ -559,15 +589,17 @@ impl Request for BeatSaverUserPlaylistsRequest {
         let mut url = API.clone();
         url.path_segments_mut().map_err(|_| BeatSaverPlaylistError::Invalid)?.pop_if_empty().extend(["users", "name", self.user_name.as_str()]);
 
-        let response = client.get(url).send().await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = api_get(&client, url).await?;
+        if response.is_not_found() {
             return Err(BeatSaverPlaylistError::UserNotFound);
         }
-        let user: BeatSaverUser = parse_user(&response.error_for_status()?.text().await?).ok_or(BeatSaverPlaylistError::UserNotFound)?;
+        response.ok_body()?;
+        let user: BeatSaverUser = parse_user(&response.text()).ok_or(BeatSaverPlaylistError::UserNotFound)?;
 
         let url = API.join(&format!("playlists/user/{}/{}", user.id, self.page)).expect("Invalid url");
-        let text = client.get(url).send().await?.error_for_status()?.text().await?;
-        let playlists = parse_playlists(&text).ok_or(BeatSaverPlaylistError::Invalid)?;
+        let response = api_get(&client, url).await?;
+        response.ok_body()?;
+        let playlists = parse_playlists(&response.text()).ok_or(BeatSaverPlaylistError::Invalid)?;
 
         Ok(BeatSaverUserPlaylistsResponse {
             user,
@@ -604,12 +636,13 @@ impl Request for BeatSaverPlaylistRequest {
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
         let url = API.join(&format!("playlists/id/{}/{}", self.id, self.page)).expect("Invalid url");
 
-        let response = client.get(url).send().await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = api_get(&client, url).await?;
+        if response.is_not_found() {
             return Err(BeatSaverPlaylistError::NotFound);
         }
+        response.ok_body()?;
 
-        parse_playlist_page(&response.error_for_status()?.text().await?).ok_or(BeatSaverPlaylistError::Invalid)
+        parse_playlist_page(&response.text()).ok_or(BeatSaverPlaylistError::Invalid)
     }
 }
 
@@ -635,13 +668,13 @@ impl Request for BeatSaverPlaylistFileRequest {
     type Error = BeatSaverPlaylistError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
-        let response = client.get(self.url).send().await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = api_get(&client, self.url).await?;
+        if response.is_not_found() {
             return Err(BeatSaverPlaylistError::NotFound);
         }
 
-        let buf = response.error_for_status()?.bytes().await?;
-        serde_json::from_slice::<Value>(buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf)).ok()
+        let buf = response.ok_body()?;
+        serde_json::from_slice::<Value>(buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf)).ok()
             .filter(|value| value.get("songs").is_some_and(Value::is_array))
             .ok_or(BeatSaverPlaylistError::Invalid)
     }

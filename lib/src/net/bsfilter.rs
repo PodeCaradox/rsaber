@@ -5,13 +5,13 @@
 // several pages of BeatSaver, if the filters remove maps.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use reqwest::{Client, Error as reqwest_Error};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::net::{BeatSaverSearchResponse, BeatSaverSong, LocalSong, PAGE_SIZE, Request};
-use crate::net::beatsaver::API;
+use crate::net::{BeatSaverSong, BsApiError, LocalSong, PAGE_SIZE, Request, api_get};
+use crate::net::beatsaver::{API, parse_search_response};
 use crate::songdef::SongDifficulty;
 
 // Filters of the BeatSaver search (stored in the settings). 0 means "no limit" for the ranges.
@@ -348,6 +348,9 @@ pub struct BeatSaverFilteredSearchRequest {
 
 pub const MAX_API_PAGES: u32 = 5;
 
+// Time budget for filling a page of results from several BeatSaver pages.
+pub const FILL_BUDGET: Duration = Duration::from_secs(3);
+
 impl BeatSaverFilteredSearchRequest {
     pub fn new(query: &str, order: &str, ascending: bool, filter: BsFilter, start_page: u32) -> Self {
         Self {
@@ -369,7 +372,7 @@ pub struct BeatSaverFilteredSearchResponse {
 
 impl Request for BeatSaverFilteredSearchRequest {
     type Response = BeatSaverFilteredSearchResponse;
-    type Error = reqwest_Error;
+    type Error = BsApiError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
         let owned = tokio::task::spawn_blocking(OwnedMaps::scan).await.unwrap_or_default();
@@ -386,16 +389,19 @@ impl Request for BeatSaverFilteredSearchRequest {
         let mut songs = Vec::new();
         let mut page = self.start_page;
         let mut exhausted = false;
+        let start = Instant::now();
 
-        for _ in 0..MAX_API_PAGES {
-            let url = API.join(&format!("search/text/{}", page)).expect("Invalid url");
-            let response: BeatSaverSearchResponse = client.get(url)
-                .query(&query)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+        for api_page in 0..MAX_API_PAGES {
+            let mut url = API.join(&format!("search/text/{}", page)).expect("Invalid url");
+            url.query_pairs_mut().extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
+
+            let response = match api_get(&client, url).await {
+                Ok(response) => response,
+                // Rate limit after the first page: show what was found, the next page continues.
+                Err(BsApiError::RateLimited(_)) if !songs.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+            let response = parse_search_response(response.ok_body()?)?;
 
             let docs = response.into_songs();
             let len = docs.len();
@@ -407,6 +413,12 @@ impl Request for BeatSaverFilteredSearchRequest {
                 break;
             }
             if songs.len() >= PAGE_SIZE as usize {
+                break;
+            }
+            // Fill limit: after FILL_BUDGET the found maps are shown (the next page continues
+            // at the following BeatSaver page), so a filter matching few maps doesn't flood the
+            // API.
+            if api_page + 1 < MAX_API_PAGES && start.elapsed() >= FILL_BUDGET && !songs.is_empty() {
                 break;
             }
         }

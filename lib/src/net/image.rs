@@ -5,7 +5,7 @@ use image::error::{DecodingError, ImageFormatHint};
 use reqwest::{Client, Error as reqwest_Error};
 use url::Url;
 
-use crate::net::Request;
+use crate::net::{BsApiError, Request, cdn_get};
 
 pub struct ImageRequest {
     url: Url,
@@ -24,12 +24,18 @@ impl Request for ImageRequest {
     type Error = ImageError;
 
     async fn exec(self, client: Client) -> Result<Self::Response, Self::Error> {
-        let buf = client.get(self.url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        // Covers of BeatSaver: limited parallel requests and cached (see cdn_get()).
+
+        let buf = if self.url.host_str().is_some_and(|host| host == "beatsaver.com" || host.ends_with(".beatsaver.com")) {
+            cdn_get(&client, self.url).await?
+        } else {
+            client.get(self.url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+        };
 
         Ok(decode_image(buf)?) // TODO: Use Content-Type from response to avoid format guess?
     }
@@ -78,12 +84,19 @@ impl ImageResponse {
 #[expect(unused)]
 pub enum ImageError {
     Fetch(reqwest_Error),
+    Api(BsApiError),
     Decode(image_Error),
 }
 
 impl From<reqwest_Error> for ImageError {
     fn from(value: reqwest_Error) -> Self {
         ImageError::Fetch(value)
+    }
+}
+
+impl From<BsApiError> for ImageError {
+    fn from(value: BsApiError) -> Self {
+        ImageError::Api(value)
     }
 }
 

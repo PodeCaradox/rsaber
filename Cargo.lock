@@ -4812,6 +4812,7 @@ dependencies = [
  "ash",
  "atomic",
  "bytemuck",
+ "bytes",
  "cgmath",
  "flate2",
  "hashbrown 0.17.1",
