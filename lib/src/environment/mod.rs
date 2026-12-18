@@ -9,6 +9,7 @@ use std::path::{self, PathBuf};
 use crate::APP_NAME;
 
 mod fogenv;
+pub use fogenv::gamma_to_linear;
 mod fx;
 
 mod lightgroups;
@@ -170,9 +171,16 @@ pub fn find_sounds_dir() -> Option<PathBuf> {
 // main menu scene, see tools/bs_env_import export_menu_music): Ogg Vorbis file and the length of
 // the clip [s] (AudioClip.m_Length).
 pub fn load_menu_music() -> Option<(std::sync::Arc<[u8]>, f32)> {
+    load_sound("Menu")
+}
+
+// Sound imported from Beat Saber as Ogg Vorbis with its length (see tools/bs_env_import
+// _write_clip_ogg), e.g. "Menu", "LevelCleared" or "Fireworks1": the file and the length of the
+// clip [s] (AudioClip.m_Length).
+pub fn load_sound(stem: &str) -> Option<(std::sync::Arc<[u8]>, f32)> {
     get_dirs().into_iter().map(|dir| dir.join("sounds")).find_map(|dir| {
-        let data = fs::read(dir.join("Menu.ogg")).ok()?;
-        let info: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("Menu.json")).ok()?).ok()?;
+        let data = fs::read(dir.join(format!("{}.ogg", stem))).ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(format!("{}.json", stem))).ok()?).ok()?;
         let length = info.get("length")?.as_f64()? as f32;
         Some((std::sync::Arc::from(data), length))
     })

@@ -31,6 +31,8 @@ mod notemove;
 
 mod pausefx;
 
+mod results;
+
 mod menu;
 pub use menu::*;
 

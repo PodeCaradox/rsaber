@@ -29,7 +29,9 @@ rsaber looks for packs in (first match wins):
 
 Besides the environments the tool writes the note/saber models (`models/`), the
 hit sounds (`sounds/`), the menu music (`sounds/Menu.ogg`, the default clip of the
-menu's song preview player, repackaged without re-encoding) and the main menu logo
+menu's song preview player, repackaged without re-encoding), the sounds of the results
+(`sounds/LevelCleared.ogg` on a new highscore, `sounds/Fireworks1.ogg` .. `Fireworks6.ogg`
+of the fireworks) and the main menu logo
 (`ui/logo.png`, from the menu scene `maincore_scenes_all_*.bundle`) to the output directory.
 
 A pack is used, if its name matches the environment of the map (`_environmentName`
