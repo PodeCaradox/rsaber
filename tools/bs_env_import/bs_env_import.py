@@ -3340,6 +3340,68 @@ def export_menu_music(bs_dir, bundle_dir, out_dir):
     print("  Menu music: {} ({:.1f} s)".format(clip.get("m_Name", ""), clip.get("m_Length", 0.0)))
 
 
+def _write_clip_ogg(env, clip, player_dll, sound_dir, stem):
+    """Writes an AudioClip (FMOD/Vorbis) as Ogg Vorbis without re-encoding plus its length:
+    sound_dir/stem.ogg and stem.json. Returns False if its audio data is missing."""
+    import fsb5ogg
+
+    res = clip.get("m_Resource", {})
+    data = env.get_resource(res.get("m_Source", ""))
+    if data is None:
+        return False
+
+    fsb = bytes(data[res["m_Offset"]:res["m_Offset"] + res["m_Size"]])
+    ogg, _ = fsb5ogg.fsb5_to_ogg(fsb, fsb5ogg.SetupHeaders(player_dll))
+
+    os.makedirs(sound_dir, exist_ok=True)
+    with open(os.path.join(sound_dir, stem + ".ogg"), "wb") as f:
+        f.write(ogg)
+    with open(os.path.join(sound_dir, stem + ".json"), "w") as f:
+        json.dump({"name": clip.get("m_Name", ""), "length": clip.get("m_Length", 0.0)}, f)
+    return True
+
+
+def export_results_sounds(bs_dir, bundle_dir, out_dir):
+    """Sounds of the results after a level: the clip played on a new highscore
+    (ResultsViewController._levelClearedAudioClip "LevelCleared") and the explosion clips of the
+    fireworks (FireworkItemController._explosionClips "Fireworks1".."Fireworks6"):
+    out_dir/sounds/LevelCleared.ogg, Fireworks1.ogg, ... (plus .json with the length).
+    Personal use only, never commit them."""
+    player_dll = os.path.join(bs_dir, "UnityPlayer.dll")
+    if not os.path.isfile(player_dll):
+        print("  Results sounds skipped: UnityPlayer.dll not found")
+        return
+
+    env = Environment()
+    for pattern in ("maincore_scenes_all_*.bundle", "maincore_assets_all_*.bundle", "sharedassets_assets_all_*.bundle"):
+        for path in sorted(glob.glob(os.path.join(bundle_dir, pattern))):
+            env.load_bundle(path)
+
+    cleared = None
+    fireworks = []
+    for sf in env.files.values():
+        for path_id, o in sf.objects.items():
+            if o.class_id != 114:  # MonoBehaviour
+                continue
+            try:
+                mb = sf.read(path_id)
+            except Exception:
+                continue
+            if cleared is None and "_levelClearedAudioClip" in mb and "_goodCutsPercentageText" in mb:  # ResultsViewController
+                cleared = sf.deref(mb["_levelClearedAudioClip"])
+            if not fireworks and "_explosionClips" in mb and "_lightFlashDuration" in mb:  # FireworkItemController
+                fireworks = [c for c in (sf.deref(ref) for ref in mb["_explosionClips"]) if c is not None]
+
+    sound_dir = os.path.join(out_dir, "sounds")
+    written = []
+    if cleared is not None and _write_clip_ogg(env, cleared, player_dll, sound_dir, "LevelCleared"):
+        written.append("LevelCleared")
+    for i, clip in enumerate(fireworks):
+        if _write_clip_ogg(env, clip, player_dll, sound_dir, "Fireworks{}".format(i + 1)):
+            written.append(clip.get("m_Name", ""))
+    print("  Results sounds: {}".format(", ".join(written) if written else "not found"))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import Beat Saber environments from your own installation for rsaber (personal use).")
     ap.add_argument("bs_dir", help="Beat Saber installation directory")
@@ -3397,6 +3459,11 @@ def main():
         export_menu_music(args.bs_dir, bundle_dir, args.out_dir)
     except Exception as e:
         print("  Menu music failed: {}".format(e))
+
+    try:
+        export_results_sounds(args.bs_dir, bundle_dir, args.out_dir)
+    except Exception as e:
+        print("  Results sounds failed: {}".format(e))
 
     print("Done: {} of {} environments imported to {}".format(ok, len(envs), os.path.abspath(args.out_dir)))
 

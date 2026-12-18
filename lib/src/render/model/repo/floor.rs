@@ -11,6 +11,12 @@ use crate::ui::UIManagerRc;
 
 const POS: f32 = 0.5;
 
+// Point light of Beat Saber's menu floor with the default menu lights (FreePlayMenuLightsPreset
+// light id 1: MenuEnvLight3 (0.204, 0.333, 0.416), intensity 1; MaterialLightWithId of
+// BasicMenuGround: rgb * alpha * _colorMultiplier 5.5), converted to linear like Unity
+// (Mathf.GammaToLinearSpace), see scene/repo/results.rs MenuLights.
+pub const MENU_FLOOR_LIGHT: [f32; 3] = [1.2868, 3.7935, 6.1676];
+
 pub struct FloorParam {
     color: Color,
     div: (u32, u32),
@@ -99,6 +105,7 @@ pub struct Floor {
 struct Inner {
     scale: (f32, f32),
     pos: Vector3<f32>,
+    light: [f32; 3],
 }
 
 impl Floor {
@@ -109,6 +116,7 @@ impl Floor {
             inner: RefCell::new(Inner {
                 scale: (1.0, 1.0),
                 pos: Vector3::zero(),
+                light: MENU_FLOOR_LIGHT,
             }),
         }
     }
@@ -124,6 +132,11 @@ impl Floor {
     pub fn set_pos(&self, pos: &Vector3<f32>) {
         self.inner.borrow_mut().pos = *pos;
     }
+
+    // Menu floor: linear color of its point light (Beat Saber: menu light id 1, see MenuLights).
+    pub fn set_light(&self, light: &[f32; 3]) {
+        self.inner.borrow_mut().light = *light;
+    }
 }
 
 impl Model for Floor {
@@ -131,6 +144,6 @@ impl Model for Floor {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
-        InstGridBuf::fill(&self.param.color, &self.param.div, &Vector3::new(inner.scale.0, inner.scale.1, 1.0), &Quaternion::one(), &inner.pos)
+        InstGridBuf::fill(&self.param.color, &self.param.div, &Vector3::new(inner.scale.0, inner.scale.1, 1.0), &Quaternion::one(), &inner.pos, &inner.light)
     }
 }

@@ -271,12 +271,13 @@ impl InstPhongColorBuf {
     }
 }
 
-const INST_GRID_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+const INST_GRID_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
     11 => Float32x3, // color
     12 => Uint32x2, // div
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
+    10 => Float32x4, // light (menu floor: linear color of the point light, w unused)
 ];
 
 pub struct InstGrid;
@@ -302,14 +303,17 @@ pub struct InstGridBuf {
     color: Color,
     div: [u32; 2],
     model_buf: ModelBuf,
+    light: [f32; 4],
 }
 
 impl InstGridBuf {
-    pub fn fill(color: &Color, div: &(u32, u32), model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    // light: the linear color of the point light lighting the menu floor (div (0, 0)).
+    pub fn fill(color: &Color, div: &(u32, u32), model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, light: &[f32; 3]) -> Self {
         Self {
             color: *color,
             div: [div.0, div.1],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+            light: [light[0], light[1], light[2], 0.0],
         }
     }
 }

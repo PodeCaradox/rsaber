@@ -4,12 +4,12 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak as ArcWeak};
 
-use cgmath::{Deg, Quaternion, Rad, Rotation3, Vector3, Zero};
+use cgmath::{Deg, InnerSpace, Quaternion, Rad, Rotation3, Vector3, Zero};
 use url::Url;
 
 use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
-use crate::audio::{AudioEngineRc, SongPreviewPlayer};
+use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioPitch, AudioVolume, SongPreviewPlayer};
 use crate::mailbox::{self, Receiver, TryRecvError};
 use crate::net::{AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
@@ -22,6 +22,9 @@ use crate::settings::{EnvEffects, Settings, get_highscore, update_highscore};
 use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowFilterRow, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
+
+use super::gameplay::SFX_GAIN;
+use super::results::{FIREWORKS_DELAY, FIREWORK_SIZE, Fireworks, LEVEL_CLEARED_MUSIC_VOLUME, LIGHTS_TRANSITION, MenuLights, MenuLightsPreset, combo_text, difficulty_name, is_new_highscore, total_notes};
 
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 
@@ -162,6 +165,8 @@ pub struct Menu {
     results_window_rx: Receiver<ResultsMessage>,
     restart_opt: Option<RestartInfo>,
     settings_window: Rc<Window>,
+    floor: Rc<Floor>,
+    fog_ring: Rc<FogRing>,
     main_menu_window: Rc<Window>,
     main_menu_rx: Receiver<MainMenuMessage>,
     head_height_mutex: Arc<Mutex<Option<f32>>>,
@@ -178,6 +183,32 @@ struct Inner {
     preview_player: SongPreviewPlayer, // Menu music and song previews like Beat Saber's SongPreviewPlayer.
     last_update_opt: Option<std::time::Instant>,
     volume_check: u32, // Frames until the volume setting is read again.
+    results_fx: ResultsFx,
+}
+
+// Streaks of the fireworks at most (FireworkItem: 70 particles, at most about 8 items at a time).
+const MAX_FIREWORK_STREAKS: usize = 600;
+// Serial of the "LevelCleared" clip in the SongPreviewPlayer (no song preview).
+const LEVEL_CLEARED_SERIAL: usize = usize::MAX;
+
+// After a level like in Beat Saber (see results.rs): the menu lights of the results
+// (SoloFreePlayFlowCoordinator, MenuLightsManager), on a new highscore the fireworks
+// (ResultsViewController.StartFireworksAfterDelay, FireworksController) with their sounds.
+struct ResultsFx {
+    lights: MenuLights,
+    fireworks: Fireworks,
+    fireworks_delay_opt: Option<f32>, // [s] until the fireworks start
+    streaks: Box<[Rc<TubeLight>]>, // Only with results.
+    visible_streaks: usize,
+    sounds: Vec<Arc<[u8]>>, // Fireworks1 .. Fireworks6 (imported from Beat Saber)
+    playing: Vec<AudioFileHandle>, // One shots of the explosion sounds
+}
+
+impl ResultsFx {
+    fn stop_fireworks(&mut self) {
+        self.fireworks_delay_opt = None;
+        self.fireworks.set_enabled(false);
+    }
 }
 
 enum SearchMessage {
@@ -1714,40 +1745,49 @@ impl Menu {
             practice: results.practice,
         });
 
-        // Highscore of the level (like Beat Saber: only cleared levels, not in practice mode).
+        // Highscore of the level (Beat Saber: SoloFreePlayFlowCoordinator.IsNewHighScore, not in
+        // practice mode; the stored highscore only changes for a cleared level).
 
         let new_highscore = results_opt.as_ref().is_some_and(|results| {
-            if !results.cleared || results.practice || results.score == 0 {
+            if !results.cleared || results.practice {
                 return false;
             }
 
             let key = format!("{}|{}|{}", results.artist, results.title, Self::get_difficulty_str(results.difficulty));
-            update_highscore(&key, results.score).is_none_or(|prev| results.score > prev)
+            let prev_opt = update_highscore(&key, results.score);
+            is_new_highscore(prev_opt, results.score, results.cleared, results.practice)
         });
+
+        // Menu lights of the results (SetColorPreset(.., animated, 0.5)) and on a new highscore of
+        // a cleared level the "LevelCleared" clip and the fireworks after 1.95 s
+        // (ResultsViewController.DidActivate).
+
+        let results_preset_opt = results_opt.as_ref().map(|results| if results.cleared { MenuLightsPreset::ResultsCleared } else { MenuLightsPreset::ResultsFailed });
+        let fireworks = results_opt.as_ref().is_some_and(|results| results.cleared) && new_highscore;
 
         let window_param = WindowParam::new(1600, 800, move || {
             let window = ResultsWindow::new().unwrap();
             window.set_new_highscore(new_highscore);
 
             if let Some(results) = results_opt {
+                // ResultsViewController.SetDataToUI and LevelBar.SetupData.
                 window.set_cleared(results.cleared);
                 window.set_level_title(results.title.into());
                 window.set_level_artist(results.artist.into());
-                window.set_difficulty(Self::get_difficulty_str(results.difficulty).into());
-                window.set_practice(results.practice);
+                window.set_difficulty(difficulty_name(results.difficulty).into());
                 window.set_rank(results.rank.into());
                 window.set_score(format_score(results.score).into());
                 window.set_good_cuts(results.good_cuts.to_string().into());
-                window.set_notes(results.notes.to_string().into());
-                window.set_full_combo(results.full_combo);
-                window.set_max_combo(results.max_combo.to_string().into());
-                window.set_accuracy(format!("{:.1} %", results.accuracy * 100.0).replace('.', ",").into());
-                window.set_bad_cuts(results.bad_cuts.to_string().into());
-                window.set_misses(results.misses.to_string().into());
+                window.set_notes(total_notes(results.good_cuts, results.bad_cuts, results.misses).to_string().into());
+                window.set_combo(combo_text(results.full_combo, results.max_combo).into());
 
-                if let Some(cover) = LAST_LEVEL.lock().unwrap().as_ref().and_then(|last_level| last_level.cover_opt.clone()) {
-                    window.set_cover_img(slintimpl::Image::from_rgba8(cover));
-                    window.set_has_cover(true);
+                if let Some(last_level) = LAST_LEVEL.lock().unwrap().as_ref() {
+                    window.set_characteristic(last_level.characteristic.clone().into());
+
+                    if let Some(cover) = last_level.cover_opt.clone() {
+                        window.set_cover_img(slintimpl::Image::from_rgba8(cover));
+                        window.set_has_cover(true);
+                    }
                 }
             }
 
@@ -1784,7 +1824,10 @@ impl Menu {
 
         let main_menu_window = Self::create_main_menu_window(&mut model_reg, main_menu_tx, in_solo);
 
-        if !in_solo {
+        // Beat Saber hides the left and right screens with the results (the level selection flow
+        // coordinator sets them to null for any other view controller than the level selection).
+
+        if !in_solo || has_results {
             settings_window.set_visible(false);
         }
 
@@ -1812,6 +1855,40 @@ impl Menu {
         let fog_ring = model_reg.create(FogRingParam::new(ring_tex_opt));
         fog_ring.set_color(MENU_FOG_RING_COLOR);
         fog_ring.set_visible(true);
+
+        // Results: menu lights, fireworks (stretched particles, drawn as glowing streaks like the
+        // cut particles) and their sounds.
+
+        let mut lights = MenuLights::new();
+        if let Some(preset) = results_preset_opt {
+            lights.set_preset(preset, true, LIGHTS_TRANSITION);
+        }
+
+        let streaks = if fireworks {
+            Box::from_iter((0..MAX_FIREWORK_STREAKS).map(|_| {
+                let streak = model_reg.create(TubeLightParam::new());
+                streak.set_visible(false);
+                streak
+            }))
+        } else {
+            Box::from([])
+        };
+
+        let firework_sounds = if fireworks {
+            (1..=6).filter_map(|i| crate::environment::load_sound(&format!("Fireworks{}", i)).map(|(data, _)| data)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let results_fx = ResultsFx {
+            lights,
+            fireworks: Fireworks::default(),
+            fireworks_delay_opt: fireworks.then_some(FIREWORKS_DELAY),
+            streaks,
+            visible_streaks: 0,
+            sounds: firework_sounds,
+            playing: Vec::new(),
+        };
 
         // Setup sabers.
 
@@ -1850,10 +1927,19 @@ impl Menu {
             },
         };
 
+        let mut preview_player = SongPreviewPlayer::new(Rc::clone(&audio_engine), open_default, Settings::get().volume);
+
+        // New highscore: SongPreviewPlayer.CrossfadeTo(_levelClearedAudioClip, -4 dB, 0, length),
+        // the menu music follows at its end.
+        if fireworks && let Some((data, length)) = crate::environment::load_sound("LevelCleared") {
+            preview_player.crossfade_to_preview(Box::new(BytesAssetFile::new(data)), LEVEL_CLEARED_SERIAL, LEVEL_CLEARED_MUSIC_VOLUME, 0.0, length);
+        }
+
         let inner = Inner {
-            preview_player: SongPreviewPlayer::new(Rc::clone(&audio_engine), open_default, Settings::get().volume),
+            preview_player,
             last_update_opt: None,
             volume_check: 0,
+            results_fx,
         };
 
         Ok(Self {
@@ -1870,6 +1956,8 @@ impl Menu {
             results_window_rx,
             restart_opt,
             settings_window,
+            floor,
+            fog_ring,
             main_menu_window,
             main_menu_rx,
             head_height_mutex,
@@ -1881,6 +1969,74 @@ impl Menu {
             rg,
             inner: RefCell::new(inner),
         })
+    }
+
+    // Results (see ResultsFx): the menu lights on the floor and the fog ring, the fireworks after
+    // their delay, the streaks of their particles and the explosion sounds.
+    fn update_results_fx(fx: &mut ResultsFx, floor: &Floor, fog_ring: &FogRing, audio_engine: &AudioEngineRc, dt: f32, scene_input: &SceneInput) {
+        fx.lights.update(dt);
+        floor.set_light(&fx.lights.get_floor_light());
+        fog_ring.set_color(fx.lights.get_fog_ring_color());
+
+        if let Some(delay) = &mut fx.fireworks_delay_opt {
+            *delay -= dt;
+            if *delay <= 0.0 {
+                fx.fireworks_delay_opt = None;
+                fx.fireworks.set_enabled(true);
+            }
+        }
+
+        fx.playing.retain(|handle| !handle.at_eof());
+
+        if fx.fireworks.is_idle() && fx.visible_streaks == 0 {
+            return;
+        }
+
+        // Explosion sounds: pitch and volume of the AudioSource, SFX mixer group like the hit
+        // sounds (3D panning is not reproduced, the rolloff is).
+
+        let listener = scene_input.head_pos_opt.unwrap_or(Vector3::new(0.0, 0.0, 1.7));
+        let settings = Settings::get();
+        let sfx_gain = SFX_GAIN * settings.sfx_volume / 0.7 * settings.volume;
+
+        for sound in fx.fireworks.update(dt, &listener) {
+            let Some(data) = fx.sounds.get(sound.clip) else {
+                continue;
+            };
+
+            let (file_input, file_handle) = AudioFile::new(Box::new(BytesAssetFile::new(Arc::clone(data))));
+            let (pitch_input, pitch_handle) = AudioPitch::new(file_input);
+            pitch_handle.set(sound.pitch);
+            let (input, _volume_handle) = AudioVolume::new(pitch_input, sound.volume * sfx_gain);
+            audio_engine.add(input);
+            file_handle.play();
+            fx.playing.push(file_handle);
+        }
+
+        // Streaks (head at the particle, the tail behind it).
+
+        let mut count = 0;
+        let streaks = &fx.streaks;
+        fx.fireworks.for_each_particle(|pos, vel, length, rgb| {
+            let Some(streak) = streaks.get(count) else {
+                return;
+            };
+
+            let dir = if vel.magnitude2() > 1.0e-12 { vel.normalize() } else { Vector3::unit_z() };
+            let rot = Quaternion::from_arc(Vector3::unit_z(), dir, None);
+            let tail = pos - dir * length;
+
+            streak.set_color(&Color(rgb));
+            streak.set_glow_param([0.35, 0.7, 0.6, 0.3]);
+            streak.set_transform(&Vector3::new(FIREWORK_SIZE, FIREWORK_SIZE, length), &rot, &tail);
+            streak.set_visible(true);
+            count += 1;
+        });
+
+        for streak in streaks.iter().take(fx.visible_streaks).skip(count) {
+            streak.set_visible(false);
+        }
+        fx.visible_streaks = count;
     }
 
     // Stars around the player (like the background of Beat Saber's menu), fixed positions.
@@ -3830,6 +3986,10 @@ impl Scene for Menu {
 
         let preview_ended_opt = inner.preview_player.update(dt);
 
+        // Results: menu lights, fireworks and their sounds.
+
+        Self::update_results_fx(&mut inner.results_fx, &self.floor, &self.fog_ring, &self.audio_engine, dt, scene_input);
+
         // Handle UI events.
 
         let windows = &[&self.vkbd_window, &self.leaderboard_window, &self.search_window, &self.results_window, &self.settings_window, &self.main_menu_window];
@@ -3932,12 +4092,22 @@ impl Scene for Menu {
                     }),
                 };
 
+                // ResultsViewController: the fireworks stop (ContinueButtonPressed, DidDeactivate);
+                // SoloFreePlayFlowCoordinator: the default menu lights again, animated on continue,
+                // at once on restart.
+
+                inner.results_fx.stop_fireworks();
+
                 match game_param_opt.map(|game_param| scene_mgr.load(game_param)) {
-                    Some(Ok(())) => (),
+                    Some(Ok(())) => {
+                        inner.results_fx.lights.set_preset(MenuLightsPreset::Default, false, LIGHTS_TRANSITION);
+                    },
                     _ => {
+                        inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
                         self.results_window.set_visible(false);
                         self.search_window.set_visible(true);
                         self.leaderboard_window.set_visible(true);
+                        self.settings_window.set_visible(true);
                     },
                 }
             },
