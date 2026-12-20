@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
@@ -24,6 +24,10 @@ use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, M
 use crate::util::StatsRc;
 
 use super::gameplay::SFX_GAIN;
+use super::game::{PRACTICE_SPEED_MAX, PRACTICE_SPEED_MIN, PRACTICE_SPEED_STEP};
+
+// Practice song start step [s] (Beat Saber: a continuous TimeSlider; here a stepper).
+const PRACTICE_START_STEP: f32 = 5.0;
 use super::results::{FIREWORKS_DELAY, FIREWORK_SIZE, Fireworks, LEVEL_CLEARED_MUSIC_VOLUME, LIGHTS_TRANSITION, MenuLights, MenuLightsPreset, combo_text, difficulty_name, is_new_highscore, total_notes};
 
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
@@ -55,6 +59,8 @@ pub struct LevelResults {
     pub artist: String,
     pub difficulty: SongDifficulty,
     pub practice: bool,
+    pub practice_start: f32, // [s] Practice settings (for "Neu starten").
+    pub practice_speed: f32,
     pub score: u32,
     pub rank: &'static str,
     pub good_cuts: u32,
@@ -311,7 +317,7 @@ impl ResultsFx {
 
 enum SearchMessage {
     PreviewStart(AssetFileBox, Option<PreviewSegment>, f32, usize), // (.., music volume [dB], serial)
-    GameStart(AssetManagerRc, SongInfo, usize, bool), // (.., practice)
+    GameStart(AssetManagerRc, SongInfo, usize, Option<(f32, f32)>), // (.., practice start and speed)
     #[cfg(feature = "test")]
     TestStart,
 }
@@ -345,6 +351,8 @@ struct RestartInfo {
     asset_mgr: AssetManagerRc,
     beatmap_info_index: usize,
     practice: bool,
+    practice_start: f32,
+    practice_speed: f32,
 }
 
 // Level selection like in Beat Saber: tabs with the music packs (imported from Beat Saber),
@@ -579,6 +587,13 @@ impl Menu {
                     }
                 });
                 window.set_env_effects(settings.env_effects.to_index());
+                window.set_env_effects_expert_plus(settings.env_effects_expert_plus.to_index());
+                window.set_override_environments(settings.override_environments);
+                window.set_hide_spawn_effect(settings.hide_note_spawn_effect);
+                window.set_adaptive_sfx(settings.adaptive_sfx);
+                window.set_arc_haptic(settings.arcs_haptic_feedback);
+                window.set_auto_restart(settings.auto_restart);
+                window.set_haptic_feedback(settings.haptic_feedback);
                 window.set_bs_environment(settings.bs_environment);
                 window.set_env_colors(settings.env_colors_from_environment);
                 window.set_show_perf(settings.show_perf);
@@ -623,6 +638,16 @@ impl Menu {
                             settings.audio_latency_override = window.get_audio_latency_override();
                             settings.audio_latency_auto = window.get_audio_latency_auto();
                             settings.env_effects = EnvEffects::from_index(window.get_env_effects());
+                            settings.env_effects_expert_plus = EnvEffects::from_index(window.get_env_effects_expert_plus());
+                            settings.override_environments = window.get_override_environments();
+                            if settings.override_environments && settings.override_environment.is_empty() {
+                                settings.override_environment = crate::environment::DEFAULT_ENV_NAME.to_string();
+                            }
+                            settings.hide_note_spawn_effect = window.get_hide_spawn_effect();
+                            settings.adaptive_sfx = window.get_adaptive_sfx();
+                            settings.arcs_haptic_feedback = window.get_arc_haptic();
+                            settings.auto_restart = window.get_auto_restart();
+                            settings.haptic_feedback = window.get_haptic_feedback();
                             settings.bs_environment = window.get_bs_environment();
                             settings.env_colors_from_environment = window.get_env_colors();
                             settings.show_perf = window.get_show_perf();
@@ -669,6 +694,46 @@ impl Menu {
                                     settings.custom_saber = ids[next].clone();
                                 },
                                 "volume" => settings.volume = Self::step_percent(settings.volume, dir),
+                                // Beat Saber "Menü-Musiklautstärke" (ambientVolumeScale, 0..1).
+                                "menu-volume" => settings.menu_music_volume = Self::step_percent(settings.menu_music_volume, dir),
+                                // Beat Saber "Arc-Sichtbarkeit": Keine, Niedrig, Standard, Hoch.
+                                "arc-visibility" => settings.arc_visibility = (settings.arc_visibility as i32 + dir as i32).clamp(0, crate::settings::ARC_VISIBILITY_NAMES.len() as i32 - 1) as u32,
+                                // Beat Saber "Sprungdauer (Art)": Dynamisch, Statisch.
+                                "jump-type" => settings.note_jump_static = dir > 0.0,
+                                // "Sprungdauer" 0.2 .. 1.0 s (static) or "Noten-Sprung-Offset" (dynamic).
+                                "jump-value" => {
+                                    if settings.note_jump_static {
+                                        let list = crate::settings::NOTE_JUMP_FIXED_DURATIONS;
+                                        let current = list.iter().position(|value| (value - settings.note_jump_fixed_duration).abs() < 0.01).unwrap_or(3) as i32;
+                                        settings.note_jump_fixed_duration = list[(current + dir as i32).clamp(0, list.len() as i32 - 1) as usize];
+                                    } else {
+                                        let list = crate::settings::NOTE_JUMP_START_BEAT_OFFSETS;
+                                        let current = list.iter().position(|(value, _)| (value - settings.note_jump_start_beat_offset).abs() < 0.01).unwrap_or(2) as i32;
+                                        settings.note_jump_start_beat_offset = list[(current + dir as i32).clamp(0, list.len() as i32 - 1) as usize].0;
+                                    }
+                                },
+                                // Environments for "Standardumgebungen überschreiben".
+                                "override-env" => {
+                                    let names = crate::environment::list_override_environments();
+                                    if !names.is_empty() {
+                                        let current = names.iter().position(|name| name.eq_ignore_ascii_case(&settings.override_environment)).map_or(-1, |index| index as i32);
+                                        let next = (current + dir as i32).rem_euclid(names.len() as i32) as usize;
+                                        settings.override_environment = names[next].clone();
+                                    }
+                                },
+                                // Beat Saber controller settings: position -10 .. 10 cm, rotation -180 .. 180°
+                                // (ControllersTransformSettings sliders; here steps of 0.5 cm and 1°).
+                                "ctrl-pos-x" | "ctrl-pos-y" | "ctrl-pos-z" => {
+                                    let axis = match id.as_str() { "ctrl-pos-x" => 0, "ctrl-pos-y" => 1, _ => 2 };
+                                    let value = ((settings.controller_position[axis] * 200.0).round() + dir) / 200.0;
+                                    settings.controller_position[axis] = value.clamp(-0.1, 0.1);
+                                },
+                                "ctrl-rot-x" | "ctrl-rot-y" | "ctrl-rot-z" => {
+                                    let axis = match id.as_str() { "ctrl-rot-x" => 0, "ctrl-rot-y" => 1, _ => 2 };
+                                    settings.controller_rotation[axis] = (settings.controller_rotation[axis].round() + dir).clamp(-180.0, 180.0);
+                                },
+                                // Beat Saber "Pausedrücken-Dauer": Sofort, Lang.
+                                "pause-press" => settings.pause_long_press = dir > 0.0,
                                 // Beat Saber "Kantenglättung": aus, 2x, 4x (after a restart).
                                 "antialiasing" => {
                                     const LEVELS: [u32; 3] = [1, 2, 4];
@@ -742,6 +807,21 @@ impl Menu {
 
                             Self::update_settings_texts(&window, &Settings::get());
                         }
+                    }
+                });
+
+                window.on_reset_controller({
+                    let window_weak = window.as_weak();
+
+                    move || {
+                        let window = window_weak.unwrap();
+
+                        Settings::update(|settings| {
+                            settings.controller_position = [0.0; 3];
+                            settings.controller_rotation = [0.0; 3];
+                        });
+
+                        Self::update_settings_texts(&window, &Settings::get());
                     }
                 });
 
@@ -1368,6 +1448,7 @@ impl Menu {
                         window.set_show_detail(true);
                         window.set_show_playlists(false);
                         window.set_detail_item(item);
+                        window.set_practice_mode(false);
                         window.set_detail_message("".into());
                         window.set_characteristic_index(characteristic_index as i32);
                         window.set_difficulty_index(difficulty_index as i32);
@@ -1459,6 +1540,7 @@ impl Menu {
 
                                     model.set_row_data(item_index_selected, item.clone());
                                     window.set_detail_item(item);
+                                    window.set_practice_mode(false);
                                 }
                             });
 
@@ -1494,7 +1576,7 @@ impl Menu {
                     let set_input_enabled = Arc::clone(&set_input_enabled);
                     let handle_cell = RefCell::new(None);
 
-                    move |practice: bool| { // TODO: use window->detail_item instead of active_info.item_index?
+                    move |practice: Option<(f32, f32)>| { // TODO: use window->detail_item instead of active_info.item_index?
                         let window = window_weak.unwrap();
                         let item_index = {
                             let mut search_window_state = search_window_state_mutex.lock().unwrap();
@@ -1604,15 +1686,59 @@ impl Menu {
                     let start = Rc::clone(&start);
 
                     move || {
-                        start(false);
+                        start(None);
                     }
                 });
 
+                // Beat Saber "ÜBEN" opens the PracticeViewController: the song start (0 at
+                // first, at most the song length - 1 s) and the speed (0.5 .. 2, kept in the
+                // player data), its SPIELEN starts the practice.
+
+                let practice_state = Rc::new(Cell::new((0.0f32, 0.0f32))); // (start, max start) [s]
+
                 window.on_practice({
-                    let start = Rc::clone(&start);
+                    let window_weak = window.as_weak();
+                    let practice_state = Rc::clone(&practice_state);
 
                     move || {
-                        start(true);
+                        let window = window_weak.unwrap();
+                        let length = Self::parse_duration(window.get_detail_item().duration.as_str()).unwrap_or(0.0);
+                        practice_state.set((0.0, (length - 1.0).max(0.0)));
+                        Self::update_practice_texts(&window, practice_state.get().0);
+                        window.set_practice_mode(true);
+                    }
+                });
+
+                window.on_practice_step({
+                    let window_weak = window.as_weak();
+                    let practice_state = Rc::clone(&practice_state);
+
+                    move |id, dir| {
+                        let window = window_weak.unwrap();
+                        let (start, max_start) = practice_state.get();
+
+                        match id.as_str() {
+                            "start" => {
+                                let next = ((start / PRACTICE_START_STEP).round() + dir as f32) * PRACTICE_START_STEP;
+                                practice_state.set((next.clamp(0.0, max_start), max_start));
+                            },
+                            _ => Settings::update(|settings| {
+                                let steps = ((settings.practice_speed - PRACTICE_SPEED_MIN) / PRACTICE_SPEED_STEP).round() + dir as f32;
+                                settings.practice_speed = (PRACTICE_SPEED_MIN + steps * PRACTICE_SPEED_STEP).clamp(PRACTICE_SPEED_MIN, PRACTICE_SPEED_MAX);
+                            }),
+                        }
+
+                        Self::update_practice_texts(&window, practice_state.get().0);
+                    }
+                });
+
+                window.on_practice_play({
+                    let start = Rc::clone(&start);
+                    let practice_state = Rc::clone(&practice_state);
+
+                    move || {
+                        let (start_time, max_start) = practice_state.get();
+                        start(Some((start_time.min(max_start), Settings::get().practice_speed)));
                     }
                 });
 
@@ -1755,6 +1881,7 @@ impl Menu {
                         let mut detail_item = window.get_detail_item();
                         detail_item.favorite = favorite;
                         window.set_detail_item(detail_item);
+                        window.set_practice_mode(false);
                     }
                 });
 
@@ -1878,6 +2005,8 @@ impl Menu {
             asset_mgr: Arc::clone(&results.asset_mgr),
             beatmap_info_index: results.beatmap_info_index,
             practice: results.practice,
+            practice_start: results.practice_start,
+            practice_speed: results.practice_speed,
         });
 
         // Highscore of the level (Beat Saber: SoloFreePlayFlowCoordinator.IsNewHighScore, not in
@@ -2364,6 +2493,29 @@ impl Menu {
         window.set_room_z_text(meters(settings.room_center[2]).into());
         window.set_room_rot_text(format!("{}°", settings.room_rotation.round() as i32).into());
 
+        window.set_menu_volume_text(percent(settings.menu_music_volume).into());
+        let visibility = (settings.arc_visibility as usize).min(crate::settings::ARC_VISIBILITY_NAMES.len() - 1);
+        window.set_arc_visibility_text(crate::settings::ARC_VISIBILITY_NAMES[visibility].into());
+        window.set_arc_visibility_warning(visibility == 0);
+        window.set_jump_static(settings.note_jump_static);
+        window.set_jump_type_text(if settings.note_jump_static { "Statisch" } else { "Dynamisch" }.into());
+        window.set_jump_value_text(if settings.note_jump_static {
+            format!("{:.1} s", settings.note_jump_fixed_duration).replace('.', ",")
+        } else {
+            crate::settings::NOTE_JUMP_START_BEAT_OFFSETS.iter().find(|(value, _)| (value - settings.note_jump_start_beat_offset).abs() < 0.01).map_or("Standard", |(_, name)| name).to_string()
+        }.into());
+        window.set_override_environment_text(crate::environment::override_environment_name(&Settings { override_environments: true, ..settings.clone() })
+            .map(|name| name.trim_end_matches("Environment").to_string())
+            .unwrap_or_else(|| "–".to_string()).into());
+        let cm = |value: f32| format!("{:.1} cm", value * 100.0).replace('.', ",").replace("-0,0", "0,0");
+        window.set_ctrl_pos_x_text(cm(settings.controller_position[0]).into());
+        window.set_ctrl_pos_y_text(cm(settings.controller_position[1]).into());
+        window.set_ctrl_pos_z_text(cm(settings.controller_position[2]).into());
+        window.set_ctrl_rot_x_text(format!("{}°", settings.controller_rotation[0].round() as i32).into());
+        window.set_ctrl_rot_y_text(format!("{}°", settings.controller_rotation[1].round() as i32).into());
+        window.set_ctrl_rot_z_text(format!("{}°", settings.controller_rotation[2].round() as i32).into());
+        window.set_pause_press_text(if settings.pause_long_press { "Lang" } else { "Sofort" }.into());
+
         // Color scheme (FARBEN).
 
         let user_index_opt = settings.color_scheme.strip_prefix("user").and_then(|index| index.parse::<usize>().ok()).filter(|index| *index < crate::settings::USER_COLOR_SCHEMES);
@@ -2813,6 +2965,7 @@ impl Menu {
         if detail_item.key.as_str() == key {
             update(&mut detail_item);
             window.set_detail_item(detail_item);
+            window.set_practice_mode(false);
         }
     }
 
@@ -3959,6 +4112,12 @@ impl Menu {
     }
 
     // "m:ss" -> seconds
+    fn update_practice_texts(window: &SearchWindow, start: f32) {
+        let seconds = start.round() as i32;
+        window.set_practice_start_text(format!("{}:{:02}", seconds / 60, seconds % 60).into());
+        window.set_practice_speed_text(format!("{} %", (Settings::get().practice_speed * 100.0).round() as i32).into());
+    }
+
     fn parse_duration(duration: &str) -> Option<f32> {
         let (minutes, seconds) = duration.split_once(':')?;
         let duration = minutes.trim().parse::<f32>().ok()? * 60.0 + seconds.trim().parse::<f32>().ok()?;
@@ -4307,7 +4466,9 @@ impl Scene for Menu {
         self.update_latency(&mut inner.latency, scene_input, dt);
 
         if inner.volume_check == 0 || inner.latency.plays() {
-            inner.preview_player.set_main_volume(if inner.latency.plays() { 0.0 } else { Settings::get().volume });
+            let settings = Settings::get();
+            inner.preview_player.set_main_volume(if inner.latency.plays() { 0.0 } else { settings.volume });
+            inner.preview_player.set_ambient_volume_scale(settings.menu_music_volume);
             inner.volume_check = 30;
         }
         inner.volume_check -= 1;
@@ -4385,8 +4546,14 @@ impl Scene for Menu {
                             inner.preview_player.crossfade_to_preview(asset_file, serial, music_volume, start, duration);
                         }
                     },
-                    SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice) => {
-                        if let Err(e) = scene_mgr.load(GameParam::new(asset_mgr, song_info, beatmap_info_index, #[cfg(feature = "test")] false).with_practice(practice)) {
+                    SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice_opt) => {
+                        let param = GameParam::new(asset_mgr, song_info, beatmap_info_index, #[cfg(feature = "test")] false);
+                        let param = match practice_opt {
+                            Some((start, speed)) => param.with_practice_settings(start, speed),
+                            None => param,
+                        };
+
+                        if let Err(e) = scene_mgr.load(param) {
                             self.ui_loop.add_callback({
                                 let vkbd_window_weak = self.vkbd_window.as_weak::<VirtualKeyboardWindow>();
                                 let search_window_weak = self.search_window.as_weak::<SearchWindow>();
@@ -4437,7 +4604,7 @@ impl Scene for Menu {
                 let game_param_opt = match msg {
                     ResultsMessage::Continue => None,
                     ResultsMessage::Restart => self.restart_opt.as_ref().and_then(|restart| {
-                        SongInfo::load(Arc::clone(&restart.asset_mgr)).ok().map(|song_info| GameParam::new(Arc::clone(&restart.asset_mgr), song_info, restart.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(restart.practice))
+                        SongInfo::load(Arc::clone(&restart.asset_mgr)).ok().map(|song_info| GameParam::new(Arc::clone(&restart.asset_mgr), song_info, restart.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(restart.practice).with_practice_start_speed(restart.practice, restart.practice_start, restart.practice_speed))
                     }),
                 };
 

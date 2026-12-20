@@ -148,6 +148,25 @@ pub fn get_env_info() -> String {
     }
 }
 
+// Environments selectable for "Standardumgebungen überschreiben": Beat Saber lists the ones of
+// type Normal (EnvironmentsListModel); the 360 environment, the tutorial and the multiplayer
+// environment are not among them.
+pub fn list_override_environments() -> Vec<String> {
+    const NOT_NORMAL: [&str; 3] = ["GlassDesertEnvironment", "TutorialEnvironment", "MultiplayerEnvironment"];
+
+    list_packs().into_iter().map(|(name, _)| name).filter(|name| !NOT_NORMAL.iter().any(|other| other.eq_ignore_ascii_case(name))).collect()
+}
+
+// Beat Saber OverrideEnvironmentSettings: the environment selected in UMGEBUNGEN, if "Standardumgebungen
+// überschreiben" is on (and the environment is imported).
+pub fn override_environment_name(settings: &crate::settings::Settings) -> Option<String> {
+    if !settings.override_environments || settings.override_environment.is_empty() {
+        return None;
+    }
+
+    list_override_environments().into_iter().find(|name| name.eq_ignore_ascii_case(&settings.override_environment))
+}
+
 // Environment used by Beat Saber for unknown environment names.
 pub const DEFAULT_ENV_NAME: &str = "DefaultEnvironment";
 

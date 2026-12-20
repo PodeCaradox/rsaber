@@ -45,6 +45,8 @@ pub struct PreviewMixer {
     pub active_channel: Option<usize>,
     pub fade_speed: f32,
     pub volume_scale: f32,
+    pub ambient_volume_scale: f32, // Beat Saber "Menü-Musiklautstärke" (AudioSettings.ambientVolumeScale).
+    pub default_active: bool, // The menu music (default clip) is the active channel.
     pub time_to_default_audio_transition: f32,
     pub transition_after_delay: bool,
 }
@@ -56,6 +58,8 @@ impl Default for PreviewMixer {
             active_channel: None,
             fade_speed: FADE_IN_SPEED, // OnEnable
             volume_scale: 1.0,
+            ambient_volume_scale: AMBIENT_VOLUME_SCALE,
+            default_active: false,
             time_to_default_audio_transition: 0.0,
             transition_after_delay: false,
         }
@@ -67,7 +71,8 @@ impl PreviewMixer {
     // the default clip (played looped).
     pub fn crossfade_to(&mut self, is_default: bool, duration: f32) -> usize {
         self.fade_speed = if is_default { CROSS_FADE_TO_DEFAULT_SPEED } else { CROSS_FADE_TO_ANOTHER_SONG_SPEED };
-        self.volume_scale = if is_default { AMBIENT_VOLUME_SCALE } else { 1.0 };
+        self.volume_scale = if is_default { self.ambient_volume_scale } else { 1.0 };
+        self.default_active = is_default;
 
         let mut min_volume = VOLUME;
         let mut index = 0;
@@ -185,6 +190,19 @@ impl SongPreviewPlayer {
 
     pub fn set_main_volume(&mut self, main_volume: f32) {
         self.main_volume = main_volume;
+    }
+
+    // Beat Saber "Menü-Musiklautstärke": volume scale of the menu music, used from its next
+    // crossfade on (like AudioSettings.ambientVolumeScale, read in CrossfadeToDefault); the menu
+    // music that plays already follows at once.
+    pub fn set_ambient_volume_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(0.0, 1.0);
+        if (self.mixer.ambient_volume_scale - scale).abs() > 1.0e-4 {
+            if self.mixer.default_active {
+                self.mixer.volume_scale = scale;
+            }
+            self.mixer.ambient_volume_scale = scale;
+        }
     }
 
     fn crossfade_to(&mut self, asset_file: AssetFileBox, clip: ClipId, music_volume: f32, start: f32, duration: f32) {

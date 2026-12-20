@@ -8,7 +8,7 @@ use std::time::Instant;
 use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::asset::AssetManagerRc;
-use crate::audio::{ogg_vorbis_length, AudioEngineRc, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
+use crate::audio::{adaptive_sfx_gain, ogg_vorbis_length, AudioEngineRc, AudioLoudness, AudioLoudnessHandle, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
@@ -90,11 +90,26 @@ const PAUSE_ACTION_RESTART: u8 = 2;
 const PAUSE_ACTION_MENU: u8 = 3;
 const POINTER_COLOR: Color = Color([0.55, 0.8, 1.0]);
 
+// Beat Saber PracticeViewController: speed slider 0.5 .. 2 in 31 steps (0.05), the song starts 1 s
+// before the selected time, the objects before it are removed (GameplayCoreInstaller,
+// PracticeSettings.startInAdvanceAndClearNotes).
+pub const PRACTICE_SPEED_MIN: f32 = 0.5;
+pub const PRACTICE_SPEED_MAX: f32 = 2.0;
+pub const PRACTICE_SPEED_STEP: f32 = 0.05;
+pub const PRACTICE_START_IN_ADVANCE: f32 = 1.0; // [s]
+
+// GameplayCoreInstaller: (song start time, filter time of the objects) of a practice start.
+pub fn practice_start_times(start: f32) -> (f32, f32) {
+    ((start - PRACTICE_START_IN_ADVANCE).max(0.0), start)
+}
+
 pub struct GameParam {
     asset_mgr: AssetManagerRc,
     song_info: SongInfo,
     beatmap_info_index: usize, // TODO: usize or smaller?
-    practice: bool, // Started with "ÜBEN" in the level selection: never fails.
+    practice: bool, // Started with "ÜBEN" in the level selection (Beat Saber: PracticeSettings).
+    practice_start: f32, // [s] Song start of the practice (PracticeSettings.startSongTime).
+    practice_speed: f32, // Song speed of the practice (PracticeSettings.songSpeedMul, 0.5 .. 2).
     #[cfg(feature = "test")]
     test: bool,
 }
@@ -106,6 +121,8 @@ impl GameParam {
             song_info,
             beatmap_info_index,
             practice: false,
+            practice_start: 0.0,
+            practice_speed: 1.0,
             #[cfg(feature = "test")]
             test,
         }
@@ -113,6 +130,19 @@ impl GameParam {
 
     pub fn with_practice(mut self, practice: bool) -> Self {
         self.practice = practice;
+        self
+    }
+
+    // Restart: the practice settings stay (no change without practice).
+    pub fn with_practice_start_speed(self, practice: bool, start: f32, speed: f32) -> Self {
+        if practice { self.with_practice_settings(start, speed) } else { self }
+    }
+
+    // Beat Saber PracticeViewController: start time and speed of the practice.
+    pub fn with_practice_settings(mut self, start: f32, speed: f32) -> Self {
+        self.practice = true;
+        self.practice_start = start.max(0.0);
+        self.practice_speed = speed.clamp(PRACTICE_SPEED_MIN, PRACTICE_SPEED_MAX);
         self
     }
 }
@@ -131,6 +161,11 @@ pub struct Game {
     song_asset_mgr: AssetManagerRc,
     beatmap_info_index: usize,
     no_fail: bool,
+    auto_restart: bool, // Beat Saber "Bei Fehlschlag automatisch neu starten".
+    song_start: f32, // [s] Song time at the start of the audio (practice).
+    practice_start: f32,
+    practice_speed: f32,
+    pause_long_press: bool, // Beat Saber "Pausedrücken-Dauer" Lang.
     practice: bool,
     pause_window: Rc<Window>,
     pause_window_weak: slintimpl::Weak<PauseWindow>,
@@ -175,13 +210,22 @@ struct JumpDef {
     hjd_beats: f32,
     njs_timeline: NjsTimeline,
     spawn_ahead: f32, // [s] Objects are spawned this time before their time (for the slowest NJS).
+    // Beat Saber "Sprungdauer (Art)" Statisch (noteJumpValueType JumpDuration): fixed half jump
+    // duration [s], the NJS events only change the jump distance (VariableMovementDataProvider).
+    fixed_hjd: Option<f32>,
 }
 
 impl JumpDef {
-    fn new(njs: f32, one_beat: f32, offset: f32, njs_timeline: NjsTimeline) -> Self {
+    // offset: jump offset of the map plus the one of the player ("Noten-Sprung-Offset"),
+    // fixed_hjd: half jump duration with "Sprungdauer (Art)" Statisch
+    // (BeatmapObjectSpawnControllerHelpers.GetNoteJumpValues, VariableMovementDataProvider.Init).
+    fn new(njs: f32, one_beat: f32, offset: f32, fixed_hjd: Option<f32>, njs_timeline: NjsTimeline) -> Self {
         let njs = njs.max(0.01);
         let hjd_beats = nm::half_jump_duration_in_beats(njs, one_beat, offset);
-        let spawn_ahead = nm::spawn_ahead_time(one_beat, hjd_beats, njs, njs_timeline.min_relative());
+        let spawn_ahead = match fixed_hjd {
+            Some(hjd) => nm::MOVE_DURATION + hjd,
+            None => nm::spawn_ahead_time(one_beat, hjd_beats, njs, njs_timeline.min_relative()),
+        };
 
         Self {
             njs,
@@ -190,19 +234,27 @@ impl JumpDef {
             hjd_beats,
             njs_timeline,
             spawn_ahead,
+            fixed_hjd,
         }
     }
 
     // Jump of the moving objects at the song time.
     fn at(&self, ts: f32) -> nm::JumpValues {
         let njs = if self.njs_timeline.is_empty() { self.njs } else { (self.njs + self.njs_timeline.get(ts)).max(0.01) };
-        nm::JumpValues::fixed(njs, nm::variable_half_jump_duration(self.one_beat, self.hjd_beats, njs, self.njs))
+        match self.fixed_hjd {
+            Some(hjd) => nm::JumpValues::fixed(njs, hjd),
+            None => nm::JumpValues::fixed(njs, nm::variable_half_jump_duration(self.one_beat, self.hjd_beats, njs, self.njs)),
+        }
     }
 
     // Objects with their own NJS or offset (custom data of the map) jump on their own.
     fn custom(&self, njs_opt: Option<f32>, offset_opt: Option<f32>) -> Option<nm::JumpValues> {
         if njs_opt.is_none() && offset_opt.is_none() {
             return None;
+        }
+
+        if let Some(hjd) = self.fixed_hjd {
+            return Some(nm::JumpValues::fixed(njs_opt.unwrap_or(self.njs), hjd));
         }
 
         Some(nm::JumpValues::new(njs_opt.unwrap_or(self.njs), 60.0 / self.one_beat, offset_opt.unwrap_or(self.offset)))
@@ -370,6 +422,10 @@ struct AudioInfo {
     lowpass: AudioLowPassHandle, // Muffled song while the head is in a wall.
     pitch: AudioPitchHandle, // Beat Saber: AudioSource.pitch (AudioPitchGainEffect when the level failed).
     gain: AudioVolumeHandle, // Beat Saber: AudioSource.volume (AudioPitchGainEffect).
+    // Beat Saber "Adaptive SFX": momentary loudness of the song (AdaptiveSfxVolume), the last
+    // gain given to the hit sounds.
+    loudness_opt: Option<AudioLoudnessHandle>,
+    sfx_gain: Cell<f32>,
 }
 
 struct Inner {
@@ -387,6 +443,7 @@ struct Inner {
     paused: bool,
     failed: bool,
     fail_start_opt: Option<Instant>, // Level failed (energy reached zero).
+    pause_hold_opt: Option<Instant>, // Pause button held since ("Pausedrücken-Dauer" Lang).
     resume_start_opt: Option<Instant>, // Resume animation after continue (pausefx).
     env_opt: Option<EnvRuntime>,
     saber_fxs: [SaberFx; 2],
@@ -437,22 +494,37 @@ impl Game {
             None
         };
 
+        // Beat Saber "Standardumgebungen überschreiben" (OverrideEnvironmentSettings): the selected
+        // environment replaces the one of the map (only for normal environments, like the
+        // environment type "Normal" in Beat Saber; maps with v3 light shows of another environment
+        // may then show less lights).
+        let env_name = match crate::environment::override_environment_name(&settings) {
+            Some(name) => name,
+            None => beatmap_info.get_environment_name().to_string(),
+        };
+        let env_overridden = env_name != beatmap_info.get_environment_name();
+
         let pack_data_opt = if settings.bs_environment {
-            crate::environment::load(beatmap_info.get_environment_name())
+            crate::environment::load(&env_name)
         } else {
             None
         };
 
-        let map_color_scheme_opt = if let Some(color_scheme_index) = beatmap_info.get_color_scheme_index_opt() && let Some(color_scheme) = song_info.get_color_scheme(color_scheme_index) { // TODO: provide strict mode
+        // With an overridden environment Beat Saber doesn't use the colors of the map
+        // (GetColorInfo: ResolveColorScheme with allowBeatmapColorScheme = !usingOverrideEnvironment).
+        let map_color_scheme_opt = if env_overridden {
+            None
+        } else if let Some(color_scheme_index) = beatmap_info.get_color_scheme_index_opt() && let Some(color_scheme) = song_info.get_color_scheme(color_scheme_index) { // TODO: provide strict mode
             Some(color_scheme)
         } else {
             None
         };
+        let map_custom_colors = !env_overridden && beatmap_info.has_custom_colors();
 
         // Like in Beat Saber: if the map doesn't have its own colors, then the default colors
         // of the environment are used.
 
-        let env_color_scheme_opt = pack_data_opt.as_ref().filter(|_| settings.env_colors_from_environment && map_color_scheme_opt.is_none() && !beatmap_info.has_custom_colors()).map(|pack_data| {
+        let env_color_scheme_opt = pack_data_opt.as_ref().filter(|_| settings.env_colors_from_environment && map_color_scheme_opt.is_none() && !map_custom_colors).map(|pack_data| {
             let colors = &pack_data.pack.colors;
             let to_color = |c: &[f32; 3]| Color::from_srgb_float(c[0], c[1], c[2]);
 
@@ -462,7 +534,7 @@ impl Game {
         // Beat Saber "Farben überschreiben": the selected color scheme replaces the default colors
         // (of the environment), maps with their own colors keep them.
 
-        let override_color_scheme_opt = (settings.override_colors && map_color_scheme_opt.is_none() && !beatmap_info.has_custom_colors()).then(|| crate::environment::resolve_color_scheme(&settings)).flatten().map(|colors| {
+        let override_color_scheme_opt = (settings.override_colors && map_color_scheme_opt.is_none() && !map_custom_colors).then(|| crate::environment::resolve_color_scheme(&settings)).flatten().map(|colors| {
             let to_color = |c: &[f32; 3]| Color::from_srgb_float(c[0], c[1], c[2]);
 
             ColorScheme::from_colors(to_color(&colors.saber_a), to_color(&colors.saber_b), to_color(&colors.obstacle)).with_env_colors(crate::songinfo::EnvColors {
@@ -518,7 +590,8 @@ impl Game {
             (Some(ts0), Some(ts1)) if ts1 > ts0 => ts1 - ts0,
             _ => 0.5,
         };
-        let jump_def = JumpDef::new(notejump_speed, one_beat, notejump_bpm_offset, njs_timeline);
+        let (fixed_hjd, player_offset) = settings.note_jump_values();
+        let jump_def = JumpDef::new(notejump_speed, one_beat, notejump_bpm_offset + player_offset, fixed_hjd, njs_timeline);
         let njs_at = |ts: f32| jump_def.at(ts).njs;
 
         // Notes and bombs of the same time (Beat Saber: BeatmapObjectsInTimeRowProcessor): the layer
@@ -663,6 +736,10 @@ impl Game {
 
         cube_infos.sort_unstable_by(|cube_info1, cube_info2| cube_info1.ts_spawn.total_cmp(&cube_info2.ts_spawn));
 
+        // Practice: the objects before the start time are removed (startFilterTime).
+        let (song_start, filter_time) = if param.practice { practice_start_times(param.practice_start) } else { (0.0, f32::NEG_INFINITY) };
+        let mut cube_infos: Box<[_]> = cube_infos.into_vec().into_iter().filter(|cube_info| cube_info.ts >= filter_time).collect();
+
         // Long hit sound, if the next note of the same color is more than 0.6 s later.
 
         for right in [false, true] {
@@ -772,6 +849,7 @@ impl Game {
         }
 
         link_infos.sort_unstable_by(|link_info1, link_info2| link_info1.ts_spawn.total_cmp(&link_info2.ts_spawn));
+        link_infos.retain(|link_info| link_info.ts >= filter_time);
         let link_infos = link_infos.into_boxed_slice();
 
         // Setup arcs (Beat Saber: SliderMeshController.CreateBezierPathAndMesh).
@@ -861,6 +939,7 @@ impl Game {
         }
 
         arc_infos.sort_unstable_by(|arc_info1, arc_info2| arc_info1.ts_spawn.total_cmp(&arc_info2.ts_spawn));
+        arc_infos.retain(|arc_info| arc_info.head_ts >= filter_time);
         let arc_infos = arc_infos.into_boxed_slice();
 
         // Setup obstacles.
@@ -970,6 +1049,7 @@ impl Game {
         }));
 
         obstacle_infos.sort_unstable_by(|obstacle_info1, obstacle_info2| obstacle_info1.ts_spawn.total_cmp(&obstacle_info2.ts_spawn));
+        let obstacle_infos: Box<[_]> = obstacle_infos.into_vec().into_iter().filter(|obstacle_info| obstacle_info.ts_start >= filter_time).collect();
 
         // Setup bombs.
 
@@ -1017,6 +1097,7 @@ impl Game {
         }));
 
         bomb_infos.sort_unstable_by(|bomb_info1, bomb_info2| bomb_info1.ts_spawn.total_cmp(&bomb_info2.ts_spawn));
+        let bomb_infos: Box<[_]> = bomb_infos.into_vec().into_iter().filter(|bomb_info| bomb_info.ts >= filter_time).collect();
 
         // Setup HUD like in Beat Saber (positions of the original HUD: combo and score
         // panels at x = -2/2, 0.4 m high, 7 m in front, energy bar 6 m in front).
@@ -1118,7 +1199,7 @@ impl Game {
 
             let beat_to_time = |beat: f32| bpm_info.get_ts(beat);
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects, fog_opt.clone(), settings.bloom)
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom)
         });
 
         // Setup sabers.
@@ -1246,7 +1327,8 @@ impl Game {
 
         // Song speed modifiers (GameplayModifiers.songSpeedMul): the song time runs faster or
         // slower, so the notes move faster or slower in real time (same jump distance).
-        let song_speed = modifiers.song_speed();
+        // Beat Saber GameplayCoreInstaller: the practice speed replaces the one of the modifiers.
+        let song_speed = if param.practice { param.practice_speed } else { modifiers.song_speed() };
 
         // Length of the song (Beat Saber: AudioClip.length): song progress of the HUD and the end
         // of the level.
@@ -1267,7 +1349,9 @@ impl Game {
             let asset_file = param.asset_mgr.open(song_info.get_song_filename()).map_err(|e| format!("Unable to open audio file: {:?}", e))?; // TODO: instead of debug, use display trait for formatting error msg?
 
             let (input, handle) = AudioFile::new(asset_file);
-            let input = input.with_speed(song_speed);
+            // Practice: the song starts at its start time (the skip counts played, stretched time).
+            let input = input.with_speed(song_speed).with_start(song_start / song_speed);
+            let (input, loudness) = AudioLoudness::new(input);
             let (input, pitch) = AudioPitch::new(input);
             let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume * song_info.get_music_gain());
             let (input, gain) = AudioVolume::new(input, 1.0);
@@ -1280,6 +1364,8 @@ impl Game {
                 lowpass,
                 pitch,
                 gain,
+                loudness_opt: Settings::get().adaptive_sfx.then_some(loudness),
+                sfx_gain: Cell::new(1.0),
             };
 
             Some(audio_info)
@@ -1298,7 +1384,7 @@ impl Game {
             pro_mode: modifiers.is_on(crate::modifiers::Modifier::ProMode),
             cut_angle_tolerance: modifiers.cut_angle_tolerance(),
         };
-        game_stats.song_speed = modifiers.song_speed();
+        game_stats.song_speed = song_speed;
 
         let inner = Inner {
             start: true,
@@ -1315,6 +1401,7 @@ impl Game {
             paused: false,
             failed: false,
             fail_start_opt: None,
+            pause_hold_opt: None,
             resume_start_opt: None,
             env_opt,
             saber_fxs,
@@ -1326,7 +1413,13 @@ impl Game {
             ui_loop: ui_loop.clone(),
             song_asset_mgr: Arc::clone(&param.asset_mgr),
             beatmap_info_index: param.beatmap_info_index,
-            no_fail: settings.no_fail || param.practice,
+            // Beat Saber: only No Fail continues at zero energy (noFailOn0Energy), also in the practice.
+            no_fail: settings.no_fail,
+            auto_restart: settings.auto_restart,
+            song_start,
+            practice_start: param.practice_start,
+            practice_speed: param.practice_speed,
+            pause_long_press: settings.pause_long_press,
             practice: param.practice,
             pause_window,
             pause_window_weak,
@@ -1632,6 +1725,8 @@ impl Game {
             artist: self.song_author.clone(),
             difficulty: self.difficulty,
             practice: self.practice,
+            practice_start: self.practice_start,
+            practice_speed: self.practice_speed,
             score: scoring.get_modified_score(self.no_fail),
             rank,
             good_cuts: scoring.good_cuts,
@@ -1821,7 +1916,7 @@ impl Scene for Game {
 
                 match SongInfo::load(Arc::clone(&self.song_asset_mgr)) {
                     Ok(song_info) => {
-                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice)).expect("Unable to load scene");
+                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice).with_practice_start_speed(self.practice, self.practice_start, self.practice_speed)).expect("Unable to load scene");
                         return;
                     },
                     Err(_) => done = true,
@@ -1836,7 +1931,20 @@ impl Scene for Game {
 
         let pause_button = [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_pause_button());
 
-        if pause_button && !inner.prev_pause_button && !inner.paused {
+        // Beat Saber "Pausedrücken-Dauer": Sofort pauses on the press, Lang after the button is held
+        // 0.75 s (GameCoreSceneSetup, PauseButtonResponse).
+        if self.pause_long_press {
+            if pause_button && !inner.paused {
+                let start = *inner.pause_hold_opt.get_or_insert_with(Instant::now);
+
+                if start.elapsed().as_secs_f32() >= crate::settings::PAUSE_LONG_PRESS_DURATION {
+                    inner.pause_hold_opt = None;
+                    self.pause(scene_mgr, inner, false);
+                }
+            } else if !pause_button {
+                inner.pause_hold_opt = None;
+            }
+        } else if pause_button && !inner.prev_pause_button && !inner.paused {
             self.pause(scene_mgr, inner, false);
         }
 
@@ -1876,13 +1984,30 @@ impl Scene for Game {
                 env.update(ts);
             }
 
+            // StandardLevelFailedController: with "Bei Fehlschlag automatisch neu starten" the level
+            // restarts instead of the results (levelEndAction Restart).
             if elapsed >= LEVEL_FAILED_DELAY {
-                done = true;
-                results = true;
+                if self.auto_restart {
+                    inner.fail_start_opt = None;
+                    self.pause_action.store(PAUSE_ACTION_RESTART, Ordering::Relaxed);
+                } else {
+                    done = true;
+                    results = true;
+                }
             }
         }
 
         self.update_resume(inner);
+
+        // Beat Saber AdaptiveSfxVolume.Update: the volume of the effects follows the average
+        // momentary loudness of the song (only sent, when it changed by more than 0.1 dB).
+        if let Some(audio_info) = &self.audio_info_opt && let Some(loudness) = &audio_info.loudness_opt && let Some(average) = loudness.average() && let Some((_, hit_sounds)) = &inner.game_stats.hit_sounds_opt {
+            let gain = adaptive_sfx_gain(average);
+            if (20.0 * (gain / audio_info.sfx_gain.get()).log10()).abs() > 0.1 {
+                audio_info.sfx_gain.set(gain);
+                hit_sounds.set_gain(gain);
+            }
+        }
 
         if !inner.paused {
             if let Some(audio_info) = &self.audio_info_opt {
@@ -1913,7 +2038,7 @@ impl Scene for Game {
                     // Beat Saber (AudioTimeSyncController.Update): song time = audio time minus the
                     // audio latency of the settings, so a delay of the sound system (Bluetooth
                     // headphones) can be compensated and the cuts match what is heard.
-                    let audio_ts = ((ts + lead) * audio_info.speed as f64) as f32 - self.audio_latency; // TODO: or use 64 bit ts?
+                    let audio_ts = self.song_start + ((ts + lead) * audio_info.speed as f64) as f32 - self.audio_latency; // TODO: or use 64 bit ts?
 
                     self.update_objs(inner, audio_ts, scene_input);
 
@@ -2579,7 +2704,9 @@ struct ArcObj {
 impl ArcObj {
     fn new(arc_info: Rc<ArcInfo>) -> Self {
         arc_info.arc.set_visible(true, arc_info.segments_index);
-        let intensity = ArcIntensity::new(arc_info.tail_ts - arc_info.head_ts, arc_info.half_jump_duration, arc_info.has_head_note);
+        let settings = Settings::get();
+        let intensity = ArcIntensity::new(arc_info.tail_ts - arc_info.head_ts, arc_info.half_jump_duration, arc_info.has_head_note)
+            .with_settings(settings.arc_visibility_factor(), settings.arcs_haptic_feedback);
 
         Self {
             arc_info,
@@ -3456,4 +3583,17 @@ fn obstacle_effect_color(color: &Color) -> [f32; 3] {
         return [1.0, 1.0, 1.0]; // Black: hue 0, saturation 0, value 1 is white.
     }
     [r / max, g / max, b / max]
+}
+
+#[cfg(test)]
+mod practice_tests {
+    use super::practice_start_times;
+
+    #[test]
+    fn practice_starts_one_second_early() {
+        // GameplayCoreInstaller with startInAdvanceAndClearNotes: song from max(0, start - 1),
+        // objects from the start time.
+        assert_eq!(practice_start_times(30.0), (29.0, 30.0));
+        assert_eq!(practice_start_times(0.5), (0.0, 0.5));
+    }
 }

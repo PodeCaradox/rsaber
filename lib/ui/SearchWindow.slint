@@ -890,6 +890,12 @@ export component SearchWindow inherits WindowBase {
     }
     callback play();
     callback practice();
+    // Beat Saber PracticeViewController: "Song-Start" and "Tempo", then SPIELEN.
+    in-out property<bool> practice-mode: false;
+    in property<string> practice-start-text: "0:00";
+    in property<string> practice-speed-text: "100 %";
+    callback practice-step(string, int); // "start" or "speed", direction
+    callback practice-play();
     callback toggle-favorite();
     callback back();
     callback download();
@@ -1666,7 +1672,105 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
 
-                if (root.characteristic.difficulty-strs.length > 0) : HorizontalLayout {
+                if (root.characteristic.difficulty-strs.length > 0 && root.practice-mode) : VerticalLayout {
+                    padding-top: 12px;
+                    spacing: 8px;
+
+                    BsText {
+                        text: "ÜBUNGSMODUS";
+                        font-size: 34px;
+                        horizontal-alignment: center;
+                    }
+
+                    for row in [
+                        { id: "start", label: "Song-Start", value: root.practice-start-text },
+                        { id: "speed", label: "Tempo", value: root.practice-speed-text },
+                    ] : HorizontalLayout {
+                        height: 52px;
+                        spacing: 8px;
+
+                        BsText {
+                            horizontal-stretch: 1;
+                            text: row.label;
+                            font-size: 28px;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 52px;
+                            border-radius: 6px;
+                            background: practice-dec.has-hover ? #ffffff30 : #ffffff12;
+
+                            Image {
+                                width: 22px;
+                                source: @image-url("image/chevron-left.svg");
+                                image-fit: contain;
+                            }
+
+                            practice-dec := TouchArea {
+                                clicked => {
+                                    root.practice-step(row.id, -1);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 150px;
+                            border-radius: 6px;
+                            background: #ffffff08;
+
+                            BsText {
+                                text: row.value;
+                                font-size: 28px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 52px;
+                            border-radius: 6px;
+                            background: practice-inc.has-hover ? #ffffff30 : #ffffff12;
+
+                            Image {
+                                width: 22px;
+                                source: @image-url("image/chevron-left.svg");
+                                rotation-angle: 180deg;
+                                image-fit: contain;
+                            }
+
+                            practice-inc := TouchArea {
+                                clicked => {
+                                    root.practice-step(row.id, 1);
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 22px;
+                        alignment: center;
+
+                        ActionButton {
+                            text: "ZURÜCK";
+
+                            clicked => {
+                                root.practice-mode = false;
+                            }
+                        }
+
+                        ActionButton {
+                            text: "SPIELEN";
+                            primary: true;
+
+                            clicked => {
+                                root.practice-play();
+                            }
+                        }
+                    }
+                }
+
+                if (root.characteristic.difficulty-strs.length > 0 && !root.practice-mode) : HorizontalLayout {
                     padding-top: 12px;
                     spacing: 22px;
                     alignment: center;

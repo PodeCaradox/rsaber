@@ -1418,6 +1418,10 @@ pub struct ArcIntensity {
     has_head_note: bool,
     head_passed: bool,
     tail_passed: bool,
+    // SliderIntensityEffect.InitData: sliderColorIntensity of "Arc-Sichtbarkeit" and hapticFeedback
+    // (1 with "Haptisches Arc-Feedback" and visible arcs, else 0).
+    color_factor: f32,
+    haptic_factor: f32,
 }
 
 impl ArcIntensity {
@@ -1436,7 +1440,17 @@ impl ArcIntensity {
             has_head_note,
             head_passed: false,
             tail_passed: false,
+            color_factor: ARC_VISIBILITY_INTENSITY,
+            haptic_factor: 1.0,
         }
+    }
+
+    // SliderIntensityEffect.InitData(arcVisibility, arcsHapticFeedback): visibility None/Low/
+    // Standard/High gives the color intensity 0/0.5/1/1.5, the haptics only with visible arcs.
+    pub fn with_settings(mut self, visibility_factor: f32, haptic_feedback: bool) -> Self {
+        self.color_factor = visibility_factor;
+        self.haptic_factor = if haptic_feedback && visibility_factor > 0.0 { 1.0 } else { 0.0 };
+        self
     }
 
     fn fade_in_duration(&self) -> f32 {
@@ -1527,7 +1541,7 @@ impl ArcIntensity {
     }
 
     pub fn color_intensity(&self) -> f32 {
-        self.core * self.effect * ARC_VISIBILITY_INTENSITY
+        self.core * self.effect * self.color_factor
     }
 
     pub fn is_attracting(&self) -> bool {
@@ -1536,7 +1550,7 @@ impl ArcIntensity {
 
     // Beat Saber: SliderController.saberInteractionParam (the haptics vibrate above 0.2).
     pub fn interaction(&self) -> f32 {
-        if self.attracting { self.core * self.effect } else { 0.0 }
+        if self.attracting { self.core * self.effect * self.haptic_factor } else { 0.0 }
     }
 }
 
@@ -2310,6 +2324,20 @@ mod tests {
                 let result = simulate_stream(fps, amplitude, 0.195, 20.0, 40, Some((9, true)));
                 assert_eq!(result, (40, 0, 0), "fps {fps}, amplitude {amplitude}, held pose");
             }
+        }
+    }
+
+    #[test]
+    fn arc_visibility_and_haptics_settings() {
+        // SliderIntensityEffect.InitData: High 1.5, Low 0.5, None 0 (and no haptics then).
+        for (factor, haptic, color, interaction) in [(1.5, true, 0.75, 0.5), (0.5, true, 0.25, 0.5), (0.0, true, 0.0, 0.0), (1.0, false, 0.5, 0.0)] {
+            let mut arc = ArcIntensity::new(2.0, 1.0, true).with_settings(factor, haptic);
+            arc.update(9.0, 10.0);
+            assert!((arc.color_intensity() - color).abs() < 1.0e-6, "factor {factor}");
+
+            arc.head_cut(true, 10.0);
+            arc.update(10.0, 10.0);
+            assert!((arc.interaction() - interaction).abs() < 1.0e-6, "factor {factor} haptic {haptic}");
         }
     }
 }
