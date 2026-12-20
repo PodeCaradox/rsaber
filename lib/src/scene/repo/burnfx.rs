@@ -340,7 +340,7 @@ fn effects_srgb(color: &Color) -> [f32; 3] {
     srgb.map(|c| c / max)
 }
 
-fn linear_to_srgb(c: f32) -> f32 {
+pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
 
     if c <= 0.0031308 {

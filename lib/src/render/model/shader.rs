@@ -1190,6 +1190,10 @@ pub const PARTICLE_MODE_DOT: f32 = 0.0;
 // Stretched billboard of the cut sparkles (Beat Saber: material Sparkle, Custom/CustomParticles
 // with CLOSE_TO_CAMERA_DISAPPEAR, SQUARE_ALPHA, VERTEX_COLOR, _WHITEBOOSTTYPE_ALWAYS).
 pub const PARTICLE_MODE_SPARKLE: f32 = 1.0;
+// Stretched billboard of the burn mark, clash and wall sparkles (Beat Saber: material
+// SaberBurnMarkSparkle: texture Sparkle, _AlphaMultiplier 1, SQUARE_ALPHA, _BaseColorBoost 1,
+// threshold 0.1, no CLOSE_TO_CAMERA_DISAPPEAR, blend SrcAlpha One).
+pub const PARTICLE_MODE_BURN_SPARKLE: f32 = 2.0;
 
 pub struct InstParticle;
 

@@ -17,10 +17,10 @@ use std::rc::Rc;
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::render::burnmark::BurnMarkSharedRc;
-use crate::render::model::{BURNMARK_MODE_BILLBOARD, BURNMARK_MODE_GLOW, BURNMARK_MODE_WALL_X, BURNMARK_MODE_WALL_Y, Billboard, BillboardParam, BsModels, Color, ModelRegistry, PARTICLE_MODE_SPARKLE, TubeLight, TubeLightParam};
+use crate::render::model::{BURNMARK_MODE_BILLBOARD, BURNMARK_MODE_GLOW, BURNMARK_MODE_WALL_X, BURNMARK_MODE_WALL_Y, Billboard, BillboardParam, BsModels, Color, ModelRegistry, PARTICLE_MODE_BURN_SPARKLE, PARTICLE_MODE_SPARKLE};
 
 use super::bombfx::BombFx;
-use super::burnfx::{BurnFx, GlowEmitter, clash_color};
+use super::burnfx::{BurnFx, GlowEmitter, clash_color, linear_to_srgb};
 use super::debrisfx::DebrisFx;
 
 type V3 = Vector3<f32>;
@@ -64,8 +64,7 @@ const BOMB_LIFETIME: (f32, f32) = (0.5, 0.7); // [s]
 const BOMB_RADIUS: f32 = 0.5; // [m]
 const BOMB_SIZE: f32 = 0.013; // [m]
 const BOMB_LENGTH_SCALE: f32 = 0.5;
-const BOMB_ALPHA_PEAK: f32 = 0.041; // Alpha over the lifetime: 0 -> 1 (at this time) -> 0
-const BOMB_ALPHA_MULTIPLIER: f32 = 3.0; // Squared alpha (SQUARE_ALPHA)
+const BOMB_ALPHA_PEAK: f32 = 0.041; // Alpha over the lifetime: 0 -> 1 (at this time) -> 0 (start color white, alpha 1)
 
 // Saber clash (Beat Saber: SaberClashEffect, sparkles with the material SaberBurnMarkSparkle and
 // the glow SaberClashBurn, see GlowEmitter): in the mixed effects colors of both sabers.
@@ -163,8 +162,7 @@ struct Particle {
 }
 
 pub struct CutFx {
-    lights: Box<[Rc<TubeLight>]>,
-    sparkles: Box<[Rc<Billboard>]>, // Cut sparkles and explosion (same slots as the lights)
+    sparkles: Box<[Rc<Billboard>]>, // One per particle slot
     particles: Vec<Option<Particle>>,
     next: usize,
     random: u32,
@@ -185,12 +183,6 @@ pub struct CutFx {
 
 impl CutFx {
     pub fn new(model_reg: &mut ModelRegistry, models_opt: Option<&Rc<BsModels>>, burn_marks: &BurnMarkSharedRc, saber_colors: [&Color; 2]) -> Self {
-        let lights = Box::from_iter((0..MAX_PARTICLES).map(|_| {
-            let light = model_reg.create(TubeLightParam::new());
-            light.set_visible(false);
-            light
-        }));
-
         let sparkles = Box::from_iter((0..MAX_PARTICLES).map(|_| {
             let sparkle = model_reg.create(BillboardParam::new());
             sparkle.set_visible(false);
@@ -201,7 +193,6 @@ impl CutFx {
         let clash_glow = GlowEmitter::new(model_reg, burn_marks.get_view(), BURNMARK_MODE_BILLBOARD, 0x3C6E_F372);
 
         Self {
-            lights,
             sparkles,
             particles: vec![None; MAX_PARTICLES],
             next: 0,
@@ -300,7 +291,7 @@ impl CutFx {
     // counts: sparkles and explosion particles (CUT_COUNTS_NOTE, CUT_COUNTS_LINK).
     #[expect(clippy::too_many_arguments)]
     pub fn spawn_note_cut(&mut self, point: &V3, normal: &V3, saber_dir: &V3, saber_speed: f32, color: &Color, lifetime_mul: f32, (sparkle_count, explosion_count): (usize, usize)) {
-        let color = color.0.map(|c| c.clamp(0.0, 1.0));
+        let color = color.0.map(linear_to_srgb);
 
         let up = if saber_dir.magnitude2() > 0.5 { *saber_dir } else { V3::unit_z() };
         let right = up.cross(*normal);
@@ -531,7 +522,7 @@ impl CutFx {
             bomb.update(dt);
         }
 
-        for ((slot, light), sparkle) in self.particles.iter_mut().zip(self.lights.iter()).zip(self.sparkles.iter()) {
+        for (slot, sparkle) in self.particles.iter_mut().zip(self.sparkles.iter()) {
             let Some(particle) = slot else {
                 continue;
             };
@@ -546,7 +537,6 @@ impl CutFx {
                 }
 
                 *slot = None;
-                light.set_visible(false);
                 sparkle.set_visible(false);
                 continue;
             }
@@ -577,44 +567,19 @@ impl CutFx {
             let t = particle.age / particle.lifetime;
             let tail = particle.pos - particle.dir * particle.length;
 
-            if matches!(particle.kind, Kind::Sparkle | Kind::Explosion) {
-                // Beat Saber's material Sparkle (stretched billboard), see p_particle.wgsl.
-                let c = particle.color;
-                let alpha = CUT_ALPHA * cut_alpha(particle.kind, t);
-                sparkle.set_stretched(&tail, &(particle.dir * particle.length), particle.width, &[c[0], c[1], c[2], alpha], PARTICLE_MODE_SPARKLE);
-                sparkle.set_visible(true);
-                light.set_visible(false);
-                continue;
-            }
-
-            sparkle.set_visible(false);
-
-            let fade = match particle.kind {
-                Kind::Sparkle | Kind::Explosion => unreachable!(),
-                Kind::WallSparkle => {
-                    let a = cut_alpha(Kind::WallSparkle, t);
-                    a * a
-                },
-                Kind::Bomb => {
-                    let alpha = if t < BOMB_ALPHA_PEAK { t / BOMB_ALPHA_PEAK } else { (1.0 - t) / (1.0 - BOMB_ALPHA_PEAK) };
-                    let a = BOMB_ALPHA_MULTIPLIER * alpha;
-                    a * a.min(1.0)
-                },
-                Kind::BurnSparkle => {
-                    let a = BURN_SPARKLE_ALPHA * (1.0 - t);
-                    a * a
-                },
-                Kind::ClashSparkle => (1.0 - t) * (1.0 - t),
+            // Beat Saber's materials Sparkle and SaberBurnMarkSparkle (stretched billboards), see
+            // p_particle.wgsl: vertex alpha over the lifetime (color gradients), the colors in
+            // sRGB (as Beat Saber's particle renderers use them).
+            let (alpha, mode, srgb) = match particle.kind {
+                Kind::Sparkle | Kind::Explosion => (CUT_ALPHA * cut_alpha(particle.kind, t), PARTICLE_MODE_SPARKLE, false),
+                Kind::Bomb => (if t < BOMB_ALPHA_PEAK { t / BOMB_ALPHA_PEAK } else { (1.0 - t) / (1.0 - BOMB_ALPHA_PEAK) }, PARTICLE_MODE_SPARKLE, false),
+                Kind::WallSparkle => (cut_alpha(Kind::WallSparkle, t), PARTICLE_MODE_BURN_SPARKLE, true),
+                Kind::BurnSparkle => (BURN_SPARKLE_ALPHA * (1.0 - t), PARTICLE_MODE_BURN_SPARKLE, true),
+                Kind::ClashSparkle => (1.0 - t, PARTICLE_MODE_BURN_SPARKLE, true),
             };
-            let c = particle.color;
-            light.set_color(&Color([c[0] * fade, c[1] * fade, c[2] * fade]));
-
-            let rot = Quaternion::from_arc(V3::unit_z(), particle.dir, None);
-
-            light.set_glow_param([0.35, 0.7, 0.6, 0.3]);
-            light.set_transform(&V3::new(particle.width, particle.width, particle.length), &rot, &tail);
-
-            light.set_visible(true);
+            let c = if srgb { particle.color.map(linear_to_srgb) } else { particle.color };
+            sparkle.set_stretched(&tail, &(particle.dir * particle.length), particle.width, &[c[0], c[1], c[2], alpha], mode);
+            sparkle.set_visible(true);
         }
     }
 }

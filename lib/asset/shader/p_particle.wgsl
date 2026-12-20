@@ -5,6 +5,10 @@
 //   CLOSE_TO_CAMERA_DISAPPEAR, MAIN_TEXTURE, SQUARE_ALPHA, VERTEX_COLOR, _WHITEBOOSTTYPE_ALWAYS;
 //   _AlphaMultiplier 3, _BaseColorBoost 1.5, _BaseColorBoostThreshold 0.1, _CloseToCameraOffset
 //   0.5, _CloseToCameraFactor 0.5, _Intensity 1, _QuestWhiteboostMultiplier 1, blend SrcAlpha One).
+// - 2, burn sparkle: like 1 with the material SaberBurnMarkSparkle (texture Sparkle, no
+//   CLOSE_TO_CAMERA_DISAPPEAR, _AlphaMultiplier 1, _BaseColorBoost 1, threshold 0.1).
+// The vertex color of 1 and 2 is used as it is (Beat Saber: the particle renderers don't convert
+// it to linear, so it holds the sRGB values of the colors).
 
 #COMMON#
 
@@ -109,13 +113,22 @@ fn sparkle_alpha(uv: vec2<f32>) -> f32 {
         return vec4<f32>(in.color.rgb * a2, 0.0);
     }
 
-    // CLOSE_TO_CAMERA_DISAPPEAR: saturate((depth - offset) * factor).
-    let close = clamp((in.mode_depth.y - 0.5) * 0.5, 0.0, 1.0);
-    // Alpha * _AlphaMultiplier * texture, SQUARE_ALPHA.
-    let a0 = close * in.color.a * 3.0 * sparkle_alpha(in.uv);
+    var a0: f32;
+    var boost_mul: f32;
+    if in.mode_depth.x < 1.5 {
+        // CLOSE_TO_CAMERA_DISAPPEAR: saturate((depth - offset) * factor), _AlphaMultiplier 3.
+        let close = clamp((in.mode_depth.y - 0.5) * 0.5, 0.0, 1.0);
+        a0 = close * in.color.a * 3.0 * sparkle_alpha(in.uv);
+        boost_mul = 1.5;
+    } else {
+        a0 = in.color.a * sparkle_alpha(in.uv);
+        boost_mul = 1.0;
+    }
+
+    // SQUARE_ALPHA.
     let a = a0 * clamp(a0, 0.0, 1.0);
-    // _WHITEBOOSTTYPE_ALWAYS: (a * _QuestWhiteboostMultiplier)^2 * _BaseColorBoost - threshold.
-    let boost = a * a * 1.5 - 0.1;
+    // White boost: (a * _QuestWhiteboostMultiplier)^2 * _BaseColorBoost - threshold.
+    let boost = a * a * boost_mul - 0.1;
     let rgb = clamp(in.color.rgb * a + vec3<f32>(boost), vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Blend SrcAlpha One (the alpha is limited to 1 by the color target).
