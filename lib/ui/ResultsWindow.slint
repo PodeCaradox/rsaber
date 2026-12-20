@@ -1,6 +1,7 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Results of a level exactly like Beat Saber's StandardLevelResultsViewController (prefab of the
 // menu scene, values below in Beat Saber's UI units, 10 px here). It fills the MainScreen (160 x 80
 // units); in Beat Saber the left and right screens and the title are hidden meanwhile
@@ -59,7 +60,8 @@ component RestartButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -109,7 +111,8 @@ component ContinueButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }

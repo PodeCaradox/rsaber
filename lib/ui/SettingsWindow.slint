@@ -1,6 +1,7 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Left screen of Beat Saber's level selection (GameplaySetupViewController) and, opened with the
 // settings button of the main menu, the settings (room adjustment, audio, graphics).
 //
@@ -82,7 +83,8 @@ component Tab {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -150,9 +152,10 @@ component ModifierCell {
     }
 
     touch := TouchArea {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
         enabled: root.item.supported;
 
-        clicked => {
+        clicked => { UiFx.click();
             root.toggled();
         }
     }
@@ -197,7 +200,8 @@ component Switch {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.checked = !root.checked;
             root.toggled();
         }
@@ -261,7 +265,8 @@ component StepButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -349,7 +354,8 @@ component Segment {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -377,7 +383,8 @@ component ActionButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -972,7 +979,8 @@ export component SettingsWindow inherits WindowBase {
                     border-color: i == root.color-slot ? #ffffff : #ffffff40;
 
                     TouchArea {
-                        clicked => {
+                        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                        clicked => { UiFx.click();
                             root.color-slot = i;
                             root.step("slot", 0);
                         }

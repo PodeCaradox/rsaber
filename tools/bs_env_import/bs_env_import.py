@@ -994,9 +994,10 @@ def write_glow_textures(pack_dir):
     return "glow.tex", len(texs)
 
 
-def tube_entry(node, comp, pos, rot, scale):
-    """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid."""
-    tube = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
+def tube_entry(node, comp, pos, rot, scale, light_id=None):
+    """Light tube (TubeBloomPrePassLightWithId) at the given transform, None if invalid.
+    With light_id, comp is the TubeBloomPrePassLight itself (a tube without id, e.g. the menu logo)."""
+    tube = comp if light_id is not None else comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
     if tube is None:
         return None
     length = tube["_length"] * scale[1]
@@ -1004,7 +1005,7 @@ def tube_entry(node, comp, pos, rot, scale):
     start = vadd(pos, qrot(rot, (0, -center * length, 0)))
     light_type = tube["__file"].deref(tube.get("_lightType"))
     entry = {
-        "light_id": comp["_ID"],
+        "light_id": light_id if light_id is not None else comp["_ID"],
         "pos": to_rs_v(start),
         "rot": to_rs_q(rot),
         "length": round(length, 4),
@@ -2040,9 +2041,52 @@ def all_scene_names(bundle_dir):
     return sorted(names)
 
 
+# Menu environment (Beat Saber: MainMenu scene, DefaultMenuEnvironment and MenuEnvironmentCore,
+# the dust around the camera), imported as the pack MenuEnvironment. The floor (BasicMenuGround)
+# and the fog ring are drawn by rsaber itself (they change with the menu lights).
+MENU_ENV_NAME = "MenuEnvironment"
+MENU_ENV_ROOTS = ("DefaultMenuEnvironment", "MenuEnvironmentCore", "DustPS")
+# The logo is drawn by rsaber's main menu window (ui/logo.png, see export_logo).
+MENU_ENV_SKIP = ("BasicMenuGround", "MenuFogRing", "MenuFogRing (1)", "Logo")
+# Light ids of the menu tubes without id (the neon letters of the logo): static colors.
+MENU_STATIC_LIGHT_ID = 1000
+
+
+def static_light_switch(light_id, srgb, intensity):
+    """A light which is on from the start with a fixed color (no event of the map switches it:
+    event -1). The light show uses color1 for lights which are on at the start."""
+    color = {"color": [round(srgb[0], 5), round(srgb[1], 5), round(srgb[2], 5)], "mul": [1.0, 1.0, 1.0, round(intensity, 5)]}
+    return {"event": -1, "light_id": light_id, "off_intensity": 0.0, "on_start": True, "color0": color, "color1": color}
+
+
+def menu_light_switches(scene):
+    """Colors of the menu lights: the default preset of the MenuLightsManager
+    (DefaultMenuLightsPreset: light id -> color of a ColorSO x intensity)."""
+    res = []
+    for n in scene.nodes:
+        for name, comp in n.comps:
+            if name != "MenuLightsManager":
+                continue
+            preset = comp["__file"].deref(comp.get("_defaultPreset"))
+            if preset is None:
+                continue
+            for pair in preset.get("_lightIdColorPairs", []):
+                c = pair.get("color", {})
+                if pair.get("_useScriptableObjectColor", 1):
+                    so = preset["__file"].deref(pair.get("baseColor"))
+                    c = (so or {}).get("_color", c)
+                res.append(static_light_switch(pair["lightId"], (c.get("r", 0.0), c.get("g", 0.0), c.get("b", 0.0)), pair.get("intensity", 1.0) * c.get("a", 1.0)))
+    return res
+
+
 def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
-    prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
-    scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
+    menu = scene_name == MENU_ENV_NAME
+    if menu:
+        bundles = sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle")))
+        scene_bundle = bundles[0] if bundles else None
+    else:
+        prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
+        scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
     if scene_bundle is None:
         print("  Scene bundle for {} not found, skipped.".format(scene_name))
         return False
@@ -2052,12 +2096,24 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     for path in shared_env_cache:
         env.load_bundle(path)
     bundle = env.load_bundle(scene_bundle)
-    assets_bundle = find_bundle(bundle_dir, prefix, "assets")
+    assets_bundle = None if menu else find_bundle(bundle_dir, prefix, "assets")
     if assets_bundle:
         env.load_bundle(assets_bundle)
 
-    scene_sf = scene_file_of(env, bundle, scene_name)
+    scene_sf = scene_file_of(env, bundle, "MainMenu" if menu else scene_name)
     scene = Scene(env, scene_sf)
+    static_switches = []
+    if menu:
+        def in_menu_env(n):
+            while n is not None:
+                if n.name in MENU_ENV_SKIP:
+                    return False
+                if n.name in MENU_ENV_ROOTS:
+                    return True
+                n = n.parent
+            return False
+        scene.nodes = [n for n in scene.nodes if in_menu_env(n)]
+        static_switches = menu_light_switches(scene)
     _GLOW_TEXTURES.update({"env": env, "list": [], "index": {}})
 
     colors = None
@@ -2173,6 +2229,22 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     # Lights (tubes).
 
+    static_tube_ids = {}  # id(node) -> light id (menu: tubes without id)
+    for node in scene.nodes:
+        if not menu or not node.active or has_comp(node, ("TubeBloomPrePassLightWithId",)):
+            continue
+        for name, comp in node.comps:
+            if name != "TubeBloomPrePassLight" or "_color" not in comp:
+                continue
+            light_id = MENU_STATIC_LIGHT_ID + len(static_tube_ids)
+            static_tube_ids[id(node)] = light_id
+            c = comp["_color"]
+            static_switches.append(static_light_switch(light_id, (c["r"], c["g"], c["b"]), comp.get("_colorAlphaMultiplier", 1.0) * c.get("a", 1.0)))
+            t = tube_entry(node, comp, node.pos, node.rot, node.scale, light_id)
+            if t is not None:
+                tubes.append(t)
+                tube_nodes.append(node)
+
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
             continue
@@ -2193,6 +2265,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     # Static geometry.
 
     mat_lights = material_lights(scene)
+    for node in scene.nodes:
+        light_id = static_tube_ids.get(id(node))
+        if light_id is not None:
+            mat_lights.setdefault(id(node), []).append((light_id, 1.0, "_Color"))
     scene.textures = TextureStore(env)
     scene.noise3d = Noise3DStore(env)
 
@@ -2326,7 +2402,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "meshes": store.meshes,
         "renderers": renderers,
         "tubes": tubes,
-        "light_switch": light_switch,
+        "light_switch": light_switch + static_switches,
         "groups": groups,
         "rings": rings,
         "light_groups": light_groups,
@@ -3049,7 +3125,7 @@ def _sprite_logo_parts(go, ox=0.0, oy=0.0, parts=None):
             continue
         tex = sprite["__file"].deref(sprite["m_RD"]["texture"])
         col = comp.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
-        parts.append((tex, (col["r"], col["g"], col["b"], col["a"]), x, y, sprite.get("m_PixelsToUnits", 100.0)))
+        parts.append((tex, (col["r"], col["g"], col["b"], col["a"]), x, y, sprite.get("m_PixelsToUnits", 100.0), go.get("m_Name", "")))
     for ch in tr["m_Children"]:
         ctr = tr["__file"].deref(ch)
         cgo = ctr["__file"].deref(ctr["m_GameObject"]) if ctr is not None else None
@@ -3095,16 +3171,21 @@ def export_logo(shared_bundles, bundle_dir, out_dir):
         cgo = ctr["__file"].deref(ctr["m_GameObject"]) if ctr is not None else None
         if cgo is not None:
             _sprite_logo_parts(cgo, 0.0, 0.0, parts)
-    imgs = []
-    for tex, col, x, y, ppu in parts:
+    def tint(img, col):
+        r, g, b, a = img.split()
+        lum = img.convert("L")
+        return Image.merge("RGBA", tuple(lum.point(lambda v, m=m: int(v * m + 0.5)) for m in col[:3]) + (a.point(lambda v: int(v * col[3] + 0.5)),))
+
+    # The E flickers (FlickeringNeonSign.SetOn(false): sprite color black), second image with the
+    # E off: ui/logo_e_off.png.
+    imgs, imgs_off = [], []
+    for tex, col, x, y, ppu, name in parts:
         img = _texture_rgba_image(env, tex) if tex is not None else None
         if img is None:
             continue
         img = img.transpose(Image.FLIP_TOP_BOTTOM)  # Unity rows start at the bottom.
-        r, g, b, a = img.split()
-        lum = img.convert("L")
-        tinted = Image.merge("RGBA", tuple(lum.point(lambda v, m=m: int(v * m + 0.5)) for m in col[:3]) + (a.point(lambda v: int(v * col[3] + 0.5)),))
-        imgs.append((tinted, x * ppu, y * ppu))
+        imgs.append((tint(img, col), x * ppu, y * ppu))
+        imgs_off.append((tint(img, (0.0, 0.0, 0.0, 1.0)) if name == "LogoE" else imgs[-1][0], x * ppu, y * ppu))
     if not imgs:
         print("  Logo sprites not readable")
         return
@@ -3113,15 +3194,21 @@ def export_logo(shared_bundles, bundle_dir, out_dir):
     max_x = max(px + im.width / 2 for im, px, py in imgs)
     min_y = min(py - im.height / 2 for im, px, py in imgs)
     max_y = max(py + im.height / 2 for im, px, py in imgs)
-    canvas = Image.new("RGBA", (int(round(max_x - min_x)), int(round(max_y - min_y))), (0, 0, 0, 0))
-    for im, px, py in imgs:
-        canvas.alpha_composite(im, (int(round(px - im.width / 2 - min_x)), int(round(max_y - (py + im.height / 2)))))
-    canvas = canvas.crop(canvas.getbbox() or (0, 0, canvas.width, canvas.height))
+    def compose(items):
+        canvas = Image.new("RGBA", (int(round(max_x - min_x)), int(round(max_y - min_y))), (0, 0, 0, 0))
+        for im, px, py in items:
+            canvas.alpha_composite(im, (int(round(px - im.width / 2 - min_x)), int(round(max_y - (py + im.height / 2)))))
+        return canvas
+    canvas = compose(imgs)
+    bbox = canvas.getbbox() or (0, 0, canvas.width, canvas.height)
+    canvas = canvas.crop(bbox)
+    canvas_off = compose(imgs_off).crop(bbox)
 
     ui_dir = os.path.join(out_dir, "ui")
     os.makedirs(ui_dir, exist_ok=True)
     canvas.save(os.path.join(ui_dir, "logo.png"))
-    print("  Logo: {}x{}".format(canvas.width, canvas.height))
+    canvas_off.save(os.path.join(ui_dir, "logo_e_off.png"))
+    print("  Logo: {}x{} (and the flickering E off)".format(canvas.width, canvas.height))
 
 
 CLASS_SPRITE = 213
@@ -3375,11 +3462,19 @@ def _write_clip_ogg(env, clip, player_dll, sound_dir, stem):
         return False
 
     fsb = bytes(data[res["m_Offset"]:res["m_Offset"] + res["m_Size"]])
-    ogg, _ = fsb5ogg.fsb5_to_ogg(fsb, fsb5ogg.SetupHeaders(player_dll))
-
     os.makedirs(sound_dir, exist_ok=True)
-    with open(os.path.join(sound_dir, stem + ".ogg"), "wb") as f:
-        f.write(ogg)
+    try:
+        ogg, _ = fsb5ogg.fsb5_to_ogg(fsb, fsb5ogg.SetupHeaders(player_dll))
+        with open(os.path.join(sound_dir, stem + ".ogg"), "wb") as f:
+            f.write(ogg)
+    except ValueError:
+        # Short sounds are stored as PCM (FSB5 mode 2): WAV.
+        import wave
+        with wave.open(os.path.join(sound_dir, stem + ".wav"), "wb") as w:
+            w.setnchannels(max(1, clip.get("m_Channels", 1)))
+            w.setsampwidth(2)
+            w.setframerate(clip.get("m_Frequency", 44100))
+            w.writeframes(fsb5_pcm16(fsb))
     with open(os.path.join(sound_dir, stem + ".json"), "w") as f:
         json.dump({"name": clip.get("m_Name", ""), "length": clip.get("m_Length", 0.0)}, f)
     return True
@@ -3397,12 +3492,13 @@ def export_results_sounds(bs_dir, bundle_dir, out_dir):
         return
 
     env = Environment()
-    for pattern in ("maincore_scenes_all_*.bundle", "maincore_assets_all_*.bundle", "sharedassets_assets_all_*.bundle"):
+    for pattern in ("maincore_scenes_all_*.bundle", "maincore_assets_all_*.bundle", "sharedassets_assets_all_*.bundle", "core_assets_all_*.bundle"):
         for path in sorted(glob.glob(os.path.join(bundle_dir, pattern))):
             env.load_bundle(path)
 
     cleared = None
     fireworks = []
+    clicks = []  # BasicUIAudioManager._clickSounds (menu buttons)
     for sf in env.files.values():
         for path_id, o in sf.objects.items():
             if o.class_id != 114:  # MonoBehaviour
@@ -3415,6 +3511,8 @@ def export_results_sounds(bs_dir, bundle_dir, out_dir):
                 cleared = sf.deref(mb["_levelClearedAudioClip"])
             if not fireworks and "_explosionClips" in mb and "_lightFlashDuration" in mb:  # FireworkItemController
                 fireworks = [c for c in (sf.deref(ref) for ref in mb["_explosionClips"]) if c is not None]
+            if not clicks and "_clickSounds" in mb and "_minPitch" in mb:  # BasicUIAudioManager
+                clicks = [c for c in (sf.deref(ref) for ref in mb["_clickSounds"]) if c is not None]
 
     sound_dir = os.path.join(out_dir, "sounds")
     written = []
@@ -3423,7 +3521,10 @@ def export_results_sounds(bs_dir, bundle_dir, out_dir):
     for i, clip in enumerate(fireworks):
         if _write_clip_ogg(env, clip, player_dll, sound_dir, "Fireworks{}".format(i + 1)):
             written.append(clip.get("m_Name", ""))
-    print("  Results sounds: {}".format(", ".join(written) if written else "not found"))
+    for i, clip in enumerate(clicks):
+        if _write_clip_ogg(env, clip, player_dll, sound_dir, "UIClick{}".format(i + 1)):
+            written.append("UIClick{}".format(i + 1))
+    print("  Results and menu sounds: {}".format(", ".join(written) if written else "not found"))
 
 
 def main():
@@ -3457,6 +3558,10 @@ def main():
                 ok += 1
         except Exception as e:
             print("  {} failed: {}".format(name, e))
+    try:
+        import_env(args.bs_dir, bundle_dir, MENU_ENV_NAME, args.out_dir, shared_env)
+    except Exception as e:
+        print("  {} failed: {}".format(MENU_ENV_NAME, e))
     try:
         export_models(shared, bundle_dir, args.out_dir)
     except Exception as e:
