@@ -2016,6 +2016,30 @@ def scene_file_of(env, bundle, scene_name):
     return max(scene_files, key=lambda sf: sum(1 for o in sf.objects.values() if o.class_id == CLASS_GAMEOBJECT))
 
 
+def all_scene_names(bundle_dir):
+    """Names of all environment scenes of the installation (from the scene paths in the
+    AssetBundle objects of the scene bundles), e.g. "WeaveEnvironment"."""
+    names = set()
+    for path in sorted(scene_bundles(bundle_dir).values()):
+        try:
+            env = Environment()
+            bundle = env.load_bundle(path)
+            for name in bundle.files:
+                sf = env.files.get(name.lower())
+                if sf is None:
+                    continue
+                for pid, o in sf.objects.items():
+                    if o.class_id != CLASS_ASSETBUNDLE:
+                        continue
+                    for entry in sf.read(pid).get("m_SceneHashes", []):
+                        stem = os.path.splitext(os.path.basename(entry.get("first", "")))[0]
+                        if stem.lower().endswith("environment"):
+                            names.add(stem)
+        except Exception as e:
+            print("  {}: {}".format(os.path.basename(path), e))
+    return sorted(names)
+
+
 def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     prefix = SCENE_ALIASES.get(scene_name, scene_name.lower())
     scene_bundle = find_bundle(bundle_dir, prefix, "scenes")
@@ -3408,6 +3432,7 @@ def main():
     ap.add_argument("out_dir", nargs="?", default="environments", help="Output directory (default: environments)")
     ap.add_argument("envs", nargs="*", help="Environment scene names (default: {})".format(", ".join(DEFAULT_ENVS)))
     ap.add_argument("--list", action="store_true", help="List available environment bundles")
+    ap.add_argument("--all", action="store_true", help="Import all environments of the installation")
     args = ap.parse_args()
 
     bundle_dir = find_bundle_dir(args.bs_dir)
@@ -3422,6 +3447,8 @@ def main():
     shared_env = shared + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle")))
 
     envs = args.envs or DEFAULT_ENVS
+    if args.all:
+        envs = all_scene_names(bundle_dir) or DEFAULT_ENVS
     ok = 0
     print("Importing {} from {} ...".format(", ".join(envs), bundle_dir))
     for name in envs:

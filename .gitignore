@@ -12,3 +12,6 @@ environments/
 
 # tools/gamecheck build output
 /tools/gamecheck/target
+
+# Files for the Steam Frame (tools/frame): build, maps, imported Beat Saber data (never commit)
+/frame-data/
