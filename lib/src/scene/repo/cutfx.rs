@@ -4,7 +4,10 @@
 //
 // - Sparkles: fly in the cut plane, in an arc of 130 degrees in the direction of the swing.
 // - Explosion: short streaks in all directions.
-// - Core: one bright streak along the swing, moving with the speed of the saber.
+// Both are drawn like Beat Saber's material Sparkle (see p_particle.wgsl, PARTICLE_MODE_SPARKLE):
+// faint close to the eye (CLOSE_TO_CAMERA_DISAPPEAR), squared alpha, white boost.
+// The core (ExplosionCore) and ExplosionPrePassBloom are inactive game objects in Beat Saber's
+// prefabs (GameCore and the gameplay core prefabs), so they are not shown.
 //
 // Also the burn marks of the sabers on the floor (SaberBurnMarkArea, SaberBurnMarkSparkles), see
 // BurnFx, with their sparkles.
@@ -14,7 +17,7 @@ use std::rc::Rc;
 use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::render::burnmark::BurnMarkSharedRc;
-use crate::render::model::{BURNMARK_MODE_BILLBOARD, BURNMARK_MODE_GLOW, BURNMARK_MODE_WALL_X, BURNMARK_MODE_WALL_Y, BsModels, Color, ModelRegistry, TubeLight, TubeLightParam};
+use crate::render::model::{BURNMARK_MODE_BILLBOARD, BURNMARK_MODE_GLOW, BURNMARK_MODE_WALL_X, BURNMARK_MODE_WALL_Y, Billboard, BillboardParam, BsModels, Color, ModelRegistry, PARTICLE_MODE_SPARKLE, TubeLight, TubeLightParam};
 
 use super::bombfx::BombFx;
 use super::burnfx::{BurnFx, GlowEmitter, clash_color};
@@ -23,7 +26,7 @@ use super::debrisfx::DebrisFx;
 type V3 = Vector3<f32>;
 
 // Beat Saber: the particle systems of the sparkles and the explosion hold 500 particles each
-// (maxNumParticles), the core 10, plus the burn mark sparkles.
+// (maxNumParticles), plus the burn mark sparkles.
 const MAX_PARTICLES: usize = 500 + 500 + 10 + BURN_SPARKLE_MAX + 2 * WALL_MAX;
 
 // Stretched particles: length = size * length scale + speed * velocity scale.
@@ -52,13 +55,6 @@ const EXPLOSION_SPEED: (f32, f32) = (8.0, 10.0); // [m/s]
 const EXPLOSION_LIFETIME: (f32, f32) = (0.3, 0.6); // [s]
 const EXPLOSION_RADIUS: f32 = 0.25; // [m]
 const EXPLOSION_LENGTH_SCALE: f32 = 3.0;
-
-// Core streak.
-const CORE_LIFETIME: f32 = 0.4; // [s]
-const CORE_WIDTH: f32 = 0.1; // [m]
-const CORE_LENGTH: f32 = 1.6; // [m]
-const CORE_OFFSET: f32 = 0.75; // [m] (behind the cut point)
-const CORE_START_LENGTH: f32 = 0.473; // Relative length at the start.
 
 // Bomb explosion (Beat Saber: BombExplosionEffect HD, _explosionPS with the material Sparkle):
 // white streaks from a sphere around the bomb, moving outwards. The debris is in BombFx.
@@ -115,20 +111,16 @@ const BURN_SPARKLE_LIMIT: (f32, f32) = (0.1, 0.3); // Speed limit [m/s], dampen
 // the fraction "dampen"; frame rate independent (rsaber's assumption: per 1/30 s).
 const LIMIT_DAMPEN_RATE: f32 = 30.0; // [1/s]
 
-// Beat Saber: the particle colors have an alpha of 0.5.
-const GAIN: f32 = 0.5;
+// Beat Saber: the start color of the cut particles is the note color (Color32, so clamped to
+// 0..1, used as it is: the renderers don't convert it to linear) with an alpha of 0.5
+// (NoteCutCoreEffectsSpawner.SpawnNoteCutEffect).
+const CUT_ALPHA: f32 = 0.5;
 
-#[derive(Clone, Copy)]
-enum Shape {
-    Streak, // Stretched along the velocity, the head is at the position.
-    Core, // Centered at the position, growing.
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Sparkle, // Cut sparkles: moves with noise, alpha 0 -> 1 (3 %) -> 0.
     Explosion, // Cut explosion: alpha 0 until 4.1 %, 1 at 6.8 %, then -> 0.
-    Core, // Cut core: alpha 1 -> 0.251 (49.1 %) -> 0.
     WallSparkle, // Saber in a wall: falls, limited speed, alpha 0 until 8.8 %, 1 at 9.7 %, -> 0 (squared).
     Bomb, // Moves straight, fades in and out (squared alpha).
     BurnSparkle, // Falls, stretched along the velocity, fades out squared.
@@ -142,7 +134,7 @@ impl Kind {
             Kind::BurnSparkle => Some((BURN_SPARKLE_GRAVITY, BURN_SPARKLE_VELOCITY_SCALE)),
             Kind::ClashSparkle => Some((CLASH_GRAVITY, CLASH_VELOCITY_SCALE)),
             Kind::WallSparkle => Some((WALL_GRAVITY, WALL_VELOCITY_SCALE)),
-            Kind::Sparkle | Kind::Explosion | Kind::Core | Kind::Bomb => None,
+            Kind::Sparkle | Kind::Explosion | Kind::Bomb => None,
         }
     }
 
@@ -159,7 +151,6 @@ impl Kind {
 #[derive(Clone, Copy)]
 struct Particle {
     kind: Kind,
-    shape: Shape,
     pos: V3,
     vel: V3,
     dir: V3,
@@ -173,6 +164,7 @@ struct Particle {
 
 pub struct CutFx {
     lights: Box<[Rc<TubeLight>]>,
+    sparkles: Box<[Rc<Billboard>]>, // Cut sparkles and explosion (same slots as the lights)
     particles: Vec<Option<Particle>>,
     next: usize,
     random: u32,
@@ -199,11 +191,18 @@ impl CutFx {
             light
         }));
 
+        let sparkles = Box::from_iter((0..MAX_PARTICLES).map(|_| {
+            let sparkle = model_reg.create(BillboardParam::new());
+            sparkle.set_visible(false);
+            sparkle
+        }));
+
         let burn = BurnFx::new(model_reg, burn_marks, saber_colors);
         let clash_glow = GlowEmitter::new(model_reg, burn_marks.get_view(), BURNMARK_MODE_BILLBOARD, 0x3C6E_F372);
 
         Self {
             lights,
+            sparkles,
             particles: vec![None; MAX_PARTICLES],
             next: 0,
             random: 0x9E37_79B9,
@@ -285,7 +284,6 @@ impl CutFx {
 
         self.spawn(Particle {
             kind,
-            shape: Shape::Streak,
             pos,
             vel,
             dir,
@@ -302,7 +300,7 @@ impl CutFx {
     // counts: sparkles and explosion particles (CUT_COUNTS_NOTE, CUT_COUNTS_LINK).
     #[expect(clippy::too_many_arguments)]
     pub fn spawn_note_cut(&mut self, point: &V3, normal: &V3, saber_dir: &V3, saber_speed: f32, color: &Color, lifetime_mul: f32, (sparkle_count, explosion_count): (usize, usize)) {
-        let color = color.0;
+        let color = color.0.map(|c| c.clamp(0.0, 1.0));
 
         let up = if saber_dir.magnitude2() > 0.5 { *saber_dir } else { V3::unit_z() };
         let right = up.cross(*normal);
@@ -333,22 +331,6 @@ impl CutFx {
 
             self.spawn_streak(Kind::Explosion, pos, dir * speed, lifetime, SPARKLE_SIZE, EXPLOSION_LENGTH_SCALE, color);
         }
-
-        // Core.
-
-        self.spawn(Particle {
-            kind: Kind::Core,
-            shape: Shape::Core,
-            pos: point - up * CORE_OFFSET,
-            vel: up * saber_speed,
-            dir: up,
-            age: 0.0,
-            lifetime: CORE_LIFETIME,
-            width: CORE_WIDTH,
-            length: CORE_LENGTH,
-            color,
-            owner: 0,
-        });
     }
 
     pub fn spawn_bomb_explosion(&mut self, point: &V3) {
@@ -360,8 +342,7 @@ impl CutFx {
 
             self.spawn(Particle {
                 kind: Kind::Bomb,
-                shape: Shape::Streak,
-                pos,
+                    pos,
                 vel: dir * speed,
                 dir,
                 age: 0.0,
@@ -405,8 +386,7 @@ impl CutFx {
 
             self.spawn(Particle {
                 kind: Kind::ClashSparkle,
-                shape: Shape::Streak,
-                pos,
+                    pos,
                 vel: dir * speed,
                 dir,
                 age: 0.0,
@@ -463,8 +443,7 @@ impl CutFx {
             self.wall_sparkles[saber] += 1;
             self.spawn(Particle {
                 kind: Kind::WallSparkle,
-                shape: Shape::Streak,
-                pos: point,
+                    pos: point,
                 vel: dir * speed,
                 dir,
                 age: 0.0,
@@ -528,7 +507,6 @@ impl CutFx {
 
         self.spawn(Particle {
             kind: Kind::BurnSparkle,
-            shape: Shape::Streak,
             pos,
             vel: dir * speed,
             dir,
@@ -553,7 +531,7 @@ impl CutFx {
             bomb.update(dt);
         }
 
-        for (slot, light) in self.particles.iter_mut().zip(self.lights.iter()) {
+        for ((slot, light), sparkle) in self.particles.iter_mut().zip(self.lights.iter()).zip(self.sparkles.iter()) {
             let Some(particle) = slot else {
                 continue;
             };
@@ -569,6 +547,7 @@ impl CutFx {
 
                 *slot = None;
                 light.set_visible(false);
+                sparkle.set_visible(false);
                 continue;
             }
 
@@ -596,8 +575,22 @@ impl CutFx {
             }
 
             let t = particle.age / particle.lifetime;
+            let tail = particle.pos - particle.dir * particle.length;
+
+            if matches!(particle.kind, Kind::Sparkle | Kind::Explosion) {
+                // Beat Saber's material Sparkle (stretched billboard), see p_particle.wgsl.
+                let c = particle.color;
+                let alpha = CUT_ALPHA * cut_alpha(particle.kind, t);
+                sparkle.set_stretched(&tail, &(particle.dir * particle.length), particle.width, &[c[0], c[1], c[2], alpha], PARTICLE_MODE_SPARKLE);
+                sparkle.set_visible(true);
+                light.set_visible(false);
+                continue;
+            }
+
+            sparkle.set_visible(false);
+
             let fade = match particle.kind {
-                Kind::Sparkle | Kind::Explosion | Kind::Core => cut_alpha(particle.kind, t) * GAIN,
+                Kind::Sparkle | Kind::Explosion => unreachable!(),
                 Kind::WallSparkle => {
                     let a = cut_alpha(Kind::WallSparkle, t);
                     a * a
@@ -618,21 +611,8 @@ impl CutFx {
 
             let rot = Quaternion::from_arc(V3::unit_z(), particle.dir, None);
 
-            match particle.shape {
-                Shape::Streak => {
-                    let tail = particle.pos - particle.dir * particle.length;
-
-                    light.set_glow_param([0.35, 0.7, 0.6, 0.3]);
-                    light.set_transform(&V3::new(particle.width, particle.width, particle.length), &rot, &tail);
-                },
-                Shape::Core => {
-                    let length = particle.length * (CORE_START_LENGTH + (1.0 - CORE_START_LENGTH) * t);
-                    let tail = particle.pos - particle.dir * (length * 0.5);
-
-                    light.set_glow_param([0.25, 0.9, 0.5, 0.45]);
-                    light.set_transform(&V3::new(particle.width, particle.width, length), &rot, &tail);
-                },
-            }
+            light.set_glow_param([0.35, 0.7, 0.6, 0.3]);
+            light.set_transform(&V3::new(particle.width, particle.width, particle.length), &rot, &tail);
 
             light.set_visible(true);
         }
@@ -660,7 +640,6 @@ fn cut_alpha(kind: Kind, t: f32) -> f32 {
     match kind {
         Kind::Sparkle => keys(t, &[(0.0, 0.0), (0.03, 1.0), (1.0, 0.0)]),
         Kind::Explosion => keys(t, &[(0.041, 0.0), (0.068, 1.0), (1.0, 0.0)]),
-        Kind::Core => keys(t, &[(0.0, 1.0), (0.491, 0.251), (1.0, 0.0)]),
         // ObstacleSaberSparkleEffect SparklePS: color over lifetime.
         Kind::WallSparkle => keys(t, &[(0.088, 0.0), (0.097, 1.0), (1.0, 0.0)]),
         _ => 1.0 - t,
@@ -732,10 +711,33 @@ mod tests {
         assert!((cut_alpha(Kind::Sparkle, 0.515) - 0.5).abs() < 1.0e-3);
         assert_eq!(cut_alpha(Kind::Explosion, 0.02), 0.0);
         assert!((cut_alpha(Kind::Explosion, 0.068) - 1.0).abs() < 1.0e-6);
-        assert!((cut_alpha(Kind::Core, 0.491) - 0.251).abs() < 1.0e-6);
-        assert!(cut_alpha(Kind::Core, 1.0).abs() < 1.0e-6);
         assert_eq!(cut_alpha(Kind::WallSparkle, 0.05), 0.0);
         assert!((cut_alpha(Kind::WallSparkle, 0.097) - 1.0).abs() < 1.0e-6);
+    }
+
+    // Reference of p_particle.wgsl (PARTICLE_MODE_SPARKLE): contribution of a sparkle pixel.
+    fn sparkle_rgb(color: [f32; 3], vertex_alpha: f32, tex_alpha: f32, depth: f32) -> [f32; 3] {
+        let close = ((depth - 0.5) * 0.5).clamp(0.0, 1.0);
+        let a0 = close * vertex_alpha * 3.0 * tex_alpha;
+        let a = a0 * a0.clamp(0.0, 1.0);
+        let boost = a * a * 1.5 - 0.1;
+        color.map(|c| (c * a + boost).clamp(0.0, 1.0) * a.clamp(0.0, 1.0))
+    }
+
+    #[test]
+    fn sparkle_shading() {
+        let red = [0.784, 0.078, 0.078];
+        let peak = CUT_ALPHA * cut_alpha(Kind::Sparkle, 0.03); // 0.5
+        // Close to the eye (CLOSE_TO_CAMERA_DISAPPEAR): nothing within 0.5 m.
+        assert_eq!(sparkle_rgb(red, peak, 0.827, 0.5), [0.0; 3]);
+        // At 1 m only a faint glow, at 3 m (full) bright with the white boost.
+        let near = sparkle_rgb(red, peak, 0.827, 1.0);
+        let far = sparkle_rgb(red, peak, 0.827, 3.0);
+        assert!(near[0] < 0.01, "{near:?}");
+        assert!(far[0] > 0.9 && far[1] > 0.5, "{far:?}");
+        // Fading out: the squared alpha drops faster than the gradient.
+        let half = sparkle_rgb(red, CUT_ALPHA * cut_alpha(Kind::Sparkle, 0.515), 0.827, 3.0);
+        assert!(half[0] < far[0] * 0.5, "{half:?}");
     }
 
     #[test]

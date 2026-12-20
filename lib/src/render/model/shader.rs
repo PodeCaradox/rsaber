@@ -1179,10 +1179,17 @@ impl InstBurnMarkBuf {
 
 // Small additive billboard facing the eye, like Beat Saber's CustomParticles with Unity's
 // default particle texture (see p_particle.wgsl).
-const INST_PARTICLE_ATTRS: [VertexAttribute; 2] = vertex_attr_array![ // See vertex shader->@location().
+const INST_PARTICLE_ATTRS: [VertexAttribute; 3] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x4, // pos, size
     9 => Float32x4, // color (rgb premultiplied by the intensity), alpha
+    10 => Float32x4, // stretch: vector from the tail to the head, mode (PARTICLE_MODE_*)
 ];
+
+// Round soft dot (Unity's default particle texture).
+pub const PARTICLE_MODE_DOT: f32 = 0.0;
+// Stretched billboard of the cut sparkles (Beat Saber: material Sparkle, Custom/CustomParticles
+// with CLOSE_TO_CAMERA_DISAPPEAR, SQUARE_ALPHA, VERTEX_COLOR, _WHITEBOOSTTYPE_ALWAYS).
+pub const PARTICLE_MODE_SPARKLE: f32 = 1.0;
 
 pub struct InstParticle;
 
@@ -1206,6 +1213,7 @@ impl InstParticle {
 pub struct InstParticleBuf {
     pos_size: [f32; 4],
     color: [f32; 4],
+    stretch: [f32; 4],
 }
 
 impl InstParticleBuf {
@@ -1213,6 +1221,16 @@ impl InstParticleBuf {
         Self {
             pos_size: [pos.x, pos.y, pos.z, size],
             color: *color,
+            stretch: [0.0, 0.0, 0.0, PARTICLE_MODE_DOT],
+        }
+    }
+
+    // Stretched billboard from tail to tail + stretch, width: size.
+    pub fn fill_stretched(tail: &Vector3<f32>, stretch: &Vector3<f32>, width: f32, color: &[f32; 4], mode: f32) -> Self {
+        Self {
+            pos_size: [tail.x, tail.y, tail.z, width],
+            color: *color,
+            stretch: [stretch.x, stretch.y, stretch.z, mode],
         }
     }
 }

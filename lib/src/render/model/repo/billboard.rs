@@ -6,7 +6,7 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{InstParticleBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{PARTICLE_MODE_DOT, InstParticleBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, VertexPos, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Small particle: additive quad facing the eye with a soft round dot, see p_particle.wgsl.
@@ -66,6 +66,8 @@ struct Inner {
     pos: Vector3<f32>,
     size: f32,
     color: [f32; 4],
+    stretch: Vector3<f32>,
+    mode: f32,
 }
 
 impl Billboard {
@@ -76,6 +78,8 @@ impl Billboard {
                 pos: Vector3::zero(),
                 size: 0.0,
                 color: [0.0; 4],
+                stretch: Vector3::zero(),
+                mode: PARTICLE_MODE_DOT,
             }),
         }
     }
@@ -92,6 +96,18 @@ impl Billboard {
         inner.pos = *pos;
         inner.size = size;
         inner.color = *color;
+        inner.mode = PARTICLE_MODE_DOT;
+    }
+
+    // Stretched billboard (PARTICLE_MODE_SPARKLE) from tail to tail + stretch. color: rgb
+    // (vertex color), alpha (vertex alpha).
+    pub fn set_stretched(&self, tail: &Vector3<f32>, stretch: &Vector3<f32>, width: f32, color: &[f32; 4], mode: f32) {
+        let mut inner = self.inner.borrow_mut();
+        inner.pos = *tail;
+        inner.size = width;
+        inner.color = *color;
+        inner.stretch = *stretch;
+        inner.mode = mode;
     }
 }
 
@@ -104,6 +120,10 @@ impl Model for Billboard {
 
     fn fill_particle(&self, _inst_index: u16) -> InstParticleBuf {
         let inner = self.inner.borrow();
-        InstParticleBuf::fill(&inner.pos, inner.size, &inner.color)
+        if inner.mode == PARTICLE_MODE_DOT {
+            InstParticleBuf::fill(&inner.pos, inner.size, &inner.color)
+        } else {
+            InstParticleBuf::fill_stretched(&inner.pos, &inner.stretch, inner.size, &inner.color, inner.mode)
+        }
     }
 }
