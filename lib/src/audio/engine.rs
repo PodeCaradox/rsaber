@@ -127,11 +127,19 @@ impl AudioEngine {
         let mut source_buf = Vec::from_iter(iter::repeat_n(0.0, CHANNELS as usize * sample_rate as usize));
         let mut frame_count = 0_u64;
         let simd_arch = simd::get_simd_arch();
+        let mut latency_smoother = crate::audio::LatencySmoother::new();
 
         // Build output stream.
 
-        device.build_output_stream(*config, move |buf: &mut [f32], _| {
+        device.build_output_stream(*config, move |buf: &mut [f32], info| {
             let buf_len = buf.len();
+
+            // Latency reported by the sound system (see audio/latency.rs): the delay from the
+            // callback to the playback plus this buffer, the audio clock already compensates it.
+            let ts = info.timestamp();
+            let latency = crate::audio::buffer_latency(ts.callback.as_nanos(), ts.playback.as_nanos(), buf_len / CHANNELS as usize, sample_rate);
+            crate::audio::set_reported_latency(latency_smoother.update(latency));
+
             assert!(buf_len <= source_buf.len());
             let source_buf_sl = &mut source_buf.as_mut_slice()[..buf_len];
 

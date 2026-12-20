@@ -123,6 +123,11 @@ pub struct Settings {
     // the platform default is used (SettingPresets: 0 for standalone, Quest 0.09..0.112).
     pub audio_latency_override: bool,
     pub audio_latency: f32,
+    // "Audiolatenz automatisch" (rsaber, not in Beat Saber): the latency reported by the sound
+    // system (PipeWire, e.g. Bluetooth codec and transport) is compensated by the audio clock
+    // (see audio/latency.rs). Off: the reported latency is not compensated (only the platform
+    // default or the override).
+    pub audio_latency_auto: bool,
     pub volume: f32, // Beat Saber "Lautstärke" (audio settings, 0..1).
     pub saber_trail_intensity: f32, // Beat Saber "Intensität der Säbelspur" (0..1).
     pub custom_saber: String, // Imported custom saber (directory name in environments/sabers), empty: the default saber.
@@ -173,7 +178,7 @@ pub const AUDIO_LATENCY_MAX: f32 = 0.3; // [s]
 pub const AUDIO_LATENCY_DEFAULT: f32 = 0.0; // [s] SettingPresets.kStandalone / kStandaloneMobileGPU
 pub const AUDIO_LATENCY_STEP: f32 = 0.005; // [s]
 
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 
 // Values needed every frame (room adjustment), without cloning all settings.
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +206,7 @@ impl Default for Settings {
             sfx_volume: 0.7,
             audio_latency_override: false,
             audio_latency: 0.0,
+            audio_latency_auto: true,
             volume: 1.0,
             saber_trail_intensity: 0.5,
             custom_saber: String::new(),
@@ -251,7 +257,12 @@ impl Settings {
     // Audio latency used for the song time [s] (Beat Saber: SettingValidations.AdjustAudioSettings,
     // the platform default without override, clamped to 0..0.3).
     pub fn effective_audio_latency(&self) -> f32 {
-        if self.audio_latency_override { self.audio_latency.clamp(0.0, AUDIO_LATENCY_MAX) } else { AUDIO_LATENCY_DEFAULT }
+        // The audio clock already compensates the latency reported by the sound system; without
+        // "Audiolatenz automatisch" that compensation is undone. Override and default are added like
+        // in Beat Saber (song time = audio time − latency).
+        let manual = if self.audio_latency_override { self.audio_latency.clamp(0.0, AUDIO_LATENCY_MAX) } else { AUDIO_LATENCY_DEFAULT };
+        let reported = if self.audio_latency_auto { 0.0 } else { -crate::audio::reported_latency().unwrap_or(0.0) };
+        manual + reported
     }
 
     pub fn get() -> Settings {
@@ -301,6 +312,10 @@ impl Settings {
 
         if self.version < 2 {
             self.foveation_eye_tracked = true; // Steam Frame: eye tracked foveation on by default.
+        }
+
+        if self.version < 3 {
+            self.audio_latency_auto = true; // Measured latency of the sound system compensated.
         }
 
         self.version = SETTINGS_VERSION;

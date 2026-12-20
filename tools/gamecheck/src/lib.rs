@@ -16,3 +16,6 @@ pub mod animcurve;
 
 #[path = "../../../lib/src/scene/repo/pausefx.rs"]
 pub mod pausefx;
+
+#[path = "../../../lib/src/audio/latency.rs"]
+pub mod latency;

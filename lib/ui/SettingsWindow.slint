@@ -410,6 +410,16 @@ export component SettingsWindow inherits WindowBase {
     in property<string> sfx-text: "70 %";
     in-out property<bool> audio-latency-override: false;
     in property<string> audio-latency-text: "0 ms";
+    in-out property<bool> audio-latency-auto: true;
+    in property<string> audio-latency-system-text: "";
+    // Beat Saber's VisualMetronome (shown with "Audiolatenz überschreiben"): position of the moving
+    // ticker (0..1) and size of the center ticker [UI units].
+    in property<float> metronome-pos: 0;
+    in property<float> metronome-w: 1.2;
+    in property<float> metronome-h: 1.2;
+    // Tap test "Latenz messen": 0 idle, 1 running, 2 result (apply or cancel), 3 failed.
+    in property<int> latency-test-state: 0;
+    in property<string> latency-test-text: "";
     in-out property<bool> reduce-debris: false;
     in-out property<bool> no-huds: false;
     in-out property<bool> advanced-hud: false;
@@ -453,6 +463,8 @@ export component SettingsWindow inherits WindowBase {
     callback toggle-modifier(int);
     callback step(string, int); // Setting id, direction (-1, 1)
     callback measure-height();
+    callback latency-test(string); // "start", "apply", "cancel"
+    callback tab-changed(int);
     callback reset-room();
 
     VerticalLayout {
@@ -469,6 +481,7 @@ export component SettingsWindow inherits WindowBase {
 
                 clicked => {
                     root.tab = 0;
+                    root.tab-changed(0);
                 }
             }
 
@@ -478,6 +491,7 @@ export component SettingsWindow inherits WindowBase {
 
                 clicked => {
                     root.tab = 1;
+                    root.tab-changed(1);
                 }
             }
 
@@ -487,6 +501,7 @@ export component SettingsWindow inherits WindowBase {
 
                 clicked => {
                     root.tab = 2;
+                    root.tab-changed(2);
                 }
             }
 
@@ -496,6 +511,7 @@ export component SettingsWindow inherits WindowBase {
 
                 clicked => {
                     root.tab = 3;
+                    root.tab-changed(3);
                 }
             }
         }
@@ -645,6 +661,28 @@ export component SettingsWindow inherits WindowBase {
 
                 Separator {}
 
+                // rsaber: latency reported by the sound system (PipeWire, e.g. Bluetooth), compensated
+                // by the audio clock.
+                ToggleRow {
+                    label: "Audiolatenz automatisch";
+                    checked <=> root.audio-latency-auto;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Text {
+                    height: 5 * LocalConst.unit;
+                    text: root.audio-latency-system-text;
+                    color: #ffffff80;
+                    font-family: Const.bs-font-slanted;
+                    font-size: 30px;
+                    vertical-alignment: center;
+                }
+
+                Separator {}
+
                 // Beat Saber (Einstellungen, Audio): "Audiolatenz überschreiben" and "Audiolatenz".
                 ToggleRow {
                     label: "Audiolatenz überschreiben";
@@ -663,6 +701,93 @@ export component SettingsWindow inherits WindowBase {
 
                     step(dir) => {
                         root.step("latency", dir);
+                    }
+                }
+
+                // Beat Saber's VisualMetronome (AudioLatencyViewController, only with the override):
+                // the moving ticker turns on each click, the center ticker flashes. Padding 2 units
+                // left and right, row height 4 units.
+                if root.audio-latency-override: Rectangle {
+                    height: 4 * LocalConst.unit;
+
+                    Rectangle {
+                        y: (parent.height - 0.2 * LocalConst.unit) / 2;
+                        height: 0.2 * LocalConst.unit;
+                        background: #ffffff26;
+                    }
+
+                    Rectangle {
+                        x: (parent.width - root.metronome-w * LocalConst.unit) / 2;
+                        y: (parent.height - root.metronome-h * LocalConst.unit) / 2;
+                        width: root.metronome-w * LocalConst.unit;
+                        height: root.metronome-h * LocalConst.unit;
+                        background: #ffffff;
+                    }
+
+                    Rectangle {
+                        x: 2 * LocalConst.unit + root.metronome-pos * (parent.width - 4 * LocalConst.unit) - 0.6 * LocalConst.unit;
+                        y: (parent.height - 1.2 * LocalConst.unit) / 2;
+                        width: 1.2 * LocalConst.unit;
+                        height: 1.2 * LocalConst.unit;
+                        background: LocalConst.positive;
+                    }
+                }
+
+                // Beat Saber: SETTINGS_AUDIO_LATENCY_INFO.
+                if root.audio-latency-override: Text {
+                    text: "Durch diese Einstellung kannst du eine Audioverzögerung deines Soundsystems ausgleichen. Passe den Latenzwert an, um Audio und Video zu synchronisieren. Nutze immer dein Headset für diese Kalibrierung.";
+                    wrap: word-wrap;
+                    color: #ffffff80;
+                    font-family: Const.bs-font-slanted;
+                    font-size: 28px;
+                }
+
+                // rsaber: tap test, the median offset of trigger presses to the heard clicks.
+                HorizontalLayout {
+                    spacing: 1 * LocalConst.unit;
+                    height: 7 * LocalConst.unit;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.latency-test-text;
+                        color: #ffffff;
+                        font-family: Const.bs-font-slanted;
+                        font-size: 32px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.latency-test-state == 0 || root.latency-test-state == 3: ActionButton {
+                        y: 0.5 * LocalConst.unit;
+                        horizontal-stretch: 0;
+                        width: 22 * LocalConst.unit;
+                        text: "LATENZ MESSEN";
+
+                        clicked => {
+                            root.latency-test("start");
+                        }
+                    }
+
+                    if root.latency-test-state == 2: ActionButton {
+                        y: 0.5 * LocalConst.unit;
+                        horizontal-stretch: 0;
+                        width: 16 * LocalConst.unit;
+                        text: "ANWENDEN";
+
+                        clicked => {
+                            root.latency-test("apply");
+                        }
+                    }
+
+                    if root.latency-test-state == 2: ActionButton {
+                        y: 0.5 * LocalConst.unit;
+                        horizontal-stretch: 0;
+                        width: 16 * LocalConst.unit;
+                        text: "ABBRECHEN";
+
+                        clicked => {
+                            root.latency-test("cancel");
+                        }
                     }
                 }
 

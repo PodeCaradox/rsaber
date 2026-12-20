@@ -1,3 +1,6 @@
+mod click;
+pub use click::*;
+
 mod duration;
 pub use duration::*;
 
@@ -9,6 +12,9 @@ pub use fader::*;
 
 mod file;
 pub use file::*;
+
+mod latency;
+pub use latency::*;
 
 mod hitsound;
 pub use hitsound::*;

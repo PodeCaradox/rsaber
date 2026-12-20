@@ -9,13 +9,13 @@ use url::Url;
 
 use crate::APP_VERSION;
 use crate::asset::{AssetFileBox, AssetManagerRc, BytesAssetFile};
-use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioPitch, AudioVolume, SongPreviewPlayer};
+use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioPitch, AudioTimestamp, AudioVolume, ClickTrack, ClickTrackHandle, SongPreviewPlayer, TapResult, VisualMetronome, analyze_taps, reported_latency, tap_click_times, TAP_CLICKS, TAP_SKIP};
 use crate::mailbox::{self, Receiver, TryRecvError};
 use crate::net::{DEBOUNCE, Debounce, rate_limited_message, AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::model::*;
-use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, create_saber};
+use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, ScenePoseScroll, create_saber};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
 use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
 use crate::settings::{AUDIO_LATENCY_MAX, AUDIO_LATENCY_STEP, EnvEffects, Settings, get_highscore, update_highscore};
@@ -173,6 +173,8 @@ pub struct Menu {
     main_menu_window: Rc<Window>,
     main_menu_rx: Receiver<MainMenuMessage>,
     head_height_mutex: Arc<Mutex<Option<f32>>>,
+    latency_ui_mutex: Arc<Mutex<LatencyUiShared>>,
+    settings_mode: std::cell::Cell<i32>, // Mode of the settings window (see set_settings_mode).
     saber_l: Rc<Saber>,
     saber_r: Rc<Saber>,
     pointer: Rc<Pointer>,
@@ -187,6 +189,99 @@ struct Inner {
     last_update_opt: Option<std::time::Instant>,
     volume_check: u32, // Frames until the volume setting is read again.
     results_fx: ResultsFx,
+    latency: LatencyCalibration,
+}
+
+// Audio latency settings (tab "SPIELEROPTIONEN" of the level selection): the requests of the
+// window (UI thread) to the menu.
+#[derive(Default)]
+struct LatencyUiShared {
+    tab: i32,
+    requests: Vec<String>,
+}
+
+// Beat Saber's VisualMetronome with its sound while "Audiolatenz überschreiben" is on and the tab is
+// shown, and the tap test "Latenz messen" (see audio/latency.rs).
+struct LatencyCalibration {
+    metronome_opt: Option<(ClickTrackHandle, AudioTimestamp)>,
+    visual: VisualMetronome,
+    zero_offset: f32,
+    test_opt: Option<TapTest>,
+    result_opt: Option<TapResult>,
+    failed: bool,
+    prev_click: [bool; 2],
+    last_text: String,
+    last_system_push: Option<std::time::Instant>,
+}
+
+struct TapTest {
+    _handle: ClickTrackHandle,
+    ts: AudioTimestamp,
+    clicks: Vec<f64>,
+    taps: Vec<f64>,
+}
+
+impl LatencyCalibration {
+    fn new() -> Self {
+        Self {
+            metronome_opt: None,
+            visual: VisualMetronome::new(),
+            zero_offset: 0.0,
+            test_opt: None,
+            result_opt: None,
+            failed: false,
+            prev_click: [false; 2],
+            last_text: String::new(),
+            last_system_push: None,
+        }
+    }
+
+    // The menu music is faded out while the metronome or the tap test plays (Beat Saber:
+    // AudioLatencyViewController.DidActivate, SongPreviewPlayer.FadeOut).
+    fn plays(&self) -> bool {
+        self.metronome_opt.is_some() || self.test_opt.is_some()
+    }
+}
+
+// A pose without clicks: during the tap test the trigger presses are taps, not UI clicks.
+struct NoClickPose<'a>(&'a dyn ScenePose);
+
+impl ScenePose for NoClickPose<'_> {
+    fn get_pos(&self) -> &Vector3<f32> {
+        self.0.get_pos()
+    }
+
+    fn get_rot(&self) -> &Quaternion<f32> {
+        self.0.get_rot()
+    }
+
+    fn get_click(&self) -> bool {
+        false
+    }
+
+    fn get_firm_click(&self) -> bool {
+        false
+    }
+
+    fn get_pause_button(&self) -> bool {
+        false
+    }
+
+    fn get_scroll(&self) -> ScenePoseScroll {
+        self.0.get_scroll()
+    }
+
+    fn get_render(&self) -> bool {
+        self.0.get_render()
+    }
+
+    fn apply_haptic(&self) {
+        self.0.apply_haptic();
+    }
+
+    fn apply_haptic_preset(&self, duration: f32, amplitude: f32) {
+        self.0.apply_haptic_preset(duration, amplitude);
+    }
 }
 
 // Streaks of the fireworks at most (FireworkItem: 70 particles, at most about 8 items at a time).
@@ -452,11 +547,13 @@ impl Menu {
         let env_info = crate::environment::get_env_info();
 
         let head_height_mutex: Arc<Mutex<Option<f32>>> = Arc::new(Mutex::new(None));
+        let latency_ui_mutex: Arc<Mutex<LatencyUiShared>> = Arc::new(Mutex::new(LatencyUiShared::default()));
 
         // Beat Saber's left screen: 120 x 80 UI units (MenuCore/UI/ScreenSystem/ScreenContainer/
         // LeftScreen), 10 px per unit like the level selection.
         let window_param = WindowParam::new(1200, 800, {
             let head_height_mutex = Arc::clone(&head_height_mutex);
+            let latency_ui_mutex = Arc::clone(&latency_ui_mutex);
 
             move || {
                 let window = SettingsWindow::new().unwrap();
@@ -464,6 +561,23 @@ impl Menu {
                 let settings = Settings::get();
                 window.set_reduce_debris(settings.reduce_debris);
                 window.set_audio_latency_override(settings.audio_latency_override);
+                window.set_audio_latency_auto(settings.audio_latency_auto);
+
+                window.on_tab_changed({
+                    let latency_ui_mutex = Arc::clone(&latency_ui_mutex);
+
+                    move |tab| {
+                        latency_ui_mutex.lock().unwrap().tab = tab;
+                    }
+                });
+
+                window.on_latency_test({
+                    let latency_ui_mutex = Arc::clone(&latency_ui_mutex);
+
+                    move |cmd| {
+                        latency_ui_mutex.lock().unwrap().requests.push(cmd.to_string());
+                    }
+                });
                 window.set_env_effects(settings.env_effects.to_index());
                 window.set_bs_environment(settings.bs_environment);
                 window.set_env_colors(settings.env_colors_from_environment);
@@ -507,6 +621,7 @@ impl Menu {
                         Settings::update(|settings| {
                             settings.reduce_debris = window.get_reduce_debris();
                             settings.audio_latency_override = window.get_audio_latency_override();
+                            settings.audio_latency_auto = window.get_audio_latency_auto();
                             settings.env_effects = EnvEffects::from_index(window.get_env_effects());
                             settings.bs_environment = window.get_bs_environment();
                             settings.env_colors_from_environment = window.get_env_colors();
@@ -1960,6 +2075,7 @@ impl Menu {
             last_update_opt: None,
             volume_check: 0,
             results_fx,
+            latency: LatencyCalibration::new(),
         };
 
         Ok(Self {
@@ -1981,6 +2097,8 @@ impl Menu {
             main_menu_window,
             main_menu_rx,
             head_height_mutex,
+            latency_ui_mutex,
+            settings_mode: std::cell::Cell::new(0),
             saber_l,
             saber_r,
             pointer,
@@ -2207,7 +2325,10 @@ impl Menu {
 
         window.set_height_text(meters(settings.player_height).into());
         window.set_sfx_text(percent(settings.sfx_volume).into());
-        window.set_audio_latency_text(format!("{} ms", (settings.effective_audio_latency() * 1000.0).round() as i32).into());
+        // Beat Saber's "Audiolatenz" (the override or the platform default), the latency of the sound
+        // system is shown separately.
+        let manual = if settings.audio_latency_override { settings.audio_latency.clamp(0.0, AUDIO_LATENCY_MAX) } else { crate::settings::AUDIO_LATENCY_DEFAULT };
+        window.set_audio_latency_text(format!("{} ms", (manual * 1000.0).round() as i32).into());
         window.set_trail_text(percent(settings.saber_trail_intensity).into());
         window.set_saber_text(match crate::environment::list_custom_sabers().into_iter().find(|(id, _, _)| *id == settings.custom_saber) {
             Some((_, name, author)) if !author.is_empty() => format!("{} ({})", name, author),
@@ -3534,8 +3655,163 @@ impl Menu {
         main_menu_window
     }
 
+    // Audio latency settings (see audio/latency.rs):
+    // - Beat Saber's VisualMetronome with its sound, while "Audiolatenz überschreiben" is on and the
+    //   tab SPIELEROPTIONEN of the level selection is shown (AudioLatencyViewController.RefreshVisuals),
+    // - the tap test "Latenz messen": clicks at 100 BPM, the trigger presses are compared with the
+    //   clicks, the result is applied after a confirmation ("ANWENDEN"),
+    // - the latency reported by the sound system (shown every 0.5 s).
+    fn update_latency(&self, latency: &mut LatencyCalibration, scene_input: &SceneInput, dt: f32) {
+        let settings = Settings::get();
+        let gain = SFX_GAIN * settings.sfx_volume * settings.volume;
+        let requests = {
+            let mut shared = self.latency_ui_mutex.lock().unwrap();
+            let tab = shared.tab;
+            (std::mem::take(&mut shared.requests), tab)
+        };
+        let (requests, tab) = requests;
+        let shown = self.settings_window.is_visible() && self.settings_mode.get() == 0 && tab == 1;
+
+        for request in requests {
+            match request.as_str() {
+                "start" if latency.test_opt.is_none() => {
+                    latency.metronome_opt = None;
+                    let clicks = tap_click_times();
+                    let (track, handle) = ClickTrack::once(&clicks, gain);
+                    let ts = self.audio_engine.add(track);
+                    latency.test_opt = Some(TapTest { _handle: handle, ts, clicks, taps: Vec::new() });
+                    latency.result_opt = None;
+                    latency.failed = false;
+                    latency.prev_click = [true; 2]; // A press is only counted after a release.
+                },
+                "apply" => {
+                    if let Some(result) = latency.result_opt.take() {
+                        Settings::update(|settings| {
+                            settings.audio_latency_override = true;
+                            settings.audio_latency = result.latency;
+                        });
+
+                        self.ui_loop.add_callback({
+                            let window_weak = self.settings_window.as_weak::<SettingsWindow>();
+
+                            move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.set_audio_latency_override(true);
+                                    Self::update_settings_texts(&window, &Settings::get());
+                                }
+                            }
+                        });
+                    }
+                },
+                "cancel" => {
+                    latency.result_opt = None;
+                },
+                _ => (),
+            }
+        }
+
+        // Tap test: presses (trigger of either hand), end after the last click.
+
+        if let Some(test) = &mut latency.test_opt {
+            let poses = [scene_input.pose_l_opt, scene_input.pose_r_opt];
+            for (hand, pose_opt) in poses.iter().enumerate() {
+                let click = pose_opt.is_some_and(|pose| pose.get_click());
+                if click && !latency.prev_click[hand] && let Some(time) = test.ts.get_timestamp() {
+                    test.taps.push(time);
+                }
+                latency.prev_click[hand] = click;
+            }
+
+            let last = test.clicks.last().copied().unwrap_or(0.0);
+            if test.ts.get_timestamp().is_some_and(|time| time > last + 0.8) {
+                match analyze_taps(&test.clicks, &test.taps, TAP_SKIP) {
+                    Some(result) => latency.result_opt = Some(result),
+                    None => latency.failed = true,
+                }
+                latency.test_opt = None;
+            }
+        }
+
+        // Metronome (sound and visual) while shown with the override, not during the tap test.
+
+        let metronome = shown && settings.audio_latency_override && latency.test_opt.is_none();
+        if metronome && latency.metronome_opt.is_none() {
+            let (track, handle) = ClickTrack::metronome(VisualMetronome::INTERVAL as f64, gain);
+            let ts = self.audio_engine.add(track);
+            latency.metronome_opt = Some((handle, ts));
+            latency.visual = VisualMetronome::new();
+        } else if !metronome {
+            latency.metronome_opt = None;
+        }
+
+        if let Some((_, ts)) = &latency.metronome_opt && let Some(time) = ts.get_timestamp() {
+            // zeroOffset: the latency of the song time (VisualMetronome.set_zeroOffset, no tick in that frame).
+            let zero_offset = settings.effective_audio_latency();
+            let dont_tick = zero_offset != latency.zero_offset;
+            latency.zero_offset = zero_offset;
+
+            let (pos, size) = latency.visual.update(time as f32, zero_offset, dt, dont_tick);
+
+            self.ui_loop.add_callback({
+                let window_weak = self.settings_window.as_weak::<SettingsWindow>();
+
+                move || {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.set_metronome_pos(pos);
+                        window.set_metronome_w(size.0);
+                        window.set_metronome_h(size.1);
+                    }
+                }
+            });
+        }
+
+        // Texts: tap test state, latency of the sound system.
+
+        let (state, text) = if let Some(test) = &latency.test_opt {
+            (1, format!("Drücke den Trigger bei jedem Klick ({}/{})", test.taps.len().min(TAP_CLICKS), TAP_CLICKS))
+        } else if let Some(result) = &latency.result_opt {
+            (2, format!("Gemessen: {} ms ({} Klicks)", (result.latency * 1000.0).round() as i32, result.used))
+        } else if latency.failed {
+            (3, "Zu wenige Treffer, bitte erneut messen".to_string())
+        } else {
+            (0, String::new())
+        };
+
+        let now = std::time::Instant::now();
+        let system_due = latency.last_system_push.is_none_or(|last| now.duration_since(last).as_secs_f32() >= 0.5);
+        let text_changed = text != latency.last_text;
+
+        if system_due || text_changed {
+            latency.last_text = text.clone();
+            if system_due {
+                latency.last_system_push = Some(now);
+            }
+
+            let system_text = match reported_latency() {
+                Some(value) if settings.audio_latency_auto => format!("Soundsystem: {} ms, wird ausgeglichen", (value * 1000.0).round() as i32),
+                Some(value) => format!("Soundsystem: {} ms, nicht ausgeglichen", (value * 1000.0).round() as i32),
+                None => "Soundsystem: Latenz unbekannt".to_string(),
+            };
+
+            self.ui_loop.add_callback({
+                let window_weak = self.settings_window.as_weak::<SettingsWindow>();
+
+                move || {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.set_latency_test_state(state);
+                        window.set_latency_test_text(text.into());
+                        window.set_audio_latency_system_text(system_text.into());
+                        Self::update_settings_texts(&window, &Settings::get()); // The effective latency follows the system value.
+                    }
+                }
+            });
+        }
+    }
+
     // Left screen: gameplay setup of the level selection (0) or the settings of the main menu (1).
     fn set_settings_mode(&self, mode: i32) {
+        self.settings_mode.set(mode);
+
         self.ui_loop.add_callback({
             let window_weak = self.settings_window.as_weak::<SettingsWindow>();
 
@@ -4026,8 +4302,12 @@ impl Scene for Menu {
         let dt = inner.last_update_opt.map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         inner.last_update_opt = Some(now);
 
-        if inner.volume_check == 0 {
-            inner.preview_player.set_main_volume(Settings::get().volume);
+        // Audio latency settings: metronome, tap test (may mute the menu music, see below).
+
+        self.update_latency(&mut inner.latency, scene_input, dt);
+
+        if inner.volume_check == 0 || inner.latency.plays() {
+            inner.preview_player.set_main_volume(if inner.latency.plays() { 0.0 } else { Settings::get().volume });
             inner.volume_check = 30;
         }
         inner.volume_check -= 1;
@@ -4047,7 +4327,22 @@ impl Scene for Menu {
         // Handle UI events.
 
         let windows = &[&self.vkbd_window, &self.leaderboard_window, &self.search_window, &self.results_window, &self.settings_window, &self.main_menu_window];
-        scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
+
+        if inner.latency.test_opt.is_some() {
+            // Tap test: the trigger presses are taps, the windows get no clicks.
+            let pose_l_opt = scene_input.pose_l_opt.map(NoClickPose);
+            let pose_r_opt = scene_input.pose_r_opt.map(NoClickPose);
+            let no_click_input = SceneInput {
+                pose_l_opt: pose_l_opt.as_ref().map(|pose| pose as &dyn ScenePose),
+                pose_r_opt: pose_r_opt.as_ref().map(|pose| pose as &dyn ScenePose),
+                head_pos_opt: scene_input.head_pos_opt,
+                display_instant_opt: scene_input.display_instant_opt,
+                focused: scene_input.focused,
+            };
+            scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, &no_click_input);
+        } else {
+            scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
+        }
 
         // Handle virtual keyboard.
 

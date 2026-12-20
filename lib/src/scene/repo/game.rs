@@ -1990,7 +1990,7 @@ impl Scene for Game {
             let perf = format!("CPU {} + {} ms · GPU {} ms\n{} Draws · {} Pipel. · {} außer Sicht · {}x{} {}x MSAA\n{}\n(Draws/Dreiecke) {}", ms(stats.cpu_update), ms(stats.cpu_record), ms(stats.frame_time), stats.draw_calls, stats.pipeline_changes, stats.culled, width, height, samples, passes, categories);
             // Cuts: good, bad by reason (saber, direction, speed), missed, frames without tracking, audio latency.
             let diag = inner.game_stats.cut_diag;
-            let perf = format!("{}\nSchnitte {} · falsch: Säbel {} Richtung {} Tempo {} · verpasst {} · ohne Tracking L {} R {} · Audiolatenz {} ms", perf, diag.good, diag.bad_saber, diag.bad_dir, diag.bad_speed, diag.missed, diag.lost_frames[0], diag.lost_frames[1], (self.audio_latency * 1000.0).round() as i32);
+            let perf = format!("{}\nSchnitte {} · falsch: Säbel {} Richtung {} Tempo {} · verpasst {} · ohne Tracking L {} R {} · Audiolatenz {} ms · Soundsystem {}", perf, diag.good, diag.bad_saber, diag.bad_dir, diag.bad_speed, diag.missed, diag.lost_frames[0], diag.lost_frames[1], (self.audio_latency * 1000.0).round() as i32, crate::audio::reported_latency().map_or("?".to_string(), |latency| format!("{} ms", (latency * 1000.0).round() as i32)));
 
             self.ui_loop.add_callback({
                 let perf_hud_weak = self.perf_hud_weak.clone();
