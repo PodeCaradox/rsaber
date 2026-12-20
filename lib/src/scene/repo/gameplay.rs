@@ -637,6 +637,8 @@ pub fn clash_effect_pos(point: V3, camera_pos: V3) -> V3 {
 pub const SFX_GAIN: f32 = 0.9742;
 pub const GOOD_CUT_VOLUME: f32 = 0.5 * SFX_GAIN;
 pub const BAD_CUT_VOLUME: f32 = 0.9 * SFX_GAIN;
+// Beat Saber: BombCutSoundEffectManager._volume (bomb cut sound, one of the BadCut clips).
+pub const BOMB_CUT_VOLUME: f32 = 1.0 * SFX_GAIN;
 
 // Beat Saber: NoteCutSoundEffect._speedToVolumeCurve (0 below 1.5 m/s, 1 above 4 m/s).
 pub fn speed_to_volume(speed: f32) -> f32 {

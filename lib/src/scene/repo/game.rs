@@ -21,7 +21,7 @@ use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, Obst
 use crate::environment::{EnvPalette, EnvRuntime};
 use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
-use super::gameplay::{BAD_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
+use super::gameplay::{BAD_CUT_VOLUME, BOMB_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
 use super::notemove as nm;
 use super::pausefx;
 use super::saberfx::SaberFx;
@@ -3273,6 +3273,15 @@ impl GameStats {
     fn bomb_hit(&mut self, pos: &Vector3<f32>, note_time: f32) {
         self.scoring.bomb(note_time);
         self.cut_fx.spawn_bomb_explosion(pos);
+
+        // Beat Saber: BombCutSoundEffectManager.HandleNoteWasCut, a random clip of
+        // _bombExplosionAudioClips (the BadCut clips) with _volume 1 (times the note's
+        // cutSfxVolumeMultiplier, 1).
+        if let Some((bank, handle)) = &self.hit_sounds_opt
+            && let Some(clip) = bank.pick_bad(self.next_random()) {
+            handle.start(clip, BOMB_CUT_VOLUME);
+        }
+
         self.changed();
     }
 
