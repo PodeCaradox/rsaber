@@ -224,7 +224,7 @@ impl UiClickSound {
     }
 
     fn play(&mut self, audio_engine: &AudioEngineRc) {
-        let Some(clip) = &self.clip_opt else {
+        let Some(clip) = self.clip_opt.clone() else {
             return;
         };
         let now = std::time::Instant::now();
@@ -236,7 +236,7 @@ impl UiClickSound {
         let pitch = UI_CLICK_PITCH.0 + (UI_CLICK_PITCH.1 - UI_CLICK_PITCH.0) * self.random();
         let settings = Settings::get();
         let gain = SFX_GAIN * settings.sfx_volume / 0.7 * settings.volume; // SFX mixer group like the fireworks
-        audio_engine.add(crate::audio::PcmClipPlay::new(std::sync::Arc::clone(clip), pitch, gain));
+        audio_engine.add(crate::audio::PcmClipPlay::new(clip, pitch, gain));
     }
 }
 
