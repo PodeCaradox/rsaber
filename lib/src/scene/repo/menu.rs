@@ -4841,6 +4841,7 @@ impl Scene for Menu {
                 pose_l_opt: pose_l_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                 pose_r_opt: pose_r_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                 head_pos_opt: scene_input.head_pos_opt,
+                head_rot_opt: scene_input.head_rot_opt,
                 display_instant_opt: scene_input.display_instant_opt,
                 focused: scene_input.focused,
             };

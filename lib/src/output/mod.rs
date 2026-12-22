@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::env;
 use std::num::NonZeroU32;
 
-use cgmath::{Matrix4, Vector3};
+use cgmath::{Matrix, Matrix3, Matrix4, Quaternion, Vector3};
 use wgpu::{Adapter, Features, Limits, TextureFormat, TextureView};
 
 mod output_device;
@@ -17,6 +17,45 @@ pub mod fdmpattern;
 // Whether a level is played (foveated rendering uses the gameplay level then, otherwise the menu
 // level, like Beat Saber's foveatedRenderingGameplay / foveatedRenderingMenu).
 pub static GAMEPLAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Rotation of the head in game space (head frame: x right, y forward, z up) from the view matrix
+// of the head (game space -> OpenXR head space: x right, y up, -z forward).
+pub fn head_rot_of_head_m(head_m: &Matrix4<f32>) -> Quaternion<f32> {
+    let m = Matrix3::from_cols(head_m.x.truncate(), head_m.y.truncate(), head_m.z.truncate());
+    // OpenXR head space -> rsaber head frame: (x, y, z) -> (x, -z, y).
+    let c = Matrix3::new(
+        1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0,
+        0.0, -1.0, 0.0,
+    );
+    Quaternion::from((c * m).transpose())
+}
+
+#[cfg(test)]
+mod head_rot_tests {
+    use super::*;
+    use cgmath::{Deg, InnerSpace, Rotation3};
+
+    // Game -> OpenXR (the matrix of xr.rs).
+    fn my_to_openxr() -> Matrix4<f32> {
+        Matrix4::new(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    }
+
+    #[test]
+    fn head_rotation() {
+        // Looking forward: no rotation.
+        let q = head_rot_of_head_m(&my_to_openxr());
+        assert!((q * Vector3::unit_y() - Vector3::unit_y()).magnitude() < 1e-5);
+        assert!((q * Vector3::unit_z() - Vector3::unit_z()).magnitude() < 1e-5);
+
+        // Head turned by 90 degrees to the left (around the game z axis): the view matrix has the
+        // inverse rotation; forward becomes -x.
+        let turn = Quaternion::from_angle_z(Deg(90.0));
+        let head_m = my_to_openxr() * Matrix4::from(turn).transpose();
+        let q = head_rot_of_head_m(&head_m);
+        assert!((q * Vector3::unit_y() - Vector3::new(-1.0, 0.0, 0.0)).magnitude() < 1e-5, "{:?}", q * Vector3::unit_y());
+    }
+}
 
 pub fn set_gameplay_active(active: bool) {
     GAMEPLAY_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);

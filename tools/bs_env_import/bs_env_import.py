@@ -637,6 +637,44 @@ def export_light_groups(scene):
                             "dist_limits": [round(dist["x"], 5), round(dist["y"], 5)],
                         })
 
+    # Transforms moved by the spectrogram (TransformSpectrogram.Update): local position =
+    # default position without the axis + direction * Lerp(_minPosition, _maxPosition, sample),
+    # sample = ProcessedSamples[index % 64], index = RoundToInt(i / (n - 1) * 63 * _scale)
+    # (_scaleSamples) or i.
+
+    spectro_targets = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "TransformSpectrogram" or not comp.get("m_Enabled", 1):
+                continue
+            axis = int(comp.get("_axis", 1))
+            if axis not in (0, 1, 2):
+                continue
+            ptrs = comp.get("_transforms", [])
+            n = len(ptrs)
+            for i, ptr in enumerate(ptrs):
+                tn = scene.node_of_pptr(comp, ptr)
+                if tn is None:
+                    continue
+                if comp.get("_scaleSamples", 1):
+                    # Mathf.RoundToInt: to even on .5 like Python's round(); one transform: 0 / 0.
+                    index = int(round(i / (n - 1) * 63.0 * comp.get("_scale", 1.0))) if n > 1 else 0
+                else:
+                    index = i
+                default = list(vec3(tn.tr["m_LocalPosition"]))
+                default[axis] = 0.0
+                add_anim(tn)
+                spectro_targets.append({
+                    "_node": tn,
+                    "axis": axis,
+                    "index": index % 64,
+                    "min": round(comp.get("_minPosition", 0.0), 5),
+                    "max": round(comp.get("_maxPosition", 1.0), 5),
+                    "default": [round(v, 5) for v in default],
+                })
+
     # Float FX (FloatFxGroup): the targets of the elements, see collect_fx_targets().
 
     fx_targets = []
@@ -679,7 +717,7 @@ def export_light_groups(scene):
         entry.update(rs_trs(local_of(node)))
         anim_nodes.append(entry)
 
-    for t in rotation_targets + translation_targets:
+    for t in rotation_targets + translation_targets + spectro_targets:
         t["node"] = anim_index[id(t.pop("_node"))]
     for t in fx_targets:
         if t["kind"] == "scale":
@@ -695,7 +733,7 @@ def export_light_groups(scene):
         return anim_index[id(n)], chain(n, node)
 
     light_groups = sorted(groups.values(), key=lambda g: g["id"])
-    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets
+    return light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets, spectro_targets
 
 
 # Material properties which float FX events can set (rsaber: ENVLIT_FX_*).
@@ -1666,6 +1704,13 @@ def material_entry(scene, mat, light_entries=()):
         # Smoothness reduced where the normal changes fast (less flickering reflections).
         if "SPECULAR_ANTIFLICKER" in kws:
             entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]
+        # Vertices displaced by the spectrogram (_SPECTROGRAM_FLAT with _VERTEXMODE_DISPLACEMENT, the
+        # value set by a SpectrogramRow): vertex += normal * value * _DisplacementStrength *
+        # vertex color b * _DisplacementAxisMultiplier (object space), shaded as usual.
+        if "_SPECTROGRAM_FLAT" in kws and "_VERTEXMODE_DISPLACEMENT" in kws and fl.get("_UseSpectrogram", 1.0) > 0.5:
+            axis = vec4_xyz(col.get("_DisplacementAxisMultiplier") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.0})
+            strength = fl.get("_DisplacementStrength", 1.0)
+            entry["spectrogram"] = {"peak": to_rs_v(vscale(axis, strength)), "falloff": True, "displace": True}
         return entry
 
     if shader in SPECTROGRAM_SHADERS:
@@ -2365,7 +2410,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     })
                     node_group[id(tn)] = len(groups) - 1
 
-    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets = export_light_groups(scene)
+    light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets, spectro_targets = export_light_groups(scene)
     switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
     event_switches, event_switch_nodes, event_switch_renderers = collect_event_switches(scene)
     switch_ids |= event_switch_nodes
@@ -2408,6 +2453,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             if anim >= 0:
                 tr = tube_entry(node, comp, *rel)
                 t["pos"], t["rot"], t["anim"] = tr["pos"], tr["rot"], anim
+            tl = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
+            t["_tl"] = (tl["__file"].name, tl["__path_id"]) if tl is not None else None
+            t["_node"] = node
             tubes.append(t)
             tube_nodes.append(node)
 
@@ -2534,8 +2582,14 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
         _fx_unsupported.clear()
 
+    pack_dir = os.path.join(out_dir, scene_name)
+    os.makedirs(pack_dir, exist_ok=True)
+    colliders, hit_sprites = export_collisions(scene, pack_dir, tubes, group_of, anim_of)
+
     for t in tubes:
         del t["_seg"]
+        t.pop("_tl", None)
+        t.pop("_node", None)
     for m in store.meshes:
         del m["center"]
         del m["extent"]
@@ -2564,6 +2618,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "anim_nodes": anim_nodes,
         "rotation_targets": rotation_targets,
         "translation_targets": translation_targets,
+        "spectrogram_targets": spectro_targets,
         "fx_targets": fx_targets,
         "sdf_points": sdf_points,
         "fog": export_fog(scene),
@@ -2573,8 +2628,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "vertex_ext": True,
     }
 
-    pack_dir = os.path.join(out_dir, scene_name)
-    os.makedirs(pack_dir, exist_ok=True)
+    if colliders:
+        pack["colliders"] = colliders
 
     if env_size is not None:
         pack["size"] = env_size
@@ -2590,6 +2645,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         pack["noise3d"] = noise_file
     logo_sprites = {} if menu else None
     rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites)
+    # Hit points of the lasers with collisions (sprites placed by the runtime, see
+    # export_collisions()): appended to the sprites, the tubes get their index.
+    for tube_index, sprite in hit_sprites:
+        pack["tubes"][tube_index]["collision"]["hit"]["sprite"] = len(sprite_lights)
+        sprite_lights.append(sprite)
     if rect_glows:
         pack["rect_glows"] = rect_glows
     if sprite_lights:
@@ -2614,6 +2674,238 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), len(rings), len(light_groups), len(anim_nodes), time.time() - t0))
     return True
 
+
+
+# --- Lasers with collisions (TubeBloomPrePassLightCollisionEffect) -------------
+
+CLASS_BOXCOLLIDER = 65
+CLASS_SPHERECOLLIDER = 135
+CLASS_MESHCOLLIDER = 64
+COLLIDERS_FILE = "colliders.bin"
+
+
+def qconj(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _texture_channel(env, tex, channel):
+    """One channel ("r" or "a") of a texture (mip 0, rows as stored by Unity), (width, height,
+    bytes) or None."""
+    if channel == "a":
+        return _texture_alpha(env, tex)
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if data is None:
+        return None
+    if fmt == 1:  # Alpha8: no red channel (Unity reads 0)
+        return w, h, bytes(w * h)
+    if fmt in (63, 9):  # R8, R16 (high byte)
+        return (w, h, bytes(data[:w * h])) if fmt == 63 else (w, h, bytes(data[1:w * h * 2:2]))
+    if fmt == 3:  # RGB24
+        return w, h, bytes(data[0:w * h * 3:3])
+    if fmt == 4:  # RGBA32
+        return w, h, bytes(data[0:w * h * 4:4])
+    if fmt == 5:  # ARGB32
+        return w, h, bytes(data[1:w * h * 4:4])
+    if fmt in (10, 12, 25, 26):  # DXT1, DXT5, BC7, BC4
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        n = {10: 1, 12: 3, 25: 7, 26: 4}[fmt]
+        block = 8 if fmt in (10, 26) else 16
+        size = ((w + 3) // 4) * ((h + 3) // 4) * block
+        mode = "L" if fmt == 26 else "RGBA"
+        img = Image.frombytes(mode, (w, h), bytes(data[:size]), "bcn", n)
+        return w, h, img.tobytes() if fmt == 26 else img.tobytes()[0::4]
+    return None
+
+
+def _curve_keys(curve):
+    """Keys of an AnimationCurve: [time, value, in slope, out slope] (see animcurve.rs)."""
+    return [[round(k["time"], 6), round(k["value"], 6), round(k.get("inSlope", 0.0), 6), round(k.get("outSlope", 0.0), 6)]
+            for k in (curve or {}).get("m_Curve", [])]
+
+
+def _collision_hit(scene, pack_dir, comp, scale):
+    """Hit point of a laser (TubeBloomPrePassLightCollisionEffect._hitPointGameObject): a quad
+    (Custom/CustomParticles) at the hit point turned to the normal, its alpha set by
+    _hitPointDistanceToAlphaCurve through an InstancedMaterialLightWithId. (hit entry, sprite) or
+    None."""
+    hit_node = scene.node_of_pptr(comp, comp.get("_hitPointGameObject"))
+    frame_node = scene.node_of_pptr(comp, comp.get("_hitPointTransform"))
+    light = comp["__file"].deref(comp.get("_hitPointLightWithId"))
+    if hit_node is None or light is None or light.get("_ID", -1) < 0:
+        return None
+    mr = next((c for name, c in hit_node.comps if name == CLASS_MESHRENDERER), None)
+    mf = next((c for name, c in hit_node.comps if name == CLASS_MESHFILTER), None)
+    if mr is None:
+        return None
+    mats = [mr["__file"].deref(m) for m in mr.get("m_Materials", [])]
+    mat = next((m for m in mats if m is not None), None)
+    if mat is None:
+        return None
+    mesh = mf["__file"].deref(mf.get("m_Mesh")) if mf is not None else None
+    if mesh is not None and mesh.get("m_Name") not in ("Quad", ""):
+        return None  # Only Unity's quad (1 x 1 in the local xy plane) is supported.
+    kws = material_keywords(mat)
+    tex = _tex_env(mat, "_MainTex")
+    if tex is None:
+        return None
+    channel = "r" if "_ALPHACHANNEL_RED" in kws else "a"
+    px = _texture_channel(scene.env, tex, channel)
+    if px is None:
+        return None
+    w, h, data = px
+    tex_name = "hit_" + re.sub(r"[^a-z0-9]+", "_", tex.get("m_Name", "tex").lower()) + ".tex"
+    path = os.path.join(pack_dir, tex_name)
+    if not os.path.exists(path):
+        # The sprite path squares the texture (SQUARE_ALPHA), this material doesn't: square root.
+        _write_tex_r8(path, w, h, bytes(int(round(math.sqrt(v / 255.0) * 255.0)) for v in data))
+    floats = mat_props(mat, "m_Floats")
+    rel = chain(frame_node, hit_node) if frame_node is not None else local_of(hit_node)
+    setter = light["__file"].deref(light.get("_materialPropertyBlockColorSetter"))
+    entry = {
+        "light": {
+            "id": light["_ID"],
+            "min_alpha": round(light.get("_minAlpha", 0.0), 5),
+            "multiply_color_by_alpha": int(light.get("_multiplyColorByAlpha", 0)),
+            "set_color_only": bool(light.get("_setColorOnly", 0)),
+            "saturate": bool(light.get("_saturateIntensity", 0)),
+            "hdr": bool(light.get("_hdr", 0)),
+        },
+        "mul_alpha": bool(setter.get("_multiplyWithAlpha", 0)) if setter else False,
+        "hide_zero": bool(setter.get("_disableOnZeroAlpha", 0)) if setter else False,
+        "alpha_mul": round(floats.get("_AlphaMultiplier", 1.0), 5),
+        "curve": _curve_keys(comp.get("_hitPointDistanceToAlphaCurve")),
+        # Quad center in the frame of the hit point (Unity: z along the normal).
+        "offset": to_rs_v(vmul(scale, rel[0])),
+    }
+    sprite = {
+        "tex": tex_name,
+        "pos": [0.0, 0.0, 0.0],
+        "rot": [0.0, 0.0, 0.0, 1.0],
+        "size": [round(rel[2][0] * scale[0], 5), round(rel[2][1] * scale[1], 5)],
+        "pivot": [0.5, 0.5],
+        "color": [1.0, 1.0, 1.0, 1.0],
+        "blend": "add" if floats.get("_BlendDstFactor", 10.0) == 1.0 else "premul",
+        "hit": True,
+    }
+    return entry, sprite
+
+
+def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
+    """Lasers shortened by the environment (Beat Saber: TubeBloomPrePassLightCollisionEffect and
+    its updater): a ray from the effect transform along its up axis, as long as the tube (times the
+    local scale y of _scaleTransform with _useScale), against the colliders of
+    _environmentLayerMask (triggers too, no back faces). On a hit the tube is shortened to the hit
+    and the hit point quad is placed there.
+    - tubes[i]["collision"]: origin and direction of the ray in the frame of the tube (rsaber, from
+      the start of the tube), the length of the ray, the layer mask, the hit point.
+    - colliders: boxes, spheres and meshes (triangles in colliders.bin) of the layers, with their
+      transform (relative to the animated node or in the space of the group).
+    Returns (colliders, [(tube index, hit sprite)])."""
+    effects = {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "TubeBloomPrePassLightCollisionEffect" or not comp.get("m_Enabled", 1):
+                continue
+            tl = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
+            if tl is not None:
+                effects[(tl["__file"].name, tl["__path_id"])] = (node, comp, tl)
+    if not effects:
+        return [], []
+
+    masks = 0
+    hits = []
+    for index, t in enumerate(tubes):
+        e = effects.get(t.get("_tl"))
+        tube_node = t.get("_node")
+        if e is None or tube_node is None:
+            continue
+        node, comp, tl = e
+        mask = int(comp.get("_environmentLayerMask", {}).get("m_Bits", 0))
+        if mask == 0:
+            continue
+        masks |= mask
+        start = t["_seg"][0]
+        inv = qconj(tube_node.rot)
+        origin = qrot(inv, vsub(node.pos, start))
+        direction = qrot(inv, qrot(node.rot, (0.0, 1.0, 0.0)))
+        scale = (1.0, 1.0, 1.0)
+        if comp.get("_useScale", 0):
+            sn = scene.node_of_pptr(comp, comp.get("_scaleTransform")) or node
+            scale = vec3(sn.tr["m_LocalScale"])
+        entry = {
+            "origin": to_rs_v(origin),
+            "dir": to_rs_v(direction),
+            "dist": round(tl["_length"] * scale[1], 5),
+            "mask": mask,
+        }
+        if comp.get("_showHitPoint", 0):
+            hit = _collision_hit(scene, pack_dir, comp, scale)
+            if hit is not None:
+                entry["hit"] = hit[0]
+                hits.append((index, hit[1]))
+        t["collision"] = entry
+
+    # Colliders of the layers of the effects (Physics.Raycast: also triggers).
+    colliders = []
+    tris = []
+    mesh_tris = {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        layer = node.go.get("m_Layer", 0)
+        if not (masks >> layer) & 1:
+            continue
+        for name, comp in node.comps:
+            if name not in (CLASS_BOXCOLLIDER, CLASS_SPHERECOLLIDER, CLASS_MESHCOLLIDER) or not comp.get("m_Enabled", 1):
+                continue
+            entry = {"layer": layer}
+            if name == CLASS_BOXCOLLIDER:
+                size = vec3(comp.get("m_Size", {"x": 1, "y": 1, "z": 1}))
+                entry.update({"kind": "box", "center": to_rs_v(vec3(comp.get("m_Center", {"x": 0, "y": 0, "z": 0}))), "half": to_rs_s(vscale(size, 0.5))})
+            elif name == CLASS_SPHERECOLLIDER:
+                entry.update({"kind": "sphere", "center": to_rs_v(vec3(comp.get("m_Center", {"x": 0, "y": 0, "z": 0}))), "radius": round(comp.get("m_Radius", 0.5), 5)})
+            else:
+                mesh = comp["__file"].deref(comp.get("m_Mesh"))
+                if mesh is None:
+                    continue
+                key = (mesh["__file"].name, mesh["__path_id"])
+                if key not in mesh_tris:
+                    m = decode_mesh(mesh, mesh["__file"])
+                    pos = m["positions"]
+                    first = len(tris)
+                    for sub in m["submeshes"]:
+                        for i in range(0, len(sub) - 2, 3):
+                            a, b_, c = (pos[sub[i]], pos[sub[i + 1]], pos[sub[i + 2]])
+                            # rsaber space (x, z, y): the swap keeps Unity's clockwise front faces.
+                            tris.append((a[0], a[2], a[1], b_[0], b_[2], b_[1], c[0], c[2], c[1]))
+                    mesh_tris[key] = (first, len(tris) - first)
+                first, count = mesh_tris[key]
+                if count == 0:
+                    continue
+                entry.update({"kind": "mesh", "tri_start": first, "tri_count": count})
+            anim, rel = anim_of(node)
+            if anim >= 0:
+                entry.update(rs_trs(rel))
+                entry["anim"] = anim
+            else:
+                entry.update(rs_trs((node.pos, node.rot, node.scale)))
+            entry["group"] = group_of(node)
+            colliders.append(entry)
+
+    if tris:
+        with open(os.path.join(pack_dir, COLLIDERS_FILE), "wb") as f:
+            f.write(b"RCL1" + struct.pack("<I", len(tris)))
+            for tri in tris:
+                f.write(struct.pack("<9f", *tri))
+    elif os.path.exists(os.path.join(pack_dir, COLLIDERS_FILE)):
+        os.remove(os.path.join(pack_dir, COLLIDERS_FILE))
+    return colliders, hits
 
 
 # --- Player platform: rectangle glow and sprites with a light -----------------

@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use cgmath::{InnerSpace, Vector3};
+use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::environment::pack::PackParticles;
 use crate::render::model::{Billboard, BillboardParam, ModelRegistry};
@@ -17,6 +17,7 @@ pub struct ParticleSystem {
     visible_len: usize,
     emit_acc: f32,
     origin: Vector3<f32>, // Moves the emitter (Beat Saber: DustPS of the menu is a child of the camera).
+    rot: Quaternion<f32>, // Turns the shape of the emitter (MoveAndRotateWithMainCamera).
 }
 
 struct Particle {
@@ -44,6 +45,7 @@ impl ParticleSystem {
             visible_len: 0,
             emit_acc: 0.0,
             origin: Vector3::new(0.0, 0.0, 0.0),
+            rot: Quaternion::new(1.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -51,6 +53,12 @@ impl ParticleSystem {
     // world like Beat Saber's DustPS).
     pub fn set_origin(&mut self, origin: Vector3<f32>) {
         self.origin = origin;
+    }
+
+    // Rotation of the emitter (MoveAndRotateWithMainCamera: the rotation of the camera) applied to
+    // its shape, not to its position offset.
+    pub fn set_rotation(&mut self, rot: Quaternion<f32>) {
+        self.rot = rot;
     }
 
     // Beat Saber: MoveAndRotateWithMainCamera on the particle system (the dust of the game
@@ -129,11 +137,12 @@ impl ParticleSystem {
         }
 
         let m = &p.matrix;
-        let pos = Vector3::new(
-            m[0] * local.x + m[1] * local.y + m[2] * local.z + m[3],
-            m[4] * local.x + m[5] * local.y + m[6] * local.z + m[7],
-            m[8] * local.x + m[9] * local.y + m[10] * local.z + m[11],
-        ) + self.origin;
+        let shape = Vector3::new(
+            m[0] * local.x + m[1] * local.y + m[2] * local.z,
+            m[4] * local.x + m[5] * local.y + m[6] * local.z,
+            m[8] * local.x + m[9] * local.y + m[10] * local.z,
+        );
+        let pos = self.rot * shape + Vector3::new(m[3], m[7], m[11]) + self.origin;
 
         let speed = lerp(p.speed[0], p.speed[1], random());
         let vel = random_dir(random) * speed;

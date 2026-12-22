@@ -8,6 +8,7 @@ use std::path::{self, PathBuf};
 
 use crate::APP_NAME;
 
+mod collision;
 mod evswitch;
 mod fogenv;
 pub use fogenv::gamma_to_linear;
