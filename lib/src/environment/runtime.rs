@@ -16,7 +16,7 @@ use crate::environment::pack::{Pack, PackAnimNode, PackData, PackGroup, PackMat,
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, TubeLight, TubeLightParam, srgb_to_linear};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -600,6 +600,41 @@ impl RingSet {
     }
 }
 
+// Sprite of the player platform with a light (Beat Saber: SpriteLightWithId).
+struct SpriteLightInst {
+    model: Rc<SpriteLight>,
+    light: crate::environment::pack::PackSpriteLightId,
+    base: [f32; 4], // Color of the renderer (linear rgb), until the light is set.
+    set: std::cell::Cell<bool>, // The light was on once.
+    rgb: std::cell::Cell<[f32; 3]>, // Last color of the light (linear).
+}
+
+// SpriteLightWithId.ColorWasSet: the color of the sprite renderer for the color of the light
+// (rgb linear, alpha); Some(visible) with _hideIfAlphaOutOfRange. The renderer color is a gamma
+// space color (Color * _intensity in gamma space, converted to linear for the vertex color).
+fn sprite_light_color(light: &crate::environment::pack::PackSpriteLightId, renderer: [f32; 4], color: [f32; 4]) -> ([f32; 4], Option<bool>) {
+    let mut c = [linear_to_srgb(color[0]), linear_to_srgb(color[1]), linear_to_srgb(color[2]), color[3]];
+    let renderer_gamma = [linear_to_srgb(renderer[0]), linear_to_srgb(renderer[1]), linear_to_srgb(renderer[2]), renderer[3]];
+
+    if light.multiply_color_by_alpha == 1 {
+        for i in 0..3 { c[i] *= c[3]; }
+    }
+    c[3] = if light.set_color_only { renderer[3] } else { c[3].max(light.min_alpha) };
+    if light.multiply_color_by_alpha == 2 {
+        for i in 0..3 { c[i] *= c[3]; }
+    }
+
+    let out = if light.set_alpha_only {
+        [renderer_gamma[0], renderer_gamma[1], renderer_gamma[2], c[3] * light.intensity]
+    } else {
+        c.map(|v| v * light.intensity)
+    };
+
+    let visible_opt = light.hide_if_alpha_out_of_range.then(|| c[3] >= light.hide_alpha_range[0] && c[3] <= light.hide_alpha_range[1]);
+
+    ([srgb_to_linear(out[0]), srgb_to_linear(out[1]), srgb_to_linear(out[2]), out[3]], visible_opt)
+}
+
 struct RectGlowInst {
     model: Rc<RectGlow>,
     light_opt: Option<(i32, f32, f32)>,
@@ -626,6 +661,7 @@ pub struct EnvRuntime {
     fog_env_opt: Option<FogEnv>,
     particle_systems: Box<[ParticleSystem]>,
     rect_glows: Box<[RectGlowInst]>,
+    sprite_lights: Box<[SpriteLightInst]>,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -944,6 +980,18 @@ impl EnvRuntime {
             RectGlowInst { model, light_opt: glow.light, base, rgb: std::cell::Cell::new([base[0], base[1], base[2]]) }
         }).collect();
 
+        // Sprites of the player platform with a light (SpriteLightWithId), e.g. the feet icon.
+        let sprite_lights: Box<[SpriteLightInst]> = pack.sprite_lights.iter().zip(pack_data.sprite_textures.into_iter()).filter_map(|(sprite, tex_opt)| {
+            let tex = tex_opt?;
+            let model = model_reg.create(SpriteLightParam::new(tex, sprite.size, sprite.pivot));
+            model.set_transform(&to_quat(&sprite.rot), &to_vec(&sprite.pos));
+            let c = sprite.color;
+            let base = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
+            model.set_color(base);
+            model.set_visible(true);
+            Some(SpriteLightInst { model, light: sprite.light.clone(), base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
+        }).collect();
+
         let slots_len = slots.len();
         let groups_len = groups.len();
         let pairs_len = pairs.len();
@@ -967,6 +1015,7 @@ impl EnvRuntime {
             fog_env_opt,
             particle_systems,
             rect_glows,
+            sprite_lights,
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -1057,6 +1106,25 @@ impl EnvRuntime {
                 None => glow.base,
             };
             glow.model.set_color(color);
+        }
+
+        // Sprites with a light: SpriteLightWithId.ColorWasSet. Like the glowing rectangles, a light
+        // that is off keeps its color; until the light was on, the sprite keeps the color of its
+        // renderer.
+        for sprite in self.sprite_lights.iter() {
+            let state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(sprite.light.id, ts) };
+            if state[3] > 0.0 {
+                sprite.rgb.set([state[0], state[1], state[2]]);
+                sprite.set.set(true);
+            }
+            if sprite.set.get() {
+                let rgb = sprite.rgb.get();
+                let (color, visible_opt) = sprite_light_color(&sprite.light, sprite.base, [rgb[0], rgb[1], rgb[2], state[3]]);
+                sprite.model.set_color(color);
+                if let Some(visible) = visible_opt {
+                    sprite.model.set_visible(visible);
+                }
+            }
         }
 
         // Light groups: the color of an element replaces the state once its events started.
@@ -1706,5 +1774,33 @@ impl Rng {
 
     fn bool(&mut self) -> bool {
         self.value() < 0.5
+    }
+}
+
+#[cfg(test)]
+mod sprite_light_tests {
+    use super::*;
+    use crate::environment::pack::PackSpriteLightId;
+
+    // The feet icon of the default environment: _intensity 0.5, _minAlpha 0.5.
+    fn feet() -> PackSpriteLightId {
+        PackSpriteLightId { id: 5, intensity: 0.5, min_alpha: 0.5, multiply_color_by_alpha: 0, set_color_only: false, set_alpha_only: false, hide_if_alpha_out_of_range: false, hide_alpha_range: [0.001, 1.0] }
+    }
+
+    #[test]
+    fn min_alpha_and_intensity() {
+        let (c, visible) = sprite_light_color(&feet(), [0.1, 0.1, 0.1, 0.375], [1.0, 1.0, 1.0, 0.0]);
+        assert!((c[3] - 0.25).abs() < 1.0e-6); // max(0, 0.5) * 0.5
+        assert!((c[0] - srgb_to_linear(0.5)).abs() < 1.0e-6); // gamma 1 * 0.5
+        assert!(visible.is_none());
+    }
+
+    #[test]
+    fn hide_out_of_range() {
+        let mut light = feet();
+        light.min_alpha = 0.0;
+        light.hide_if_alpha_out_of_range = true;
+        assert_eq!(sprite_light_color(&light, [0.0; 4], [1.0, 0.0, 0.0, 0.0]).1, Some(false));
+        assert_eq!(sprite_light_color(&light, [0.0; 4], [1.0, 0.0, 0.0, 0.5]).1, Some(true));
     }
 }

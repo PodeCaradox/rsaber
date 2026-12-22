@@ -57,6 +57,9 @@ pub use saber::*;
 mod saberglow;
 pub use saberglow::*;
 
+mod spritelight;
+pub use spritelight::*;
+
 mod trail;
 pub use trail::*;
 
