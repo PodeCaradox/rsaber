@@ -3,6 +3,7 @@ import { LineEdit } from "std-widgets.slint";
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Ideas taken from https://github.com/slint-ui/slint/blob/master/examples/virtual_keyboard/ .
 
 global LocalConst {
@@ -45,13 +46,14 @@ component Button {
     }
 
     TouchArea {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
         if (self.has-hover) : Rectangle {
             background: LocalConst.key-background-active;
             border-radius: LocalConst.key-radius;
             opacity: LocalConst.key-background-opacity;
         }
         
-        clicked => {
+        clicked => { UiFx.click();
             root.pressed();
         }
     }

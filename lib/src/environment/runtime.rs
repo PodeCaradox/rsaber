@@ -991,6 +991,13 @@ impl EnvRuntime {
         self.rng = Rng::new(0x5EED_1234);
     }
 
+    // Emitters of the particle systems follow this position (menu: the dust around the head).
+    pub fn set_particle_origin(&mut self, origin: Vector3<f32>) {
+        for particle_system in self.particle_systems.iter_mut() {
+            particle_system.set_origin(origin);
+        }
+    }
+
     pub fn update(&mut self, ts: f32) {
         // After the level failed the events of the map stop (their time stays), the simulation
         // (rings) goes on.

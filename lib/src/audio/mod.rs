@@ -22,6 +22,9 @@ pub use hitsound::*;
 mod lowpass;
 pub use lowpass::*;
 
+mod pcmclip;
+pub use pcmclip::*;
+
 mod pitch;
 pub use pitch::*;
 

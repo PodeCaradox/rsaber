@@ -13,7 +13,9 @@ use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioPitch, AudioT
 use crate::mailbox::{self, Receiver, TryRecvError};
 use crate::net::{DEBOUNCE, Debounce, rate_limited_message, AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
+use crate::environment::{EnvPalette, EnvRuntime};
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
+use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, ScenePoseScroll, create_saber};
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
@@ -190,6 +192,89 @@ struct Inner {
     volume_check: u32, // Frames until the volume setting is read again.
     results_fx: ResultsFx,
     latency: LatencyCalibration,
+    env_opt: Option<EnvRuntime>, // Beat Saber's menu environment (imported), see new().
+    env_time: f32,
+    ui_click: UiClickSound,
+    logo_flicker: LogoFlicker,
+}
+
+// Click sound of the buttons (Beat Saber: BasicUIAudioManager, a RandomObjectPicker over
+// _clickSounds with 0.07 s minimum time between picks, pitch random 0.95 .. 1.05, AudioSource
+// volume 1; the clip "MenuClick0" is imported as sounds/UIClick1).
+struct UiClickSound {
+    clip_opt: Option<crate::audio::PcmClipRc>,
+    last_opt: Option<std::time::Instant>,
+    rng: u32,
+}
+
+const UI_CLICK_MIN_INTERVAL: f32 = 0.07; // [s]
+const UI_CLICK_PITCH: (f32, f32) = (0.95, 1.05);
+
+impl UiClickSound {
+    fn new() -> Self {
+        let clip_opt = crate::environment::load_sound("UIClick1").and_then(|(data, _)| crate::audio::PcmClip::from_wav(&data));
+        Self { clip_opt, last_opt: None, rng: 0x1234_5678 }
+    }
+
+    fn random(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn play(&mut self, audio_engine: &AudioEngineRc) {
+        let Some(clip) = self.clip_opt.clone() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.last_opt.is_some_and(|last| now.duration_since(last).as_secs_f32() < UI_CLICK_MIN_INTERVAL) {
+            return;
+        }
+        self.last_opt = Some(now);
+
+        let pitch = UI_CLICK_PITCH.0 + (UI_CLICK_PITCH.1 - UI_CLICK_PITCH.0) * self.random();
+        let settings = Settings::get();
+        let gain = SFX_GAIN * settings.sfx_volume / 0.7 * settings.volume; // SFX mixer group like the fireworks
+        audio_engine.add(crate::audio::PcmClipPlay::new(clip, pitch, gain));
+    }
+}
+
+// The flickering E of the logo (Beat Saber: FlickeringNeonSign on DefaultMenuEnvironment/Logo/
+// EFlickering: on for 0.05 .. 0.8 s, off for 0.05 .. 0.15 s; off: sprite color black). The
+// importer writes the logo with the E off as ui/logo_e_off.png.
+struct LogoFlicker {
+    on: bool,
+    remaining: f32, // [s] until the next change
+    rng: u32,
+}
+
+const LOGO_ON_DELAY: (f32, f32) = (0.05, 0.8);
+const LOGO_OFF_DELAY: (f32, f32) = (0.05, 0.15);
+
+impl LogoFlicker {
+    fn new() -> Self {
+        Self { on: true, remaining: 0.3, rng: 0x9E37_79B9 }
+    }
+
+    fn random(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    // Returns the new state if it changed.
+    fn update(&mut self, dt: f32) -> Option<bool> {
+        self.remaining -= dt;
+        if self.remaining > 0.0 {
+            return None;
+        }
+        self.on = !self.on;
+        let (min, max) = if self.on { LOGO_ON_DELAY } else { LOGO_OFF_DELAY };
+        self.remaining = min + (max - min) * self.random();
+        Some(self.on)
+    }
 }
 
 // Audio latency settings (tab "SPIELEROPTIONEN" of the level selection): the requests of the
@@ -467,6 +552,7 @@ impl Menu {
             
             || {
                 let window = VirtualKeyboardWindow::new().unwrap();
+                window.set_ui_fx(); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
 
                 window.on_pressed({
                     let window_weak = window.as_weak();
@@ -557,6 +643,7 @@ impl Menu {
 
             move || {
                 let window = SettingsWindow::new().unwrap();
+                window.set_ui_fx(); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
 
                 let settings = Settings::get();
                 window.set_reduce_debris(settings.reduce_debris);
@@ -794,6 +881,7 @@ impl Menu {
 
             move || {
                 let window = SearchWindow::new().unwrap();
+                window.set_ui_fx(); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
                 window.set_items(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_bs_playlists(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 Self::update_bs_recent_users(&window);
@@ -1902,6 +1990,7 @@ impl Menu {
 
         let window_param = WindowParam::new(1600, 800, move || {
             let window = ResultsWindow::new().unwrap();
+            window.set_ui_fx(); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
             window.set_new_highscore(new_highscore);
 
             if let Some(results) = results_opt {
@@ -1982,7 +2071,32 @@ impl Menu {
         floor.set_visible(true);
         floor.set_scale(200.0, 200.0);
         floor.set_pos(&Vector3::zero());
-        Self::create_stars(&mut model_reg);
+
+        // Beat Saber's menu environment (MainMenu: DefaultMenuEnvironment, MenuEnvironmentCore and
+        // the DustPS of the menu camera), imported from the own installation: the notes lying
+        // around, the neon letters of the logo, the dust around the head, lit by the default
+        // menu lights (DefaultMenuLightsPreset). The floor and the fog ring are drawn by rsaber
+        // (they follow the menu lights of the results). Without the import: rsaber's stars.
+
+        let menu_pack_opt = if Settings::get().bs_environment {
+            crate::environment::load_menu()
+        } else {
+            None
+        };
+
+        let menu_fog_opt = menu_pack_opt.as_ref().filter(|pack_data| pack_data.pack.fog.is_some()).map(|_| FogShared::new());
+        if let Some(fog) = &menu_fog_opt {
+            model_reg.set_fog(Rc::clone(fog));
+        }
+
+        if menu_pack_opt.is_none() {
+            Self::create_stars(&mut model_reg);
+        }
+
+        let menu_env_opt = menu_pack_opt.map(|pack_data| {
+            let palette = EnvPalette::new(&pack_data.pack.colors, ColorScheme::default().get_env_colors());
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false)
+        });
 
         // Glowing ring around the menu (Beat Saber: MenuFogRing).
 
@@ -2045,6 +2159,12 @@ impl Menu {
 
         let rgb = RenderGraphBuilder::new(Arc::clone(&asset_mgr), output_device, stats);
 
+        if let Some(fog) = &menu_fog_opt {
+            let _fog_renderer: Rc<FogRenderer> = rgb
+                .create_node()
+                .build_with_param(Rc::clone(fog));
+        }
+
         let model_renderer: Rc<ModelRenderer> = rgb
             .create_node()
             .build_with_param(model_reg);
@@ -2076,6 +2196,10 @@ impl Menu {
             volume_check: 0,
             results_fx,
             latency: LatencyCalibration::new(),
+            env_opt: menu_env_opt,
+            env_time: 0.0,
+            ui_click: UiClickSound::new(),
+            logo_flicker: LogoFlicker::new(),
         };
 
         Ok(Self {
@@ -3603,12 +3727,19 @@ impl Menu {
         // Beat Saber's main screen: 160 x 80 UI units (MenuCore/UI/ScreenSystem/ScreenContainer/MainScreen).
         let window_param = WindowParam::new(1600, 800, move || {
             let window = MainMenuWindow::new().unwrap();
+            window.set_ui_fx(); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
 
             if let Some((pixels, width, height)) = crate::environment::load_logo() {
                 let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
                 buf.make_mut_bytes().copy_from_slice(&pixels);
                 window.set_logo(slintimpl::Image::from_rgba8(buf));
                 window.set_has_logo(true);
+            }
+            if let Some((pixels, width, height)) = crate::environment::load_logo_e_off() {
+                let mut buf = slintimpl::SharedPixelBuffer::<slintimpl::Rgba8Pixel>::new(width, height);
+                buf.make_mut_bytes().copy_from_slice(&pixels);
+                window.set_logo_e_off(slintimpl::Image::from_rgba8(buf));
+                window.set_has_logo_e_off(true);
             }
 
             // Cards and round buttons of Beat Saber's main menu (sprites of the own installation).
@@ -4302,6 +4433,17 @@ impl Scene for Menu {
         let dt = inner.last_update_opt.map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         inner.last_update_opt = Some(now);
 
+        // Menu environment: lights and the dust around the head (Beat Saber: DustPS is a child of
+        // the menu camera, its particles stay in the world).
+
+        if let Some(env) = &mut inner.env_opt {
+            inner.env_time += dt;
+            if let Some(head_pos) = &scene_input.head_pos_opt {
+                env.set_particle_origin(*head_pos);
+            }
+            env.update(inner.env_time);
+        }
+
         // Audio latency settings: metronome, tap test (may mute the menu music, see below).
 
         self.update_latency(&mut inner.latency, scene_input, dt);
@@ -4342,6 +4484,26 @@ impl Scene for Menu {
             scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, &no_click_input);
         } else {
             scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
+        }
+
+        // The flickering E of the logo.
+
+        if let Some(on) = inner.logo_flicker.update(dt) {
+            self.ui_loop.add_callback({
+                let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                move || {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.set_logo_e_on(on);
+                    }
+                }
+            });
+        }
+
+        // Click sound of the buttons.
+
+        if scene_mgr.get_ui_subr().take_clicks() > 0 {
+            inner.ui_click.play(&self.audio_engine);
         }
 
         // Handle virtual keyboard.

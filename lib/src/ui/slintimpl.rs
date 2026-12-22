@@ -1,7 +1,9 @@
 use slint::{Global, SharedString};
 use slint::platform::{Key, WindowEvent};
 
-use crate::ui::WindowBaseConfig;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::ui::{UiFx, WindowBaseConfig};
 
 // Usage pattern:
 // - Outside of crate::ui, only the slint builtins listed below are permitted.
@@ -19,6 +21,18 @@ pub trait WindowUtil {
     fn set_input_enabled<'a>(&'a self, enabled: bool) where WindowBaseConfig<'a>: Global<'a, Self>, Self: Sized;
     fn handle_key<S: AsRef<str>>(&self, key: S);
     fn handle_key_end(&self);
+    // Hover haptics and click sounds of the buttons (global UiFx), see take_ui_fx().
+    fn set_ui_fx<'a>(&'a self) where UiFx<'a>: Global<'a, Self>, Self: Sized;
+}
+
+// Feedback events of the windows (UI thread), taken by the scenes (take_ui_fx).
+static UI_FX_HOVERS: AtomicU32 = AtomicU32::new(0);
+static UI_FX_CLICKS: AtomicU32 = AtomicU32::new(0);
+
+// Returns (hovers, clicks) since the last call: the pointer entered an interactable element
+// (Beat Saber: VRInputModule rumble), a button was clicked (BasicUIAudioManager click sound).
+pub fn take_ui_fx() -> (u32, u32) {
+    (UI_FX_HOVERS.swap(0, Ordering::Relaxed), UI_FX_CLICKS.swap(0, Ordering::Relaxed))
 }
 
 impl<C: ComponentHandle> WindowUtil for C {
@@ -33,6 +47,16 @@ impl<C: ComponentHandle> WindowUtil for C {
 
     fn handle_key_end(&self) {
         handle_key_impl(self, Key::End.into());
+    }
+
+    fn set_ui_fx<'a>(&'a self) where UiFx<'a>: Global<'a, Self>, Self: Sized {
+        let ui_fx = self.global::<UiFx>();
+        ui_fx.on_hover(|| {
+            UI_FX_HOVERS.fetch_add(1, Ordering::Relaxed);
+        });
+        ui_fx.on_click(|| {
+            UI_FX_CLICKS.fetch_add(1, Ordering::Relaxed);
+        });
     }
 }
 

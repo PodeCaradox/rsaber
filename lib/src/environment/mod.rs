@@ -65,7 +65,17 @@ fn get_data_dir() -> Option<PathBuf> {
     }
 }
 
-// Returns (name, directory) of all imported environment packs.
+// Pack of Beat Saber's menu environment (see tools/bs_env_import), not a level environment.
+pub const MENU_ENV_NAME: &str = "MenuEnvironment";
+
+// Beat Saber's menu environment (DefaultMenuEnvironment: notes lying around, the neon letters of
+// the logo, the dust around the head), imported from the own installation.
+pub fn load_menu() -> Option<PackData> {
+    let dir = get_dirs().into_iter().map(|dir| dir.join(MENU_ENV_NAME)).find(|dir| dir.join(PACK_FILE).is_file())?;
+    load_pack(&dir).ok()
+}
+
+// Returns (name, directory) of all imported environment packs (not the menu environment).
 pub fn list_packs() -> Vec<(String, PathBuf)> {
     let mut packs: Vec<(String, PathBuf)> = Vec::new();
 
@@ -76,7 +86,7 @@ pub fn list_packs() -> Vec<(String, PathBuf)> {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.join(PACK_FILE).is_file() && let Some(name) = path.file_name().and_then(|name| name.to_str()) && !packs.iter().any(|(pack_name, _)| pack_name.eq_ignore_ascii_case(name)) {
+            if path.join(PACK_FILE).is_file() && let Some(name) = path.file_name().and_then(|name| name.to_str()) && !name.eq_ignore_ascii_case(MENU_ENV_NAME) && !packs.iter().any(|(pack_name, _)| pack_name.eq_ignore_ascii_case(name)) {
                 packs.push((name.to_string(), path));
             }
         }
@@ -179,7 +189,8 @@ pub fn load_menu_music() -> Option<(std::sync::Arc<[u8]>, f32)> {
 // clip [s] (AudioClip.m_Length).
 pub fn load_sound(stem: &str) -> Option<(std::sync::Arc<[u8]>, f32)> {
     get_dirs().into_iter().map(|dir| dir.join("sounds")).find_map(|dir| {
-        let data = fs::read(dir.join(format!("{}.ogg", stem))).ok()?;
+        // Ogg Vorbis, short sounds (PCM in Beat Saber) as WAV.
+        let data = fs::read(dir.join(format!("{}.ogg", stem))).or_else(|_| fs::read(dir.join(format!("{}.wav", stem)))).ok()?;
         let info: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(format!("{}.json", stem))).ok()?).ok()?;
         let length = info.get("length")?.as_f64()? as f32;
         Some((std::sync::Arc::from(data), length))
@@ -189,6 +200,11 @@ pub fn load_sound(stem: &str) -> Option<(std::sync::Arc<[u8]>, f32)> {
 // Main menu logo imported from Beat Saber (see tools/bs_env_import): RGBA pixels, width, height.
 pub fn load_logo() -> Option<(Vec<u8>, u32, u32)> {
     load_ui_png(&PathBuf::from("logo.png"))
+}
+
+// The logo with the flickering E off (Beat Saber: FlickeringNeonSign, sprite color black).
+pub fn load_logo_e_off() -> Option<(Vec<u8>, u32, u32)> {
+    load_ui_png(&PathBuf::from("logo_e_off.png"))
 }
 
 // Menu sprite imported from Beat Saber (modifier icons, main menu cards and buttons, see

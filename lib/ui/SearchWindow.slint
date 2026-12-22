@@ -3,6 +3,7 @@ import { ComboBox, Switch } from "std-widgets.slint";
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Level selection like in Beat Saber ("SOLO"): tabs for the music packs, the own maps, the
 // favorites and the search, the pack covers in a grid (rows of covers; only the row of the
 // selected pack is shown, all rows open while the pointer is over the grid, like Beat
@@ -139,7 +140,8 @@ component IconButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -190,7 +192,8 @@ component PackTile {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -207,7 +210,8 @@ component Song {
 
     // Below the buttons of the row (download), so these get their clicks.
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.select();
         }
     }
@@ -338,7 +342,8 @@ component Song {
                 }
 
                 download-touch := TouchArea {
-                    clicked => {
+                    changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                    clicked => { UiFx.click();
                         if (!root.item.queued) {
                             root.download();
                         }
@@ -446,7 +451,8 @@ component CharacteristicButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -473,7 +479,8 @@ component DifficultyButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -509,7 +516,8 @@ component ActionButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -552,7 +560,8 @@ component SmallButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -621,7 +630,8 @@ component BsPlaylistRow {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -654,7 +664,8 @@ component BsSmallButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             if (root.enabled) {
                 root.clicked();
             }
@@ -696,7 +707,8 @@ component SearchField {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -736,7 +748,8 @@ component FilterStepper {
             }
 
             prev-touch := TouchArea {
-                clicked => {
+                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                clicked => { UiFx.click();
                     if (root.entry.index > 0) {
                         root.step(root.entry.index - 1);
                     }
@@ -773,7 +786,8 @@ component FilterStepper {
             }
 
             next-touch := TouchArea {
-                clicked => {
+                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                clicked => { UiFx.click();
                     if (root.entry.index < root.entry.choices.length - 1) {
                         root.step(root.entry.index + 1);
                     }
@@ -950,7 +964,8 @@ export component SearchWindow inherits WindowBase {
                 }
 
                 back-touch := TouchArea {
-                    clicked => {
+                    changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                    clicked => { UiFx.click();
                         root.back();
                     }
                 }
@@ -981,7 +996,8 @@ export component SearchWindow inherits WindowBase {
                 }
 
                 test-touch := TouchArea {
-                    clicked => {
+                    changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                    clicked => { UiFx.click();
                         root.test();
                     }
                 }
@@ -1138,7 +1154,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             refresh-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     root.refresh();
                                 }
                             }
@@ -1278,7 +1295,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             prev-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     if (root.page > 0) {
                                         root.page -= 1;
                                         root.change-other();
@@ -1309,7 +1327,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             next-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     if (root.has-more) {
                                         root.page += 1;
                                         root.change-other();
@@ -1371,7 +1390,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             letter-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     list.content-y = Math.max(Math.min(0px, list.height - list.content-height), -letter.index * LocalConst.row-height);
                                 }
                             }
@@ -1453,7 +1473,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             up-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     list.content-y = Math.min(0px, list.content-y + list.height - LocalConst.row-height);
                                 }
                             }
@@ -1491,7 +1512,8 @@ export component SearchWindow inherits WindowBase {
                             }
 
                             down-touch := TouchArea {
-                                clicked => {
+                                changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                                clicked => { UiFx.click();
                                     list.content-y = Math.max(Math.min(0px, list.height - list.content-height), list.content-y - (list.height - LocalConst.row-height));
                                 }
                             }
@@ -1582,7 +1604,8 @@ export component SearchWindow inherits WindowBase {
                         }
 
                         fav-touch := TouchArea {
-                            clicked => {
+                            changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                            clicked => { UiFx.click();
                                 root.toggle-favorite();
                             }
                         }
@@ -2034,7 +2057,8 @@ export component SearchWindow inherits WindowBase {
                     }
 
                     playlist-touch := TouchArea {
-                        clicked => {
+                        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+                        clicked => { UiFx.click();
                             root.toggle-playlist(index);
                         }
                     }

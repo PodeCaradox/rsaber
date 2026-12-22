@@ -1,6 +1,7 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Main menu like in Beat Saber (MainMenuViewController, 160 x 80 UI units, 10 px per unit):
 // - cards SOLO, ONLINE, KAMPAGNE, GRUPPE (29 x 51 units, spacing 1, HorizontalLayoutGroup of
 //   MainContent): sprite <X>Button, highlighted <X>HighlightButton (ButtonSpriteSwap), overlay
@@ -80,9 +81,10 @@ component Card {
     }
 
     touch := TouchArea {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
         enabled: root.enabled;
 
-        clicked => {
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -147,9 +149,10 @@ component RoundButton {
     }
 
     touch := TouchArea {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
         enabled: root.enabled;
 
-        clicked => {
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
@@ -162,6 +165,9 @@ export component MainMenuWindow inherits WindowBase {
     in property<bool> settings-open; // Settings window shown next to the main menu.
     in property<image> logo; // Imported from the own Beat Saber installation (BYO).
     in property<bool> has-logo;
+    in property<image> logo-e-off; // The logo with the flickering E off (FlickeringNeonSign).
+    in property<bool> has-logo-e-off;
+    in property<bool> logo-e-on: true;
     in property<MainMenuSprites> sprites; // Imported from the own Beat Saber installation (BYO).
     in property<bool> has-sprites;
     property<bool> help-open; // HILFE: short help instead of the mode buttons.
@@ -177,7 +183,7 @@ export component MainMenuWindow inherits WindowBase {
         x: (parent.width - self.width) / 2;
         y: 0;
         height: 12 * Unit.u;
-        source: root.logo;
+        source: root.logo-e-on || !root.has-logo-e-off ? root.logo : root.logo-e-off;
         image-fit: contain;
     }
 

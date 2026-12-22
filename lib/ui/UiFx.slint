@@ -1,0 +1,8 @@
+// Feedback of the interactive elements like in Beat Saber (handled in rsaber's menu):
+// - hover: the pointer entered an interactable element, the controller vibrates
+//   (VRInputModule.HandlePointerExitAndEnter: HapticFeedbackManager with _rumblePreset),
+// - click: a button was clicked, a click sound is played (BasicUIAudioManager).
+export global UiFx {
+    callback hover();
+    callback click();
+}

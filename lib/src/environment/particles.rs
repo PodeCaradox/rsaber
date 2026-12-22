@@ -16,6 +16,7 @@ pub struct ParticleSystem {
     particles: Vec<Particle>,
     visible_len: usize,
     emit_acc: f32,
+    origin: Vector3<f32>, // Moves the emitter (Beat Saber: DustPS of the menu is a child of the camera).
 }
 
 struct Particle {
@@ -42,7 +43,14 @@ impl ParticleSystem {
             particles: Vec::with_capacity(max),
             visible_len: 0,
             emit_acc: 0.0,
+            origin: Vector3::new(0.0, 0.0, 0.0),
         }
+    }
+
+    // The emitter follows this position (the particles stay where they are, simulation space
+    // world like Beat Saber's DustPS).
+    pub fn set_origin(&mut self, origin: Vector3<f32>) {
+        self.origin = origin;
     }
 
     pub fn reset(&mut self) {
@@ -119,7 +127,7 @@ impl ParticleSystem {
             m[0] * local.x + m[1] * local.y + m[2] * local.z + m[3],
             m[4] * local.x + m[5] * local.y + m[6] * local.z + m[7],
             m[8] * local.x + m[9] * local.y + m[10] * local.z + m[11],
-        );
+        ) + self.origin;
 
         let speed = lerp(p.speed[0], p.speed[1], random());
         let vel = random_dir(random) * speed;

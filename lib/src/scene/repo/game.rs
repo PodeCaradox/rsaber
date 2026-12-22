@@ -1149,6 +1149,7 @@ impl Game {
 
             move || {
                 let window = PauseWindow::new().unwrap();
+                slintimpl::WindowUtil::set_ui_fx(&window); // Hover haptics and click sounds (Beat Saber: VRInputModule, BasicUIAudioManager).
                 window.set_song_name(pause_song_name.into());
                 window.set_author(pause_author.into());
                 window.set_difficulty(pause_difficulty.into());
@@ -1962,6 +1963,10 @@ impl Scene for Game {
             } else if inner.fail_start_opt.is_none() {
                 scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, &[&self.pause_window], scene_input);
             }
+
+            // The click sound of the buttons is the main menu's (BasicUIAudioManager is part of
+            // the MainMenu scene), the clicks of the pause menu are dropped.
+            let _ = scene_mgr.get_ui_subr().take_clicks();
         }
 
         // Frame rate above the combo (the render loop counts the frames of each second).

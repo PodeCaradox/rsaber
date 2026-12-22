@@ -5,23 +5,31 @@ use cgmath::{InnerSpace, Quaternion, Vector3};
 
 use crate::render::model::{Color, Pointer, SABER_DIR, Saber, SaberVisibility, TubeLight, Window};
 use crate::scene::{SceneInput, ScenePose};
-use crate::ui::UIEvent;
+use crate::ui::{UIEvent, slintimpl};
 
 const ACTIVE: f32 = 0.15; // [m]
 
-// Pointer laser and cursor (like in the Beat Saber menu).
-const LASER_RADIUS: f32 = 0.012; // [m]
-const LASER_IDLE_LENGTH: f32 = 2.0; // [m]
-const LASER_COLOR_ACTIVE: Color = Color([0.45, 0.75, 1.0]);
-const LASER_COLOR_IDLE: Color = Color([0.15, 0.27, 0.42]);
-const CURSOR_RADIUS: f32 = 0.035; // [m]
-const CURSOR_COLOR: Color = Color([0.8, 0.95, 1.0]);
+// Pointer laser and cursor like in the Beat Saber menu (VRPointer: _laserPointerWidth 0.003,
+// _defaultLaserPointerLength 5 without a hit; laser prefab VRLaserPointer, material
+// BlueGlowLaserPointer _Color (0.125, 0.753, 1); cursor prefab VRCursor scale 0.03, material
+// UICursor _Color (0, 0.502, 1)). The laser has the same color with and without a hit.
+const LASER_RADIUS: f32 = 0.0015; // [m]
+const LASER_IDLE_LENGTH: f32 = 5.0; // [m]
+const LASER_COLOR_ACTIVE: Color = Color([0.125, 0.753, 1.0]);
+const LASER_COLOR_IDLE: Color = LASER_COLOR_ACTIVE;
+const CURSOR_RADIUS: f32 = 0.015; // [m]
+const CURSOR_COLOR: Color = Color([0.0, 0.502, 1.0]);
+
+// Rumble when the pointer enters an interactable element (VRInputModule._rumblePreset:
+// duration 0.01 s, strength 1).
+const HOVER_HAPTIC: (f32, f32) = (0.01, 1.0);
 
 pub struct UISubr {
     inner: RefCell<Inner>,
 }
 
 struct Inner {
+    pending_clicks: u32, // Button clicks of the windows (UiFx), see take_clicks().
     prev_click_l: Option<bool>,
     prev_click_r: Option<bool>,
     active_saber: ActiveSaber,
@@ -42,6 +50,7 @@ impl UISubr {
     pub fn new() -> Self {
         Self {
             inner: RefCell::new(Inner {
+                pending_clicks: 0,
                 prev_click_l: None,
                 prev_click_r: None,
                 active_saber: ActiveSaber::Right, // Right saber is active by default.
@@ -185,9 +194,6 @@ impl UISubr {
                 cursor.set_glow_param([0.25, 1.0, 0.6, 0.5]);
                 cursor.set_visible(pointer_visible);
 
-                if click {
-                    pose.apply_haptic();
-                }
             } else {
                 laser.set_transform(&Vector3::new(LASER_RADIUS, LASER_RADIUS, LASER_IDLE_LENGTH), pose.get_rot(), pose.get_pos());
                 laser.set_color(&LASER_COLOR_IDLE);
@@ -196,6 +202,16 @@ impl UISubr {
             }
 
             laser.set_visible(pointer_visible);
+
+            // Feedback of the windows (UiFx, from the UI thread): the controller of the pointer
+            // vibrates when an interactable element is entered (Beat Saber has no haptics on the
+            // click itself), the clicks are taken by the scene (click sound).
+
+            let (hovers, clicks) = slintimpl::take_ui_fx();
+            if hovers > 0 {
+                pose.apply_haptic_preset(HOVER_HAPTIC.0, HOVER_HAPTIC.1);
+            }
+            inner.pending_clicks += clicks;
         } else {
             if let Some(active_info) = inner.active_info_opt.take() {
                 active_info.window.handle_event(UIEvent::PointerExit);
@@ -206,6 +222,11 @@ impl UISubr {
         }
 
         pointer.set_visible(pointer_visible);
+    }
+
+    // Button clicks since the last call (Beat Saber: BasicUIAudioManager plays a click sound).
+    pub fn take_clicks(&self) -> u32 {
+        std::mem::take(&mut self.inner.borrow_mut().pending_clicks)
     }
 
     fn update_saber(saber: &Saber, pose_opt: &Option<&dyn ScenePose>) {

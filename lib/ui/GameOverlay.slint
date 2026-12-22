@@ -1,6 +1,7 @@
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
+import { UiFx } from "UiFx.slint";
 // Flying text like in Beat Saber: cut score, miss and bad cut.
 
 export component FlyingText inherits WindowBase {
@@ -58,7 +59,8 @@ component PauseButton {
     }
 
     touch := TouchArea {
-        clicked => {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+        clicked => { UiFx.click();
             root.clicked();
         }
     }
