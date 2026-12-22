@@ -311,6 +311,11 @@ impl SurfaceMat {
             gradient_st: [1.0, 1.0, 0.0, 0.0],
             ..Default::default()
         };
+        // Spectrogram (Beat Saber: Custom/Spectrogram).
+        if let Some(spectro) = &mat.spectrogram {
+            lit.spectro = [spectro.peak[0], spectro.peak[1], spectro.peak[2], 0.0];
+            lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, 0.0];
+        }
         // Emission.
 
         let mut emission = [0.0; 4];
@@ -611,6 +616,14 @@ impl FogEnv {
 
     // ts: time of the song [s]
     // Points of the signed distance field of the emission (Beat Saber: SDFArrayManager).
+    // Values of the spectrograms (Beat Saber: _SpectrogramData).
+    pub fn set_spectrogram(&self, values: &[f32; 64]) {
+        let mut frame = self.fog.frame_mut();
+        for (i, value) in values.iter().enumerate() {
+            frame.spectrogram[i / 4][i % 4] = *value;
+        }
+    }
+
     pub fn set_sdf_points(&self, points: &[[f32; 4]; 3]) {
         self.fog.frame_mut().sdf_points = *points;
     }

@@ -9,7 +9,7 @@ use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::animcurve;
 use crate::asset::AssetManagerRc;
-use crate::audio::{adaptive_sfx_gain, ogg_vorbis_length, AudioEngineRc, AudioLoudness, AudioLoudnessHandle, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
+use crate::audio::{adaptive_sfx_gain, ogg_vorbis_length, AudioEngineRc, AudioLoudness, AudioLoudnessHandle, AudioSpectrum, AudioSpectrumHandle, SpectrogramData, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
@@ -450,11 +450,16 @@ struct AudioInfo {
     // gain given to the hit sounds.
     loudness_opt: Option<AudioLoudnessHandle>,
     sfx_gain: Cell<f32>,
+    // Spectrum of the song for the spectrograms of the environment (BasicSpectrogramData).
+    spectrum: AudioSpectrumHandle,
 }
 
 struct Inner {
     start: bool,
     level_load: Instant, // Beat Saber: Time.timeSinceLevelLoad (SaberActivityCounter).
+    // Spectrograms of the environment (BasicSpectrogramData), the time of the last update.
+    spectrogram: SpectrogramData,
+    spectrogram_instant: Instant,
     hand_distance: crate::playerstats::HandDistance,
     stats_recorded: bool, // The level was added to the player statistics.
     #[cfg(feature = "test")]
@@ -1428,6 +1433,8 @@ impl Game {
             let input = input.with_speed(song_speed).with_start(song_start / song_speed);
             let (input, loudness) = AudioLoudness::new(input);
             let (input, pitch) = AudioPitch::new(input);
+            // Beat Saber: AudioSource.GetSpectrumData of the song (after its pitch, before the mixer).
+            let (input, spectrum) = AudioSpectrum::new(input);
             let (input, lowpass) = AudioLowPass::new(input, Settings::get().volume * song_info.get_music_gain());
             let (input, gain) = AudioVolume::new(input, 1.0);
             let ts = audio_engine.add(input);
@@ -1441,6 +1448,7 @@ impl Game {
                 gain,
                 loudness_opt: Settings::get().adaptive_sfx.then_some(loudness),
                 sfx_gain: Cell::new(1.0),
+                spectrum,
             };
 
             Some(audio_info)
@@ -1465,6 +1473,8 @@ impl Game {
         let inner = Inner {
             start: true,
             level_load: Instant::now(),
+            spectrogram: SpectrogramData::new(),
+            spectrogram_instant: Instant::now(),
             hand_distance: Default::default(),
             stats_recorded: false,
             #[cfg(feature = "test")]
@@ -2157,6 +2167,16 @@ impl Scene for Game {
                 audio_info.sfx_gain.set(gain);
                 hit_sounds.set_gain(gain);
             }
+        }
+
+        // Beat Saber BasicSpectrogramData: the spectrum of the song, smoothed with Time.deltaTime
+        // (0 while paused, timeScale 0), once per frame for the Spectrogram renderers.
+        if let Some(audio_info) = &self.audio_info_opt && let Some(env) = inner.env_opt.as_ref() && env.has_spectrograms() {
+            let now = Instant::now();
+            let dt = if inner.paused { 0.0 } else { now.saturating_duration_since(inner.spectrogram_instant).as_secs_f32() };
+            inner.spectrogram_instant = now;
+            inner.spectrogram.process(&audio_info.spectrum.spectrum(), dt);
+            env.set_spectrogram(&inner.spectrogram.processed);
         }
 
         if !inner.paused {

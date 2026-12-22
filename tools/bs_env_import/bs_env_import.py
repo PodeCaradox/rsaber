@@ -86,9 +86,11 @@ GLOW_NAMES = ("glow", "flare", "bloom", "halo")
 # Components which mark a game object (and its children) as not static geometry.
 SKIP_SUBTREE_COMPONENTS = {
     "CoreGameHUDController",
-    "Spectrogram",
     "GameEnergyUIPanel",
 }
+
+# Shaders of the spectrograms (Spectrogram component, see spectrogram_renderers()).
+SPECTROGRAM_SHADERS = {"Custom/Spectrogram"}
 
 SKIP_OBJECT_COMPONENTS = {
     "ParametricBoxController",
@@ -310,6 +312,23 @@ def is_under(node, pred):
 
 def has_comp(node, names):
     return any(name in names for name, _ in node.comps)
+
+
+def spectrogram_renderers(scene):
+    """Mesh renderers driven by a Spectrogram component (Beat Saber: Spectrogram._meshRenderers,
+    the 64 values of BasicSpectrogramData as the float array _SpectrogramData) or a
+    SpectrogramRow (one value, _dataIndex): (file name, path id) -> data index (-1: array)."""
+    res = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name not in ("Spectrogram", "SpectrogramRow") or not comp.get("m_Enabled", 1):
+                continue
+            index = -1 if name == "Spectrogram" else int(comp.get("_dataIndex", 0))
+            for pptr in comp.get("_meshRenderers", []):
+                r = comp["__file"].deref(pptr)
+                if r is not None:
+                    res[(r["__file"].name, r["__path_id"])] = index
+    return res
 
 
 def mat_props(mat, kind):
@@ -1565,6 +1584,25 @@ def material_entry(scene, mat, light_entries=()):
             entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]
         return entry
 
+    if shader in SPECTROGRAM_SHADERS:
+        # Beat Saber Custom/Spectrogram (disassembled): the vertices move down by
+        # (1 - _SpectrogramData[uv.x * 63]) * _PeakOffset * uv.y (object space), shaded like
+        # SimpleLit without ambient light, reflections and bloom fog (diffuse * _Color * 0.96 (1 -
+        # metallic) + specular * lerp(0.04, diffuse * _Color, metallic) * _SpecularIntensity), then
+        # mixed with 0.1 below the height fog (1 - smoothstep((y - (start + height)) / height)).
+        peak = vec4_xyz(col.get("_PeakOffset"))
+        return {
+            "color": srgb3(col.get("_Color"), [1.0, 1.0, 1.0]),
+            "nominal": [0.0, 0.0, 0.0],
+            "diffuse": "DIFFUSE" in kws,
+            "specular": "SPECULAR" in kws,
+            "smoothness": round(fl.get("_Smoothness", 0.5), 4),
+            "metallic": round(fl.get("_Metallic", 0.0), 4),
+            "specular_intensity": round(fl.get("_SpecularIntensity", 1.0), 4),
+            "cull": int(fl.get("_Cull", 0)),
+            "spectrogram": {"peak": to_rs_v(peak), "falloff": "LIGHT_FALLOFF" in kws},
+        }
+
     if shader == "Custom/Mirror":
         # Mirror floor: lightmap * tint (Beat Saber also adds the mirrored scene, which rsaber
         # approximates with the reflections of the lights) * dirt texture, fogged.
@@ -2271,6 +2309,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             mat_lights.setdefault(id(node), []).append((light_id, 1.0, "_Color"))
     scene.textures = TextureStore(env)
     scene.noise3d = Noise3DStore(env)
+    spectro_renderers = spectrogram_renderers(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
@@ -2360,6 +2399,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             entry["lights"] = []
         else:
             mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
+            if "spectrogram" in mat:
+                # Data index: -1 the array (Spectrogram), >= 0 one value (SpectrogramRow), -2 not
+                # driven by a spectrogram (the values stay 0).
+                mat["spectrogram"]["index"] = spectro_renderers.get((mr["__file"].name, mr["__path_id"]), -2)
             color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
             if color_light is not None:
                 mat["color_light"] = color_light

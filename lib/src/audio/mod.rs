@@ -31,6 +31,9 @@ pub use pcmclip::*;
 mod pitch;
 pub use pitch::*;
 
+mod spectrum;
+pub use spectrum::*;
+
 mod stretch;
 
 mod volume;

@@ -84,6 +84,7 @@ pub struct FogFrame {
     pub probe: [[f32; 4]; 3], // Reflection probe: position (w: lod offset), box min, box max
     pub time: f32, // Time of the song [s] (e.g. moving textures)
     pub sdf_points: [[f32; 4]; 3], // Emission (Beat Saber: _SDFPointArray): position, sqrt radius (< 0: negative)
+    pub spectrogram: [[f32; 4]; 16], // Beat Saber: _SpectrogramData (64 values, see BasicSpectrogramData)
 }
 
 // Bake ids of the baked lighting (Beat Saber: A..F).
@@ -104,6 +105,7 @@ impl Default for FogFrame {
             probe: [[0.0; 4]; 3],
             time: 0.0,
             sdf_points: [[0.0; 4]; 3],
+            spectrogram: [[0.0; 4]; 16],
         }
     }
 }

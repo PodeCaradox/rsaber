@@ -737,14 +737,26 @@ pub struct EnvLitParam {
     pub gradient: [f32; 4], // texture layer (< 0: none), position, speed (per 20 s), intensity
     pub gradient_st: [f32; 4],
     pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
+    pub spectro: [f32; 4], // Spectrogram: peak offset (model space), unused
+    pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), unused
 }
 
 impl EnvLitParam {
+    // Spectrogram surface: the vertices can move up to the length of the peak offset (for the
+    // bounding sphere of the view frustum culling).
+    pub fn spectrogram_extent(&self) -> f32 {
+        if self.spectro2[0] > 0.5 {
+            (self.spectro[0] * self.spectro[0] + self.spectro[1] * self.spectro[1] + self.spectro[2] * self.spectro[2]).sqrt()
+        } else {
+            0.0
+        }
+    }
+
     // Shader variant of the surface (like the keywords of Beat Saber's Custom/SimpleLit
     // materials): the features the surface uses are compile-time constants of its pipeline, so
     // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
-    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 31: specialized.
+    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -758,6 +770,7 @@ impl EnvLitParam {
             (13, self.mask[0] >= 0.0),
             (14, self.mask2[0] >= 0.0),
             (15, self.gradient[0] >= 0.0),
+            (16, self.spectro2[0] > 0.5),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -1791,7 +1804,8 @@ impl InstShaderImplType {
                 BindGroupLayoutEntry {
                     binding: i.try_into().unwrap(), // See vertex/fragment shader->@binding().
                     visibility: match t {
-                        BindLayoutType::StorageBuffer => ShaderStages::FRAGMENT,
+                        // The environment surfaces are read by the vertex shader too (spectrograms).
+                        BindLayoutType::StorageBuffer => ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                         _ => ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                     },
                     ty: match t {

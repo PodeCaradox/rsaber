@@ -37,6 +37,7 @@ struct Uni {
     bake_probe: [[f32; 4]; BAKE_IDS],
     probe: [[f32; 4]; 3],
     sdf_points: [[f32; 4]; 3], // See FogFrame.
+    spectrogram: [[f32; 4]; 16], // See FogFrame.
     // Rest is filled by Frame->get_view_m() and the inverse view matrices. // TODO: Or have an additional, output-specific buffer?
 }
 
@@ -57,6 +58,7 @@ struct Uni {
     bake_probe: array<vec4<f32>, 6>,
     probe: array<vec4<f32>, 3>,
     sdf_points: array<vec4<f32>, 3>,
+    spectrogram: array<vec4<f32>, 16>,
     view_m: array<mat4x4<f32>, #VIEW_LEN#>,
     inv_view_m: array<mat4x4<f32>, #VIEW_LEN#>,
 }
@@ -954,6 +956,7 @@ impl RenderNodeExec for ModelRenderer {
             uni.bake_probe = fog_frame.bake_probe;
             uni.probe = fog_frame.probe;
             uni.sdf_points = fog_frame.sdf_points;
+            uni.spectrogram = fog_frame.spectrogram;
         }
 
         let view_m_bytes = frame.get_view_m();

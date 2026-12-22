@@ -12,6 +12,8 @@
 //   emission color (set by a light or the material), the emission suppresses the fog.
 // - Material properties set by float FX events per instance (see apply_fx()).
 // - Bloom fog: the surface fades into the color of the blurred lights.
+// - Spectrograms (Beat Saber: Custom/Spectrogram): the vertices move by the spectrum of the song,
+//   shaded without ambient light and fog, below the height fog they fade to 0.1.
 // The static parameters of a surface are in the storage buffer surfaces (EnvLitParam).
 //
 // Shader variants (like the keywords of Beat Saber's materials): VARIANT holds the features of
@@ -54,6 +56,7 @@ const VARIANT_DISTORTION: u32 = 0x1000u;
 const VARIANT_MASK: u32 = 0x2000u;
 const VARIANT_MASK2: u32 = 0x4000u;
 const VARIANT_GRADIENT: u32 = 0x8000u;
+const VARIANT_SPECTRO: u32 = 0x10000u;
 
 // Input
 
@@ -105,6 +108,8 @@ struct Surface {
     gradient: vec4<f32>, // texture layer (< 0: none), position, speed (per 20 s), intensity
     gradient_st: vec4<f32>,
     sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
+    spectro: vec4<f32>, // spectrogram: peak offset (model space)
+    spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none), light falloff
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -159,8 +164,25 @@ struct VertexOut {
     @location(11) @interpolate(flat) fx_slots: u32,
 }
 
+// Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
+fn spectrogram_value(index: f32, u: f32) -> f32 {
+    if index < -1.5 {
+        return 0.0;
+    }
+    let i = select(u32(max(index, 0.0)), u32(clamp(u, 0.0, 1.0) * 63.0), index < -0.5);
+    let j = min(i, 63u);
+    return uni.spectrogram[j / 4u][j % 4u];
+}
+
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
-    let pos = apply_all(in.pos, in.model_scale, in.model_rot, in.model_pos);
+    var model_pos = in.pos;
+    // Beat Saber Custom/Spectrogram: vertex -= (1 - value) * _PeakOffset * uv.y (object space).
+    if variant_has(VARIANT_SPECTRO, surfaces[in.surface].spectro2.x > 0.5) {
+        let surf = &surfaces[in.surface];
+        let value = spectrogram_value((*surf).spectro2.y, in.uv0.x);
+        model_pos -= (1.0 - value) * (*surf).spectro.xyz * in.uv0.y;
+    }
+    let pos = apply_all(model_pos, in.model_scale, in.model_rot, in.model_pos);
 
     var out: VertexOut;
     out.pos = uni.view_m[#VIEW_INDEX_VAL#] * vec4<f32>(pos, 1.0);
@@ -306,6 +328,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let specular_intensity = (*surf).param.z;
 
     let to_frag = in.world_pos - uni.cam_pos;
+    let spectro = variant_has(VARIANT_SPECTRO, (*surf).spectro2.x > 0.5);
 
     // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
     // camera).
@@ -332,7 +355,10 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         }
         let dir = uni.dir_light_dir[i];
         let d = in.world_pos - uni.dir_light_pos[i].xyz;
-        let falloff = 1.0 / (dot(d, d) * 25.0 / max(dir.w * dir.w, 0.0001) + 1.0);
+        var falloff = 1.0 / (dot(d, d) * 25.0 / max(dir.w * dir.w, 0.0001) + 1.0);
+        if spectro && (*surf).spectro2.z < 0.5 {
+            falloff = 1.0; // Spectrogram without LIGHT_FALLOFF.
+        }
 
         diffuse += max(dot(n, dir.xyz), 0.0) * light_color * falloff;
 
@@ -450,6 +476,14 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         let uv = in.uv0 * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
         let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), uv0_dx * (*surf).dirt_st.xy, uv0_dy * (*surf).dirt_st.xy).r;
         color *= 1.0 + (*surf).dirt.y * (dirt - 1.0);
+    }
+
+    // Beat Saber Custom/Spectrogram: no bloom fog, mixed with 0.1 below the height fog:
+    // 1 - smoothstep((y - (start + height)) / height).
+    if spectro {
+        let x = clamp((in.world_pos.z - (uni.fog_param.z + uni.fog_param.w)) / max(uni.fog_param.w, 0.0001), 0.0, 1.0);
+        let below = 1.0 - x * x * (3.0 - 2.0 * x);
+        return vec4<f32>(mix(color, vec3<f32>(0.1), below), 1.0);
     }
 
     let fog_rgb = fog_color(in.fog_clip);

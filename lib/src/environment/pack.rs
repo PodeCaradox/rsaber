@@ -473,6 +473,25 @@ pub struct PackMat {
     // distance offset, distance scale, strength.
     #[serde(default)]
     pub antiflicker: Option<[f32; 3]>,
+    // Spectrogram (Beat Saber: Custom/Spectrogram), see PackSpectrogram.
+    #[serde(default)]
+    pub spectrogram: Option<PackSpectrogram>,
+}
+
+// Surface moved by the spectrum of the song (Beat Saber: Custom/Spectrogram): the vertices move
+// by -(1 - value) * peak * uv.y (model space), the value is entry uv.x * 63 of the spectrogram
+// (index -1, Spectrogram), entry index (SpectrogramRow) or 0 (index -2: not driven).
+#[derive(Deserialize)]
+pub struct PackSpectrogram {
+    pub peak: [f32; 3],
+    #[serde(default = "yes")]
+    pub falloff: bool, // LIGHT_FALLOFF of the lights
+    #[serde(default = "minus_one")]
+    pub index: i32,
+}
+
+fn minus_one() -> i32 {
+    -1
 }
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id

@@ -659,6 +659,7 @@ pub struct EnvRuntime {
     fx_opt: Option<FxState>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
+    has_spectrograms: bool,
     particle_systems: Box<[ParticleSystem]>,
     rect_glows: Box<[RectGlowInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
@@ -690,6 +691,8 @@ impl EnvRuntime {
         post_bloom: bool, // Bloom post-processing (setting "Bloom"), otherwise the baked glows of the tubes.
     ) -> Self {
         let pack = pack_data.pack;
+        // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
+        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some()));
 
         let glow_ctx = BakedGlowCtx {
             count: pack_data.glow_opt.as_ref().map_or(0, |(_, count)| *count),
@@ -1013,6 +1016,7 @@ impl EnvRuntime {
             fx_opt,
             palette: palette.clone(),
             fog_env_opt,
+            has_spectrograms,
             particle_systems,
             rect_glows,
             sprite_lights,
@@ -1070,6 +1074,18 @@ impl EnvRuntime {
     // State (rgb, alpha) of a light id after the last update (black, if no light of the
     // environment has it). Beat Saber: lights of the game scene with an id, e.g. the beat lines
     // (BeatLine, id 5), get the color of the environment's light events.
+    // The environment has spectrograms, see set_spectrogram().
+    pub fn has_spectrograms(&self) -> bool {
+        self.has_spectrograms && self.fog_env_opt.is_some()
+    }
+
+    // Values of the spectrograms (Beat Saber: BasicSpectrogramData.ProcessedSamples).
+    pub fn set_spectrogram(&self, values: &[f32; 64]) {
+        if let Some(fog_env) = &self.fog_env_opt {
+            fog_env.set_spectrogram(values);
+        }
+    }
+
     pub fn light_state(&self, light_id: i32) -> Rgba {
         match self.slots.binary_search(&light_id) {
             Ok(slot) => self.states[slot],

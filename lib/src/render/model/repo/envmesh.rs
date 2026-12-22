@@ -99,6 +99,11 @@ impl EnvMeshData {
         Some((*pos + *rot * center.mul_element_wise(*scale), radius * max_scale))
     }
 
+    // How far the vertices of a surface can move (spectrograms), see EnvLitParam.
+    fn get_surface_extent(&self, surface: u32) -> f32 {
+        self.surfaces.borrow().get(surface as usize).map_or(0.0, |param| param.spectrogram_extent())
+    }
+
     // Shader variant of a surface (see EnvLitParam::get_variant()).
     fn get_surface_variant(&self, surface: u32) -> Option<u32> {
         self.surfaces.borrow().get(surface as usize).map(|param| param.get_variant())
@@ -552,7 +557,9 @@ impl Model for EnvLitMesh {
             return None;
         }
         let inner = self.inner.borrow();
-        self.data.get_bounds(self.submesh, &inner.scale, &inner.rot, &inner.pos)
+        let (center, radius) = self.data.get_bounds(self.submesh, &inner.scale, &inner.rot, &inner.pos)?;
+        let max_scale = inner.scale.x.abs().max(inner.scale.y.abs()).max(inner.scale.z.abs());
+        Some((center, radius + self.data.get_surface_extent(self.surface) * max_scale))
     }
 
     fn get_variant(&self, inst_index: u16) -> Option<u32> {
