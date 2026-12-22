@@ -88,6 +88,20 @@ pub struct Pack {
     pub glow_texture: Option<String>, // Textures of the baked glows of the tubes, stacked in v ("RTX1").
     #[serde(default)]
     pub glow_texture_count: u32,
+    #[serde(default)]
+    pub rect_glows: Vec<PackRectGlow>, // Glowing rectangles of the player platform (RectangleFakeGlow).
+}
+
+// Beat Saber: RectangleFakeGlow (with RectangleFakeGlowLightWithId), see the importer.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackRectGlow {
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub half_size: [f32; 2], // in the local xz plane (Unity: xy)
+    pub half_edge: f32,
+    pub color: [f32; 4], // _color (sRGB)
+    #[serde(default)]
+    pub light: Option<(i32, f32, f32)>, // light id, _minAlpha, _alphaMul
 }
 
 // Dirt texture of a surface (Beat Saber: OCCLUSION of Custom/SimpleLit, ENABLE_DIRT of

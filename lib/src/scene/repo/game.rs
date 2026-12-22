@@ -19,6 +19,7 @@ use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, Sce
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
 use crate::environment::{EnvPalette, EnvRuntime};
+use super::beatfx::{BeatFx, BeatNote};
 use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
 use super::gameplay::{BAD_CUT_VOLUME, BOMB_CUT_VOLUME, BOMB_RADIUS, CutInfo, CutRect, GOOD_CUT_VOLUME, HAPTIC_ARC, HAPTIC_CHAIN_LINK, HAPTIC_CUT, HAPTIC_RUMBLE, HIT_SOUND_BEAT_OFFSET, LINK_BIG_BOX, MISSED_TIME_OFFSET, LINK_SMALL_BOX, NoteBoxDef, NoteMods, SABER_LEN, SFX_GAIN, SaberMovement, ScoreDef, Scoring, ArcIntensity, FixedSmoothV3, check_saber_clash, clash_effect_pos, saber_interaction_point, obstacle_counts_for_head, speed_to_volume};
@@ -451,6 +452,7 @@ struct Inner {
     env_opt: Option<EnvRuntime>,
     saber_fxs: [SaberFx; 2],
     game_stats: GameStats,
+    beat_fx: BeatFx,
     hud_fps: u32,
 }
 
@@ -1187,6 +1189,10 @@ impl Game {
             create_stats_window(&mut model_reg, Arc::clone(&stats), ui_loop);
         }
 
+        // Beat Saber: EffectPoolsManualInstaller uses the ShortBeatEffect in environments with a
+        // low ceiling (EnvironmentSizeData.ceilingType 1).
+        let short_beat_effect = pack_data_opt.as_ref().and_then(|pack_data| pack_data.pack.size).is_some_and(|size| size.ceiling_type == 1);
+
         // Setup environment and light show.
 
         let env_opt = pack_data_opt.map(|pack_data| {
@@ -1298,6 +1304,38 @@ impl Game {
             (bank, handle)
         });
 
+        // Note spawn flash and beat lines (BeatEffectSpawner, BeatLineManager): all notes, bombs,
+        // chain heads and links.
+        let beat_notes: Vec<BeatNote> = cube_infos.iter().map(|info| BeatNote {
+            time: info.ts,
+            spawn_time: info.ts_spawn,
+            jv_opt: info.jv_opt,
+            start_x: info.spawn.start_x,
+            end_x: info.spawn.end_x,
+            before_y: info.spawn.before_y,
+            color_opt: Some(info.color.0),
+            hidden: info.visual == NoteVisual::Ghost,
+        }).chain(link_infos.iter().map(|info| BeatNote {
+            time: info.ts,
+            spawn_time: info.ts_spawn,
+            jv_opt: None,
+            start_x: info.spawn.start_x,
+            end_x: info.spawn.end_x,
+            before_y: info.spawn.before_y,
+            color_opt: Some(info.color.0),
+            hidden: info.visual == NoteVisual::Ghost,
+        })).chain(bomb_infos.iter().map(|info| BeatNote {
+            time: info.ts,
+            spawn_time: info.ts_spawn,
+            jv_opt: info.jv_opt,
+            start_x: info.spawn.start_x,
+            end_x: info.spawn.end_x,
+            before_y: info.spawn.before_y,
+            color_opt: None,
+            hidden: false,
+        })).collect();
+        let beat_fx = BeatFx::new(&mut model_reg, beat_notes, settings.hide_note_spawn_effect, short_beat_effect);
+
         // Setup render graph.
 
         let rgb = RenderGraphBuilder::new(asset_mgr, output_device, Arc::clone(&stats));
@@ -1390,6 +1428,7 @@ impl Game {
         };
         game_stats.song_speed = song_speed;
 
+
         let inner = Inner {
             start: true,
             level_load: Instant::now(),
@@ -1413,6 +1452,7 @@ impl Game {
             env_opt,
             saber_fxs,
             game_stats,
+            beat_fx,
             hud_fps: 0,
         };
         
@@ -1790,6 +1830,7 @@ impl Game {
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(true);
         }
+        inner.beat_fx.set_hidden(true);
 
         self.ui_loop.add_callback({
             let window_weak = self.pause_window_weak.clone();
@@ -1827,6 +1868,7 @@ impl Game {
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(true);
         }
+        inner.beat_fx.set_hidden(true);
 
         // GameSongController.FailStopSong: the lights go off, the events of the map stop.
         let fail_ts = inner.prev_audio_ts;
@@ -1861,6 +1903,7 @@ impl Game {
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(false);
         }
+        inner.beat_fx.set_hidden(false);
 
         inner.resume_start_opt = Some(Instant::now());
         self.resume_window.set_opacity(0.0);
@@ -2079,6 +2122,10 @@ impl Scene for Game {
                     if let Some(env) = inner.env_opt.as_mut() {
                         env.update(audio_ts);
                     }
+
+                    let light5_opt = inner.env_opt.as_ref().map(|env| env.light_state(5));
+                    let head_z = inner.game_stats.head[2];
+                    inner.beat_fx.update(audio_ts, &inner.game_stats.jv, head_z, light5_opt);
                 }
             } else {
                 #[cfg(feature = "test")]

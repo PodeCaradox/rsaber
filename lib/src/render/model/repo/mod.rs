@@ -48,6 +48,9 @@ pub use obstacle::*;
 mod pointer;
 pub use pointer::*;
 
+mod rectglow;
+pub use rectglow::*;
+
 mod saber;
 pub use saber::*;
 

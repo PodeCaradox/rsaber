@@ -2433,6 +2433,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     noise_file = scene.noise3d.write(pack_dir)
     if noise_file is not None:
         pack["noise3d"] = noise_file
+    rect_glows, sprite_lights = export_platform(scene, pack_dir)
+    if rect_glows:
+        pack["rect_glows"] = rect_glows
+    if sprite_lights:
+        pack["sprite_lights"] = sprite_lights
     glow_atlas = write_glow_textures(pack_dir)
     if glow_atlas is not None:
         pack["glow_texture"], pack["glow_texture_count"] = glow_atlas
@@ -2447,6 +2452,92 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         scene_name, len(store.meshes), len(renderers), len(tubes), len(light_switch), len(groups), len(rings), len(light_groups), len(anim_nodes), time.time() - t0))
     return True
 
+
+
+# --- Player platform: rectangle glow and sprites with a light -----------------
+
+def export_platform(scene, pack_dir):
+    """Glowing rectangle around the platform and sprites lit by a light (PlayersPlace of most
+    environments):
+    - rect_glows: RectangleFakeGlow (Custom/ParametricBoxFakeGlow, texture ObstacleFakeGlow like the
+      walls) with RectangleFakeGlowLightWithId: half size, half edge size (_SizeParams), the base
+      color and the light (id, min alpha, alpha multiplier).
+    - sprite_lights: SpriteRenderer (Custom/CustomParticles) with SpriteLightWithId, e.g. the feet
+      icon: the sprite (alpha texture in the pack, size and pivot), the color of the renderer and the
+      light (SpriteLightWithId fields). Only sprites of the whole texture are supported."""
+    rect_glows = []
+    sprite_lights = []
+    textures = {}
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        comps = dict(node.comps)
+
+        glow = comps.get("RectangleFakeGlow")
+        if glow is not None:
+            light = comps.get("RectangleFakeGlowLightWithId")
+            size = glow.get("_size", {"x": 1.0, "y": 1.0})
+            col = glow.get("_color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+            entry = {
+                "pos": to_rs_v(node.pos),
+                "rot": to_rs_q(node.rot),
+                # Unity: the rectangle in the local xy plane, rsaber: xz.
+                "half_size": [round(size["x"] * 0.5, 5), round(size["y"] * 0.5, 5)],
+                "half_edge": round(glow.get("_edgeSize", 0.1) * 0.5, 5),
+                "color": [round(col[k], 5) for k in ("r", "g", "b", "a")],
+            }
+            if light is not None and light.get("_ID", -1) >= 0:
+                entry["light"] = [light["_ID"], round(light.get("_minAlpha", 0.0), 5), round(light.get("_alphaMul", 1.0), 5)]
+            rect_glows.append(entry)
+
+        light = comps.get("SpriteLightWithId")
+        if light is not None and light.get("_ID", -1) >= 0:
+            sr = None
+            for c in node.go["m_Component"]:
+                comp = node.go["__file"].deref(c["component"])
+                if comp is not None and comp["__class_id"] == 212:
+                    sr = comp
+            sprite = sr["__file"].deref(sr.get("m_Sprite")) if sr is not None else None
+            if sprite is None or not sr.get("m_Enabled", 1):
+                continue
+            rd = sprite["m_RD"]
+            tex = sprite["__file"].deref(rd.get("texture"))
+            rect = sprite["m_Rect"]
+            if tex is None or (rect["width"], rect["height"]) != (tex["m_Width"], tex["m_Height"]):
+                continue
+            name = "sprite_" + re.sub(r"[^a-z0-9]+", "_", sprite.get("m_Name", "sprite").lower())
+            if name not in textures:
+                alpha = _texture_alpha(scene.env, tex)
+                if alpha is None:
+                    continue
+                w, h, px = alpha
+                _write_tex_r8(os.path.join(pack_dir, name + ".tex"), w, h, px)
+                textures[name] = True
+            ppu = sprite.get("m_PixelsToUnits", 100.0)
+            pivot = sprite.get("m_Pivot", {"x": 0.5, "y": 0.5})
+            col = sr.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+            sprite_lights.append({
+                "tex": name + ".tex",
+                "pos": to_rs_v(node.pos),
+                "rot": to_rs_q(node.rot),
+                # Size of the sprite in the local xy plane (Unity) times the scale of the node.
+                "size": [round(rect["width"] / ppu * node.scale[0], 5), round(rect["height"] / ppu * node.scale[1], 5)],
+                "pivot": [round(pivot["x"], 5), round(pivot["y"], 5)],
+                "color": [round(col[k], 5) for k in ("r", "g", "b", "a")],
+                "light": {
+                    "id": light["_ID"],
+                    "intensity": round(light.get("_intensity", 1.0), 5),
+                    "min_alpha": round(light.get("_minAlpha", 0.0), 5),
+                    "multiply_color_by_alpha": int(light.get("_multiplyColorByAlpha", 0)),
+                    "set_color_only": bool(light.get("_setColorOnly", 0)),
+                    "set_alpha_only": bool(light.get("_setAlphaOnly", 0)),
+                    "hide_if_alpha_out_of_range": bool(light.get("_hideIfAlphaOutOfRange", 0)),
+                    "hide_alpha_range": [round(light.get("_hideAlphaRangeMin", 0.0), 5), round(light.get("_hideAlphaRangeMax", 1.0), 5)],
+                },
+            })
+
+    return rect_glows, sprite_lights
 
 # --- Sounds -------------------------------------------------------------------
 

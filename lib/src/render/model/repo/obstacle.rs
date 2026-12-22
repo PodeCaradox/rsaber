@@ -194,6 +194,10 @@ impl ModelFactory for ObstacleParam {
 
 // Like ObstacleFakeGlow (600 x 600): glow on both sides of a square at 1/6 and 5/6 (the edges
 // of the box), transparent in the middle.
+pub fn obstacle_glow_texture() -> TexData {
+    generate_glow_texture()
+}
+
 fn generate_glow_texture() -> TexData {
     TexData::generate(128, 128, |u, v| {
         let qx = (u - 0.5).abs() - 1.0 / 3.0;
