@@ -100,6 +100,8 @@ pub struct Pack {
     pub event_switches: Vec<PackEventSwitch>, // Objects switched by events (see evswitch.rs).
     #[serde(default)]
     pub colliders: Vec<PackCollider>, // Hit by the lasers with collisions (see collision.rs).
+    #[serde(default)]
+    pub song_audio: Option<PackSongAudio>, // EnvironmentStartEndSongAudioEffect (see songaudio.rs).
 }
 
 // Objects switched by the classic events of the map (Beat Saber: GameObjectIntSwitchEventEffect,
@@ -628,6 +630,31 @@ pub struct PackLightGroup {
 
 // Float FX target of a light group element (Beat Saber: FloatFxGroup, FloatFxGroupEffectTarget).
 // The value of the element is mapped like Beat Saber, see EnvRuntime.
+// Clips of EnvironmentStartEndSongAudioEffect: files in the pack (start, finished, failed).
+#[derive(Deserialize, Default)]
+pub struct PackSongAudio {
+    #[serde(default = "six")]
+    pub ahead: f32, // _songFinishedAheadTime [s]
+    #[serde(default)]
+    pub start_nonzero: bool, // _playStartSongForNonZeroStartSongTime
+    #[serde(default)]
+    pub start: Vec<String>,
+    #[serde(default = "half")]
+    pub start_volume: f32,
+    #[serde(default)]
+    pub finished: Vec<String>,
+    #[serde(default = "half")]
+    pub finished_volume: f32,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default = "half")]
+    pub failed_volume: f32,
+}
+
+fn six() -> f32 {
+    6.0
+}
+
 #[derive(Deserialize)]
 pub struct PackFxTarget {
     pub group: i32,
@@ -645,6 +672,18 @@ pub enum PackFxKind {
     Material {
         renderers: Vec<u32>,
         prop: u32, // ENVLIT_FX_*
+        #[serde(default = "one")]
+        mul: f32,
+        bounds: [f32; 2],
+        // StepFloatMaterialPropertyEffectTarget: Floor(value / factor) * size instead of the
+        // multiplier and the bounds.
+        #[serde(default)]
+        step: Option<[f32; 2]>,
+    },
+    // End width of the baked glow sprite of tubes (Beat Saber:
+    // Parametric3SliceSpriteWidthEndFloatFxEffectTarget): clamp(value * mul, bounds).
+    GlowWidth {
+        tubes: Vec<u32>,
         #[serde(default = "one")]
         mul: f32,
         bounds: [f32; 2],
@@ -1249,6 +1288,7 @@ pub struct PackData {
     pub sprite_textures: Vec<Option<TexData>>, // [sprite light index]
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
+    pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -1396,6 +1436,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
             PackFxKind::Scale { node, .. } | PackFxKind::Move { node, .. } => (*node as usize) < anim_len,
             PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
             PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
+            PackFxKind::GlowWidth { tubes, .. } => tubes.iter().all(|tube| *tube < tube_len),
             PackFxKind::Unknown => true,
         };
         if !valid {
@@ -1461,6 +1502,15 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         }
     }
 
+    // Clips of the song start, end and fail (missing files are skipped).
+    let read_clips = |names: &[String]| -> Vec<std::sync::Arc<[u8]>> {
+        names.iter().filter_map(|name| fs::read(dir.join(name)).ok()).map(std::sync::Arc::from).collect()
+    };
+    let song_clips = match &pack.song_audio {
+        Some(audio) => [read_clips(&audio.start), read_clips(&audio.finished), read_clips(&audio.failed)],
+        None => [Vec::new(), Vec::new(), Vec::new()],
+    };
+
     Ok(PackData {
         pack,
         vertex_data,
@@ -1472,6 +1522,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         glow_opt,
         sprite_textures,
         collider_tris,
+        song_clips,
     })
 }
 

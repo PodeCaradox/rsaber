@@ -789,6 +789,26 @@ def fx_target_entries(scene, tc, depth=0):
         if not nodes:
             return []
         return [{"kind": "material", "_nodes": nodes, "prop": prop, "mul": round(tc.get("_granularityMultiplier", 1.0), 6), "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "StepFloatMaterialPropertyEffectTarget":
+        # SetFloat(Floor(value / _stepFactor) * _stepSize), no bounds (e.g. _TimeOffset of the
+        # tube display of Britney, the panels of Monstercat2).
+        prop = FX_PROPS.get(tc.get("_propertyName"))
+        ctrl = tc["__file"].deref(tc.get("_materialPropertyBlockController"))
+        factor = tc.get("_stepFactor", 1.0)
+        if prop is None or ctrl is None or abs(factor) < 1e-9:
+            _fx_unsupported.add("{} {}".format(cls, tc.get("_propertyName")))
+            return []
+        nodes = [rn for rn in (scene.node_of_pptr(ctrl, rp) for rp in ctrl.get("_renderers", [])) if rn is not None]
+        if not nodes:
+            return []
+        return [{"kind": "material", "_nodes": nodes, "prop": prop, "step": [round(factor, 6), round(tc.get("_stepSize", 1.0), 6)], "bounds": [-1.0e9, 1.0e9]}]
+    if cls == "Parametric3SliceSpriteWidthEndFloatFxEffectTarget":
+        # widthEnd of the baked glow sprite of a tube = Clamp(value * _valueMultiplier,
+        # _valueBounds) (e.g. the spot lasers of Britney).
+        sprite = tc["__file"].deref(tc.get("_parametric3SliceSpriteController"))
+        if sprite is None:
+            return []
+        return [{"kind": "glow_width", "_sprite": (sprite["__file"].name, sprite["__path_id"]), "mul": round(tc.get("_valueMultiplier", 1.0), 6), "bounds": _bounds(tc, (0.0, 1.0))}]
     if cls == "FloatLocalScaleEffect":
         nodes = [n for n in (scene.node_of_pptr(tc, p) for p in tc.get("_transforms", [])) if n is not None]
         if not nodes:
@@ -820,6 +840,117 @@ def fx_target_entries(scene, tc, depth=0):
         return [{"kind": "sdf", "_point": (point["__file"].name, point["__path_id"]), "bounds": _bounds(tc, (1.0, 10.0))}]
     _fx_unsupported.add(cls)
     return []
+
+
+# Scriptable bool values (BoolSO) of the conditional components, as rsaber renders the scene:
+# without Beat Saber's post-processing (rsaber: baked glows, like the mobile preset).
+CONDITION_VALUES = {
+    "MainEffectContainer.PostProcessEnabled": False,
+}
+# The same values by path id, if the asset of the value isn't loaded with the scene.
+CONDITION_PATH_IDS = {
+    5671090308547440912: "MainEffectContainer.PostProcessEnabled",
+}
+_conditions_unknown = set()
+
+
+def _condition_value(comp):
+    ptr = comp.get("_value") or {}
+    so = comp["__file"].deref(ptr)
+    name = so.get("m_Name") if so is not None else CONDITION_PATH_IDS.get(ptr.get("m_PathID"))
+    if name not in CONDITION_VALUES:
+        _conditions_unknown.add(str(name or ptr.get("m_PathID")))
+        return None
+    return CONDITION_VALUES[name]
+
+
+def export_song_audio(scene, env, bs_dir, pack_dir):
+    """Clips of EnvironmentStartEndSongAudioEffect (Lattice, Pyro, Queen, RockMixtape): played at
+    the song start, 6 s (_songFinishedAheadTime) before the end and on a fail. Writes the clips
+    into the pack (personal use only) and returns the pack entry or None."""
+    player_dll = os.path.join(bs_dir, "UnityPlayer.dll")
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "EnvironmentStartEndSongAudioEffect" or not comp.get("m_Enabled", 1):
+                continue
+            entry = {
+                "ahead": round(comp.get("_songFinishedAheadTime", 6.0), 4),
+                "start_nonzero": bool(comp.get("_playStartSongForNonZeroStartSongTime", 0)),
+            }
+            count = 0
+            for key, field, vfield in (("start", "_songStartAudioClips", "_songStartAudioClipVolume"),
+                                       ("finished", "_songFinishedAudioClips", "_songFinishedAudioClipVolume"),
+                                       ("failed", "_songFailedAudioClips", "_songFailedAudioClipVolume")):
+                files = []
+                for i, ptr in enumerate(comp.get(field, [])):
+                    clip = comp["__file"].deref(ptr)
+                    stem = "song_{}{}".format(key, i)
+                    if clip is None or not os.path.isfile(player_dll) or not _write_clip_ogg(env, clip, player_dll, pack_dir, stem):
+                        continue
+                    if os.path.isfile(os.path.join(pack_dir, stem + ".ogg")):
+                        files.append(stem + ".ogg")
+                    elif os.path.isfile(os.path.join(pack_dir, stem + ".wav")):
+                        files.append(stem + ".wav")
+                entry[key] = files
+                entry[key + "_volume"] = round(comp.get(vfield, 0.5), 4)
+                count += len(files)
+            return entry if count else None
+    return None
+
+
+def apply_scene_conditions(scene):
+    """Changes of the scene made by components in Awake, applied to the scene data (the scene is
+    walked again afterwards if this returns True):
+    - ConditionalActivation: SetActive(_activateOnFalse ? !value : value),
+    - ConditionalMove: localPosition += _offset if (_activateOnFalse == 0) == value,
+    - ConditionalMaterialSwitcher: the renderer gets _material1 if value, else _material0,
+    - CopyPosition (static source): position = source.position (CopyPositionUpdater, every frame;
+      a source moved at runtime is not followed)."""
+    changed = False
+    for node in scene.nodes:
+        if not node.active:
+            continue  # Awake runs when the object is activated (also for disabled components).
+        for name, comp in node.comps:
+            if not isinstance(name, str):
+                continue
+            if name == "ConditionalActivation":
+                value = _condition_value(comp)
+                if value is None:
+                    continue
+                active = (not value) if comp.get("_activateOnFalse", 0) else value
+                if bool(node.go.get("m_IsActive", 1)) != active:
+                    node.go["m_IsActive"] = 1 if active else 0
+                    changed = True
+            elif name == "ConditionalMove":
+                value = _condition_value(comp)
+                if value is None or (comp.get("_activateOnFalse", 0) == 0) != value:
+                    continue
+                off = vec3(comp.get("_offset", {"x": 0, "y": 0, "z": 0}))
+                lp = node.tr["m_LocalPosition"]
+                node.tr["m_LocalPosition"] = {"x": lp["x"] + off[0], "y": lp["y"] + off[1], "z": lp["z"] + off[2]}
+                changed = True
+            elif name == "ConditionalMaterialSwitcher":
+                value = _condition_value(comp)
+                renderer = comp["__file"].deref(comp.get("_renderer"))
+                mat = comp.get("_material1" if value else "_material0")
+                if value is None or renderer is None or mat is None or not renderer.get("m_Materials"):
+                    continue
+                if comp["__file"] is not renderer["__file"]:
+                    continue  # The material pointer is relative to the component's file.
+                renderer["m_Materials"][0] = mat
+                changed = True
+            elif name == "CopyPosition":
+                src = scene.node_of_pptr(comp, comp.get("source"))
+                if src is None or node.parent is None:
+                    continue
+                parent = node.parent
+                local = qrot(qinv(parent.rot), vsub(src.pos, parent.pos))
+                local = tuple(c / (sc if abs(sc) > 1e-9 else 1.0) for c, sc in zip(local, parent.scale))
+                node.tr["m_LocalPosition"] = {"x": local[0], "y": local[1], "z": local[2]}
+                changed = True
+    return changed
 
 
 def export_sdf_points(scene):
@@ -879,6 +1010,19 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
                     "active": bool(sn.active),
                 })
             t["options"] = options
+        elif kind == "glow_width":
+            sprite = t.pop("_sprite")
+            tubes = []
+            for i, tn in enumerate(tube_nodes):
+                for name, comp in tn.comps:
+                    if name != "TubeBloomPrePassLight" or comp.get("_overrideChildrenWidth", 0):
+                        continue  # Refresh overwrites the width of the sprite then.
+                    sp = comp["__file"].deref(comp.get("_dynamic3SliceSprite"))
+                    if sp is not None and (sp["__file"].name, sp["__path_id"]) == sprite:
+                        tubes.append(i)
+            if not tubes:
+                continue
+            t["tubes"] = tubes
         elif kind == "sdf":
             point = sdf_index.get(t.pop("_point"))
             if point is None:
@@ -2370,6 +2514,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     scene_sf = scene_file_of(env, bundle, "MainMenu" if menu else scene_name)
     scene = Scene(env, scene_sf)
+    if apply_scene_conditions(scene):
+        scene = Scene(env, scene_sf)
     static_switches = []
     if menu:
         def in_menu_env(n):
@@ -2735,6 +2881,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     if _fx_unsupported:
         print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
         _fx_unsupported.clear()
+    if _conditions_unknown:
+        print("  Conditions with unknown values (left as in the scene): {}".format(", ".join(sorted(_conditions_unknown))))
+        _conditions_unknown.clear()
 
     pack_dir = os.path.join(out_dir, scene_name)
     os.makedirs(pack_dir, exist_ok=True)
@@ -2814,6 +2963,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             pack["flicker"] = flicker
     if event_switches:
         pack["event_switches"] = event_switches
+    if not menu:
+        song_audio = export_song_audio(scene, env, bs_dir, pack_dir)
+        if song_audio is not None:
+            pack["song_audio"] = song_audio
     glow_atlas = write_glow_textures(pack_dir)
     if glow_atlas is not None:
         pack["glow_texture"], pack["glow_texture_count"] = glow_atlas

@@ -3,6 +3,7 @@
 // (AudioSource.pitch changes speed and tone together).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::audio::{AudioInput, AudioSource, AudioSourceState};
 
@@ -75,11 +76,41 @@ pub struct PcmClipPlay {
     clip: PcmClipRc,
     pitch: f32,
     gain: f32,
+    control_opt: Option<Arc<AtomicU8>>,
+}
+
+const CONTROL_PLAY: u8 = 0;
+const CONTROL_PAUSE: u8 = 1;
+const CONTROL_STOP: u8 = 2;
+
+// Pauses, continues or stops a playing clip (AudioSource.Pause, UnPause, Stop).
+pub struct PcmClipControl {
+    state: Arc<AtomicU8>,
+}
+
+impl PcmClipControl {
+    pub fn pause(&self) {
+        let _ = self.state.compare_exchange(CONTROL_PLAY, CONTROL_PAUSE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        let _ = self.state.compare_exchange(CONTROL_PAUSE, CONTROL_PLAY, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.state.store(CONTROL_STOP, Ordering::Relaxed);
+    }
 }
 
 impl PcmClipPlay {
     pub fn new(clip: PcmClipRc, pitch: f32, gain: f32) -> Self {
-        Self { clip, pitch, gain }
+        Self { clip, pitch, gain, control_opt: None }
+    }
+
+    // With a control to pause, continue and stop it.
+    pub fn with_control(clip: PcmClipRc, pitch: f32, gain: f32) -> (Self, PcmClipControl) {
+        let state = Arc::new(AtomicU8::new(CONTROL_PLAY));
+        (Self { clip, pitch, gain, control_opt: Some(Arc::clone(&state)) }, PcmClipControl { state })
     }
 }
 
@@ -107,6 +138,18 @@ pub struct PcmClipSource {
 impl AudioSource for PcmClipSource {
     fn get_samples(&mut self, buf: &mut [f32]) -> AudioSourceState {
         let frames = self.play.clip.frames() as f64;
+
+        match self.play.control_opt.as_ref().map(|state| state.load(Ordering::Relaxed)) {
+            Some(CONTROL_STOP) => {
+                buf.fill(0.0);
+                return AudioSourceState::Drop;
+            },
+            Some(CONTROL_PAUSE) => {
+                buf.fill(0.0);
+                return AudioSourceState::Playing;
+            },
+            _ => (),
+        }
 
         for out in buf.chunks_mut(self.channels) {
             if self.pos >= frames {

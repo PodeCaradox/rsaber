@@ -8,7 +8,7 @@ use std::time::Instant;
 use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::animcurve;
-use crate::asset::AssetManagerRc;
+use crate::asset::{AssetManagerRc, BytesAssetFile};
 use crate::audio::{adaptive_sfx_gain, ogg_vorbis_length, AudioEngineRc, AudioLoudness, AudioLoudnessHandle, AudioSpectrum, AudioSpectrumHandle, SpectrogramData, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
@@ -19,7 +19,7 @@ use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, load_custom_saber, format_score};
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
-use crate::environment::{EnvPalette, EnvRuntime};
+use crate::environment::{EnvPalette, EnvRuntime, SongAudio, SongAudioAction};
 use super::beatfx::{BeatFx, BeatNote};
 use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
@@ -439,6 +439,96 @@ struct BombInfo {
     bomb: Rc<Bomb>,
 }
 
+// Player of EnvironmentStartEndSongAudioEffect (one AudioSource, SFX like the hit sounds). The
+// clips are Ogg Vorbis or, if Beat Saber stores them as PCM, WAV.
+enum EnvSongClip {
+    File(AudioFileHandle, AudioVolumeHandle),
+    Pcm(crate::audio::PcmClipControl),
+}
+
+impl EnvSongClip {
+    fn pause(&self) {
+        match self {
+            Self::File(handle, _) => handle.pause(),
+            Self::Pcm(control) => control.pause(),
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Self::File(handle, _) => handle.pause(),
+            Self::Pcm(control) => control.stop(),
+        }
+    }
+
+    fn resume(&self) {
+        match self {
+            Self::File(handle, _) => {
+                if !handle.at_eof() {
+                    handle.play();
+                }
+            },
+            Self::Pcm(control) => control.resume(),
+        }
+    }
+}
+
+struct EnvSongAudio {
+    state: SongAudio,
+    data: [Vec<Arc<[u8]>>; 3],
+    audio_engine: AudioEngineRc,
+    playing_opt: Option<EnvSongClip>,
+}
+
+impl EnvSongAudio {
+    fn new(state: SongAudio, data: [Vec<Arc<[u8]>>; 3], audio_engine: &AudioEngineRc) -> Self {
+        Self {
+            state,
+            data,
+            audio_engine: Rc::clone(audio_engine),
+            playing_opt: None,
+        }
+    }
+
+    // PlayEffect: volume, clip, time 0, Play (the playing clip stops); Stop.
+    fn apply(&mut self, action: SongAudioAction) {
+        if let Some(playing) = self.playing_opt.take() {
+            playing.stop();
+        }
+
+        if let SongAudioAction::Play { list, clip, volume } = action && let Some(data) = self.data[list].get(clip) {
+            let settings = Settings::get();
+            let gain = volume * SFX_GAIN * settings.sfx_volume / 0.7 * settings.volume;
+
+            self.playing_opt = if data.starts_with(b"RIFF") {
+                crate::audio::PcmClip::from_wav(data).map(|clip| {
+                    let (play, control) = crate::audio::PcmClipPlay::with_control(clip, 1.0, gain);
+                    self.audio_engine.add(play);
+                    EnvSongClip::Pcm(control)
+                })
+            } else {
+                let (file_input, file_handle) = AudioFile::new(Box::new(BytesAssetFile::new(Arc::clone(data))));
+                let (input, volume_handle) = AudioVolume::new(file_input, gain);
+                self.audio_engine.add(input);
+                file_handle.play();
+                Some(EnvSongClip::File(file_handle, volume_handle))
+            };
+        }
+    }
+
+    fn pause(&self) {
+        if let Some(playing) = &self.playing_opt {
+            playing.pause();
+        }
+    }
+
+    fn resume(&self) {
+        if let Some(playing) = &self.playing_opt {
+            playing.resume();
+        }
+    }
+}
+
 struct AudioInfo {
     handle: AudioFileHandle,
     speed: f32, // Song speed modifier: song time = played time * speed.
@@ -460,6 +550,7 @@ struct Inner {
     // Spectrograms of the environment (BasicSpectrogramData), the time of the last update.
     spectrogram: SpectrogramData,
     spectrogram_instant: Instant,
+    env_song_audio_opt: Option<EnvSongAudio>, // EnvironmentStartEndSongAudioEffect
     hand_distance: crate::playerstats::HandDistance,
     stats_recorded: bool, // The level was added to the player statistics.
     #[cfg(feature = "test")]
@@ -547,7 +638,7 @@ impl Game {
         };
         let env_overridden = env_name != beatmap_info.get_environment_name();
 
-        let pack_data_opt = if settings.bs_environment {
+        let mut pack_data_opt = if settings.bs_environment {
             crate::environment::load(&env_name)
         } else {
             None
@@ -1233,6 +1324,13 @@ impl Game {
 
         // Setup environment and light show.
 
+        // EnvironmentStartEndSongAudioEffect: its clips (players created with the audio below).
+        let env_song_clips_opt = pack_data_opt.as_mut().and_then(|pack_data| {
+            let clips = std::mem::take(&mut pack_data.song_clips);
+            let counts = [clips[0].len(), clips[1].len(), clips[2].len()];
+            pack_data.pack.song_audio.as_ref().and_then(|audio| SongAudio::new(audio, counts)).map(|state| (state, clips))
+        });
+
         let env_opt = pack_data_opt.map(|pack_data| {
             let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors());
 
@@ -1456,6 +1554,12 @@ impl Game {
             None
         };
 
+        let env_song_audio_opt = if test {
+            None
+        } else {
+            env_song_clips_opt.map(|(state, clips)| EnvSongAudio::new(state, clips, &audio_engine))
+        };
+
         let mut game_stats = GameStats::new(hit_sounds_opt, cut_fx, flying_texts);
         game_stats.scoring.set_modifiers(modifiers.clone());
 
@@ -1475,6 +1579,7 @@ impl Game {
             level_load: Instant::now(),
             spectrogram: SpectrogramData::new(),
             spectrogram_instant: Instant::now(),
+            env_song_audio_opt,
             hand_distance: Default::default(),
             stats_recorded: false,
             #[cfg(feature = "test")]
@@ -1895,6 +2000,10 @@ impl Game {
         inner.paused = true;
         inner.failed = failed;
 
+        if let Some(song_audio) = &inner.env_song_audio_opt {
+            song_audio.pause();
+        }
+
         if let Some(audio_info) = &self.audio_info_opt {
             audio_info.handle.pause();
         }
@@ -1934,6 +2043,13 @@ impl Game {
         inner.paused = true;
         inner.failed = true;
         inner.fail_start_opt = Some(Instant::now());
+
+        // EnvironmentStartEndSongAudioEffect.HandleLevelFailed: a failed clip or the clip stops.
+        if let Some(song_audio) = inner.env_song_audio_opt.as_mut() {
+            let random = inner.prev_audio_ts.to_bits().wrapping_mul(2_654_435_761) >> 8;
+            let action = song_audio.state.failed(random);
+            song_audio.apply(action);
+        }
 
         // The song isn't stopped at once: AudioPitchGainEffect lowers pitch and volume over 2 s
         // (see update and pausefx::fail_pitch_gain), then the song stops.
@@ -1995,6 +2111,10 @@ impl Game {
         inner.resume_start_opt = None;
         inner.paused = false;
         inner.prev_pause_button = true; // The button may still be pressed.
+
+        if let Some(song_audio) = &inner.env_song_audio_opt {
+            song_audio.resume();
+        }
 
         self.resume_window.set_visible(false);
         self.pointer.set_visible(false);
@@ -2220,6 +2340,16 @@ impl Scene for Game {
                             env.set_camera_pose(head_pos, scene_input.head_rot_opt);
                         }
                         env.update(audio_ts);
+                    }
+
+                    // EnvironmentStartEndSongAudioEffect.Start / Update (the audio is ready once it
+                    // plays).
+                    if let Some(song_audio) = inner.env_song_audio_opt.as_mut() {
+                        let length = self.song_length_opt.unwrap_or(f32::MAX);
+                        let random = (audio_ts.to_bits() ^ 0x9e37_79b9).wrapping_mul(2_654_435_761);
+                        if let Some(action) = song_audio.state.update(true, audio_ts, length, random >> 8) {
+                            song_audio.apply(action);
+                        }
                     }
 
                     let light5_opt = inner.env_opt.as_ref().map(|env| env.light_state(5));

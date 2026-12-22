@@ -150,6 +150,7 @@ struct Inner {
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
     collision_opt: Option<f32>, // Collision length from the origin of the sprite [m]
+    width_end_opt: Option<f32>, // widthEnd set by a float FX event (else the one of the scene)
 }
 
 impl EnvGlow {
@@ -162,6 +163,7 @@ impl EnvGlow {
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
                 collision_opt: None,
+                width_end_opt: None,
             }),
         }
     }
@@ -173,10 +175,19 @@ impl EnvGlow {
         self.inner.borrow_mut().collision_opt = length_opt;
     }
 
-    // _SizeParams and the shape (_AlphaEnd) with the collision.
+    // widthEnd of the sprite (Parametric3SliceSpriteWidthEndFloatFxEffectTarget), None: the one
+    // of the scene.
+    pub fn set_width_end(&self, width_end_opt: Option<f32>) {
+        self.inner.borrow_mut().width_end_opt = width_end_opt;
+    }
+
+    // _SizeParams and the shape (_EndWidth, _AlphaEnd) with the collision.
     fn collided_shape(&self, inner: &Inner) -> ([f32; 4], [f32; 4]) {
         let mut size = self.shape.size;
         let mut shape = self.shape.shape;
+        if let Some(width_end) = inner.width_end_opt {
+            shape[1] = width_end;
+        }
         if let Some(length) = inner.collision_opt {
             let full = size[1];
             let cut = length.max(0.0).min(full);

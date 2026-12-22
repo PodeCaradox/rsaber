@@ -1692,6 +1692,8 @@ impl EnvRuntime {
             }
 
             if let Some(glow) = &tube.glow_opt {
+                // Parametric3SliceSpriteWidthEndFloatFxEffectTarget: widthEnd of the sprite.
+                glow.model.set_width_end(self.fx_opt.as_ref().and_then(|fx| fx.output.glow_width_end.get(tube_index).copied().flatten()));
                 glow.update_collided(&state, &rot, &pos, frac_opt.map(|frac| frac * tube.scale.z));
             }
 

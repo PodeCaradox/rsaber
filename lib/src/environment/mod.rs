@@ -10,6 +10,9 @@ use crate::APP_NAME;
 
 mod carphys;
 mod collision;
+
+mod songaudio;
+pub use songaudio::{SongAudio, SongAudioAction};
 mod evswitch;
 mod fogenv;
 pub use fogenv::gamma_to_linear;

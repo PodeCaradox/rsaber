@@ -33,6 +33,12 @@ enum FxKind {
         renderers: Box<[(usize, usize)]>, // (renderer instance, index of the value, see FxOutput)
         mul: f32,
         bounds: [f32; 2],
+        step_opt: Option<[f32; 2]>,
+    },
+    GlowWidth {
+        tubes: Box<[usize]>,
+        mul: f32,
+        bounds: [f32; 2],
     },
     Scale {
         node: usize,
@@ -70,6 +76,7 @@ pub struct FxOutput {
     pub tube_off: Box<[bool]>,
     pub scales: Box<[Option<Vector3<f32>>]>, // Local scale per animated node.
     pub positions: Box<[Option<Vector3<f32>>]>, // Local position per animated node (MoveInDirectionEffect).
+    pub glow_width_end: Box<[Option<f32>]>, // End width of the baked glow per tube (Parametric3SliceSpriteWidthEndFloatFxEffectTarget).
     pub sdf_points: [[f32; 4]; 3],
 }
 
@@ -78,6 +85,15 @@ pub struct FxState {
     timelines: Box<[Box<[FloatFxEvent]>]>,
     sdf_base: [[f32; 4]; 3],
     pub output: FxOutput,
+}
+
+// Value of a material property: FloatMaterialPropertyEffectTarget clamp(value * mul, bounds),
+// StepFloatMaterialPropertyEffectTarget Floor(value / factor) * size.
+pub fn material_value(value: f32, mul: f32, bounds: [f32; 2], step_opt: Option<[f32; 2]>) -> f32 {
+    match step_opt {
+        Some([factor, size]) => (value / factor).floor() * size,
+        None => (value * mul).clamp(bounds[0], bounds[1].max(bounds[0])),
+    }
 }
 
 impl FxState {
@@ -94,7 +110,7 @@ impl FxState {
 
         for target in pack.fx_targets.iter() {
             let kind = match &target.kind {
-                PackFxKind::Material { renderers: pack_renderers, prop, mul, bounds } => {
+                PackFxKind::Material { renderers: pack_renderers, prop, mul, bounds, step } => {
                     let mut list = Vec::new();
 
                     for pack_renderer in pack_renderers.iter() {
@@ -115,7 +131,13 @@ impl FxState {
                         renderers: list.into_boxed_slice(),
                         mul: *mul,
                         bounds: *bounds,
+                        step_opt: step.filter(|[factor, _]| factor.abs() > 1.0e-9),
                     }
+                },
+                PackFxKind::GlowWidth { tubes, mul, bounds } => FxKind::GlowWidth {
+                    tubes: Box::from_iter(tubes.iter().map(|tube| *tube as usize).filter(|tube| *tube < pack.tubes.len())),
+                    mul: *mul,
+                    bounds: *bounds,
                 },
                 PackFxKind::Scale { node, scale, bounds } => FxKind::Scale {
                     node: *node as usize,
@@ -182,6 +204,7 @@ impl FxState {
                 tube_off: vec![false; pack.tubes.len()].into_boxed_slice(),
                 scales: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 positions: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
+                glow_width_end: vec![None; pack.tubes.len()].into_boxed_slice(),
                 sdf_points: sdf_base,
             },
         })
@@ -203,10 +226,17 @@ impl FxState {
             };
 
             match &target.kind {
-                FxKind::Material { renderers, mul, bounds } => {
-                    let value_opt = value_opt.map(|value| (value * mul).clamp(bounds[0], bounds[1].max(bounds[0])));
+                FxKind::Material { renderers, mul, bounds, step_opt } => {
+                    let value_opt = value_opt.map(|value| material_value(value, *mul, *bounds, *step_opt));
                     for (renderer, index) in renderers.iter() {
                         output.renderer_values[*renderer][*index] = value_opt;
+                    }
+                },
+                FxKind::GlowWidth { tubes, mul, bounds } => {
+                    // Before the first event of a trigger group the width of the scene stays.
+                    let value_opt = value_opt.map(|value| (value * mul).clamp(bounds[0], bounds[1].max(bounds[0])));
+                    for tube in tubes.iter() {
+                        output.glow_width_end[*tube] = value_opt;
                     }
                 },
                 FxKind::Scale { node, scale, bounds } => {
@@ -263,5 +293,23 @@ impl FxState {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::material_value;
+
+    #[test]
+    fn step_material_value() {
+        // Britney's tube display: _stepFactor 0.1, _stepSize 0.075.
+        assert!((material_value(0.0, 1.0, [0.0, 1.0], Some([0.1, 0.075])) - 0.0).abs() < 1e-6);
+        assert!((material_value(0.19, 1.0, [0.0, 1.0], Some([0.1, 0.075])) - 0.075).abs() < 1e-6);
+        assert!((material_value(0.35, 1.0, [0.0, 1.0], Some([0.1, 0.075])) - 0.225).abs() < 1e-6);
+        // Negative values floor downwards like Mathf.Floor.
+        assert!((material_value(-0.05, 1.0, [0.0, 1.0], Some([0.1, 1.0])) + 1.0).abs() < 1e-6);
+        // Without a step: multiplier and bounds.
+        assert!((material_value(0.5, 4.0, [0.0, 1.0], None) - 1.0).abs() < 1e-6);
+        assert!((material_value(0.1, 4.0, [0.0, 1.0], None) - 0.4).abs() < 1e-6);
     }
 }
