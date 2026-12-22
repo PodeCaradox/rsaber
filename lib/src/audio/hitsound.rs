@@ -114,6 +114,10 @@ enum Command {
         id: u64,
     },
     StopAll,
+    // Gain of all effects (Beat Saber AudioManager.sfxVolume, e.g. from "Adaptive SFX").
+    Gain {
+        gain: f32,
+    },
 }
 
 pub struct HitSoundsHandle {
@@ -150,6 +154,13 @@ impl HitSoundsHandle {
 
     pub fn stop_all(&self) {
         let _ = self.tx.send(Command::StopAll);
+    }
+
+    // Gain of all effects relative to the one given to create (1: unchanged).
+    pub fn set_gain(&self, gain: f32) {
+        let _ = self.tx.send(Command::Gain {
+            gain: gain.max(0.0),
+        });
     }
 }
 
@@ -190,6 +201,7 @@ impl AudioInput for HitSounds {
             rx: self.rx,
             voices: Vec::new(),
             disconnected: false,
+            base_gain: GAIN * self.gain,
             gain: GAIN * self.gain,
         }
     }
@@ -210,6 +222,7 @@ pub struct HitSoundsSource {
     rx: Receiver<Command>,
     voices: Vec<Voice>,
     disconnected: bool,
+    base_gain: f32,
     gain: f32,
 }
 
@@ -239,6 +252,9 @@ impl AudioSource for HitSoundsSource {
                         voice.target_volume = 0.0;
                         voice.stopping = true;
                     }
+                },
+                Ok(Command::Gain { gain }) => {
+                    self.gain = self.base_gain * gain;
                 },
                 Ok(Command::StopAll) => {
                     for voice in self.voices.iter_mut() {

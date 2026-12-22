@@ -435,6 +435,27 @@ export component SettingsWindow inherits WindowBase {
     in property<image> saber-cover;
     in property<bool> has-saber-cover;
     in-out property<int> env-effects: 0; // 0: all effects, 1: strobe filter, 2: no effects
+    in-out property<int> env-effects-expert-plus: 0; // Like env-effects, for Expert+ maps.
+    in-out property<bool> override-environments: false;
+    in property<string> override-environment-text: "";
+    in-out property<bool> hide-spawn-effect: false;
+    in-out property<bool> adaptive-sfx: true;
+    in-out property<bool> arc-haptic: true;
+    in property<string> arc-visibility-text: "Standard";
+    in property<bool> arc-visibility-warning: false;
+    in property<string> jump-type-text: "Dynamisch";
+    in property<bool> jump-static: false;
+    in property<string> jump-value-text: "Standard";
+    in-out property<bool> auto-restart: false;
+    in property<string> menu-volume-text: "80 %";
+    in property<string> ctrl-pos-x-text: "0,0 cm";
+    in property<string> ctrl-pos-y-text: "0,0 cm";
+    in property<string> ctrl-pos-z-text: "0,0 cm";
+    in property<string> ctrl-rot-x-text: "0°";
+    in property<string> ctrl-rot-y-text: "0°";
+    in property<string> ctrl-rot-z-text: "0°";
+    in-out property<bool> haptic-feedback: true;
+    in property<string> pause-press-text: "Sofort";
     // Settings
     in property<string> room-x-text: "0,00 m";
     in property<string> room-y-text: "0,00 m";
@@ -473,6 +494,7 @@ export component SettingsWindow inherits WindowBase {
     callback latency-test(string); // "start", "apply", "cancel"
     callback tab-changed(int);
     callback reset-room();
+    callback reset-controller();
 
     VerticalLayout {
         padding-left: 5 * LocalConst.unit;
@@ -833,6 +855,89 @@ export component SettingsWindow inherits WindowBase {
 
                 Separator {}
 
+                ToggleRow {
+                    label: "Auftaucheffekt der Note ausblenden";
+                    checked <=> root.hide-spawn-effect;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Adaptive SFX";
+                    checked <=> root.adaptive-sfx;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Haptisches Arc-Feedback";
+                    checked <=> root.arc-haptic;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
+                StepperRow {
+                    label: "Arc-Sichtbarkeit";
+                    value: root.arc-visibility-text;
+
+                    step(dir) => {
+                        root.step("arc-visibility", dir);
+                    }
+                }
+
+                // PLAYER_SETTINGS_ARC_VISIBILITY_WARNING (arcs off).
+                if root.arc-visibility-warning: Text {
+                    text: "Warnung – Das Deaktivieren von Arcs wird nicht empfohlen und kann das Gameplay beeinträchtigen.";
+                    color: #ffffffbf;
+                    font-size: 26px;
+                    wrap: word-wrap;
+                }
+
+                Separator {}
+
+                StepperRow {
+                    label: "Sprungdauer (Art)";
+                    value: root.jump-type-text;
+
+                    step(dir) => {
+                        root.step("jump-type", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: root.jump-static ? "Sprungdauer" : "Noten-Sprung-Offset";
+                    value: root.jump-value-text;
+
+                    step(dir) => {
+                        root.step("jump-value", dir);
+                    }
+                }
+
+                Separator {}
+
+                ToggleRow {
+                    label: "Bei Fehlschlag automatisch neu starten";
+                    checked <=> root.auto-restart;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                Separator {}
+
                 StepperRow {
                     label: "Spurstreifen-Intensität";
                     value: root.trail-text;
@@ -896,6 +1001,26 @@ export component SettingsWindow inherits WindowBase {
 
             Separator {}
 
+            ToggleRow {
+                label: "Standardumgebungen überschreiben";
+                checked <=> root.override-environments;
+
+                toggled => {
+                    root.changed();
+                }
+            }
+
+            if root.override-environments: StepperRow {
+                label: "Umgebung";
+                value: root.override-environment-text;
+
+                step(dir) => {
+                    root.step("override-env", dir);
+                }
+            }
+
+            Separator {}
+
             SectionTitle {
                 text: "Umgebungseffekte";
             }
@@ -929,6 +1054,44 @@ export component SettingsWindow inherits WindowBase {
 
                     clicked => {
                         root.env-effects = 2;
+                        root.changed();
+                    }
+                }
+            }
+
+            SectionTitle {
+                text: "Expert+ Umgebungseffekte";
+            }
+
+            HorizontalLayout {
+                spacing: 0.2 * LocalConst.unit;
+
+                Segment {
+                    text: "Alle Effekte";
+                    active: root.env-effects-expert-plus == 0;
+
+                    clicked => {
+                        root.env-effects-expert-plus = 0;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Kein Flackern";
+                    active: root.env-effects-expert-plus == 1;
+
+                    clicked => {
+                        root.env-effects-expert-plus = 1;
+                        root.changed();
+                    }
+                }
+
+                Segment {
+                    text: "Keine Effekte";
+                    active: root.env-effects-expert-plus == 2;
+
+                    clicked => {
+                        root.env-effects-expert-plus = 2;
                         root.changed();
                     }
                 }
@@ -1089,6 +1252,94 @@ export component SettingsWindow inherits WindowBase {
                 }
 
                 SectionTitle {
+                    text: "Controller";
+                }
+
+                StepperRow {
+                    label: "Position X";
+                    value: root.ctrl-pos-x-text;
+
+                    step(dir) => {
+                        root.step("ctrl-pos-x", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Position Y";
+                    value: root.ctrl-pos-y-text;
+
+                    step(dir) => {
+                        root.step("ctrl-pos-y", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Position Z";
+                    value: root.ctrl-pos-z-text;
+
+                    step(dir) => {
+                        root.step("ctrl-pos-z", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Rotation X";
+                    value: root.ctrl-rot-x-text;
+
+                    step(dir) => {
+                        root.step("ctrl-rot-x", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Rotation Y";
+                    value: root.ctrl-rot-y-text;
+
+                    step(dir) => {
+                        root.step("ctrl-rot-y", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Rotation Z";
+                    value: root.ctrl-rot-z-text;
+
+                    step(dir) => {
+                        root.step("ctrl-rot-z", dir);
+                    }
+                }
+
+                ToggleRow {
+                    label: "Haptisches Feedback";
+                    checked <=> root.haptic-feedback;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                StepperRow {
+                    label: "Pausedrücken-Dauer";
+                    value: root.pause-press-text;
+
+                    step(dir) => {
+                        root.step("pause-press", dir);
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 7 * LocalConst.unit;
+
+                    ActionButton {
+                        text: "ZURÜCKSETZEN";
+
+                        clicked => {
+                            root.reset-controller();
+                        }
+                    }
+                }
+
+                SectionTitle {
                     text: "Audio";
                 }
 
@@ -1098,6 +1349,15 @@ export component SettingsWindow inherits WindowBase {
 
                     step(dir) => {
                         root.step("volume", dir);
+                    }
+                }
+
+                StepperRow {
+                    label: "Menü-Musiklautstärke";
+                    value: root.menu-volume-text;
+
+                    step(dir) => {
+                        root.step("menu-volume", dir);
                     }
                 }
 

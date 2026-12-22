@@ -1553,11 +1553,20 @@ impl ScenePose for XRPose {
     }
 
     fn apply_haptic(&self) {
+        if !crate::settings::Settings::haptics_enabled() {
+            return;
+        }
+
         let event = openxr::HapticVibration::new().duration(openxr::Duration::MIN_HAPTIC).frequency(openxr::FREQUENCY_UNSPECIFIED).amplitude(1.0);
         self.haptic.apply_feedback(&self.xr_session, openxr::Path::NULL, &event).expect("OpenXR apply_feedback() failed");
     }
 
     fn apply_haptic_preset(&self, duration: f32, amplitude: f32) {
+        // Beat Saber HapticFeedbackManager.PlayHapticFeedback: nothing with haptic feedback off.
+        if !crate::settings::Settings::haptics_enabled() {
+            return;
+        }
+
         let nanos = (duration.max(0.0) * 1.0e9) as i64;
         let event = openxr::HapticVibration::new().duration(openxr::Duration::from_nanos(nanos)).frequency(openxr::FREQUENCY_UNSPECIFIED).amplitude(amplitude.clamp(0.0, 1.0));
         let _ = self.haptic.apply_feedback(&self.xr_session, openxr::Path::NULL, &event); // Haptics are best effort.

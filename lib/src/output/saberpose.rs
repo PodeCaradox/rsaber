@@ -41,14 +41,55 @@ fn unity_rot(q: [f32; 4]) -> Quaternion<f32> {
     Quaternion::new(q[3], -q[0], -q[2], -q[1])
 }
 
+// Unity Quaternion.Euler(x, y, z) [deg] (rotation z, then x, then y) as (x, y, z, w).
+fn unity_euler(e: [f32; 3]) -> [f32; 4] {
+    let axis = |axis: usize, deg: f32| {
+        let half = deg.to_radians() * 0.5;
+        let mut q = [0.0, 0.0, 0.0, half.cos()];
+        q[axis] = half.sin();
+        q
+    };
+
+    unity_mul(unity_mul(axis(1, e[1]), axis(0, e[0])), axis(2, e[2]))
+}
+
+// Quaternion product a * b, (x, y, z, w).
+fn unity_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+// q * v * q^-1.
+fn unity_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let p = unity_mul(unity_mul(q, [v[0], v[1], v[2], 0.0]), [-q[0], -q[1], -q[2], q[3]]);
+    [p[0], p[1], p[2]]
+}
+
 // Offset of the saber relative to the grip pose (in the space of the grip pose, rsaber axes):
 // position and rotation. The rotation includes the mapping of the saber model axes.
 pub fn saber_offset(kind: ControllerKind, left: bool) -> (Vector3<f32>, Quaternion<f32>) {
+    saber_offset_with_user(kind, left, [0.0; 3], [0.0; 3])
+}
+
+// With the offsets of the controller settings (Beat Saber "Controller": position [m] and rotation
+// [deg] in Unity space, ControllerSettings / VRControllersValueSettingsOffsets):
+// VRController.UpdatePoseOffset applies them in the space of the manufacturer pose
+// (AdjustPose: Pose(position, Euler(rotation)).GetTransformedBy(pose)), then the left hand is
+// mirrored (InvertControllerPose).
+pub fn saber_offset_with_user(kind: ControllerKind, left: bool, user_pos: [f32; 3], user_rot: [f32; 3]) -> (Vector3<f32>, Quaternion<f32>) {
     let (pos, rot) = match kind {
         ControllerKind::Unknown => ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
         ControllerKind::Oculus => OCULUS_DEFAULT,
         ControllerKind::Valve => VALVE_DEFAULT,
     };
+
+    let moved = unity_rotate(rot, user_pos);
+    let pos = [pos[0] + moved[0], pos[1] + moved[1], pos[2] + moved[2]];
+    let rot = unity_mul(rot, unity_euler(user_rot));
 
     // VRController.InvertControllerPose: position mirrored on the YZ plane, rotation (x, -y, -z, w).
     let (pos, rot) = if left {
@@ -60,9 +101,10 @@ pub fn saber_offset(kind: ControllerKind, left: bool) -> (Vector3<f32>, Quaterni
     (unity_pos(pos), unity_rot(rot) * saber_model_rot())
 }
 
-// Saber pose (rsaber space) from the grip pose (rsaber space).
+// Saber pose (rsaber space) from the grip pose (rsaber space), with the controller settings.
 pub fn saber_pose(grip_pos: Vector3<f32>, grip_rot: Quaternion<f32>, kind: ControllerKind, left: bool) -> (Vector3<f32>, Quaternion<f32>) {
-    let (offset_pos, offset_rot) = saber_offset(kind, left);
+    let (user_pos, user_rot) = crate::settings::Settings::get_controller_offset();
+    let (offset_pos, offset_rot) = saber_offset_with_user(kind, left, user_pos, user_rot);
     (grip_pos + grip_rot.rotate_vector(offset_pos), grip_rot * offset_rot)
 }
 
@@ -101,6 +143,27 @@ mod tests {
 
         assert!(close(pos_r, Vector3::new(0.01, 0.1, -0.045)));
         assert!(close(pos_l, Vector3::new(-0.01, 0.1, -0.045)));
+    }
+
+    #[test]
+    fn user_offset_in_manufacturer_space_and_mirrored() {
+        // Unknown manufacturer: identity pose, the user offset moves the saber 5 cm right and
+        // 10 cm forward; the left hand mirrored.
+        let (pos_r, _) = saber_offset_with_user(ControllerKind::Unknown, false, [0.05, 0.0, 0.1], [0.0; 3]);
+        let (pos_l, _) = saber_offset_with_user(ControllerKind::Unknown, true, [0.05, 0.0, 0.1], [0.0; 3]);
+        assert!(close(pos_r, Vector3::new(0.05, 0.1, 0.0)));
+        assert!(close(pos_l, Vector3::new(-0.05, 0.1, 0.0)));
+
+        // A user pitch of 20 degrees equals the Oculus default rotation.
+        let (_, rot_user) = saber_offset_with_user(ControllerKind::Unknown, false, [0.0; 3], [20.0, 0.0, 0.0]);
+        let (_, rot_oculus) = saber_offset(ControllerKind::Oculus, false);
+        let blade = Vector3::new(0.0, 0.0, 1.0);
+        assert!(close(rot_user.rotate_vector(blade), rot_oculus.rotate_vector(blade)));
+
+        // The user offset rotates with the Oculus pose: 0.1 m forward in its pitched space.
+        let (pos, _) = saber_offset_with_user(ControllerKind::Oculus, false, [0.0, 0.0, 0.1], [0.0; 3]);
+        let a = 20.0_f32.to_radians();
+        assert!(close(pos, Vector3::new(0.01, 0.1 + 0.1 * a.cos(), -0.045 - 0.1 * a.sin())));
     }
 
     #[test]

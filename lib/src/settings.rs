@@ -103,7 +103,16 @@ pub const USER_COLOR_SCHEMES: usize = 4;
 #[serde(default)]
 pub struct Settings {
     pub reduce_debris: bool, // Like Beat Saber "Reduce Debris": sliced notes vanish without halves.
-    pub env_effects: EnvEffects, // Like Beat Saber "Environment Effects".
+    // Beat Saber "Umgebungseffekte" / "Expert+ Umgebungseffekte" (PlayerSpecificSettings
+    // environmentEffectsFilterDefaultPreset / ...ExpertPlusPreset, defaults StrobeFilter and
+    // AllEffects; GetEnvironmentEffectsFilterPreset: the Expert+ one for Expert+ maps).
+    pub env_effects: EnvEffects,
+    pub env_effects_expert_plus: EnvEffects,
+    // Beat Saber "Standardumgebungen überschreiben" (OverrideEnvironmentSettings, normal
+    // environments): the selected environment replaces the one of the map (and its colors replace
+    // the colors of the map, StandardLevelScenesTransitionSetupData.GetColorInfo).
+    pub override_environments: bool,
+    pub override_environment: String,
     pub bs_environment: bool, // Use imported Beat Saber environment (if available).
     pub env_colors_from_environment: bool, // Use the default color scheme of the environment, if the map doesn't have its own.
     pub no_fail: bool, // Like the Beat Saber modifier "No Fail": the song continues at zero energy (half score from then on).
@@ -130,6 +139,43 @@ pub struct Settings {
     pub audio_latency_auto: bool,
     pub volume: f32, // Beat Saber "Lautstärke" (audio settings, 0..1).
     pub saber_trail_intensity: f32, // Beat Saber "Intensität der Säbelspur" (0..1).
+    // Beat Saber "Bei Fehlschlag automatisch neu starten" (PlayerSpecificSettings.autoRestart,
+    // default off): after the fail sequence the level restarts instead of the results
+    // (StandardLevelFailedController: levelEndAction Restart).
+    pub auto_restart: bool,
+    // Beat Saber "Sprungdauer (Art)" Dynamisch/Statisch, "Sprungdauer" and
+    // "Noten-Sprung-Offset" (noteJumpDurationTypeSettings, noteJumpFixedDuration 0.2..1.0 s,
+    // noteJumpStartBeatOffset -0.5..0.5 beats; BeatmapObjectSpawnControllerHelpers.GetNoteJumpValues:
+    // static uses the fixed half jump duration, dynamic the map's offset plus the player's).
+    pub note_jump_static: bool,
+    pub note_jump_fixed_duration: f32,
+    pub note_jump_start_beat_offset: f32,
+    // Beat Saber "Adaptive SFX" (default on, AdaptiveSfxVolume): the volume of the hit sounds
+    // follows the momentary loudness of the song.
+    pub adaptive_sfx: bool,
+    // Beat Saber "Haptisches Arc-Feedback" (default on) and "Arc-Sichtbarkeit" (ArcVisibilityType
+    // None/Low/Standard/High, default Standard).
+    pub arcs_haptic_feedback: bool,
+    pub arc_visibility: u32,
+    // Beat Saber controller settings "Haptisches Feedback" (ControllerSettings.hapticFeedback,
+    // default on): all vibrations of the controllers.
+    pub haptic_feedback: bool,
+    // Beat Saber "Menü-Musiklautstärke" (AudioSettings.ambientVolumeScale 0..1, default 0.8): volume
+    // scale of the menu music.
+    pub menu_music_volume: f32,
+    // Beat Saber "Pausedrücken-Dauer" Sofort/Lang (MiscSettings.pauseButtonResponse, default
+    // Instant; GameCoreSceneSetup: Long pauses after the button is held 0.75 s).
+    pub pause_long_press: bool,
+    // Beat Saber "Controller" (ControllerSettings position/rotation, default 0): offsets of the
+    // sabers, position [m] and rotation [deg] (x right, y up, z forward like Unity).
+    pub controller_position: [f32; 3],
+    pub controller_rotation: [f32; 3],
+    // Beat Saber "Auftaucheffekt der Note ausblenden" (PlayerSpecificSettings.hideNoteSpawnEffect,
+    // default off): no spawn flash of the notes (BeatEffectSpawner).
+    pub hide_note_spawn_effect: bool,
+    // Beat Saber PlayerData.practiceSettings.songSpeedMul (kept, the start time is reset to 0 when
+    // the practice view opens).
+    pub practice_speed: f32,
     pub custom_saber: String, // Imported custom saber (directory name in environments/sabers), empty: the default saber.
     pub no_texts_and_huds: bool, // Beat Saber "Kein Text und keine HUDs".
     pub advanced_hud: bool, // Beat Saber "Erweitertes HUD".
@@ -178,7 +224,20 @@ pub const AUDIO_LATENCY_MAX: f32 = 0.3; // [s]
 pub const AUDIO_LATENCY_DEFAULT: f32 = 0.0; // [s] SettingPresets.kStandalone / kStandaloneMobileGPU
 pub const AUDIO_LATENCY_STEP: f32 = 0.005; // [s]
 
-const SETTINGS_VERSION: u32 = 3;
+const SETTINGS_VERSION: u32 = 4;
+
+// Beat Saber ArcVisibilityType (None, Low, Standard, High) and the intensity factor of each
+// (SliderController.InitData: 0, 0.5, 1, 1.5).
+pub const ARC_VISIBILITY_STANDARD: u32 = 2;
+pub const ARC_VISIBILITY_FACTORS: [f32; 4] = [0.0, 0.5, 1.0, 1.5];
+pub const ARC_VISIBILITY_NAMES: [&str; 4] = ["Keine", "Niedrig", "Standard", "Hoch"];
+
+// Beat Saber NoteJumpFixedDuration list (0.2 .. 1.0 s) and NoteJumpStartBeatOffsetDropdown.
+pub const NOTE_JUMP_FIXED_DURATIONS: [f32; 9] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+pub const NOTE_JUMP_START_BEAT_OFFSETS: [(f32, &str); 5] = [(-0.5, "Nahe"), (-0.25, "Näher"), (0.0, "Standard"), (0.25, "Weiter"), (0.5, "Weit")];
+
+// Beat Saber GameCoreSceneSetup: hold time of the pause button with "Pausedrücken-Dauer" Lang [s].
+pub const PAUSE_LONG_PRESS_DURATION: f32 = 0.75;
 
 // Values needed every frame (room adjustment), without cloning all settings.
 #[derive(Clone, Copy, Debug)]
@@ -191,7 +250,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             reduce_debris: false, // Beat Saber: off (the cut notes break into two pieces).
-            env_effects: EnvEffects::All,
+            env_effects: EnvEffects::StrobeFilter, // PlayerSpecificSettings constructor
+            env_effects_expert_plus: EnvEffects::All,
+            override_environments: false,
+            override_environment: String::new(),
             bs_environment: true,
             env_colors_from_environment: true,
             no_fail: false,
@@ -200,8 +262,8 @@ impl Default for Settings {
             beatsaver_users: Vec::new(),
             beatsaver_filter: crate::net::BsFilter::default(),
             show_perf: false,
-            player_height: 1.8,
-            auto_player_height: false,
+            player_height: 1.7, // PlayerSpecificSettings constructor
+            auto_player_height: true,
             left_handed: false,
             sfx_volume: 0.7,
             audio_latency_override: false,
@@ -209,6 +271,20 @@ impl Default for Settings {
             audio_latency_auto: true,
             volume: 1.0,
             saber_trail_intensity: 0.5,
+            auto_restart: false,
+            note_jump_static: false,
+            note_jump_fixed_duration: 0.5,
+            note_jump_start_beat_offset: 0.0,
+            adaptive_sfx: true,
+            arcs_haptic_feedback: true,
+            arc_visibility: ARC_VISIBILITY_STANDARD,
+            haptic_feedback: true,
+            menu_music_volume: 0.8,
+            pause_long_press: false,
+            controller_position: [0.0; 3],
+            controller_rotation: [0.0; 3],
+            hide_note_spawn_effect: false,
+            practice_speed: 1.0,
             custom_saber: String::new(),
             no_texts_and_huds: false,
             advanced_hud: true, // Like the Beat Saber reference of the user (score, % and rank shown).
@@ -275,6 +351,19 @@ impl Settings {
         (settings.foveation_gameplay, settings.foveation_menu, settings.foveation_eye_tracked)
     }
 
+    // Beat Saber HapticFeedbackManager.hapticFeedbackEnabled (controller setting "Haptisches
+    // Feedback"): checked for every vibration, without cloning all settings.
+    pub fn haptics_enabled() -> bool {
+        SETTINGS.lock().unwrap().haptic_feedback
+    }
+
+    // Beat Saber "Controller" settings: position [m] and rotation [deg] offset of the sabers (Unity
+    // space, applied in the space of the controller's default pose, mirrored for the left hand).
+    pub fn get_controller_offset() -> ([f32; 3], [f32; 3]) {
+        let settings = SETTINGS.lock().unwrap();
+        (settings.controller_position, settings.controller_rotation)
+    }
+
     pub fn get_play_space() -> PlaySpace {
         let settings = SETTINGS.lock().unwrap();
 
@@ -282,6 +371,26 @@ impl Settings {
             room_center: settings.room_center,
             room_rotation: settings.room_rotation,
         }
+    }
+
+    // Beat Saber PlayerSpecificSettings.GetEnvironmentEffectsFilterPreset: Expert+ (difficulty 4)
+    // uses its own preset.
+    pub fn env_effects_for(&self, expert_plus: bool) -> EnvEffects {
+        if expert_plus { self.env_effects_expert_plus } else { self.env_effects }
+    }
+
+    // Beat Saber BeatmapObjectSpawnControllerHelpers.GetNoteJumpValues: Some(half jump duration
+    // [s]) with "Statisch", otherwise None and the start beat offset to add to the one of the map.
+    pub fn note_jump_values(&self) -> (Option<f32>, f32) {
+        if self.note_jump_static {
+            (Some(self.note_jump_fixed_duration.clamp(NOTE_JUMP_FIXED_DURATIONS[0], NOTE_JUMP_FIXED_DURATIONS[NOTE_JUMP_FIXED_DURATIONS.len() - 1])), 0.0)
+        } else {
+            (None, self.note_jump_start_beat_offset.clamp(-0.5, 0.5))
+        }
+    }
+
+    pub fn arc_visibility_factor(&self) -> f32 {
+        ARC_VISIBILITY_FACTORS[(self.arc_visibility as usize).min(ARC_VISIBILITY_FACTORS.len() - 1)]
     }
 
     // Beat Saber: PlayerHeightToJumpOffsetYProvider.JumpOffsetYForPlayerHeight [m].
@@ -316,6 +425,19 @@ impl Settings {
 
         if self.version < 3 {
             self.audio_latency_auto = true; // Measured latency of the sound system compensated.
+        }
+
+        if self.version < 4 {
+            // The stored "Umgebungseffekte" stays the preset of the normal difficulties, Expert+
+            // gets Beat Saber's default.
+            self.env_effects_expert_plus = EnvEffects::All;
+            self.adaptive_sfx = true;
+            self.arcs_haptic_feedback = true;
+            self.arc_visibility = ARC_VISIBILITY_STANDARD;
+            self.haptic_feedback = true;
+            self.menu_music_volume = 0.8;
+            self.note_jump_fixed_duration = 0.5;
+            self.practice_speed = 1.0;
         }
 
         self.version = SETTINGS_VERSION;
@@ -404,4 +526,41 @@ pub fn update_highscore(key: &str, score: u32) -> Option<u32> {
 #[allow(dead_code)]
 pub fn get_highscore(key: &str) -> Option<u32> {
     HIGHSCORES.lock().unwrap().get(key).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_jump_values_like_beat_saber() {
+        // BeatmapObjectSpawnControllerHelpers.GetNoteJumpValues: dynamic adds the player's offset
+        // to the map's, static gives the fixed half jump duration.
+        let mut settings = Settings::default();
+        settings.note_jump_start_beat_offset = -0.25;
+        assert_eq!(settings.note_jump_values(), (None, -0.25));
+
+        settings.note_jump_static = true;
+        settings.note_jump_fixed_duration = 0.7;
+        assert_eq!(settings.note_jump_values(), (Some(0.7), 0.0));
+
+        settings.note_jump_fixed_duration = 3.0; // Clamped to the list (0.2 .. 1.0 s)
+        assert_eq!(settings.note_jump_values(), (Some(1.0), 0.0));
+    }
+
+    #[test]
+    fn defaults_and_presets_like_beat_saber() {
+        // PlayerSpecificSettings constructor.
+        let settings = Settings::default();
+        assert_eq!(settings.env_effects, EnvEffects::StrobeFilter);
+        assert_eq!(settings.env_effects_expert_plus, EnvEffects::All);
+        assert!(settings.adaptive_sfx && settings.arcs_haptic_feedback && settings.auto_player_height);
+        assert!(!settings.auto_restart && !settings.hide_note_spawn_effect && !settings.note_jump_static);
+        assert_eq!(settings.arc_visibility_factor(), 1.0);
+        assert!((settings.player_height - 1.7).abs() < 1.0e-6);
+
+        // GetEnvironmentEffectsFilterPreset: Expert+ uses its own preset.
+        assert_eq!(settings.env_effects_for(true), EnvEffects::All);
+        assert_eq!(settings.env_effects_for(false), EnvEffects::StrobeFilter);
+    }
 }

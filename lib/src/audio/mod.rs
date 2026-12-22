@@ -19,6 +19,9 @@ pub use latency::*;
 mod hitsound;
 pub use hitsound::*;
 
+mod loudness;
+pub use loudness::*;
+
 mod lowpass;
 pub use lowpass::*;
 
