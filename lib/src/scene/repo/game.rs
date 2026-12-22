@@ -2141,6 +2141,9 @@ impl Scene for Game {
             self.dissolve_objs(inner, ts, elapsed, scene_input);
 
             if let Some(env) = inner.env_opt.as_mut() {
+                if let Some(head_pos) = scene_input.head_pos_opt {
+                    env.set_camera_pos(head_pos);
+                }
                 env.update(ts);
             }
 
@@ -2213,6 +2216,9 @@ impl Scene for Game {
                     self.update_objs(inner, audio_ts, scene_input);
 
                     if let Some(env) = inner.env_opt.as_mut() {
+                        if let Some(head_pos) = scene_input.head_pos_opt {
+                            env.set_camera_pos(head_pos);
+                        }
                         env.update(audio_ts);
                     }
 

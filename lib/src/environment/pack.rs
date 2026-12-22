@@ -94,6 +94,57 @@ pub struct Pack {
     pub sprite_lights: Vec<PackSpriteLight>, // Sprites of the player platform with a light (SpriteLightWithId), the sprites of the menu logo.
     #[serde(default)]
     pub flicker: Option<PackFlicker>, // The flickering E of the menu logo (FlickeringNeonSign).
+    #[serde(default)]
+    pub event_switches: Vec<PackEventSwitch>, // Objects switched by events (see evswitch.rs).
+}
+
+// Objects switched by the classic events of the map (Beat Saber: GameObjectIntSwitchEventEffect,
+// GameObjectSwitchEventEffect, MeshRendererSwitchEventEffect), see evswitch.rs.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackEventSwitch {
+    Int {
+        event: i32,
+        #[serde(default)]
+        default: i32,
+        #[serde(default)]
+        ignore_on_fail: bool,
+        lists: Vec<PackEventSwitchList>,
+    },
+    // on: activated with the boost colors, off: deactivated.
+    Boost {
+        #[serde(default)]
+        on: Vec<PackSwitchSet>,
+        #[serde(default)]
+        off: Vec<PackSwitchSet>,
+    },
+    // on: enabled with the value 1, off: disabled.
+    Renderer {
+        event: i32,
+        #[serde(default)]
+        on: Vec<PackSwitchSet>,
+        #[serde(default)]
+        off: Vec<PackSwitchSet>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+pub struct PackEventSwitchList {
+    pub value: i32,
+    #[serde(flatten)]
+    pub set: PackSwitchSet,
+}
+
+#[derive(Deserialize)]
+pub struct PackSwitchSet {
+    #[serde(default)]
+    pub renderers: Vec<u32>,
+    #[serde(default)]
+    pub tubes: Vec<u32>,
+    #[serde(default = "yes")]
+    pub active: bool, // State in the scene (before the first event).
 }
 
 // Beat Saber: FlickeringNeonSign (menu logo, the E): on for on_delay, off for off_delay (random);
@@ -378,6 +429,8 @@ fn load_tex_rgb(path: &Path, faces: u32) -> Option<EnvTexture> {
 // additive billboards with Unity's default particle texture, emitted in a sphere or hemisphere.
 #[derive(Deserialize, Clone)]
 pub struct PackParticles {
+    #[serde(default)]
+    pub follow_camera: bool, // MoveAndRotateWithMainCamera: the emitter moves with the head.
     #[serde(default)]
     pub hemisphere: bool, // Half of the sphere with z >= 0 (shape space).
     pub matrix: [f32; 12], // Shape space (x, y, z) -> world, 3 rows of a 3x4 matrix.
@@ -912,6 +965,19 @@ pub enum PackGroup {
         #[serde(default)]
         start_value_offset: f32,
     },
+    // Beat Saber: SmoothStepPositionEventEffect (offset step * (value - 4), tweened to the next
+    // event of the type).
+    #[serde(rename = "smooth_step")]
+    SmoothStep {
+        event: i32,
+        step: [f32; 3],
+        #[serde(default)]
+        clamp: bool,
+        #[serde(default)]
+        min: i32,
+        #[serde(default = "one_i32")]
+        max: i32,
+    },
     // Rotating lasers (Beat Saber: LightPairRotationEventEffect, LightRotationEventEffect).
     #[serde(rename = "rotate")]
     Rotate {
@@ -945,6 +1011,10 @@ fn one() -> f32 {
 
 fn half() -> f32 {
     0.5
+}
+
+fn one_i32() -> i32 {
+    1
 }
 
 fn yes() -> bool {
@@ -1099,6 +1169,18 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         };
         if !valid {
             return Err("Environment float FX target is invalid".to_string());
+        }
+    }
+
+    let set_valid = |set: &PackSwitchSet| set.renderers.iter().all(|renderer| *renderer < renderer_len) && set.tubes.iter().all(|tube| *tube < tube_len);
+    for switch in &pack.event_switches {
+        let valid = match switch {
+            PackEventSwitch::Int { lists, .. } => lists.iter().all(|list| set_valid(&list.set)),
+            PackEventSwitch::Boost { on, off } | PackEventSwitch::Renderer { on, off, .. } => on.iter().chain(off.iter()).all(set_valid),
+            PackEventSwitch::Unknown => true,
+        };
+        if !valid {
+            return Err("Environment event switch is invalid".to_string());
         }
     }
 

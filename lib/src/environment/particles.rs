@@ -53,6 +53,12 @@ impl ParticleSystem {
         self.origin = origin;
     }
 
+    // Beat Saber: MoveAndRotateWithMainCamera on the particle system (the dust of the game
+    // environments).
+    pub fn follows_camera(&self) -> bool {
+        self.param.follow_camera
+    }
+
     pub fn reset(&mut self) {
         self.particles.clear();
         self.emit_acc = 0.0;

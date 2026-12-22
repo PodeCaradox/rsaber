@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
 
+use crate::environment::evswitch::EventSwitches;
 use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
@@ -317,8 +318,43 @@ enum GroupAnim {
         events: Box<[(f32, i32)]>, // (ts, speed)
         start_value_offset: f32,
     },
+    SmoothStep {
+        step: Vector3<f32>,
+        events: Box<[(f32, f32)]>, // (ts, value - 4, clamped)
+    },
     Rotate(RotateParam),
     Static,
+}
+
+// SmoothStepPositionEventEffect: steps (value - 4) of the offset at ts. An event tweens from
+// its value to the value of the next event of the type between their times (InOutCubic,
+// Tweening ease 10); an event without a next one starts no tween, the position stays where the
+// previous tween ended (the start position, if there was none).
+fn smooth_step_at(events: &[(f32, f32)], ts: f32) -> f32 {
+    let index = events.partition_point(|(event_ts, _)| *event_ts <= ts);
+    if index == 0 {
+        return 0.0;
+    }
+
+    let (event_ts, value) = events[index - 1];
+    match events.get(index) {
+        Some(&(next_ts, next_value)) => {
+            let duration = next_ts - event_ts;
+            let t = if duration > 0.0 { ((ts - event_ts) / duration).clamp(0.0, 1.0) } else { 1.0 };
+            value + (next_value - value) * ease_in_out_cubic(t)
+        },
+        None if index >= 2 => value,
+        None => 0.0,
+    }
+}
+
+// Tweening Easing.InOutCubic
+fn ease_in_out_cubic(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 // Transform of an animated group: rotation around pivot, then translation.
@@ -667,6 +703,7 @@ pub struct EnvRuntime {
     group_colors: Box<[(usize, Box<[ColorEvent]>)]>, // (slot, color events of a light group element)
     anim_opt: Option<AnimState>,
     fx_opt: Option<FxState>,
+    switches_opt: Option<EventSwitches>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     has_spectrograms: bool,
@@ -725,6 +762,7 @@ impl EnvRuntime {
             post_bloom,
         };
 
+        let switch_boost_events = if pack.event_switches.is_empty() { Vec::new() } else { boost_events.clone() };
         let show = LightShow::new(&pack.light_switch, palette, events, boost_events, effects);
 
         // Light groups ("v3 lights"): events per element, element i has light id start + i.
@@ -876,6 +914,13 @@ impl EnvRuntime {
                     events: Box::from_iter(events.iter().filter(|(_, event_type, _, _)| event_type == event).map(|(ts, _, value, _)| (*ts, *value))),
                     start_value_offset: *start_value_offset,
                 },
+                PackGroup::SmoothStep { event, step, clamp, min, max } => GroupAnim::SmoothStep {
+                    step: to_vec(step),
+                    events: Box::from_iter(events.iter().filter(|(_, event_type, _, _)| event_type == event).map(|(ts, _, value, _)| {
+                        let value = if *clamp { (*value).clamp(*min, (*max).max(*min)) } else { *value };
+                        (*ts, (value - 4) as f32)
+                    })),
+                },
                 PackGroup::Rotate { event, side, pair, pivot, axis, start_angle, speed_mul, switch_event, z_offset } => {
                     let axis = to_vec(axis);
                     if axis.magnitude2() < 1e-6 {
@@ -995,6 +1040,15 @@ impl EnvRuntime {
         }
         let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
 
+        // Objects switched by events (Beat Saber removes the events without effects).
+        let switch_events: Vec<(f32, i32, i32)> = if matches!(effects, EnvEffects::None) {
+            Vec::new()
+        } else {
+            events.iter().map(|(ts, event_type, value, _)| (*ts, *event_type, *value)).collect()
+        };
+        let switch_boosts: &[(f32, bool)] = if matches!(effects, EnvEffects::None) { &[] } else { &switch_boost_events };
+        let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts);
+
         // Glowing rectangles of the player platform (RectangleFakeGlow).
         let rect_glows: Box<[RectGlowInst]> = pack.rect_glows.iter().map(|glow| {
             let model = model_reg.create(RectGlowParam::new(None));
@@ -1048,6 +1102,7 @@ impl EnvRuntime {
             group_colors,
             anim_opt,
             fx_opt,
+            switches_opt,
             palette: palette.clone(),
             fog_env_opt,
             has_spectrograms,
@@ -1103,6 +1158,16 @@ impl EnvRuntime {
     pub fn set_particle_origin(&mut self, origin: Vector3<f32>) {
         for particle_system in self.particle_systems.iter_mut() {
             particle_system.set_origin(origin);
+        }
+    }
+
+    // Position of the main camera (head) in the game: the particle systems with
+    // MoveAndRotateWithMainCamera (Beat Saber: OnPreCullCallback, position = camera + offset;
+    // the rotation of the head is not followed, rsaber has no head rotation here) keep their
+    // offset to it.
+    pub fn set_camera_pos(&mut self, head_pos: Vector3<f32>) {
+        for particle_system in self.particle_systems.iter_mut().filter(|particle_system| particle_system.follows_camera()) {
+            particle_system.set_origin(head_pos);
         }
     }
 
@@ -1283,6 +1348,7 @@ impl EnvRuntime {
 
                     GroupPose::translation(*start + (*end - *start) * (0.5 + 0.5 * phase.sin()))
                 },
+                GroupAnim::SmoothStep { step, events } => GroupPose::translation(*step * smooth_step_at(events, ts)),
                 GroupAnim::Rotate(param) => GroupPose {
                     // Unity rotation sense (left-handed) -> rsaber (right-handed).
                     rot: Quaternion::from_axis_angle(param.axis, Deg(-self.rotate_states[group_index].angle)),
@@ -1299,8 +1365,13 @@ impl EnvRuntime {
             fog_env.clear_lines();
         }
 
+        if let Some(switches) = &mut self.switches_opt {
+            switches.update(sim_ts, self.fail_ts_opt);
+        }
+
         for (tube_index, tube) in self.tubes.iter().enumerate() {
-            if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false)) {
+            if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false))
+                || self.switches_opt.as_ref().is_some_and(|switches| switches.tube_off[tube_index]) {
                 tube.model.set_visible(false);
                 if let Some(glow) = &tube.glow_opt {
                     glow.hide();
@@ -1351,7 +1422,8 @@ impl EnvRuntime {
         for (glow_index, glow) in self.glows.iter().enumerate() {
             let state = glow.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
             let intensity = state[3] * glow.gain;
-            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.glow_off.get(glow_index).copied().unwrap_or(false));
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.glow_off.get(glow_index).copied().unwrap_or(false))
+                || self.switches_opt.as_ref().is_some_and(|switches| switches.glow_off[glow_index]);
 
             if intensity > MIN_VISIBLE && !off {
                 glow.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
@@ -1377,9 +1449,12 @@ impl EnvRuntime {
         for (renderer_index, renderer) in self.renderers.iter().enumerate() {
             renderer.model.update_color(&renderer.base, &renderer.lights, &self.states);
 
+            let switched_off = self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[renderer_index]);
             if let Some(fx) = &self.fx_opt {
-                renderer.model.set_visible(!fx.output.renderer_off[renderer_index]);
+                renderer.model.set_visible(!fx.output.renderer_off[renderer_index] && !switched_off);
                 renderer.model.set_fx(&fx.output.renderer_props[renderer_index], &fx.output.renderer_values[renderer_index]);
+            } else if self.switches_opt.is_some() {
+                renderer.model.set_visible(!switched_off);
             }
 
             if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
@@ -1867,5 +1942,102 @@ mod sprite_light_tests {
         light.hide_if_alpha_out_of_range = true;
         assert_eq!(sprite_light_color(&light, [0.0; 4], [1.0, 0.0, 0.0, 0.0]).1, Some(false));
         assert_eq!(sprite_light_color(&light, [0.0; 4], [1.0, 0.0, 0.0, 0.5]).1, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    fn ring_set(count: usize, step: f32) -> RingSet {
+        let mut set = RingSet {
+            base_pos: Vector3::zero(),
+            base_rot: Quaternion::one(),
+            offset_z: 0.0,
+            init_step: step,
+            startup_opt: None,
+            spin_opt: None,
+            zoom_opt: Some(RingZoomParam { event: 9, min_step: 1.0, max_step: 3.0, speed: 2.0 }),
+            mesh_elems: Box::new([]),
+            tube_elems: Box::new([]),
+            mesh_models: Box::new([]),
+            tube_models: Box::new([]),
+            glow_models: Box::new([]),
+            rings: vec![RingState::default(); count],
+            effects: Vec::new(),
+        };
+        set.reset();
+        set
+    }
+
+    // TrackLaneRingsRotationEffect.FixedUpdate: an effect reaches `propagation` more rings per
+    // fixed step, ring i gets angle + i * step.
+    #[test]
+    fn ring_rotation_propagation() {
+        let mut set = ring_set(5, 2.0);
+        add_ring_effect(&mut set.effects, 90.0, 10.0, 2, 4.0);
+
+        set.fixed_update(FIXED_DT);
+        assert_eq!(set.rings[0].dest_rot_z, 90.0);
+        assert_eq!(set.rings[1].dest_rot_z, 100.0);
+        assert_eq!(set.rings[2].dest_rot_z, 0.0);
+        assert_eq!(set.effects.len(), 1);
+
+        set.fixed_update(FIXED_DT);
+        set.fixed_update(FIXED_DT);
+        assert_eq!(set.rings[4].dest_rot_z, 130.0);
+        assert!(set.effects.is_empty());
+
+        // TrackLaneRing.FixedUpdateRing: lerp with dt * flexy speed.
+        let ring = set.rings[0];
+        assert!(ring.rot_speed == 4.0 && ring.rot_z > 0.0 && ring.rot_z < 90.0);
+    }
+
+    // TrackLaneRingsPositionStepEffectSpawner: odd sameTypeIndex -> min step, even -> max step.
+    #[test]
+    fn ring_zoom_steps() {
+        let mut set = ring_set(3, 2.0);
+        let mut rng = Rng::new(1);
+        assert_eq!(set.rings[2].pos_z, 4.0);
+
+        set.handle_event(&EnvEvent { ts: 0.0, event_type: 9, value: 0, same_type_index: 1 }, &mut rng);
+        assert_eq!(set.rings[2].dest_pos_z, 2.0);
+        set.handle_event(&EnvEvent { ts: 1.0, event_type: 9, value: 0, same_type_index: 2 }, &mut rng);
+        assert_eq!(set.rings[2].dest_pos_z, 6.0);
+
+        set.fixed_update(FIXED_DT);
+        let expected = lerp(4.0, 6.0, FIXED_DT * 2.0);
+        assert!((set.rings[2].pos_z - expected).abs() < 1.0e-6);
+    }
+
+    // LightPairRotationEventEffect.UpdateRotationData: value 0 stops at the start angle, a
+    // positive value starts at the random start + start angle with value * 20 deg/s.
+    #[test]
+    fn pair_rotation_data() {
+        let mut state = RotateState::default();
+        update_rotation_data(&mut state, 3, 40.0, -1.0, 10.0);
+        assert!(state.enabled);
+        assert_eq!(state.angle, 50.0);
+        assert_eq!(state.speed, -60.0);
+
+        update_rotation_data(&mut state, -1, 0.0, 1.0, 10.0);
+        assert!(state.enabled && state.speed == -60.0); // negative values are ignored
+
+        update_rotation_data(&mut state, 0, 0.0, 1.0, 10.0);
+        assert!(!state.enabled);
+        assert_eq!(state.angle, 10.0);
+    }
+
+    // SmoothStepPositionEventEffect: tween between events, no tween without a next event.
+    #[test]
+    fn smooth_step() {
+        let events = [(1.0, 2.0), (3.0, -2.0)];
+        assert_eq!(smooth_step_at(&events, 0.5), 0.0);
+        assert_eq!(smooth_step_at(&events, 1.0), 2.0);
+        assert!((smooth_step_at(&events, 2.0) - 0.0).abs() < 1.0e-6); // InOutCubic(0.5) = 0.5
+        assert!((smooth_step_at(&events, 1.5) - (2.0 - 4.0 * ease_in_out_cubic(0.25))).abs() < 1.0e-6);
+        assert_eq!(smooth_step_at(&events, 5.0), -2.0);
+        assert_eq!(smooth_step_at(&[(1.0, 2.0)], 5.0), 0.0); // a single event starts no tween
+        assert_eq!(ease_in_out_cubic(0.25), 0.0625);
     }
 }

@@ -835,6 +835,90 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
     return out
 
 
+def collect_event_switches(scene):
+    """Objects switched by the classic events (GameObjectIntSwitchEventEffect,
+    GameObjectSwitchEventEffect, MeshRendererSwitchEventEffect). Returns the raw entries (with
+    nodes), the ids of the switched nodes (exported although inactive) and the path ids of the
+    switched renderers (exported although disabled)."""
+    entries, node_ids, renderer_ids = [], set(), set()
+
+    def nodes_of(comp, ptrs):
+        out = []
+        for ptr in ptrs or []:
+            n = scene.node_of_pptr(comp, ptr)
+            if n is not None:
+                out.append(n)
+                node_ids.add(id(n))
+        return out
+
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if not isinstance(name, str) or not comp.get("m_Enabled", 1):
+                continue
+            if name == "GameObjectIntSwitchEventEffect":
+                lists = [{"value": int(entry.get("value", 0)), "_nodes": nodes_of(comp, entry.get("gameObjects"))}
+                         for entry in comp.get("_gameObjectsValueLists", []) if isinstance(entry, dict)]
+                entries.append({"kind": "int", "event": int(comp.get("_beatmapEventType", 0)), "default": int(comp.get("_defaultValue", 0)),
+                                "ignore_on_fail": bool(comp.get("_ignoreOnFail", 0)), "lists": lists})
+            elif name == "GameObjectSwitchEventEffect":
+                entries.append({"kind": "boost", "_on": nodes_of(comp, comp.get("_activateOnBoostObjects")),
+                                "_off": nodes_of(comp, comp.get("_deactivateOnBoostObjects"))})
+            elif name == "MeshRendererSwitchEventEffect":
+                def renderers_of(ptrs):
+                    out = []
+                    for ptr in ptrs or []:
+                        r = comp["__file"].deref(ptr)
+                        rn = scene.node_of_pptr(comp, ptr)
+                        if r is None or rn is None:
+                            continue
+                        renderer_ids.add(r["__path_id"])
+                        out.append((rn, bool(r.get("m_Enabled", 1))))
+                    return out
+                entries.append({"kind": "renderer", "event": int(comp.get("_beatmapEvent", 0)), "_on": renderers_of(comp.get("_activateOnBoostRenderers")),
+                                "_off": renderers_of(comp.get("_deactivateOnBoostRenderers"))})
+    return entries, node_ids, renderer_ids
+
+
+def resolve_event_switches(entries, renderer_nodes, tube_nodes):
+    """Pack entries of the event switches: renderers and tubes by index (see evswitch.rs)."""
+    def under(n, root):
+        while n is not None:
+            if n is root:
+                return True
+            n = n.parent
+        return False
+
+    def node_set(sn):
+        return {"renderers": [i for i, rn in enumerate(renderer_nodes) if under(rn, sn)],
+                "tubes": [i for i, tn in enumerate(tube_nodes) if under(tn, sn)],
+                "active": bool(sn.active)}
+
+    out = []
+    for e in entries:
+        kind = e["kind"]
+        if kind == "int":
+            lists = []
+            for entry in e["lists"]:
+                sets = [node_set(sn) for sn in entry["_nodes"]]
+                lists.append({"value": entry["value"], "renderers": sorted({i for st in sets for i in st["renderers"]}),
+                              "tubes": sorted({i for st in sets for i in st["tubes"]})})
+            if any(entry["renderers"] or entry["tubes"] for entry in lists):
+                out.append({"kind": "int", "event": e["event"], "default": e["default"], "ignore_on_fail": e["ignore_on_fail"], "lists": lists})
+        elif kind == "boost":
+            on, off = [node_set(sn) for sn in e["_on"]], [node_set(sn) for sn in e["_off"]]
+            if any(st["renderers"] or st["tubes"] for st in on + off):
+                out.append({"kind": "boost", "on": on, "off": off})
+        elif kind == "renderer":
+            def renderer_sets(items):
+                return [{"renderers": [i for i, rn in enumerate(renderer_nodes) if rn is n], "active": enabled and bool(n.active)} for n, enabled in items]
+            on, off = renderer_sets(e["_on"]), renderer_sets(e["_off"])
+            if any(st["renderers"] for st in on + off):
+                out.append({"kind": "renderer", "event": e["event"], "on": on, "off": off})
+    return out
+
+
 def switch_active(node, switch_ids):
     """Like node.active, but objects switched by float FX events count as active."""
     n = node
@@ -1775,6 +1859,9 @@ def export_particles(scene):
             matrix += [round(cols[0][axis], 6), round(cols[1][axis], 6), round(cols[2][axis], 6), round(origin[axis], 5)]
 
         out.append({
+            # MoveAndRotateWithMainCamera: the emitter keeps its offset to the main camera (the
+            # dust of the game environments moves with the head, its particles stay in the world).
+            "follow_camera": any(x == "MoveAndRotateWithMainCamera" for x, _ in n.comps),
             "hemisphere": shape_type == 2,
             "matrix": matrix,
             "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
@@ -2215,6 +2302,22 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     })
                     node_group[id(body)] = len(groups) - 1
 
+            elif name == "SmoothStepPositionEventEffect":
+                # Position = start + movement vector * step size * (value - 4) in the parent space
+                # (GetPositionForValue), tweened to the next event of the type (InOutCubic).
+                prot = node.parent.rot if node.parent else (0, 0, 0, 1)
+                pscale = node.parent.scale if node.parent else (1, 1, 1)
+                step = qrot(prot, vmul(pscale, vmul(vec3(comp.get("_movementVector", {"x": 0, "y": 1, "z": 0})), (comp.get("_stepSize", 1.0),) * 3)))
+                groups.append({
+                    "kind": "smooth_step",
+                    "event": comp.get("_event", -1),
+                    "step": to_rs_v(step),
+                    "clamp": bool(comp.get("_clampValue", 0)),
+                    "min": int(comp.get("_eventValueMin", 0)),
+                    "max": int(comp.get("_eventValueMax", 1)),
+                })
+                node_group[id(node)] = len(groups) - 1
+
             elif name == "LightPairSinMoveEventEffect":
                 for side, ev_key, tr_key in (("l", "_eventL", "_transformL"), ("r", "_eventR", "_transformR")):
                     tn = scene.node_of_pptr(comp, comp.get(tr_key))
@@ -2264,6 +2367,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets = export_light_groups(scene)
     switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
+    event_switches, event_switch_nodes, event_switch_renderers = collect_event_switches(scene)
+    switch_ids |= event_switch_nodes
     renderer_nodes = []
     tube_nodes = []
 
@@ -2327,7 +2432,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
         mr = next((c for name, c in node.comps if name == CLASS_MESHRENDERER), None)
         mf = next((c for name, c in node.comps if name == CLASS_MESHFILTER), None)
-        if mr is None or mf is None or not mr.get("m_Enabled", 1):
+        if mr is None or mf is None or not (mr.get("m_Enabled", 1) or mr.get("__path_id") in event_switch_renderers):
             continue
 
         mats = [mr["__file"].deref(m) for m in mr.get("m_Materials", [])]
@@ -2424,6 +2529,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     sdf_points, sdf_index = export_sdf_points(scene)
     fx_targets = resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index)
+    event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
     if _fx_unsupported:
         print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
         _fx_unsupported.clear()
@@ -2492,6 +2598,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         flicker = export_logo_flicker(scene, static_tube_ids, logo_sprites)
         if flicker is not None:
             pack["flicker"] = flicker
+    if event_switches:
+        pack["event_switches"] = event_switches
     glow_atlas = write_glow_textures(pack_dir)
     if glow_atlas is not None:
         pack["glow_texture"], pack["glow_texture_count"] = glow_atlas
