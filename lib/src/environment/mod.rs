@@ -21,7 +21,7 @@ pub use lightshow::EnvPalette;
 mod pack;
 
 mod particles;
-pub use pack::{PackColors, PackData, load_pack};
+pub use pack::{PackColors, PackData, PackFlicker, PackSparks, load_pack};
 
 mod runtime;
 pub use runtime::EnvRuntime;

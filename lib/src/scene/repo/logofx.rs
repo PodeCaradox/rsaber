@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use cgmath::{InnerSpace, Vector3};
 
-use crate::environment::pack::{PackFlicker, PackSparks};
+use crate::environment::{PackFlicker, PackSparks};
 use crate::render::model::{Billboard, BillboardParam, ModelRegistry, PARTICLE_MODE_SPARKLE};
 
 type V3 = Vector3<f32>;
