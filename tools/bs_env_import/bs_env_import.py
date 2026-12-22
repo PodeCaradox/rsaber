@@ -2112,6 +2112,200 @@ def export_particles(scene):
     return out
 
 
+def _srgb_to_linear(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+# Unity ParticleSystemShapeType (serialized ShapeModule.type) -> rsaber shape.
+_TEX_PARTICLE_SHAPES = {0: "sphere", 2: "hemisphere", 5: "box", 18: "rect"}
+
+
+def export_tex_particles(scene, pack_dir):
+    """Particle systems driven by a light or by events (Beat Saber: ParticleSystemLightWithId,
+    ParticleSystemEventEffect), e.g. the falling light bars of Dragons/Dragons2/Origins and the
+    stars of DaftPunk/BTS. Custom/CustomParticles with MAIN_TEXTURE, drawn as textured quads
+    (mesh particles with a quad mesh, or billboards). See particles.rs."""
+    drivers = {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if not isinstance(name, str) or not comp.get("m_Enabled", 1):
+                continue
+            if name == "ParticleSystemLightWithId" and comp.get("_ID", -1) >= 0:
+                driver = {"kind": "light", "id": comp["_ID"], "intensity": round(comp.get("_intensity", 1.0), 5),
+                          "min_alpha": round(comp.get("_minAlpha", 0.0), 5), "set_color_only": bool(comp.get("_setColorOnly", 0))}
+            elif name == "ParticleSystemEventEffect":
+                driver = {"kind": "event", "event": comp.get("_colorEvent", 0), "on_start": bool(comp.get("_lightOnStart", 0))}
+                for key, out in (("_lightColor0", "color0"), ("_lightColor1", "color1"), ("_highlightColor0", "highlight0"), ("_highlightColor1", "highlight1")):
+                    ref = color_ref(scene, comp, comp.get(key))
+                    if ref is not None:
+                        driver[out] = ref
+            else:
+                continue
+            ps_node = scene.node_of_pptr(comp, comp.get("_particleSystem"))
+            if ps_node is not None:
+                drivers[id(ps_node)] = driver
+
+    out, textures = [], {}
+    for n in scene.nodes:
+        driver = drivers.get(id(n))
+        if driver is None or not n.active:
+            continue
+        ps = next((c for x, c in n.comps if x == 198), None)
+        psr = next((c for x, c in n.comps if x == 199), None)
+        if ps is None or psr is None or not psr.get("m_Enabled", 1) or not ps.get("playOnAwake", True):
+            continue
+        init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+        kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
+        rate, life, speed, size = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
+        roll = _minmax(init.get("startRotation"))
+        if kind is None or None in (rate, life, speed, size, roll) or init.get("size3D") or init.get("rotation3D") or init.get("gravityModifier", {}).get("scalar", 0.0):
+            print("  {}: particle system {} not supported".format(scene.sf.name, n.name))
+            continue
+        if emission.get("m_Bursts") or any(ps.get(m, {}).get("enabled") for m in ("NoiseModule", "SubModule", "SizeModule", "RotationModule", "ForceModule", "ClampVelocityModule")):
+            print("  {}: particle system {} uses unsupported modules".format(scene.sf.name, n.name))
+            continue
+
+        mode = psr.get("m_RenderMode", 0)
+        mesh = psr["__file"].deref(psr.get("m_Mesh")) if psr.get("m_Mesh", {}).get("m_PathID") else None
+        if mode == 0:
+            quad, align = [1.0, 1.0], "view"
+        elif mode == 4 and mesh is not None and mesh.get("m_VertexData", {}).get("m_VertexCount") == 4 and psr.get("m_RenderAlignment") == 2:
+            ext = mesh["m_LocalAABB"]["m_Extent"]
+            quad, align = [ext["x"] * 2.0, ext["y"] * 2.0], "local"
+        else:
+            print("  {}: render mode of particle system {} not supported".format(scene.sf.name, n.name))
+            continue
+
+        mat = psr["__file"].deref(psr["m_Materials"][0]) if psr.get("m_Materials") else None
+        if mat is None or scene.shader_name(mat) != "Custom/CustomParticles":
+            continue
+        kws = material_keywords(mat)
+        sp = mat["m_SavedProperties"]
+        floats = {e["first"]: e["second"] for e in sp["m_Floats"]}
+        tint = next((e["second"] for e in sp["m_Colors"] if e["first"] == "_Color"), {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+        tex = next((mat["__file"].deref(e["second"]["m_Texture"]) for e in sp["m_TexEnvs"] if e["first"] == "_MainTex"), None)
+        if tex is None or "MAIN_TEXTURE" not in kws:
+            continue
+        tex_name = "ptex_" + re.sub(r"[^a-z0-9]+", "_", tex.get("m_Name", "tex").lower())
+        if tex_name not in textures:
+            texel = _texture_rgba(scene.env, tex)
+            if texel is None:
+                continue
+            w, h, rgba = texel
+            # Beat Saber: rgb = tex.rgb * color, a = (tex.a * alpha)^2 (SQUARE_ALPHA), output rgb * a.
+            # rsaber's quads use one channel t with t^2: t = tex.a * sqrt(gray(tex.rgb)).
+            px = bytearray(w * h)
+            for i in range(w * h):
+                r, g, b, a = rgba[i * 4:i * 4 + 4]
+                gray = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+                px[i] = min(255, int(round(a * gray ** 0.5)))
+            _write_tex_r8(os.path.join(pack_dir, tex_name + ".tex"), w, h, bytes(px))
+            textures[tex_name] = True
+
+        linear = psr.get("m_ApplyActiveColorSpace", True)
+        conv = _srgb_to_linear if linear else (lambda c: c)
+        start = init.get("startColor", {})
+        color = start.get("maxColor", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}) if start.get("minMaxState", 0) == 0 else {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}
+        alpha_keys, color_keys = [], []
+        col_module = ps.get("ColorModule", {})
+        if col_module.get("enabled") and col_module.get("gradient", {}).get("minMaxState") == 1:
+            alpha_keys, color_keys = _gradient_keys(col_module["gradient"].get("maxGradient", {}))
+
+        # Shape space -> world (rsaber axes), like export_particles.
+        srot = _euler_q(shape.get("m_Rotation", {}))
+        spos = vec3(shape.get("m_Position", {"x": 0.0, "y": 0.0, "z": 0.0}))
+        sscale = vec3(shape.get("m_Scale", {"x": 1.0, "y": 1.0, "z": 1.0}))
+
+        def to_world(v, point):
+            local = vmul(sscale, qrot(srot, v))
+            if point:
+                local = vadd(spos, local)
+            w = qrot(n.rot, vmul(n.scale, local))
+            return vadd(n.pos, w) if point else w
+
+        cols = [to_world(e, False) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+        origin = to_world((0.0, 0.0, 0.0), True)
+        matrix = []
+        for axis in (0, 2, 1):
+            matrix += [round(cols[0][axis], 6), round(cols[1][axis], 6), round(cols[2][axis], 6), round(origin[axis], 5)]
+        # Local space of the system (velocity over the lifetime with inWorldSpace off).
+        laxes = [qrot(n.rot, e) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+        axes = []
+        for axis in (0, 2, 1):
+            axes += [round(laxes[0][axis], 6), round(laxes[1][axis], 6), round(laxes[2][axis], 6)]
+
+        entry = {
+            "shape": kind,
+            "matrix": matrix,
+            "axes": axes,
+            "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+            "thickness": round(shape.get("radiusThickness", 1.0), 5),
+            "random_dir": round(shape.get("randomDirectionAmount", 0.0), 5),
+            "rate": round(rate[1], 5),
+            "max": int(init.get("maxNumParticles", 1000)),
+            "duration": round(ps.get("lengthInSec", 5.0), 5),
+            "prewarm": bool(ps.get("prewarm", False)) and bool(ps.get("looping", True)),
+            "life": [round(life[0], 5), round(life[1], 5)],
+            "speed": [round(speed[0], 5), round(speed[1], 5)],
+            "size": [round(size[0], 5), round(size[1], 5)],
+            "roll": [round(roll[0], 5), round(roll[1], 5)],
+            "color": [round(conv(color[k]), 5) for k in "rgb"] + [round(color["a"], 5)],
+            "alpha_keys": [[round(t, 5), round(a, 5)] for t, a in alpha_keys],
+            "color_keys": [[round(k[0], 5)] + [round(conv(c), 5) for c in k[1:]] for k in color_keys],
+            "tint": [round(_srgb_to_linear(tint[k]), 5) for k in "rgb"] + [round(tint["a"], 5)],
+            "alpha_mul": round(floats.get("_AlphaMultiplier", 1.0), 5),
+            "tex": tex_name + ".tex",
+            "quad": [round(quad[0], 5), round(quad[1], 5)],
+            "align": align,
+            "rot": to_rs_q(n.rot),
+            "boost": [round(floats.get("_BaseColorBoost", 1.0), 5), round(floats.get("_BaseColorBoostThreshold", 0.1), 5)] if "_WHITEBOOSTTYPE_ALWAYS" in kws else [0.0, 0.0],
+            "driver": driver,
+        }
+        vel = ps.get("VelocityModule", {})
+        if vel.get("enabled"):
+            vx, vy, vz = _minmax(vel.get("x")), _minmax(vel.get("y")), _minmax(vel.get("z"))
+            mod = _minmax(vel.get("speedModifier"), 1.0)
+            if None in (vx, vy, vz, mod) or any(_minmax(vel.get(k)) not in ((0.0, 0.0), None) for k in ("orbitalX", "orbitalY", "orbitalZ", "radial")):
+                print("  {}: velocity of particle system {} not supported".format(scene.sf.name, n.name))
+                continue
+            entry["velocity"] = [[round(vx[0] * mod[1], 5), round(vy[0] * mod[1], 5), round(vz[0] * mod[1], 5)],
+                                 [round(vx[1] * mod[1], 5), round(vy[1] * mod[1], 5), round(vz[1] * mod[1], 5)]]
+            entry["velocity_world"] = bool(vel.get("inWorldSpace", False))
+        uv = ps.get("UVModule", {})
+        if uv.get("enabled"):
+            frame = _minmax(uv.get("frameOverTime"))
+            if uv.get("mode", 0) != 0 or uv.get("animationType", 0) != 0 or frame is None:
+                print("  {}: texture sheet of particle system {} not supported".format(scene.sf.name, n.name))
+                continue
+            entry["tiles"] = [int(uv.get("tilesX", 1)), int(uv.get("tilesY", 1))]
+            entry["frame"] = [round(frame[0], 5), round(frame[1], 5)]  # Random constant frame (0..1 over the sheet).
+        out.append(entry)
+    return out
+
+
+def _texture_rgba(env, tex):
+    """RGBA of a texture (mip 0, rows as stored by Unity), (width, height, bytes) or None."""
+    w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
+    data = _texture_data(env, tex)
+    if data is None:
+        return None
+    if fmt == 4:  # RGBA32
+        return w, h, bytes(data[:w * h * 4])
+    if fmt == 1:  # Alpha8
+        return w, h, b"".join(bytes((255, 255, 255, a)) for a in data[:w * h])
+    if fmt in (10, 12, 25):  # DXT1, DXT5, BC7
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        size = ((w + 3) // 4) * ((h + 3) // 4) * (8 if fmt == 10 else 16)
+        img = Image.frombytes("RGBA", (w, h), bytes(data[:size]), "bcn", {10: 1, 12: 3, 25: 7}[fmt])
+        return w, h, img.tobytes()
+    return None
+
+
 def export_fog(scene):
     """Parameters of the bloom fog (BloomFogEnvironment)."""
     for node in scene.nodes:
@@ -2954,6 +3148,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "sky": export_sky(scene),
         "dir_lights": export_dir_lights(scene),
         "particles": export_particles(scene),
+        "tex_particles": export_tex_particles(scene, pack_dir),
         "vertex_ext": True,
     }
 

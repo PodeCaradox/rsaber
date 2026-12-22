@@ -88,7 +88,7 @@ impl EnvPalette {
         }
     }
 
-    fn resolve(&self, color_ref_opt: &Option<PackColorRef>, def_name: &str, def_alpha: f32) -> Rgba {
+    pub(crate) fn resolve(&self, color_ref_opt: &Option<PackColorRef>, def_name: &str, def_alpha: f32) -> Rgba {
         if let Some(color_ref) = color_ref_opt {
             let mul = color_ref.mul;
 

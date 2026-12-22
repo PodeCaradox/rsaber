@@ -17,7 +17,8 @@ use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
-use crate::environment::particles::ParticleSystem;
+use crate::environment::particles::{ParticleSystem, TexParticleSystem};
+use crate::environment::pack::PackParticleDriver;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
 use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
@@ -833,6 +834,8 @@ pub struct EnvRuntime {
     has_transform_spectrograms: bool, // TransformSpectrogram (animated nodes)
     spectrogram: std::cell::Cell<[f32; 64]>, // BasicSpectrogramData.ProcessedSamples (TransformSpectrogram)
     particle_systems: Box<[ParticleSystem]>,
+    tex_particles: Box<[(TexParticleSystem, Option<ParticleEventState>)]>,
+    eye: Vector3<f32>, // Position of the head (billboard particles face it).
     rect_glows: Box<[RectGlowInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
@@ -910,7 +913,12 @@ impl EnvRuntime {
             }
         }
 
-        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _)| *light_id)).collect();
+        // The particle systems with a light (ParticleSystemLightWithId) need the state of their id.
+        let particle_light_ids = pack.tex_particles.iter().filter_map(|param| match &param.driver {
+            PackParticleDriver::Light { id, .. } => Some(*id),
+            PackParticleDriver::Event { .. } => None,
+        });
+        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _)| *light_id)).chain(particle_light_ids).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -1160,6 +1168,37 @@ impl EnvRuntime {
             Box::from([])
         };
 
+        // Particle systems with textured quads, driven by a light or by events. Each texture has
+        // its own model type (slot), so all particles of a texture are drawn instanced.
+        let tex_particles = if fog_env_opt.is_some() {
+            let mut slots: Vec<&str> = Vec::new();
+            let mut out = Vec::new();
+            for (param, tex_opt) in pack.tex_particles.iter().zip(pack_data.tex_particle_textures.iter()) {
+                let Some(tex) = tex_opt else {
+                    continue;
+                };
+                let slot = slots.iter().position(|name| *name == param.tex.as_str()).unwrap_or_else(|| {
+                    slots.push(param.tex.as_str());
+                    slots.len() - 1
+                });
+                let Some(mut system) = TexParticleSystem::new(model_reg, param, slot, tex) else {
+                    continue; // No free slot (more textures than TEX_PARTICLE_SLOTS).
+                };
+                let event_opt = match system.driver() {
+                    PackParticleDriver::Event { on_start, color0, color1, highlight0, highlight1, .. } => {
+                        let state = ParticleEventState::new(*on_start, [palette.resolve(color0, "env0", 1.0), palette.resolve(color1, "env1", 1.0), palette.resolve(highlight0, "env0", 1.0), palette.resolve(highlight1, "env1", 1.0)]);
+                        system.set_start_color(state.particle_color);
+                        Some(state)
+                    }
+                    PackParticleDriver::Light { .. } => None,
+                };
+                out.push((system, event_opt));
+            }
+            out.into_boxed_slice()
+        } else {
+            Box::from([])
+        };
+
         // Events of the moving effects (Beat Saber removes all of them without effects).
 
         let mut event_types: Vec<i32> = Vec::new();
@@ -1305,6 +1344,8 @@ impl EnvRuntime {
             has_transform_spectrograms,
             spectrogram: std::cell::Cell::new([0.0; 64]),
             particle_systems,
+            tex_particles,
+            eye: Vector3::new(0.0, 0.0, 1.7),
             rect_glows,
             sprite_lights,
             flicker_opt,
@@ -1356,6 +1397,15 @@ impl EnvRuntime {
             particle_system.reset();
         }
 
+        let rng = &mut self.rng;
+        for (system, event_opt) in self.tex_particles.iter_mut() {
+            if let Some(event) = event_opt {
+                event.reset();
+                system.set_start_color(event.particle_color);
+            }
+            system.reset(&mut || rng.value());
+        }
+
         self.event_index = 0;
         self.last_ts_opt = None;
         self.fixed_time = 0.0;
@@ -1374,6 +1424,7 @@ impl EnvRuntime {
     // initial position, rotation = camera rotation * initial rotation) follow it. The emitter turns
     // with the head (its shape), its position offset is not turned.
     pub fn set_camera_pose(&mut self, head_pos: Vector3<f32>, head_rot_opt: Option<Quaternion<f32>>) {
+        self.eye = head_pos;
         for particle_system in self.particle_systems.iter_mut().filter(|particle_system| particle_system.follows_camera()) {
             particle_system.set_origin(head_pos);
             particle_system.set_rotation(head_rot_opt.unwrap_or(Quaternion::one()));
@@ -1813,6 +1864,28 @@ impl EnvRuntime {
         for particle_system in self.particle_systems.iter_mut() {
             particle_system.update(dt, &mut || rng.value());
         }
+
+        // Textured particles: the start color from the light (ParticleSystemLightWithId.ColorWasSet)
+        // or from the events (ParticleSystemEventEffect.Update).
+        // The states of the light ids after the light groups (v3 lights, e.g. Dragons2).
+        let light_states: Vec<Option<Rgba>> = self.tex_particles.iter().map(|(system, _)| match system.driver() {
+            PackParticleDriver::Light { id, .. } => Some(self.light_state(*id)),
+            PackParticleDriver::Event { .. } => None,
+        }).collect();
+        let rng = &mut self.rng;
+        for ((system, event_opt), state_opt) in self.tex_particles.iter_mut().zip(light_states) {
+            let light_opt = match system.driver() {
+                PackParticleDriver::Light { intensity, min_alpha, set_color_only, .. } => Some((*intensity, *min_alpha, *set_color_only)),
+                PackParticleDriver::Event { .. } => None,
+            };
+            if let Some((intensity, min_alpha, set_color_only)) = light_opt && let Some(state) = state_opt {
+                let alpha = if set_color_only { system.asset_alpha() } else { min_alpha.max(state[3] * intensity) };
+                system.set_start_color([state[0], state[1], state[2], alpha]);
+            } else if let Some(event) = event_opt && event.update(dt) {
+                system.set_start_color(event.particle_color);
+            }
+            system.update(dt, &mut || rng.value(), &self.eye);
+        }
     }
 
     // Level failed (Beat Saber: GameSongController.FailStopSong): the events 0 to 15 with the value
@@ -1831,6 +1904,15 @@ impl EnvRuntime {
     }
 
     fn handle_event(&mut self, event: &EnvEvent) {
+        // ParticleSystemEventEffect.HandleBeatmapEvent.
+        for (system, event_opt) in self.tex_particles.iter_mut() {
+            let matches = matches!(system.driver(), PackParticleDriver::Event { event: event_type, .. } if *event_type == event.event_type);
+            if matches && let Some(state) = event_opt.as_mut() {
+                state.handle(event.value);
+                system.set_start_color(state.particle_color);
+            }
+        }
+
         // Rotating laser pairs (LightPairRotationEventEffect.HandleBeatmapEvent).
         for (pair, pair_state) in self.pairs.iter().zip(self.pair_states.iter_mut()) {
             if event.event_type != pair.event_l && event.event_type != pair.event_r && event.event_type != pair.switch_event {
@@ -2424,5 +2506,160 @@ mod motion_tests {
         assert_eq!(smooth_step_at(&events, 5.0), -2.0);
         assert_eq!(smooth_step_at(&[(1.0, 2.0)], 5.0), 0.0); // a single event starts no tween
         assert_eq!(ease_in_out_cubic(0.25), 0.0625);
+    }
+}
+
+// Beat Saber: ParticleSystemEventEffect (start color of the particles by a classic light event
+// type). colors: light color 0, light color 1, highlight color 0, highlight color 1.
+#[derive(Clone)]
+pub(crate) struct ParticleEventState {
+    colors: [Rgba; 4],
+    on_start: bool,
+    light_on: bool,
+    highlight_value: f32,
+    highlight_color: Rgba,
+    after_highlight_color: Rgba,
+    off_color: Rgba,
+    pub(crate) particle_color: Rgba,
+}
+
+const PARTICLE_EVENT_FADE_SPEED: f32 = 2.0; // kFadeSpeed
+
+fn with_alpha(c: Rgba, a: f32) -> Rgba {
+    [c[0], c[1], c[2], a]
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
+impl ParticleEventState {
+    pub(crate) fn new(on_start: bool, colors: [Rgba; 4]) -> Self {
+        let mut state = Self {
+            colors,
+            on_start,
+            light_on: false,
+            highlight_value: 0.0,
+            highlight_color: [0.0; 4],
+            after_highlight_color: [0.0; 4],
+            off_color: [0.0; 4],
+            particle_color: [0.0; 4],
+        };
+        state.reset();
+        state
+    }
+
+    // Start: the light is on with light color 0, or off (light color 0 with alpha 0).
+    pub(crate) fn reset(&mut self) {
+        self.light_on = self.on_start;
+        self.highlight_value = 0.0;
+        self.off_color = with_alpha(self.colors[0], 0.0);
+        self.particle_color = if self.light_on { self.colors[0] } else { self.off_color };
+    }
+
+    pub(crate) fn handle(&mut self, value: i32) {
+        match value {
+            0 => {
+                self.light_on = false;
+                self.highlight_value = 0.0;
+                self.particle_color = self.off_color;
+            }
+            1 | 5 => {
+                self.light_on = true;
+                self.highlight_value = 0.0;
+                let color = if value == 1 { self.colors[0] } else { self.colors[1] };
+                self.particle_color = color;
+                self.off_color = with_alpha(color, 0.0);
+            }
+            2 | 6 => {
+                self.light_on = true;
+                self.highlight_value = 1.0;
+                self.highlight_color = if value == 2 { self.colors[2] } else { self.colors[3] };
+                self.off_color = with_alpha(self.highlight_color, 0.0);
+                self.particle_color = self.highlight_color;
+                self.after_highlight_color = if value == 2 { self.colors[0] } else { self.colors[1] };
+            }
+            3 | 7 | -1 => {
+                self.light_on = true;
+                self.highlight_value = 1.0;
+                self.highlight_color = if value == 3 { self.colors[2] } else { self.colors[3] };
+                self.off_color = with_alpha(self.highlight_color, 0.0);
+                self.particle_color = self.highlight_color;
+                self.after_highlight_color = self.off_color;
+            }
+            _ => (),
+        }
+    }
+
+    // Fade of a flash or fade event (Update); true if the color changed.
+    pub(crate) fn update(&mut self, dt: f32) -> bool {
+        if self.highlight_value == 0.0 {
+            return false;
+        }
+        self.particle_color = lerp_rgba(self.after_highlight_color, self.highlight_color, self.highlight_value);
+        self.highlight_value += (0.0 - self.highlight_value) * (dt * PARTICLE_EVENT_FADE_SPEED).clamp(0.0, 1.0);
+        if self.highlight_value < 1e-4 {
+            self.highlight_value = 0.0;
+            self.particle_color = self.after_highlight_color;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod particle_event_tests {
+    use super::*;
+
+    const C0: Rgba = [1.0, 0.0, 0.0, 1.0];
+    const C1: Rgba = [0.0, 0.0, 1.0, 1.0];
+    const H0: Rgba = [1.0, 0.5, 0.5, 1.0];
+    const H1: Rgba = [0.5, 0.5, 1.0, 1.0];
+
+    #[test]
+    fn particle_event_effect() {
+        // Off at the start: light color 0 with alpha 0.
+        let mut s = ParticleEventState::new(false, [C0, C1, H0, H1]);
+        assert_eq!(s.particle_color, [1.0, 0.0, 0.0, 0.0]);
+        assert!(!s.update(0.1));
+
+        // 5: on with light color 1.
+        s.handle(5);
+        assert_eq!(s.particle_color, C1);
+
+        // 2: flash with highlight color 0, fades to light color 0 (kFadeSpeed 2).
+        s.handle(2);
+        assert_eq!(s.particle_color, H0);
+        assert!(s.update(0.1)); // The color of the old highlight value, then the value fades.
+        assert_eq!(s.particle_color, H0);
+        assert!((s.highlight_value - 0.8).abs() < 1e-6);
+        assert!(s.update(0.1));
+        assert!((s.particle_color[1] - (0.0 + (0.5 - 0.0) * 0.8)).abs() < 1e-6);
+        for _ in 0..200 {
+            s.update(0.1);
+        }
+        assert_eq!(s.particle_color, C0);
+        assert_eq!(s.highlight_value, 0.0);
+
+        // 7: fade with highlight color 1 to off (highlight color 1 with alpha 0).
+        s.handle(7);
+        assert_eq!(s.particle_color, H1);
+        for _ in 0..200 {
+            s.update(0.1);
+        }
+        assert_eq!(s.particle_color, [0.5, 0.5, 1.0, 0.0]);
+
+        // 0: off, the last off color.
+        s.handle(1);
+        s.handle(0);
+        assert_eq!(s.particle_color, [1.0, 0.0, 0.0, 0.0]);
+
+        // Other values don't change anything.
+        s.handle(4);
+        assert_eq!(s.particle_color, [1.0, 0.0, 0.0, 0.0]);
+
+        // On at the start.
+        let s = ParticleEventState::new(true, [C0, C1, H0, H1]);
+        assert_eq!(s.particle_color, C0);
     }
 }
