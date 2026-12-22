@@ -16,7 +16,7 @@ use crate::environment::pack::{Pack, PackAnimNode, PackData, PackGroup, PackMat,
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, TubeLight, TubeLightParam};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, TubeLight, TubeLightParam, srgb_to_linear};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -600,6 +600,13 @@ impl RingSet {
     }
 }
 
+struct RectGlowInst {
+    model: Rc<RectGlow>,
+    light_opt: Option<(i32, f32, f32)>,
+    base: [f32; 4],
+    rgb: std::cell::Cell<[f32; 3]>, // Last color of the light.
+}
+
 pub struct EnvRuntime {
     show: LightShow,
     slots: Box<[i32]>, // Light ids
@@ -618,6 +625,7 @@ pub struct EnvRuntime {
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     particle_systems: Box<[ParticleSystem]>,
+    rect_glows: Box<[RectGlowInst]>,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -925,6 +933,17 @@ impl EnvRuntime {
         }
         let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
 
+        // Glowing rectangles of the player platform (RectangleFakeGlow).
+        let rect_glows: Box<[RectGlowInst]> = pack.rect_glows.iter().map(|glow| {
+            let model = model_reg.create(RectGlowParam::new(None));
+            model.set_transform(glow.half_size, glow.half_edge, &to_quat(&glow.rot), &to_vec(&glow.pos));
+            let c = glow.color;
+            let base = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
+            model.set_color(base);
+            model.set_visible(true);
+            RectGlowInst { model, light_opt: glow.light, base, rgb: std::cell::Cell::new([base[0], base[1], base[2]]) }
+        }).collect();
+
         let slots_len = slots.len();
         let groups_len = groups.len();
         let pairs_len = pairs.len();
@@ -947,6 +966,7 @@ impl EnvRuntime {
             palette: palette.clone(),
             fog_env_opt,
             particle_systems,
+            rect_glows,
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -1018,6 +1038,25 @@ impl EnvRuntime {
 
         for (state, light_id) in self.states.iter_mut().zip(self.slots.iter()) {
             *state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(*light_id, ts) };
+        }
+
+        // Glowing rectangles: RectangleFakeGlowLightWithId.ColorWasSet, the alpha times _alphaMul,
+        // at least _minAlpha.
+        for glow in self.rect_glows.iter() {
+            let color = match glow.light_opt {
+                Some((light_id, min_alpha, alpha_mul)) => {
+                    let state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(light_id, ts) };
+                    // A light that is off keeps its color, only its alpha is 0 (the min. alpha
+                    // can still show it).
+                    if state[3] > 0.0 {
+                        glow.rgb.set([state[0], state[1], state[2]]);
+                    }
+                    let rgb = glow.rgb.get();
+                    [rgb[0], rgb[1], rgb[2], (state[3] * alpha_mul).max(min_alpha)]
+                },
+                None => glow.base,
+            };
+            glow.model.set_color(color);
         }
 
         // Light groups: the color of an element replaces the state once its events started.
