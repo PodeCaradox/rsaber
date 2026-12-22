@@ -109,7 +109,7 @@ struct Surface {
     gradient_st: vec4<f32>,
     sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
     spectro: vec4<f32>, // spectrogram: peak offset (model space)
-    spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none), light falloff
+    spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none), light falloff, displacement
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -180,7 +180,12 @@ fn spectrogram_value(index: f32, u: f32) -> f32 {
     if variant_has(VARIANT_SPECTRO, surfaces[in.surface].spectro2.x > 0.5) {
         let surf = &surfaces[in.surface];
         let value = spectrogram_value((*surf).spectro2.y, in.uv0.x);
-        model_pos -= (1.0 - value) * (*surf).spectro.xyz * in.uv0.y;
+        if (*surf).spectro2.w > 0.5 {
+            // SpectrogramRow on a lit surface: vertex += normal * value * vertex color b * peak.
+            model_pos += in.normal * (value * in.vertex_color.b) * (*surf).spectro.xyz;
+        } else {
+            model_pos -= (1.0 - value) * (*surf).spectro.xyz * in.uv0.y;
+        }
     }
     let pos = apply_all(model_pos, in.model_scale, in.model_rot, in.model_pos);
 
@@ -328,7 +333,8 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let specular_intensity = (*surf).param.z;
 
     let to_frag = in.world_pos - uni.cam_pos;
-    let spectro = variant_has(VARIANT_SPECTRO, (*surf).spectro2.x > 0.5);
+    // Custom/Spectrogram shading (not for the displacement, which is shaded as usual).
+    let spectro = variant_has(VARIANT_SPECTRO, (*surf).spectro2.x > 0.5) && (*surf).spectro2.w < 0.5;
 
     // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
     // camera).

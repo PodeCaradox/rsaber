@@ -149,6 +149,7 @@ struct Inner {
     color: [f32; 4],
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
+    collision_opt: Option<f32>, // Collision length from the origin of the sprite [m]
 }
 
 impl EnvGlow {
@@ -160,8 +161,30 @@ impl EnvGlow {
                 color: [0.0; 4],
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
+                collision_opt: None,
             }),
         }
+    }
+
+    // Parametric3SliceSpriteController with useCollision: the length min(collisionLength, length),
+    // the end alpha Lerp(alphaStart, alphaEnd, InverseLerp(0, length, that length)). None: no
+    // collision (the whole sprite).
+    pub fn set_collision(&self, length_opt: Option<f32>) {
+        self.inner.borrow_mut().collision_opt = length_opt;
+    }
+
+    // _SizeParams and the shape (_AlphaEnd) with the collision.
+    fn collided_shape(&self, inner: &Inner) -> ([f32; 4], [f32; 4]) {
+        let mut size = self.shape.size;
+        let mut shape = self.shape.shape;
+        if let Some(length) = inner.collision_opt {
+            let full = size[1];
+            let cut = length.max(0.0).min(full);
+            size[1] = cut;
+            let t = if full > 0.0 { cut / full } else { 1.0 };
+            shape[3] = shape[2] + (shape[3] - shape[2]) * t;
+        }
+        (size, shape)
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -199,8 +222,10 @@ impl Model for EnvGlow {
             return None;
         }
 
-        let [half_width, length, center, cap_length] = self.shape.size;
-        let [width_start, width_end, _, _] = self.shape.shape;
+        let inner = self.inner.borrow();
+        let (size, shape) = self.collided_shape(&inner);
+        let [half_width, length, center, cap_length] = size;
+        let [width_start, width_end, _, _] = shape;
         let cap_end = (width_start + (width_end - width_start) * 1.3333).max(width_end * 0.01);
         let cap_start = (width_end + (width_start - width_end) * 1.3333).max(width_start * 0.01);
         let width = half_width.abs() * width_start.abs().max(width_end.abs()).max(cap_start.abs()).max(cap_end.abs());
@@ -209,7 +234,6 @@ impl Model for EnvGlow {
         let end = (1.0 - center) * length + cap_length.abs() * 0.5;
         let half = (end - start).abs() * 0.5;
 
-        let inner = self.inner.borrow();
         let mid = inner.pos + inner.rot * Vector3::new(0.0, 0.0, (start + end) * 0.5);
         Some((mid, (half * half + width * width).sqrt()))
     }
@@ -218,10 +242,11 @@ impl Model for EnvGlow {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
+        let (size, shape) = self.collided_shape(&inner);
         InstEnvGlowBuf {
             color: inner.color,
-            size: self.shape.size,
-            shape: self.shape.shape,
+            size,
+            shape,
             param: self.shape.param,
             fog: self.shape.fog,
             rot: inner.rot.into(),

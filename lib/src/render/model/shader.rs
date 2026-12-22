@@ -738,7 +738,7 @@ pub struct EnvLitParam {
     pub gradient_st: [f32; 4],
     pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
     pub spectro: [f32; 4], // Spectrogram: peak offset (model space), unused
-    pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), unused
+    pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), 1 = displacement along the normal
 }
 
 impl EnvLitParam {

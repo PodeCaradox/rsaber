@@ -1003,6 +1003,7 @@ impl XROutput {
                             pose_l_opt: pose_l_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                             pose_r_opt: pose_r_opt.as_ref().map(|pose| pose as &dyn ScenePose),
                             head_pos_opt: Some(*frame.get_cam_pos()),
+                            head_rot_opt: Some(crate::output::head_rot_of_head_m(frame.get_head_m())),
                             display_instant_opt,
                             focused: matches!(new_state, State::Focused),
                         };

@@ -231,6 +231,7 @@ impl ApplicationHandler for App {
                                 pose_l_opt: None,
                                 pose_r_opt: None,
                                 head_pos_opt: None,
+                                head_rot_opt: None,
                                 display_instant_opt: None,
                                 focused: true,
                             };

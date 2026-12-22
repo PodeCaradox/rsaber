@@ -162,6 +162,15 @@ impl Prepass {
         }
     }
 
+    // Line of a tube cut by a collision at frac of its length (TubeBloomPrePassLight with
+    // useCollision: calculatedCollisionLength, the end alpha collisionEndAlpha).
+    pub fn collided(&self, frac: f32) -> Self {
+        Self {
+            end_alpha: self.start_alpha + (self.end_alpha - self.start_alpha) * frac.clamp(0.0, 1.0),
+            ..self.clone()
+        }
+    }
+
     pub fn line(&self, state: &Rgba, p0: &Vector3<f32>, p1: &Vector3<f32>) -> Option<FogLine> {
         let mut alpha = state[3] * self.bloom;
         if let Some([min, max]) = self.alpha_range_opt {
@@ -314,7 +323,7 @@ impl SurfaceMat {
         // Spectrogram (Beat Saber: Custom/Spectrogram).
         if let Some(spectro) = &mat.spectrogram {
             lit.spectro = [spectro.peak[0], spectro.peak[1], spectro.peak[2], 0.0];
-            lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, 0.0];
+            lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, if spectro.displace { 1.0 } else { 0.0 }];
         }
         // Emission.
 

@@ -63,6 +63,8 @@ pub struct Pack {
     #[serde(default)]
     pub translation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
+    pub spectrogram_targets: Vec<PackSpectroTarget>,
+    #[serde(default)]
     pub fx_targets: Vec<PackFxTarget>,
     #[serde(default)]
     pub sdf_points: Vec<PackSdfPoint>,
@@ -96,6 +98,8 @@ pub struct Pack {
     pub flicker: Option<PackFlicker>, // The flickering E of the menu logo (FlickeringNeonSign).
     #[serde(default)]
     pub event_switches: Vec<PackEventSwitch>, // Objects switched by events (see evswitch.rs).
+    #[serde(default)]
+    pub colliders: Vec<PackCollider>, // Hit by the lasers with collisions (see collision.rs).
 }
 
 // Objects switched by the classic events of the map (Beat Saber: GameObjectIntSwitchEventEffect,
@@ -205,6 +209,8 @@ pub struct PackSpriteLight {
     pub blend: SpriteBlend,
     #[serde(default)]
     pub boost: Option<[f32; 2]>, // White boost (_WHITEBOOSTTYPE_ALWAYS): _BaseColorBoost, threshold
+    #[serde(default)]
+    pub hit: bool, // Hit point of a laser (placed and colored by its collision, see PackCollisionHit)
 }
 
 // SpriteLightWithId fields.
@@ -591,6 +597,10 @@ pub struct PackSpectrogram {
     pub falloff: bool, // LIGHT_FALLOFF of the lights
     #[serde(default = "minus_one")]
     pub index: i32,
+    // Displacement along the vertex normal (SimpleLit with _VERTEXMODE_DISPLACEMENT, value
+    // scaled by vertex color b), shaded as usual. Otherwise the Custom/Spectrogram bars.
+    #[serde(default)]
+    pub displace: bool,
 }
 
 fn minus_one() -> i32 {
@@ -715,6 +725,18 @@ pub struct PackAnimTarget {
     pub limits: [f32; 2], // Translation
     #[serde(default)]
     pub dist_limits: [f32; 2],
+}
+
+// Transform moved by the spectrogram (Beat Saber: TransformSpectrogram): its local position (Unity
+// space) is default + axis * Lerp(min, max, ProcessedSamples[index]).
+#[derive(Deserialize)]
+pub struct PackSpectroTarget {
+    pub node: u32,
+    pub axis: u32, // Unity axis: 0 = x, 1 = y, 2 = z
+    pub index: u32,
+    pub min: f32,
+    pub max: f32,
+    pub default: [f32; 3], // Unity space, 0 on the axis
 }
 
 // Track lane rings (Beat Saber: TrackLaneRingsManager): ring prefab, spacing and the
@@ -852,6 +874,92 @@ pub struct PackTube {
     pub core: bool, // Tube core (Beat Saber: ParametricBoxController), otherwise only the baked glow.
     #[serde(default = "yes")]
     pub mesh: bool, // false: nothing drawn, only the line in the bloom pre-pass (the neon of the menu logo)
+    #[serde(default)]
+    pub collision: Option<PackCollision>, // Shortened by the colliders of the environment.
+}
+
+// Laser shortened by the environment (Beat Saber: TubeBloomPrePassLightCollisionEffect), see
+// collision.rs: a ray from origin along dir (in the frame of the tube, from its start), dist long,
+// against the colliders of the layers of mask.
+#[derive(Deserialize, Clone)]
+pub struct PackCollision {
+    pub origin: [f32; 3],
+    pub dir: [f32; 3],
+    pub dist: f32, // [m] _length of the tube (times the local scale y of _scaleTransform with _useScale)
+    pub mask: u32, // _environmentLayerMask
+    #[serde(default)]
+    pub hit: Option<PackCollisionHit>,
+}
+
+// Hit point of a laser: a quad (index in sprite_lights) at the hit, turned to the normal, its
+// color from the light of an InstancedMaterialLightWithId with the intensity
+// _hitPointDistanceToAlphaCurve(hit distance / length).
+#[derive(Deserialize, Clone)]
+pub struct PackCollisionHit {
+    pub light: PackHitLight,
+    #[serde(default)]
+    pub mul_alpha: bool, // MaterialPropertyBlockColorSetter._multiplyWithAlpha
+    #[serde(default)]
+    pub hide_zero: bool, // MaterialPropertyBlockColorSetter._disableOnZeroAlpha
+    #[serde(default = "one")]
+    pub alpha_mul: f32, // _AlphaMultiplier of the material
+    #[serde(default)]
+    pub curve: Vec<[f32; 4]>, // Keys: time, value, in slope, out slope
+    pub offset: [f32; 3], // Center of the quad in the frame of the hit (y: the normal)
+    #[serde(default = "minus_one")]
+    pub sprite: i32,
+}
+
+// InstancedMaterialLightWithId fields.
+#[derive(Deserialize, Clone)]
+pub struct PackHitLight {
+    pub id: i32,
+    #[serde(default)]
+    pub min_alpha: f32,
+    #[serde(default)]
+    pub multiply_color_by_alpha: i32, // 0: no, 1: rgb * alpha, 2: rgb * intensity
+    #[serde(default)]
+    pub set_color_only: bool,
+    #[serde(default)]
+    pub saturate: bool,
+    #[serde(default)]
+    pub hdr: bool,
+}
+
+// Collider of the environment hit by the lasers (Beat Saber: BoxCollider, SphereCollider,
+// MeshCollider on the layers of the collision effects): the shape in the local space of its
+// transform (relative to the animated node or in the space of the group, like the renderers).
+#[derive(Deserialize, Clone)]
+pub struct PackCollider {
+    pub kind: PackColliderKind,
+    pub layer: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    #[serde(default)]
+    pub center: [f32; 3],
+    #[serde(default)]
+    pub half: [f32; 3], // Box
+    #[serde(default)]
+    pub radius: f32, // Sphere
+    #[serde(default)]
+    pub tri_start: u32, // Mesh: triangles in colliders.bin
+    #[serde(default)]
+    pub tri_count: u32,
+    #[serde(default = "no_group")]
+    pub group: i32,
+    #[serde(default = "no_group")]
+    pub anim: i32,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum PackColliderKind {
+    Box,
+    Sphere,
+    Mesh,
+    #[serde(other)]
+    Unknown,
 }
 
 // Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite, a
@@ -1140,6 +1248,28 @@ pub struct PackData {
     pub noise_opt: Option<EnvNoise3D>,
     pub sprite_textures: Vec<Option<TexData>>, // [sprite light index]
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
+    pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
+}
+
+// Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
+fn load_collider_tris(path: &Path) -> Option<Vec<[f32; 9]>> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 8 || &bin[0..4] != b"RCL1" {
+        return None;
+    }
+
+    let count = u32::from_le_bytes(bin[4..8].try_into().ok()?) as usize;
+    if bin.len() != 8 + count * 36 {
+        return None;
+    }
+
+    Some(bin[8..].chunks_exact(36).map(|chunk| {
+        let mut tri = [0.0f32; 9];
+        for (i, value) in tri.iter_mut().enumerate() {
+            *value = f32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        tri
+    }).collect())
 }
 
 // 3D noise texture file ("RTX4", see the importer): R8 (linear), slice by slice.
@@ -1190,7 +1320,7 @@ fn load_tex_array(path: &Path) -> Option<EnvTextureArray> {
 
 pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let buf = fs::read_to_string(dir.join(PACK_FILE)).map_err(|e| format!("Unable to read environment: {}", e))?;
-    let pack: Pack = serde_json::from_str(&buf).map_err(|e| format!("Invalid environment: {}", e))?;
+    let mut pack: Pack = serde_json::from_str(&buf).map_err(|e| format!("Invalid environment: {}", e))?;
 
     if pack.format != PACK_FORMAT {
         return Err(format!("Unsupported environment format {}, please import it again", pack.format));
@@ -1313,6 +1443,14 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     // Sprites of the player platform (without texture they are not shown).
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
+    // Mesh colliders refer to the triangles of colliders.bin (without it they are dropped).
+    let collider_tris = if pack.colliders.iter().any(|collider| collider.kind == PackColliderKind::Mesh) {
+        load_collider_tris(&dir.join("colliders.bin")).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    pack.colliders.retain(|collider| collider.kind != PackColliderKind::Mesh || (collider.tri_start as usize + collider.tri_count as usize) <= collider_tris.len());
+
     // Texture layers of the surfaces must exist.
 
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
@@ -1333,6 +1471,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         noise_opt,
         glow_opt,
         sprite_textures,
+        collider_tris,
     })
 }
 

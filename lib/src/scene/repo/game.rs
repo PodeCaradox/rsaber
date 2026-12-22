@@ -2142,7 +2142,7 @@ impl Scene for Game {
 
             if let Some(env) = inner.env_opt.as_mut() {
                 if let Some(head_pos) = scene_input.head_pos_opt {
-                    env.set_camera_pos(head_pos);
+                    env.set_camera_pose(head_pos, scene_input.head_rot_opt);
                 }
                 env.update(ts);
             }
@@ -2217,7 +2217,7 @@ impl Scene for Game {
 
                     if let Some(env) = inner.env_opt.as_mut() {
                         if let Some(head_pos) = scene_input.head_pos_opt {
-                            env.set_camera_pos(head_pos);
+                            env.set_camera_pose(head_pos, scene_input.head_rot_opt);
                         }
                         env.update(audio_ts);
                     }

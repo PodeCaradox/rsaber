@@ -9,12 +9,14 @@ use std::rc::Rc;
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3, Zero};
 
 use crate::environment::carphys::{self, CarPose, CarSim, MovementSim};
+use crate::animcurve::{self, Key};
+use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs};
 use crate::environment::evswitch::EventSwitches;
 use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{Pack, PackAnimNode, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
+use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
@@ -110,6 +112,12 @@ impl BakedGlowInst {
     // Parametric3SliceSpriteController.Refresh: the color of the light, its alpha times
     // alphaMultiplier, at least minAlpha. pos: start of the tube.
     fn update(&self, state: &Rgba, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
+        self.update_collided(state, rot, pos, None);
+    }
+
+    // collision_opt: collision length from the start of the tube [m] (useCollision, see collision.rs).
+    fn update_collided(&self, state: &Rgba, rot: &Quaternion<f32>, pos: &Vector3<f32>, collision_opt: Option<f32>) {
+        self.model.set_collision(collision_opt.map(|length| length - self.offset));
         let alpha = (state[3] * self.alpha_mul).max(self.min_alpha);
 
         if alpha > 0.001 {
@@ -138,6 +146,7 @@ struct BakedGlowCtx {
 
 struct TubeInst {
     model: Rc<TubeLight>,
+    collision_opt: Option<TubeCollision>,
     glow_opt: Option<BakedGlowInst>,
     core: bool, // Tube core is drawn (otherwise only the baked glow).
     prepass: Prepass,
@@ -148,6 +157,60 @@ struct TubeInst {
     pos: Vector3<f32>,
     group_opt: Option<usize>,
     anim_opt: Option<usize>,
+}
+
+// Laser shortened by the colliders (TubeBloomPrePassLightCollisionEffect, see collision.rs).
+struct TubeCollision {
+    origin: Vector3<f32>, // From the start of the tube, in its frame
+    ray: Vector3<f32>, // Direction times the length of the ray, in the frame of the tube
+    mask: u32,
+    hit_opt: Option<HitPointInst>,
+    collided: std::cell::Cell<bool>, // The last frame was cut (the core transform was changed).
+}
+
+// Hit point of a laser: InstancedMaterialLightWithId with the intensity of the curve, the quad
+// (a sprite of sprite_lights, Custom/CustomParticles blend One One).
+struct HitPointInst {
+    pack: PackCollisionHit,
+    curve: Box<[Key]>,
+    sprite_opt: Option<usize>, // Index in sprite_lights
+}
+
+impl HitPointInst {
+    // InstancedMaterialLightWithId.ColorWasSet (gamma space) with MaterialPropertyBlockColorSetter
+    // (_multiplyWithAlpha): the color of _Color (linear rgb, alpha); None: hidden (_disableOnZeroAlpha).
+    fn color(&self, light: Rgba, intensity: f32) -> Option<[f32; 4]> {
+        let l = &self.pack.light;
+        let g = [linear_to_srgb(light[0]), linear_to_srgb(light[1]), linear_to_srgb(light[2])];
+        let mut a = if l.set_color_only { 1.0 } else { light[3].max(l.min_alpha) * intensity };
+        if l.saturate {
+            a = a.clamp(0.0, 1.0);
+        }
+        let mut c = match l.multiply_color_by_alpha {
+            1 => [g[0] * light[3], g[1] * light[3], g[2] * light[3], a],
+            2 => [g[0] * a, g[1] * a, g[2] * a, a],
+            _ => [g[0], g[1], g[2], a],
+        };
+        if l.hdr {
+            c = c.map(|v| v * intensity);
+        }
+        if self.pack.mul_alpha {
+            for i in 0..3 {
+                c[i] *= c[3];
+            }
+        }
+        if self.pack.hide_zero && c[3] <= 0.0 {
+            return None;
+        }
+        Some([srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]])
+    }
+}
+
+// Collider of the environment, its transform relative to an animated node or in a group.
+struct ColliderLink {
+    base: ColliderXf,
+    anim_opt: Option<usize>,
+    group_opt: Option<usize>,
 }
 
 // Mesh glowing in the color of a light (additive).
@@ -203,6 +266,27 @@ struct AnimNodeInst {
     local: Trs,
     rotations: Vec<(usize, Vector3<f32>, bool)>, // (timeline, rsaber axis, mirror)
     translations: Vec<(usize, usize, [f32; 2], [f32; 2], bool)>, // (timeline, Unity axis, limits, distribution limits, mirror)
+    spectro_opt: Option<SpectroMove>,
+}
+
+// TransformSpectrogram: the local position follows a sample of the spectrogram.
+#[derive(Clone, Copy)]
+struct SpectroMove {
+    axis: usize, // Unity axis
+    index: usize,
+    min: f32,
+    max: f32,
+    default: [f32; 3], // Unity space
+}
+
+impl SpectroMove {
+    // Local position (rsaber space): default + axis * Mathf.Lerp(min, max, sample) (clamped).
+    fn pos(&self, samples: &[f32; 64]) -> Vector3<f32> {
+        let t = samples[self.index % 64].clamp(0.0, 1.0);
+        let mut unity = self.default;
+        unity[self.axis] += self.min + (self.max - self.min) * t;
+        Vector3::new(unity[0], unity[2], unity[1])
+    }
 }
 
 struct AnimState {
@@ -220,7 +304,14 @@ impl AnimState {
             local: Trs::new(&node.pos, &node.rot, &node.scale),
             rotations: Vec::new(),
             translations: Vec::new(),
+            spectro_opt: None,
         }).collect();
+
+        for target in pack.spectrogram_targets.iter() {
+            if let Some(node) = nodes.get_mut(target.node as usize) && target.axis < 3 {
+                node.spectro_opt = Some(SpectroMove { axis: target.axis as usize, index: target.index as usize, min: target.min, max: target.max, default: target.default });
+            }
+        }
 
         let mut rotation_timelines = Vec::new();
         for target in pack.rotation_targets.iter() {
@@ -254,8 +345,8 @@ impl AnimState {
     }
 
     // scales, positions: local scale and position per node set by float FX events
-    // (FloatLocalScaleEffect, MoveInDirectionEffect).
-    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>, positions_opt: Option<&[Option<Vector3<f32>>]>) {
+    // (FloatLocalScaleEffect, MoveInDirectionEffect); samples: spectrogram (TransformSpectrogram).
+    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>, positions_opt: Option<&[Option<Vector3<f32>>]>, samples: &[f32; 64]) {
         for index in 0..self.nodes.len() {
             let node = &self.nodes[index];
             let mut local = node.local;
@@ -287,6 +378,10 @@ impl AnimState {
                     unity_pos[*axis] = lightgroups::eval_translation(&self.translation_timelines[*timeline], ts, *limits, *distribution_limits, *mirror);
                 }
                 local.pos = Vector3::new(unity_pos[0], unity_pos[2], unity_pos[1]);
+            }
+
+            if let Some(spectro) = &node.spectro_opt {
+                local.pos = spectro.pos(samples);
             }
 
             let parent = node.parent_opt.map_or(Trs::identity(), |parent| self.world[parent]);
@@ -662,6 +757,7 @@ impl RingSet {
 // Sprite of the player platform with a light (Beat Saber: SpriteLightWithId).
 struct SpriteLightInst {
     model: Rc<SpriteLight>,
+    hit: bool, // Hit point of a laser (see TubeCollision)
     light_opt: Option<crate::environment::pack::PackSpriteLightId>, // None: static color (menu logo)
     additive: bool, // Blend One One (with the white boost, see SpriteLight)
     base: [f32; 4], // Color of the renderer (linear rgb), until the light is set.
@@ -732,10 +828,14 @@ pub struct EnvRuntime {
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     has_spectrograms: bool,
+    has_transform_spectrograms: bool, // TransformSpectrogram (animated nodes)
+    spectrogram: std::cell::Cell<[f32; 64]>, // BasicSpectrogramData.ProcessedSamples (TransformSpectrogram)
     particle_systems: Box<[ParticleSystem]>,
     rect_glows: Box<[RectGlowInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
+    colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
+    sprite_index: Box<[Option<usize>]>, // [pack sprite index] -> index in sprite_lights
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -778,6 +878,7 @@ impl EnvRuntime {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
         let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some()));
+        let has_transform_spectrograms = !pack.spectrogram_targets.is_empty();
 
         let glow_ctx = BakedGlowCtx {
             count: pack_data.glow_opt.as_ref().map_or(0, |(_, count)| *count),
@@ -890,7 +991,7 @@ impl EnvRuntime {
 
         // Light tubes.
 
-        let tubes = Box::from_iter(pack.tubes.iter().map(|tube| {
+        let mut tubes = Box::from_iter(pack.tubes.iter().map(|tube| {
             let (model, scale, glow_opt) = create_tube(model_reg, tube, &glow_ctx);
             let rot = to_quat(&tube.rot);
             let pos = to_vec(&tube.pos);
@@ -898,6 +999,7 @@ impl EnvRuntime {
 
             TubeInst {
                 model,
+                collision_opt: tube.collision.as_ref().map(tube_collision),
                 core: tube.mesh && (tube.core || glow_opt.is_none()),
                 glow_opt,
                 prepass: Prepass::new(tube),
@@ -1135,8 +1237,12 @@ impl EnvRuntime {
         }).collect();
 
         // Sprites of the player platform with a light (SpriteLightWithId), e.g. the feet icon.
-        let sprite_lights: Box<[SpriteLightInst]> = pack.sprite_lights.iter().zip(pack_data.sprite_textures.into_iter()).filter_map(|(sprite, tex_opt)| {
+        let mut sprite_index = vec![None; pack.sprite_lights.len()];
+        let mut sprite_count = 0usize;
+        let sprite_lights: Box<[SpriteLightInst]> = pack.sprite_lights.iter().zip(pack_data.sprite_textures.into_iter()).enumerate().filter_map(|(index, (sprite, tex_opt))| {
             let tex = tex_opt?;
+            sprite_index[index] = Some(sprite_count);
+            sprite_count += 1;
             let model = model_reg.create(SpriteLightParam::new(tex, sprite.size, sprite.pivot));
             model.set_transform(&to_quat(&sprite.rot), &to_vec(&sprite.pos));
             let c = sprite.color;
@@ -1144,8 +1250,8 @@ impl EnvRuntime {
             model.set_color(base);
             let additive = sprite.blend == SpriteBlend::Add;
             model.set_blend(additive, sprite.boost.unwrap_or([0.0, 0.0]));
-            model.set_visible(true);
-            Some(SpriteLightInst { model, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
+            model.set_visible(!sprite.hit); // Hit points: shown on a hit.
+            Some(SpriteLightInst { model, hit: sprite.hit, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
         }).collect();
 
         // The flickering E of the menu logo.
@@ -1156,6 +1262,16 @@ impl EnvRuntime {
             boost: pack.sprite_lights.get(flicker.sprite).and_then(|sprite| sprite.boost).unwrap_or([0.0, 0.0]),
             off: std::cell::Cell::new(false),
         });
+
+        // Hit points of the lasers: their sprites.
+        for tube in tubes.iter_mut() {
+            if let Some(collision) = &mut tube.collision_opt && let Some(hit) = &mut collision.hit_opt {
+                hit.sprite_opt = usize::try_from(hit.pack.sprite).ok().and_then(|index| sprite_index.get(index).copied().flatten());
+            }
+        }
+
+        // Colliders hit by the lasers.
+        let colliders_opt = (!pack.colliders.is_empty() && pack.tubes.iter().any(|tube| tube.collision.is_some())).then(|| create_colliders(&pack, &pack_data.collider_tris, &|group| get_group(group)));
 
         let slots_len = slots.len();
         let groups_len = groups.len();
@@ -1182,10 +1298,14 @@ impl EnvRuntime {
             palette: palette.clone(),
             fog_env_opt,
             has_spectrograms,
+            has_transform_spectrograms,
+            spectrogram: std::cell::Cell::new([0.0; 64]),
             particle_systems,
             rect_glows,
             sprite_lights,
             flicker_opt,
+            colliders_opt,
+            sprite_index: sprite_index.into_boxed_slice(),
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -1245,13 +1365,14 @@ impl EnvRuntime {
         }
     }
 
-    // Position of the main camera (head) in the game: the particle systems with
-    // MoveAndRotateWithMainCamera (Beat Saber: OnPreCullCallback, position = camera + offset;
-    // the rotation of the head is not followed, rsaber has no head rotation here) keep their
-    // offset to it.
-    pub fn set_camera_pos(&mut self, head_pos: Vector3<f32>) {
+    // Pose of the main camera (head) in the game: the particle systems with
+    // MoveAndRotateWithMainCamera (Beat Saber: OnPreCullCallback, position = camera position +
+    // initial position, rotation = camera rotation * initial rotation) follow it. The emitter turns
+    // with the head (its shape), its position offset is not turned.
+    pub fn set_camera_pose(&mut self, head_pos: Vector3<f32>, head_rot_opt: Option<Quaternion<f32>>) {
         for particle_system in self.particle_systems.iter_mut().filter(|particle_system| particle_system.follows_camera()) {
             particle_system.set_origin(head_pos);
+            particle_system.set_rotation(head_rot_opt.unwrap_or(Quaternion::one()));
         }
     }
 
@@ -1260,13 +1381,45 @@ impl EnvRuntime {
     // (BeatLine, id 5), get the color of the environment's light events.
     // The environment has spectrograms, see set_spectrogram().
     pub fn has_spectrograms(&self) -> bool {
-        self.has_spectrograms && self.fog_env_opt.is_some()
+        (self.has_spectrograms && self.fog_env_opt.is_some()) || self.has_transform_spectrograms
     }
 
     // Values of the spectrograms (Beat Saber: BasicSpectrogramData.ProcessedSamples).
     pub fn set_spectrogram(&self, values: &[f32; 64]) {
+        self.spectrogram.set(*values);
         if let Some(fog_env) = &self.fog_env_opt {
             fog_env.set_spectrogram(values);
+        }
+    }
+
+    // Hit point of a laser (TubeBloomPrePassLightCollisionEffect.UpdateExternal and the
+    // UpdateHitPointsJob): on a hit at the point, turned to the normal (LookRotation), the light
+    // with the intensity _hitPointDistanceToAlphaCurve(fraction); hidden without a hit.
+    fn update_hit_point(&self, collision: &TubeCollision, hit_opt: Option<(Vector3<f32>, Vector3<f32>, f32)>, ts: f32) {
+        let Some(hit) = &collision.hit_opt else {
+            return;
+        };
+        let Some(sprite) = hit.sprite_opt.and_then(|index| self.sprite_lights.get(index)) else {
+            return;
+        };
+
+        let color_opt = hit_opt.and_then(|(point, normal, frac)| {
+            let light = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(hit.pack.light.id, ts) };
+            let color = hit.color(light, animcurve::eval(&hit.curve, frac))?;
+            let rot = look_rotation_rs(normal);
+            sprite.model.set_transform(&rot, &(point + rot * to_vec(&hit.pack.offset)));
+            Some(color)
+        });
+
+        match color_opt {
+            Some(c) => {
+                // Custom/CustomParticles (blend One One, no SQUARE_ALPHA): rgb * alpha * _AlphaMultiplier
+                // * texture (the sprite path squares its texture, the importer stored its root).
+                let a = c[3] * hit.pack.alpha_mul;
+                sprite.model.set_color([c[0] * a, c[1] * a, c[2] * a, 1.0]);
+                sprite.model.set_visible(true);
+            },
+            None => sprite.model.set_visible(false),
         }
     }
 
@@ -1320,6 +1473,9 @@ impl EnvRuntime {
                 sprite.model.set_color(if off { [0.0, 0.0, 0.0, 1.0] } else { sprite.base });
                 continue;
             }
+            if sprite.hit {
+                continue; // Hit point of a laser (see the tubes).
+            }
             let Some(light) = &sprite.light_opt else {
                 continue; // Static color (set at the start).
             };
@@ -1361,7 +1517,7 @@ impl EnvRuntime {
         }
 
         if let Some(anim) = &mut self.anim_opt {
-            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]), self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]));
+            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]), self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]), &self.spectrogram.get());
         }
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
@@ -1472,6 +1628,20 @@ impl EnvRuntime {
             };
         }
 
+        // Colliders moved by animated nodes and groups (for the lasers with collisions).
+
+        if let Some((colliders, links)) = &mut self.colliders_opt {
+            for (collider, link) in colliders.colliders.iter_mut().zip(links.iter()) {
+                if let Some(anim) = &self.anim_opt && let Some(node) = link.anim_opt {
+                    let (scale, rot, pos) = anim.apply(node, &link.base.scale, &link.base.rot, &link.base.pos);
+                    collider.xf = ColliderXf { pos, rot, scale };
+                } else if let Some(group) = link.group_opt {
+                    let (rot, pos) = self.poses[group].apply(&link.base.rot, &link.base.pos);
+                    collider.xf = ColliderXf { pos, rot, scale: link.base.scale };
+                }
+            }
+        }
+
         // Light tubes.
 
         if let Some(fog_env) = &self.fog_env_opt {
@@ -1507,17 +1677,34 @@ impl EnvRuntime {
                 (tube.rot, tube.pos)
             };
 
-            if let Some(glow) = &tube.glow_opt {
-                glow.update(&state, &rot, &pos);
+            // Collision (TubeBloomPrePassLightCollisionEffect): only tubes with enabled renderers
+            // cast their ray (NeedsUpdate). frac: collision length / length of the tube.
+            let mut frac_opt = None;
+            if let Some(collision) = &tube.collision_opt {
+                let visible = intensity > MIN_VISIBLE || tube.glow_opt.as_ref().is_some_and(|glow| (state[3] * glow.alpha_mul).max(glow.min_alpha) > 0.001);
+                let hit_opt = if visible && let Some((colliders, _)) = &self.colliders_opt {
+                    colliders.raycast(pos + rot * collision.origin, rot * collision.ray, collision.mask)
+                } else {
+                    None
+                };
+                frac_opt = hit_opt.map(|hit| hit.dist.clamp(0.0, 1.0));
+                self.update_hit_point(collision, hit_opt.map(|hit| (hit.point, hit.normal, hit.dist.clamp(0.0, 1.0))), ts);
             }
+
+            if let Some(glow) = &tube.glow_opt {
+                glow.update_collided(&state, &rot, &pos, frac_opt.map(|frac| frac * tube.scale.z));
+            }
+
+            let collided_changed = tube.collision_opt.as_ref().is_some_and(|collision| collision.collided.replace(frac_opt.is_some()) || frac_opt.is_some());
+            let scale = Vector3::new(tube.scale.x, tube.scale.y, tube.scale.z * frac_opt.unwrap_or(1.0));
 
             if !tube.core {
                 tube.model.set_visible(false);
             } else if intensity > MIN_VISIBLE {
                 tube.model.set_color(&Color([state[0] * intensity, state[1] * intensity, state[2] * intensity]));
 
-                if tube.anim_opt.is_some() || tube.group_opt.is_some() {
-                    tube.model.set_transform(&tube.scale, &rot, &pos);
+                if tube.anim_opt.is_some() || tube.group_opt.is_some() || collided_changed {
+                    tube.model.set_transform(&scale, &rot, &pos);
                 }
 
                 tube.model.set_visible(true);
@@ -1526,7 +1713,11 @@ impl EnvRuntime {
             }
 
             if let Some(fog_env) = &self.fog_env_opt {
-                fog_env.add_line(&tube.prepass, &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, tube.scale.z)));
+                match frac_opt {
+                    // calculatedCollisionLength, the end alpha at the cut (collisionEndAlpha).
+                    Some(frac) => fog_env.add_line(&tube.prepass.collided(frac), &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, scale.z))),
+                    None => fog_env.add_line(&tube.prepass, &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, tube.scale.z))),
+                }
             }
         }
 
@@ -1802,6 +1993,49 @@ fn back_face_culling(pack: &Pack) -> Vec<bool> {
     cull.into_iter().map(|entry| entry.unwrap_or(false)).collect()
 }
 
+fn tube_collision(collision: &PackCollision) -> TubeCollision {
+    let dir = to_vec(&collision.dir);
+    let dir = if dir.magnitude2() > 1e-12 { dir.normalize() } else { Vector3::unit_z() };
+    TubeCollision {
+        origin: to_vec(&collision.origin),
+        ray: dir * collision.dist,
+        mask: collision.mask,
+        hit_opt: collision.hit.as_ref().map(|hit| HitPointInst {
+            pack: hit.clone(),
+            curve: hit.curve.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect(),
+            sprite_opt: None, // Set with the sprite index map (see EnvRuntime::new).
+        }),
+        collided: std::cell::Cell::new(false),
+    }
+}
+
+// Colliders of the pack: boxes, spheres and meshes (a BVH per mesh, shared by the colliders).
+fn create_colliders(pack: &Pack, tris: &[[f32; 9]], get_group: &dyn Fn(i32) -> Option<usize>) -> (Colliders, Box<[ColliderLink]>) {
+    let mut meshes: std::collections::HashMap<(u32, u32), Rc<ColliderMesh>> = std::collections::HashMap::new();
+    let mut colliders = Vec::new();
+    let mut links = Vec::new();
+
+    for collider in pack.colliders.iter() {
+        let shape = match collider.kind {
+            PackColliderKind::Box => ColliderShape::Box { center: to_vec(&collider.center), half: to_vec(&collider.half) },
+            PackColliderKind::Sphere => ColliderShape::Sphere { center: to_vec(&collider.center), radius: collider.radius },
+            PackColliderKind::Mesh => {
+                let (start, count) = (collider.tri_start, collider.tri_count);
+                let Some(range) = tris.get(start as usize..(start + count) as usize) else {
+                    continue;
+                };
+                ColliderShape::Mesh(meshes.entry((start, count)).or_insert_with(|| Rc::new(ColliderMesh::new(range))).clone())
+            },
+            PackColliderKind::Unknown => continue,
+        };
+        let xf = ColliderXf { pos: to_vec(&collider.pos), rot: to_quat(&collider.rot), scale: to_vec(&collider.scale) };
+        colliders.push(Collider { shape, layer_bit: 1u32.checked_shl(collider.layer).unwrap_or(0), xf });
+        links.push(ColliderLink { base: xf, anim_opt: usize::try_from(collider.anim).ok(), group_opt: get_group(collider.group) });
+    }
+
+    (Colliders { colliders: colliders.into_boxed_slice() }, links.into_boxed_slice())
+}
+
 fn create_tube(model_reg: &mut ModelRegistry, tube: &PackTube, glow_ctx: &BakedGlowCtx) -> (Rc<TubeLight>, Vector3<f32>, Option<BakedGlowInst>) {
     let glow_opt = create_baked_glow(model_reg, tube, glow_ctx);
     let model = model_reg.create(TubeLightParam::new());
@@ -2061,6 +2295,20 @@ mod sprite_light_tests {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn transform_spectrogram() {
+        // TransformSpectrogram with the y axis (Unity, rsaber z): x and z of the default stay, y is
+        // Lerp(min, max, sample), the sample clamped like Mathf.Lerp.
+        let spectro = SpectroMove { axis: 1, index: 65, min: -1.0, max: 3.0, default: [2.0, 0.0, 5.0] };
+        let mut samples = [0.0f32; 64];
+        samples[1] = 0.5; // index 65 % 64
+        assert_eq!(spectro.pos(&samples), Vector3::new(2.0, 5.0, 1.0));
+        samples[1] = 2.0;
+        assert_eq!(spectro.pos(&samples), Vector3::new(2.0, 5.0, 3.0));
+        samples[1] = -1.0;
+        assert_eq!(spectro.pos(&samples), Vector3::new(2.0, 5.0, -1.0));
+    }
 
     fn ring_set(count: usize, step: f32) -> RingSet {
         let mut set = RingSet {
