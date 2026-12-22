@@ -64,6 +64,7 @@ enum FxKind {
 struct FxTarget {
     timeline: usize,
     trigger: bool,
+    constant: Option<f32>,
     kind: FxKind,
 }
 
@@ -182,6 +183,7 @@ impl FxState {
             targets.push(FxTarget {
                 timeline: timelines.len(),
                 trigger: target.trigger,
+                constant: target.constant,
                 kind,
             });
             timelines.push(events.floats.get(&(target.group, target.element)).cloned().unwrap_or_else(|| Box::from([])));
@@ -218,7 +220,9 @@ impl FxState {
             let timeline = &self.timelines[target.timeline];
 
             // Trigger only: the value of the last event, no transitions.
-            let value_opt = if target.trigger {
+            let value_opt = if target.constant.is_some() {
+                target.constant
+            } else if target.trigger {
                 let index = timeline.partition_point(|event| event.time <= ts);
                 (index > 0).then(|| lightgroups::eval_float(&timeline[index - 1..index], ts)).flatten()
             } else {

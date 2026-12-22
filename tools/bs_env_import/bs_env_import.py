@@ -976,6 +976,32 @@ def export_sdf_points(scene):
     return [], {}
 
 
+def random_value_targets(scene):
+    """MaterialPropertyBlockControllerRandomValueSetter (e.g. the train windows of HipHop): a random
+    value Random.Range(_min, _max) for a material property at Start, as constant float FX targets
+    (rsaber draws the random value once at the import, Beat Saber at every level start)."""
+    import random
+    rng = random.Random(1)
+    out = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "MaterialPropertyBlockControllerRandomValueSetter" or not comp.get("m_Enabled", 1):
+                continue
+            prop = FX_PROPS.get(comp.get("_propertyName"))
+            ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController"))
+            if prop is None or ctrl is None:
+                _fx_unsupported.add("{} {}".format(name, comp.get("_propertyName")))
+                continue
+            nodes = [rn for rn in (scene.node_of_pptr(ctrl, rp) for rp in ctrl.get("_renderers", [])) if rn is not None]
+            if nodes:
+                lo, hi = comp.get("_min", 0.0), comp.get("_max", 1000.0)
+                out.append({"kind": "material", "_nodes": nodes, "prop": prop, "bounds": [-1.0e9, 1.0e9], "group": -1, "element": -1,
+                            "constant": round(lo + (hi - lo) * rng.random(), 4)})
+    return out
+
+
 def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
     """Pack entries of the float FX targets: renderers and tubes by index."""
     renderer_of = {}
@@ -2876,7 +2902,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     rings = export_rings(scene, store)
 
     sdf_points, sdf_index = export_sdf_points(scene)
-    fx_targets = resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index)
+    fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
     if _fx_unsupported:
         print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))

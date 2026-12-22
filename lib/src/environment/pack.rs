@@ -663,6 +663,8 @@ pub struct PackFxTarget {
     pub element: i32,
     #[serde(default)]
     pub trigger: bool, // Only triggered: no start value, no transitions.
+    #[serde(default)]
+    pub constant: Option<f32>, // Constant value instead of events (MaterialPropertyBlockControllerRandomValueSetter).
     #[serde(flatten)]
     pub kind: PackFxKind,
 }
