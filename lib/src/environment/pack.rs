@@ -213,6 +213,8 @@ pub struct PackSpriteLight {
     pub boost: Option<[f32; 2]>, // White boost (_WHITEBOOSTTYPE_ALWAYS): _BaseColorBoost, threshold
     #[serde(default)]
     pub hit: bool, // Hit point of a laser (placed and colored by its collision, see PackCollisionHit)
+    #[serde(default = "no_group")]
+    pub anim: i32, // Animated node, pos and rot are relative to it (-1: none).
 }
 
 // SpriteLightWithId fields.
@@ -1424,6 +1426,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         }
     }
     if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
+        || pack.sprite_lights.iter().any(|sprite| sprite.anim >= anim_len as i32)
         || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
         return Err("Environment refers to unknown animated node".to_string());
     }

@@ -2947,7 +2947,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     if noise_file is not None:
         pack["noise3d"] = noise_file
     logo_sprites = {} if menu else None
-    rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites)
+    rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites, anim_of)
     # Hit points of the lasers with collisions (sprites placed by the runtime, see
     # export_collisions()): appended to the sprites, the tubes get their index.
     for tube_index, sprite in hit_sprites:
@@ -3308,7 +3308,7 @@ def _sprite_blend(scene, sr):
     return blend, boost
 
 
-def export_platform(scene, pack_dir, logo_sprites=None):
+def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
     """Glowing rectangle around the platform and sprites lit by a light (PlayersPlace of most
     environments):
     - rect_glows: RectangleFakeGlow (Custom/ParametricBoxFakeGlow, texture ObstacleFakeGlow like the
@@ -3354,56 +3354,98 @@ def export_platform(scene, pack_dir, logo_sprites=None):
                 comp = node.go["__file"].deref(c["component"])
                 if comp is not None and comp["__class_id"] == 212:
                     sr = comp
-            sprite = sr["__file"].deref(sr.get("m_Sprite")) if sr is not None else None
-            if sprite is None or not sr.get("m_Enabled", 1):
+            entry = _sprite_entry(scene, node, sr, pack_dir, textures)
+            if entry is None:
                 continue
-            rd = sprite["m_RD"]
-            tex = sprite["__file"].deref(rd.get("texture"))
-            rect = sprite["m_Rect"]
-            if tex is None or (rect["width"], rect["height"]) != (tex["m_Width"], tex["m_Height"]):
-                continue
-            name = "sprite_" + re.sub(r"[^a-z0-9]+", "_", sprite.get("m_Name", "sprite").lower())
-            if name not in textures:
-                alpha = _texture_alpha(scene.env, tex)
-                if alpha is None:
-                    continue
-                w, h, px = alpha
-                _write_tex_r8(os.path.join(pack_dir, name + ".tex"), w, h, px)
-                textures[name] = True
-            ppu = sprite.get("m_PixelsToUnits", 100.0)
-            pivot = sprite.get("m_Pivot", {"x": 0.5, "y": 0.5})
-            col = sr.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
-            entry = {
-                "tex": name + ".tex",
-                "pos": to_rs_v(node.pos),
-                "rot": to_rs_q(node.rot),
-                # Size of the sprite in the local xy plane (Unity) times the scale of the node.
-                "size": [round(rect["width"] / ppu * node.scale[0], 5), round(rect["height"] / ppu * node.scale[1], 5)],
-                "pivot": [round(pivot["x"], 5), round(pivot["y"], 5)],
-                "color": [round(col[k], 5) for k in ("r", "g", "b", "a")],
-            }
-            blend, boost = _sprite_blend(scene, sr)
-            if blend != "premul":
-                entry["blend"] = blend
-            if boost is not None:
-                entry["boost"] = boost
             if plain:
                 logo_sprites[id(node)] = len(sprite_lights)
                 sprite_lights.append(entry)
                 continue
-            entry["light"] = {
-                    "id": light["_ID"],
-                    "intensity": round(light.get("_intensity", 1.0), 5),
-                    "min_alpha": round(light.get("_minAlpha", 0.0), 5),
-                    "multiply_color_by_alpha": int(light.get("_multiplyColorByAlpha", 0)),
-                    "set_color_only": bool(light.get("_setColorOnly", 0)),
-                    "set_alpha_only": bool(light.get("_setAlphaOnly", 0)),
-                    "hide_if_alpha_out_of_range": bool(light.get("_hideIfAlphaOutOfRange", 0)),
-                    "hide_alpha_range": [round(light.get("_hideAlphaRangeMin", 0.0), 5), round(light.get("_hideAlphaRangeMax", 1.0), 5)],
-            }
+            entry["light"] = _sprite_light_params(light)
+            _sprite_anim(entry, node, anim_of)
             sprite_lights.append(entry)
 
+        # SpriteArrayLightWithId (Halloween2026, TheWeeknd): the same light for several sprite
+        # renderers. Approximation: with _setColorOnly each sprite keeps its own alpha (Beat Saber
+        # takes the one of the first renderer for all).
+        array_light = comps.get("SpriteArrayLightWithId")
+        if array_light is not None and array_light.get("_ID", -1) >= 0:
+            for ptr in array_light.get("_spriteRenderers", []):
+                sr = array_light["__file"].deref(ptr)
+                sn = scene.node_of_pptr(array_light, ptr)
+                if sr is None or sn is None or not sn.active:
+                    continue
+                entry = _sprite_entry(scene, sn, sr, pack_dir, textures)
+                if entry is not None:
+                    entry["light"] = _sprite_light_params(array_light)
+                    _sprite_anim(entry, sn, anim_of)
+                    sprite_lights.append(entry)
+
     return rect_glows, sprite_lights
+
+
+def _sprite_anim(entry, node, anim_of):
+    """A sprite under an animated node (e.g. the buildings of TheWeeknd moved by light group
+    translations): its transform relative to that node."""
+    if anim_of is None:
+        return
+    anim, rel = anim_of(node)
+    if anim >= 0:
+        trs = rs_trs(rel)
+        entry["pos"], entry["rot"], entry["anim"] = trs["pos"], trs["rot"], anim
+
+
+def _sprite_light_params(light):
+    """Fields of SpriteLightWithId / SpriteArrayLightWithId (ColorWasSet)."""
+    return {
+        "id": light["_ID"],
+        "intensity": round(light.get("_intensity", 1.0), 5),
+        "min_alpha": round(light.get("_minAlpha", 0.0), 5),
+        "multiply_color_by_alpha": int(light.get("_multiplyColorByAlpha", 0)),
+        "set_color_only": bool(light.get("_setColorOnly", 0)),
+        "set_alpha_only": bool(light.get("_setAlphaOnly", 0)),
+        "hide_if_alpha_out_of_range": bool(light.get("_hideIfAlphaOutOfRange", 0)),
+        "hide_alpha_range": [round(light.get("_hideAlphaRangeMin", 0.0), 5), round(light.get("_hideAlphaRangeMax", 1.0), 5)],
+    }
+
+
+def _sprite_entry(scene, node, sr, pack_dir, textures):
+    """Sprite of a SpriteRenderer (alpha texture written into the pack, size, pivot, color, blend)
+    or None (disabled, or not the whole texture)."""
+    sprite = sr["__file"].deref(sr.get("m_Sprite")) if sr is not None else None
+    if sprite is None or not sr.get("m_Enabled", 1):
+        return None
+    rd = sprite["m_RD"]
+    tex = sprite["__file"].deref(rd.get("texture"))
+    rect = sprite["m_Rect"]
+    if tex is None or (rect["width"], rect["height"]) != (tex["m_Width"], tex["m_Height"]):
+        return None
+    name = "sprite_" + re.sub(r"[^a-z0-9]+", "_", sprite.get("m_Name", "sprite").lower())
+    if name not in textures:
+        alpha = _texture_alpha(scene.env, tex)
+        if alpha is None:
+            return None
+        w, h, px = alpha
+        _write_tex_r8(os.path.join(pack_dir, name + ".tex"), w, h, px)
+        textures[name] = True
+    ppu = sprite.get("m_PixelsToUnits", 100.0)
+    pivot = sprite.get("m_Pivot", {"x": 0.5, "y": 0.5})
+    col = sr.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+    entry = {
+        "tex": name + ".tex",
+        "pos": to_rs_v(node.pos),
+        "rot": to_rs_q(node.rot),
+        # Size of the sprite in the local xy plane (Unity) times the scale of the node.
+        "size": [round(rect["width"] / ppu * node.scale[0], 5), round(rect["height"] / ppu * node.scale[1], 5)],
+        "pivot": [round(pivot["x"], 5), round(pivot["y"], 5)],
+        "color": [round(col[k], 5) for k in ("r", "g", "b", "a")],
+    }
+    blend, boost = _sprite_blend(scene, sr)
+    if blend != "premul":
+        entry["blend"] = blend
+    if boost is not None:
+        entry["boost"] = boost
+    return entry
 
 # --- Sounds -------------------------------------------------------------------
 

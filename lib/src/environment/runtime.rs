@@ -763,6 +763,8 @@ struct SpriteLightInst {
     base: [f32; 4], // Color of the renderer (linear rgb), until the light is set.
     set: std::cell::Cell<bool>, // The light was on once.
     rgb: std::cell::Cell<[f32; 3]>, // Last color of the light (linear).
+    anim_opt: Option<(usize, Quaternion<f32>, Vector3<f32>)>, // Animated node, rotation and position relative to it.
+    slot_opt: Option<usize>, // Slot of the light (for the colors of light groups)
 }
 
 // SpriteLightWithId.ColorWasSet: the color of the sprite renderer for the color of the light
@@ -1251,7 +1253,9 @@ impl EnvRuntime {
             let additive = sprite.blend == SpriteBlend::Add;
             model.set_blend(additive, sprite.boost.unwrap_or([0.0, 0.0]));
             model.set_visible(!sprite.hit); // Hit points: shown on a hit.
-            Some(SpriteLightInst { model, hit: sprite.hit, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
+            let anim_opt = usize::try_from(sprite.anim).ok().map(|node| (node, to_quat(&sprite.rot), to_vec(&sprite.pos)));
+            let slot_opt = sprite.light.as_ref().and_then(|light| get_slot(light.id));
+            Some(SpriteLightInst { model, hit: sprite.hit, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]), anim_opt, slot_opt })
         }).collect();
 
         // The flickering E of the menu logo.
@@ -1461,6 +1465,20 @@ impl EnvRuntime {
             glow.model.set_color(color);
         }
 
+        // Light groups: the color of an element replaces the state once its events started.
+
+        if !self.group_colors.is_empty() {
+            let boost = self.show.is_boost();
+            let palette = &self.palette;
+            let get_color = |color_type: i32| palette.get_type_color(color_type, boost);
+
+            for (slot, events) in self.group_colors.iter() {
+                if let Some(state) = lightgroups::eval_color(events, ts, &get_color) {
+                    self.states[*slot] = state;
+                }
+            }
+        }
+
         // Sprites with a light: SpriteLightWithId.ColorWasSet. Like the glowing rectangles, a light
         // that is off keeps its color; until the light was on, the sprite keeps the color of its
         // renderer.
@@ -1479,7 +1497,14 @@ impl EnvRuntime {
             let Some(light) = &sprite.light_opt else {
                 continue; // Static color (set at the start).
             };
-            let state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(light.id, ts) };
+            // The state of the light, with the color of its light group element (v3 maps).
+            let state = if self.fail_ts_opt.is_some() {
+                [0.0; 4]
+            } else if let Some(slot) = sprite.slot_opt && self.group_colors.iter().any(|(group_slot, _)| *group_slot == slot) {
+                self.states[slot]
+            } else {
+                self.show.get_state(light.id, ts)
+            };
             if state[3] > 0.0 {
                 sprite.rgb.set([state[0], state[1], state[2]]);
                 sprite.set.set(true);
@@ -1494,20 +1519,6 @@ impl EnvRuntime {
             }
         }
 
-        // Light groups: the color of an element replaces the state once its events started.
-
-        if !self.group_colors.is_empty() {
-            let boost = self.show.is_boost();
-            let palette = &self.palette;
-            let get_color = |color_type: i32| palette.get_type_color(color_type, boost);
-
-            for (slot, events) in self.group_colors.iter() {
-                if let Some(state) = lightgroups::eval_color(events, ts, &get_color) {
-                    self.states[*slot] = state;
-                }
-            }
-        }
-
         if let Some(fx) = &mut self.fx_opt {
             fx.update(ts);
 
@@ -1518,6 +1529,17 @@ impl EnvRuntime {
 
         if let Some(anim) = &mut self.anim_opt {
             anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]), self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]), &self.spectrogram.get());
+        }
+
+        // Sprites under an animated node (e.g. the buildings of TheWeeknd moved by light group
+        // translations).
+        if let Some(anim) = &self.anim_opt {
+            for sprite in self.sprite_lights.iter() {
+                if let Some((node, rot, pos)) = &sprite.anim_opt {
+                    let (_, rot, pos) = anim.apply(*node, &Vector3::new(1.0, 1.0, 1.0), rot, pos);
+                    sprite.model.set_transform(&rot, &pos);
+                }
+            }
         }
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
