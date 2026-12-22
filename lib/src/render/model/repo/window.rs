@@ -95,6 +95,7 @@ struct Inner {
     rot: Quaternion<f32>,
     curve_radius: f32,
     shown_opt: Option<std::time::Instant>, // Start of the present transition (set_visible_animated).
+    hidden_opt: Option<std::time::Instant>, // Start of the dismiss transition (set_visible_animated).
 }
 
 // Present transition of Beat Saber's view controllers (HMUI.ViewControllerTransitionHelpers:
@@ -102,6 +103,10 @@ struct Inner {
 // 0 to 1 and the view moves in from 2 UI units (moveOffset = 2 x moveOffsetMultiplier) on its x axis.
 pub const PRESENT_TRANSITION_DURATION: f32 = 0.4;
 pub const PRESENT_TRANSITION_OFFSET: f32 = 2.0; // [UI units]
+
+// Dismissing (DoHorizontalTransition, toDismissViewController): at the same time and with the same
+// easing the alpha goes from its value to 0 (Mathf.Lerp(baseCanvasGroupAlpha, 0, t)) and the view
+// moves out by -moveOffset x t; then the view is deactivated (ImmediateTransition).
 
 pub fn present_transition(elapsed: f32) -> f32 {
     let t = (elapsed / PRESENT_TRANSITION_DURATION).clamp(0.0, 1.0);
@@ -144,25 +149,42 @@ impl Window {
                 rot: Quaternion::one(),
                 curve_radius: 0.0,
                 shown_opt: None,
+                hidden_opt: None,
             }),
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
+        self.inner.borrow_mut().hidden_opt = None;
         self.handle.set_visible(0, visible);
     }
 
-    // Like set_visible(), but a window that becomes visible fades and moves in like a Beat Saber
-    // view controller (present transition, see present_transition()).
+    // Like set_visible(), but like a Beat Saber view controller a window that becomes visible
+    // fades and moves in, a window that is hidden fades and moves out (present and dismiss
+    // transitions, see present_transition()). A window that is moving out gets no input.
     pub fn set_visible_animated(&self, visible: bool) {
-        if visible && !self.is_visible() {
-            self.inner.borrow_mut().shown_opt = Some(std::time::Instant::now());
+        self.finish_hide();
+        if visible {
+            if !self.is_visible() {
+                self.inner.borrow_mut().shown_opt = Some(std::time::Instant::now());
+            }
+            self.set_visible(true);
+        } else if self.is_visible() {
+            self.inner.borrow_mut().hidden_opt = Some(std::time::Instant::now());
         }
-        self.set_visible(visible);
     }
 
+    // Hides the window when its dismiss transition is over (called with every pointer update).
+    fn finish_hide(&self) {
+        let done = self.inner.borrow().hidden_opt.is_some_and(|hidden| hidden.elapsed().as_secs_f32() >= PRESENT_TRANSITION_DURATION);
+        if done {
+            self.set_visible(false);
+        }
+    }
+
+    // Visible and not moving out.
     pub fn is_visible(&self) -> bool {
-        self.handle.get_visible(0)
+        self.handle.get_visible(0) && self.inner.borrow().hidden_opt.is_none()
     }
 
     pub fn set_scale(&self, scale_x: f32, scale_z: f32) {
@@ -191,7 +213,8 @@ impl Window {
     pub fn intersect(&self, pose: &dyn ScenePose) -> Option<(f32, f32, f32)> { // TODO: introduce struct for return type?
         // Test for visibility.
 
-        if !self.handle.get_visible(0) {
+        self.finish_hide();
+        if !self.is_visible() {
             return None;
         }
 
@@ -302,15 +325,20 @@ impl Model for Window {
         let inner = self.inner.borrow();
         // The window is flat (y = 0), so the y scale carries the opacity to the shader.
 
-        let (opacity, pos) = match inner.shown_opt {
-            Some(shown) => {
+        let px_size = inner.scale.0 / self.width_px.max(1) as f32;
+        let (opacity, pos) = match (inner.hidden_opt, inner.shown_opt) {
+            (Some(hidden), _) => {
+                let p = present_transition(hidden.elapsed().as_secs_f32());
+                let offset = inner.rot * Vector3::new(-PRESENT_TRANSITION_OFFSET * 10.0 * px_size * p, 0.0, 0.0);
+                (inner.opacity * (1.0 - p), inner.pos + offset)
+            },
+            (None, Some(shown)) => {
                 let p = present_transition(shown.elapsed().as_secs_f32());
                 // 2 UI units = 2 x 10 px of the window texture along the window's x axis.
-                let px_size = inner.scale.0 / self.width_px.max(1) as f32;
                 let offset = inner.rot * Vector3::new(PRESENT_TRANSITION_OFFSET * 10.0 * px_size * (1.0 - p), 0.0, 0.0);
                 (inner.opacity * p, inner.pos + offset)
             },
-            None => (inner.opacity, inner.pos),
+            (None, None) => (inner.opacity, inner.pos),
         };
 
         InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, opacity, inner.scale.1), &inner.rot, &pos, inner.curve_radius)

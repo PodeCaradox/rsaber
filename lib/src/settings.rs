@@ -187,6 +187,9 @@ pub struct Settings {
     pub color_scheme: String, // "user0".."user3" or the name of an environment (its default colors)
     pub user_color_schemes: [UserColorScheme; USER_COLOR_SCHEMES],
     pub bloom: bool, // Cheap bloom (glow of the bright lights over the image).
+    // Beat Saber "Rauch" (QualitySettings smokeGraphics, on in the PC presets kStandalone, off in
+    // kStandaloneMobileGPU): the smoke of the menu (BigSmokePS).
+    pub smoke: bool,
     // Beat Saber "Kantenglättung" (QualitySettings.antiAliasingLevel): MSAA samples 1 (off), 2,
     // 4. Default like Beat Saber on standalone headsets with a mobile GPU (SettingPresets
     // kStandaloneMobileGPU, kQuest3: 4). Takes effect after a restart.
@@ -296,6 +299,7 @@ impl Default for Settings {
             // Beat Saber on the Steam Frame draws no glow over the notes (their colors stay
             // pure in the reference screenshots), so the extra bloom overlay is off.
             bloom: false,
+            smoke: true,
             antialiasing: 4,
             render_scale: 1.0,
             split_scene_profile: false,

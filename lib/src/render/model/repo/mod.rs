@@ -41,6 +41,8 @@ pub use floor::*;
 
 mod fogring;
 pub use fogring::*;
+mod menusmoke;
+pub use menusmoke::*;
 
 mod obstacle;
 pub use obstacle::*;

@@ -3320,6 +3320,8 @@ UI_SPRITES = [
     "EditorButton", "EditorHighlightButton", "ExitButton", "ExitHighlightButton",
     # Level params of the level details (StandardLevelDetailView BeatmapParamsPanel).
     "NPSIcon", "GameNoteIcon", "ObstacleIcon", "BombIcon",
+    # Spinner of the LoadingControl (LoadingContainer/LoadingIndicator).
+    "LoadingIndicator",
 ]
 
 
@@ -3430,6 +3432,8 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
       a = 6 * tex.a, saturate(a) * a, stored / 6, so that the mip levels are the blurred values.
     - menu_floor_dirt.tex: _DirtTex (Concrete, red, linear) of the MenuFloor material
       (Custom/SimpleLit, occlusion = 1 - _OcclusionIntensity + _OcclusionIntensity * dirt).
+    - menu_smoke.tex: _MainTex (SmokeParticle, R8) of the BigSmokeParticle material of
+      MenuEnvironmentCore/BigSmokePS (Custom/CustomParticles with _ALPHACHANNEL_RED: alpha = red).
     Personal use only, never commit them."""
     try:
         from PIL import Image
@@ -3440,7 +3444,7 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
     for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
         env.load_bundle(path)
 
-    ring_mat = floor_mat = None
+    ring_mat = floor_mat = smoke_mat = None
     for sf in env.files.values():
         for path_id, o in sf.objects.items():
             if o.class_id != CLASS_GAMEOBJECT:
@@ -3456,7 +3460,12 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
                 mat = _renderer_material(go)
                 if mat is not None and mat.get("m_Name") == "MenuFloor":
                     floor_mat = mat
-        if ring_mat is not None and floor_mat is not None:
+            elif smoke_mat is None and name == "BigSmokePS":
+                for c in go["m_Component"]:
+                    psr = go["__file"].deref(c["component"])
+                    if psr is not None and psr["__class_id"] == CLASS_PARTICLESYSTEMRENDERER and psr.get("m_Materials"):
+                        smoke_mat = psr["__file"].deref(psr["m_Materials"][0])
+        if ring_mat is not None and floor_mat is not None and smoke_mat is not None:
             break
 
     model_dir = os.path.join(out_dir, "models")
@@ -3485,6 +3494,12 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
             r = r.translate(bytes(max(0, min(255, int(round(255.0 * to_linear(i / 255.0))))) for i in range(256)))
         _write_tex_r8(os.path.join(model_dir, "menu_floor_dirt.tex"), img.width, img.height, r)
         done.append("floor dirt")
+
+    tex = _main_tex(smoke_mat)
+    img = _texture_rgba_image(env, tex) if tex is not None else None
+    if img is not None:
+        _write_tex_r8(os.path.join(model_dir, "menu_smoke.tex"), img.width, img.height, img.split()[0].tobytes())
+        done.append("smoke")
 
     print("  Menu textures: {}".format(", ".join(done) if done else "not found"))
 

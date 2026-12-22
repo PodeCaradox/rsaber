@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak as ArcWeak};
 
-use cgmath::{Deg, InnerSpace, Quaternion, Rad, Rotation3, Vector3, Zero};
+use cgmath::{InnerSpace, Quaternion, Rad, Rotation3, Vector3, Zero};
 use url::Url;
 
 use crate::APP_VERSION;
@@ -202,6 +202,8 @@ struct Inner {
     env_time: f32,
     ui_click: UiClickSound,
     logo_flicker: LogoFlicker,
+    smoke_opt: Option<MenuSmoke>,
+    vkbd_modal_opt: Option<(bool, std::time::Instant)>, // Keyboard modal shown / hidden, since.
 }
 
 // Click sound of the buttons (Beat Saber: BasicUIAudioManager, a RandomObjectPicker over
@@ -280,6 +282,107 @@ impl LogoFlicker {
         let (min, max) = if self.on { LOGO_ON_DELAY } else { LOGO_OFF_DELAY };
         self.remaining = min + (max - min) * self.random();
         Some(self.on)
+    }
+}
+
+// Smoke of the menu like Beat Saber's BigSmokePS (MenuEnvironmentCore/BigSmokePS, active while the
+// graphics setting smokeGraphics, "Rauch", is on: GraphicSettingsConditionalActivator type 0).
+// Particle system values of the scene: looping with prewarm, emission 0.5 per second, lifetime 5 s,
+// at most 5 particles, start speed 0, start size 24..25 m, start rotation 0..2 pi, rotation over
+// lifetime 1 degree per second, start color alpha 0.4, color over lifetime alpha keys 0 / 0.753 /
+// 1 / 0.753 / 0 at 0 / 0.25 / 0.5 / 0.75 / 1 (linear), mesh particles (Cube), emitted at the
+// origin (sphere radius 0.01). See p_menusmoke.wgsl for the rendering.
+pub(crate) struct MenuSmoke {
+    cubes: Vec<Rc<MenuSmokeCube>>,
+    particles: Vec<SmokeParticle>,
+    emit_acc: f32,
+    rng: u32,
+    enabled: bool,
+    settings_check: f32, // [s] until the setting is read again
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SmokeParticle {
+    pub age: f32,
+    pub size: f32,
+    pub rotation: f32,
+}
+
+pub(crate) const SMOKE_RATE: f32 = 0.5;
+pub(crate) const SMOKE_LIFETIME: f32 = 5.0;
+pub(crate) const SMOKE_MAX: usize = 5;
+const SMOKE_SIZE: (f32, f32) = (24.0, 25.0);
+const SMOKE_ANGULAR_VELOCITY: f32 = 0.017453292; // 1 degree per second
+const SMOKE_START_ALPHA: f32 = 0.4;
+const SMOKE_ALPHA_KEYS: [(f32, f32); 5] = [(0.0, 0.0), (0.25, 0.75294), (0.5, 1.0), (0.75, 0.75294), (1.0, 0.0)];
+
+// Alpha of the particle color: start color alpha times the color over lifetime gradient.
+pub(crate) fn smoke_alpha(age: f32) -> f32 {
+    let t = (age / SMOKE_LIFETIME).clamp(0.0, 1.0);
+    for pair in SMOKE_ALPHA_KEYS.windows(2) {
+        let ((t0, a0), (t1, a1)) = (pair[0], pair[1]);
+        if t <= t1 {
+            return SMOKE_START_ALPHA * (a0 + (a1 - a0) * (t - t0) / (t1 - t0));
+        }
+    }
+    0.0
+}
+
+impl MenuSmoke {
+    fn new(cubes: Vec<Rc<MenuSmokeCube>>) -> Self {
+        let mut smoke = Self { cubes, particles: Vec::new(), emit_acc: 0.0, rng: 0x2545_F491, enabled: Settings::get().smoke, settings_check: 0.5 };
+
+        // Prewarm: the state after one loop (duration 5 s, like Unity's prewarm).
+        let steps = 50;
+        for _ in 0..steps {
+            smoke.simulate(SMOKE_LIFETIME / steps as f32);
+        }
+        smoke
+    }
+
+    fn random(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    pub(crate) fn simulate(&mut self, dt: f32) {
+        for p in self.particles.iter_mut() {
+            p.age += dt;
+            p.rotation += SMOKE_ANGULAR_VELOCITY * dt;
+        }
+        self.particles.retain(|p| p.age < SMOKE_LIFETIME);
+
+        self.emit_acc += SMOKE_RATE * dt;
+        while self.emit_acc >= 1.0 {
+            self.emit_acc -= 1.0;
+            if self.particles.len() < SMOKE_MAX {
+                let size = SMOKE_SIZE.0 + (SMOKE_SIZE.1 - SMOKE_SIZE.0) * self.random();
+                let rotation = std::f32::consts::TAU * self.random();
+                self.particles.push(SmokeParticle { age: 0.0, size, rotation });
+            }
+        }
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.settings_check -= dt;
+        if self.settings_check <= 0.0 {
+            self.settings_check = 0.5;
+            self.enabled = Settings::get().smoke;
+        }
+
+        self.simulate(dt);
+
+        for (index, cube) in self.cubes.iter().enumerate() {
+            match self.particles.get(index) {
+                Some(p) if self.enabled => {
+                    cube.set(p.rotation, p.size, smoke_alpha(p.age));
+                    cube.set_visible(true);
+                }
+                _ => cube.set_visible(false),
+            }
+        }
     }
 }
 
@@ -554,7 +657,7 @@ impl Menu {
         let (vkbd_window_tx, vkbd_window_rx) = mailbox::mailbox();
         let vkbd_window_func_opt_mutex: VirtualKeyboardFuncMutex = Arc::new(Mutex::new(None));
 
-        let window_param = WindowParam::new(700, 350, {
+        let window_param = WindowParam::new(960, 320, { // KeyboardWrapper: 96 x 32 units.
             let vkbd_window_tx = vkbd_window_tx.clone();
             let vkbd_window_func_opt_mutex = Arc::clone(&vkbd_window_func_opt_mutex);
             
@@ -604,10 +707,16 @@ impl Menu {
             }
         });
 
+        // Beat Saber: the KeyboardContainer is a screen of the screen system, the keyboard is a
+        // modal view in its middle, in front of the main screen (here 2 cm in front of it).
         let vkbd_window = model_reg.create(window_param);
-        vkbd_window.set_scale(2.4, 1.0);
-        vkbd_window.set_pos(&Vector3::new(0.0, 1.75, 0.8));
-        vkbd_window.set_rot(&Quaternion::from_angle_x(Deg(-27.0)));
+        set_screen_size(&vkbd_window, 960, 320);
+        {
+            let r = SCREEN_CURVE_RADIUS - 0.02;
+            vkbd_window.set_curve_radius(r);
+            vkbd_window.set_pos(&Vector3::new(0.0, SCREEN_DIST - SCREEN_CURVE_RADIUS + r, SCREEN_HEIGHT));
+            vkbd_window.set_rot(&Quaternion::from_angle_z(Rad(0.0)));
+        }
 
         // Version and diagnostic information (the about window of rsaber), shown in the
         // settings. On some platforms, the diagnostic information is a multiline string.
@@ -686,6 +795,7 @@ impl Menu {
                 window.set_show_perf(settings.show_perf);
                 window.set_override_colors(settings.override_colors);
                 window.set_bloom(settings.bloom);
+                window.set_smoke(settings.smoke);
                 window.set_split_scene(settings.split_scene_profile);
                 window.set_foveation_eye_tracked(settings.foveation_eye_tracked);
                 window.set_left_handed(settings.left_handed);
@@ -740,6 +850,7 @@ impl Menu {
                             settings.show_perf = window.get_show_perf();
                             settings.override_colors = window.get_override_colors();
                             settings.bloom = window.get_bloom();
+                            settings.smoke = window.get_smoke();
                             settings.split_scene_profile = window.get_split_scene();
                             settings.foveation_eye_tracked = window.get_foveation_eye_tracked();
                             settings.left_handed = window.get_left_handed();
@@ -974,6 +1085,10 @@ impl Menu {
                     window.set_icon_bombs(bombs);
                     window.set_imported_icons(true);
                 }
+                if let Some(icon) = Self::ui_icon("LoadingIndicator") {
+                    window.set_icon_loading(icon);
+                    window.set_has_icon_loading(true);
+                }
                 window.set_letters(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 window.set_packs(slintimpl::ModelRc::new(slintimpl::VecModel::default()));
                 Self::set_bs_filter_rows(&window);
@@ -1003,6 +1118,7 @@ impl Menu {
 
                         window.set_mode(SearchWindowMode::Message);
                         window.set_show_detail(false);
+                        window.set_loading(true); // LoadingControl.ShowLoading
                         window.set_message("Suche ...".into());
 
                         // Clear active item. Since UI- and main-thread are running parallel, preview_serial is used
@@ -1228,6 +1344,7 @@ impl Menu {
                             Remote::None => {
                                 if !has_items {
                                     window.set_mode(SearchWindowMode::Message);
+                                    window.set_loading(false);
                                     window.set_message(empty_message.into());
                                 }
 
@@ -1237,6 +1354,7 @@ impl Menu {
                                 if missing.is_empty() {
                                     if !has_items {
                                         window.set_mode(SearchWindowMode::Message);
+                                        window.set_loading(false);
                                         window.set_message(empty_message.into());
                                     }
 
@@ -1326,6 +1444,7 @@ impl Menu {
 
                                         if window.get_items().row_count() == 0 {
                                             window.set_mode(SearchWindowMode::Message);
+                                            window.set_loading(false);
                                             window.set_message("Keine Level gefunden".into());
                                         }
                                     },
@@ -1333,11 +1452,13 @@ impl Menu {
                                         if let Some(secs) = e.retry_after() {
                                             if local_len == 0 {
                                                 window.set_mode(SearchWindowMode::Message);
+                                                window.set_loading(false);
                                                 window.set_message(rate_limited_message(secs).into());
                                             }
                                             Self::retry_search(&window, secs);
                                         } else if local_len == 0 {
                                             window.set_mode(SearchWindowMode::Message);
+                                            window.set_loading(false);
                                             window.set_message(format!("Netzwerkfehler: {}", e).into());
                                         }
                                     },
@@ -1705,6 +1826,7 @@ impl Menu {
                         });
 
                         window.set_mode(SearchWindowMode::Message);
+                        window.set_loading(false);
                         window.set_message("Download läuft".into());
 
                         set_input_enabled(false);
@@ -2234,6 +2356,17 @@ impl Menu {
         fog_ring.set_color(MENU_FOG_RING_COLOR);
         fog_ring.set_visible(true);
 
+        // Smoke (Beat Saber: BigSmokePS), only with the imported texture.
+
+        let smoke_opt = models_opt.as_ref().and_then(|models| models.get_texture_repeat(MENU_SMOKE_TEXTURE, &output_device)).map(|tex| {
+            let cubes = (0..SMOKE_MAX).map(|_| {
+                let cube = model_reg.create(MenuSmokeParam::new((tex.0.clone(), tex.1.clone())));
+                cube.set_visible(false);
+                cube
+            }).collect();
+            MenuSmoke::new(cubes)
+        });
+
         // Results: menu lights, fireworks (stretched particles, drawn as glowing streaks like the
         // cut particles) and their sounds.
 
@@ -2329,6 +2462,8 @@ impl Menu {
             env_time: 0.0,
             ui_click: UiClickSound::new(),
             logo_flicker: LogoFlicker::new(),
+            smoke_opt,
+            vkbd_modal_opt: None,
         };
 
         Ok(Self {
@@ -4130,6 +4265,19 @@ impl Menu {
     }
 
     // Left screen: gameplay setup of the level selection (0) or the settings of the main menu (1).
+    // Starts the present (shown) or dismiss animation of the keyboard modal (VirtualKeyboardWindow).
+    fn set_vkbd_shown(&self, shown: bool) {
+        self.ui_loop.add_callback({
+            let window_weak = self.vkbd_window.as_weak::<VirtualKeyboardWindow>();
+
+            move || {
+                if let Some(window) = window_weak.upgrade() {
+                    window.set_shown(shown);
+                }
+            }
+        });
+    }
+
     fn set_settings_mode(&self, mode: i32) {
         self.settings_mode.set(mode);
 
@@ -4153,7 +4301,7 @@ impl Menu {
             Ok(msg) => {
                 match msg {
                     MainMenuMessage::Solo => {
-                        self.main_menu_window.set_visible(false);
+                        self.main_menu_window.set_visible_animated(false);
                         self.search_window.set_visible_animated(true);
                         self.leaderboard_window.set_visible_animated(true);
                         self.settings_window.set_visible_animated(true);
@@ -4185,9 +4333,9 @@ impl Menu {
                         });
                     },
                     MainMenuMessage::Back => {
-                        self.search_window.set_visible(false);
-                        self.leaderboard_window.set_visible(false);
-                        self.settings_window.set_visible(false);
+                        self.search_window.set_visible_animated(false);
+                        self.leaderboard_window.set_visible_animated(false);
+                        self.settings_window.set_visible_animated(false);
                         self.main_menu_window.set_visible_animated(true);
 
                         self.ui_loop.add_callback({
@@ -4396,12 +4544,17 @@ impl Menu {
     fn submit_user_playlists(window: &SearchWindow, user: String, empty_message: &str, net_manager_exec: &NetManagerExecutor<UILoop>, handles_mutex_weak: &ArcWeak<Mutex<Vec<Handle>>>) -> Option<Handle> {
         if user.is_empty() {
             window.set_mode(SearchWindowMode::Message);
+            window.set_loading(false);
             window.set_message(empty_message.into());
             return None;
         }
 
         let page = window.get_page().max(0) as u32;
         let empty_message = format!("{} hat keine öffentlichen Playlists{}.", user, if page > 0 { " auf dieser Seite" } else { "" });
+
+        window.set_mode(SearchWindowMode::Message);
+        window.set_loading(true); // LoadingControl.ShowLoading
+        window.set_message("Suche ...".into());
 
         Some(net_manager_exec.submit(BeatSaverUserPlaylistsRequest::new(&user, page), {
             let net_manager_exec = net_manager_exec.clone();
@@ -4417,6 +4570,7 @@ impl Menu {
                     Ok(r) => r,
                     Err(e) => {
                         window.set_mode(SearchWindowMode::Message);
+                        window.set_loading(false);
                         window.set_message(e.to_string().into());
                         if let Some(secs) = e.retry_after() {
                             Self::retry_search(&window, secs);
@@ -4446,6 +4600,7 @@ impl Menu {
                 if rows.is_empty() {
                     Self::set_bs_playlists(&window, rows);
                     window.set_mode(SearchWindowMode::Message);
+                    window.set_loading(false);
                     window.set_message(empty_message.into());
                     return;
                 }
@@ -4502,11 +4657,13 @@ impl Menu {
 
                         if window.get_items().row_count() == 0 {
                             window.set_mode(SearchWindowMode::Message);
+                            window.set_loading(false);
                             window.set_message(empty_message.into());
                         }
                     },
                     Err(e) => {
                         window.set_mode(SearchWindowMode::Message);
+                        window.set_loading(false);
                         window.set_message(e.to_string().into());
                         if let Some(secs) = e.retry_after() {
                             Self::retry_search(&window, secs);
@@ -4684,6 +4841,12 @@ impl Scene for Menu {
             scene_mgr.get_ui_subr().update(&self.saber_l, &self.saber_r, &self.pointer, &self.laser, &self.cursor, windows, scene_input);
         }
 
+        // Smoke.
+
+        if let Some(smoke) = inner.smoke_opt.as_mut() {
+            smoke.update(dt);
+        }
+
         // The flickering E of the logo.
 
         if let Some(on) = inner.logo_flicker.update(dt) {
@@ -4704,20 +4867,36 @@ impl Scene for Menu {
             inner.ui_click.play(&self.audio_engine);
         }
 
+        // Keyboard modal: the level selection below is dimmed (animateParentCanvas), the keyboard
+        // is hidden at the end of its dismiss animation.
+
+        if let Some((shown, start)) = inner.vkbd_modal_opt {
+            let elapsed = start.elapsed().as_secs_f32();
+            self.search_window.set_opacity(modal_parent_alpha(shown, elapsed));
+            if !shown && elapsed >= MODAL_DISMISS_DURATION {
+                self.vkbd_window.set_visible(false);
+                self.search_window.set_opacity(1.0);
+                inner.vkbd_modal_opt = None;
+            }
+        }
+
         // Handle virtual keyboard.
 
         match self.vkbd_window_rx.try_recv() {
             Ok(msg) => {
                 match msg {
                     VirtualKeyboardMessage::Open => {
-                        // Show keyboard.
+                        // Show keyboard (Beat Saber: ModalView.Show with the present animation).
 
                         self.vkbd_window.set_visible(true);
+                        self.set_vkbd_shown(true);
+                        inner.vkbd_modal_opt = Some((true, std::time::Instant::now()));
                     },
                     VirtualKeyboardMessage::Close => {
-                        // Hide keyboard.
+                        // Hide keyboard (ModalView.Hide: dismiss animation, then hidden).
 
-                        self.vkbd_window.set_visible(false);
+                        self.set_vkbd_shown(false);
+                        inner.vkbd_modal_opt = Some((false, std::time::Instant::now()));
                     },
                 }
             },
@@ -4819,7 +4998,7 @@ impl Scene for Menu {
                     },
                     _ => {
                         inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
-                        self.results_window.set_visible(false);
+                        self.results_window.set_visible_animated(false);
                         self.search_window.set_visible_animated(true);
                         self.leaderboard_window.set_visible_animated(true);
                         self.settings_window.set_visible_animated(true);
@@ -4931,6 +5110,27 @@ fn set_screen_size(window: &Window, width: u32, height: u32) {
     window.set_scale(width as f32 * SCREEN_PX, height as f32 * SCREEN_PX);
 }
 
+// Alpha of the view below a modal view like Beat Saber's HMUI.ModalView (_animateParentCanvas):
+// the parent alpha curves of HMUI.DefaultPresentPanelAnimations (0.2 s: (0, 1, slope -1.89) to
+// (1, 0.2, 0)) and HMUI.DefaultDismissPanelAnimations (0.07 s: (0, 0.2, 0) to (1, 1, 1.42)), see
+// also BsModal.slint. elapsed: [s] since the modal was shown (shown) or hidden.
+pub(crate) const MODAL_PRESENT_DURATION: f32 = 0.2;
+pub(crate) const MODAL_DISMISS_DURATION: f32 = 0.07;
+
+fn hermite(t: f32, v0: f32, m0: f32, v1: f32, m1: f32) -> f32 {
+    let s = t.clamp(0.0, 1.0);
+    let (s2, s3) = (s * s, s * s * s);
+    (2.0 * s3 - 3.0 * s2 + 1.0) * v0 + (s3 - 2.0 * s2 + s) * m0 + (-2.0 * s3 + 3.0 * s2) * v1 + (s3 - s2) * m1
+}
+
+pub(crate) fn modal_parent_alpha(shown: bool, elapsed: f32) -> f32 {
+    if shown {
+        hermite(elapsed / MODAL_PRESENT_DURATION, 1.0, -1.89, 0.2, 0.0)
+    } else {
+        hermite(elapsed / MODAL_DISMISS_DURATION, 0.2, 0.0, 1.0, 1.42)
+    }
+}
+
 // Places a window at the angle (rad, positive: left) on the curved screen system.
 fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {
     let r = SCREEN_CURVE_RADIUS;
@@ -4943,6 +5143,44 @@ fn place_on_screen_cylinder(window: &Window, angle: f32, height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_parent_alpha_curves() {
+        assert!((modal_parent_alpha(true, 0.0) - 1.0).abs() < 1e-6);
+        assert!((modal_parent_alpha(true, MODAL_PRESENT_DURATION) - 0.2).abs() < 1e-6);
+        assert!((modal_parent_alpha(true, 1.0) - 0.2).abs() < 1e-6);
+        assert!((modal_parent_alpha(false, 0.0) - 0.2).abs() < 1e-6);
+        assert!((modal_parent_alpha(false, MODAL_DISMISS_DURATION) - 1.0).abs() < 1e-6);
+        // Present: slope -1.89 at the start (faster than linear).
+        assert!(modal_parent_alpha(true, 0.1 * MODAL_PRESENT_DURATION) < 1.0 - 0.1 * 0.8);
+    }
+
+    #[test]
+    fn smoke_alpha_curve() {
+        // Start color alpha 0.4 times the color over lifetime gradient of BigSmokePS.
+        assert!(smoke_alpha(0.0).abs() < 1e-6);
+        assert!((smoke_alpha(SMOKE_LIFETIME * 0.5) - 0.4).abs() < 1e-5);
+        assert!((smoke_alpha(SMOKE_LIFETIME * 0.25) - 0.4 * 0.75294).abs() < 1e-5);
+        assert!((smoke_alpha(SMOKE_LIFETIME * 0.125) - 0.4 * 0.37647).abs() < 1e-4);
+        assert!(smoke_alpha(SMOKE_LIFETIME).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smoke_emission() {
+        // 0.5 particles per second, lifetime 5 s: 2 or 3 particles alive, never more than 5.
+        let mut smoke = MenuSmoke { cubes: Vec::new(), particles: Vec::new(), emit_acc: 0.0, rng: 1, enabled: true, settings_check: 1.0 };
+        let mut emitted = 0;
+        for _ in 0..2000 {
+            let before = smoke.particles.len();
+            smoke.simulate(0.01);
+            if smoke.particles.len() > before {
+                emitted += 1;
+            }
+            assert!(smoke.particles.len() <= 3);
+        }
+        assert!((9..=10).contains(&emitted)); // 20 s * 0.5 / s
+        assert!(smoke.particles.iter().all(|p| p.size >= 24.0 && p.size <= 25.0));
+    }
 
     #[test]
     fn recent_bs_users() {

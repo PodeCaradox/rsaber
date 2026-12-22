@@ -31,6 +31,7 @@ pub const ARC_NOISE_TEXTURE: &str = "arc_noise";
 // dirt of the floor (MenuFloor: _DirtTex Concrete, linear).
 pub const MENU_FOG_RING_TEXTURE: &str = "menu_fog_ring";
 pub const MENU_FLOOR_DIRT_TEXTURE: &str = "menu_floor_dirt";
+pub const MENU_SMOKE_TEXTURE: &str = "menu_smoke"; // BigSmokePS (SmokeParticle, red = alpha).
 pub const BS_TEXTURES: [&str; 5] = [SABER_GLOW_TEXTURE, OBSTACLE_GLOW_TEXTURE, ARC_NOISE_TEXTURE, MENU_FOG_RING_TEXTURE, MENU_FLOOR_DIRT_TEXTURE];
 
 // 8-bit texture (alpha) with all mip levels, rows as stored by Unity (starting at the bottom).

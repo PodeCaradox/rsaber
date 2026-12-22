@@ -788,6 +788,7 @@ impl ModelRenderer {
             (Arc, fill_arc),
             (EnvGlow, fill_env_glow),
             (FogRing, fill_fog_ring),
+            (MenuSmoke, fill_fog_ring),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),
             (CustomSaberAdd, fill_custom_saber)

@@ -2,205 +2,234 @@ import { LineEdit } from "std-widgets.slint";
 
 import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
-
 import { UiFx } from "UiFx.slint";
-// Ideas taken from https://github.com/slint-ui/slint/blob/master/examples/virtual_keyboard/ .
+import { BsModal } from "BsModal.slint";
+
+// Keyboard like Beat Saber's UIKeyboard (ScreenSystem/ScreenContainer/KeyboardContainer: the
+// KeyboardWrapper, a ModalView of 96 x 32 units in the middle of the screens with the Keyboard of
+// 92 x 28 units), 10 px per unit:
+// - Letters (left 75 %): rows q..p (keys 6.9 x 7), a..l (7 x 7, indented by 3), CapsLock
+//   (13.35 x 7, with the ArrowOutline sprite) z..m del, and ___ (space, 35 x 7) Ok (15 x 7).
+// - Numpad (right, 21 units): 7 8 9 / 4 5 6 / 1 2 3 / 0.
+// - A key: BG (RoundRect10, inset 0.7 units, gradient (0, 0.753, 1) alpha 0 at the bottom to 0.5
+//   at the top, shown when highlighted or pressed), Stroke (RoundRect10Outline, inset 0.5, white,
+//   alpha 0.251 normal, 1 highlighted), Text (3 units, italic, white, alpha 0.749 normal, 1
+//   highlighted); clips KeyboardButtonNormal / Highlight / Pressed. Ok: BGHighlight always shown
+//   (orange (1, 0.374, 0), gradient white to 50 %), clips KeyboardOkButton*.
+// - Letters are lower case; CapsLock switches the keys with _canBeUppercase to upper case.
+// The modal animates like HMUI.ModalView (BsModal.slint), started by `shown`.
 
 global LocalConst {
-    out property<color> key-background-inactive: #222b44;
-    out property<color> key-background-active: #1f8fff;
-    out property<float> key-background-opacity: 0.5;
-    out property<length> key-radius: 15px;
-    out property<length> key-spacing: 10px;
-    out property<length> key-space-padding: 100px;
-    out property<color> key-color: #ffffff;
-    out property<image> arrow-circle-o-left: @image-url("image/arrow-circle-o-left.svg");
+    out property<length> unit: 10px;
+    out property<color> key-gradient-0: #00c0ff00;
+    out property<color> key-gradient-1: #00c0ff80;
+    out property<color> ok-color: #ff5f00;
     out property<image> arrow-up: @image-url("image/arrow-up.svg");
-    out property<image> chevron-left: @image-url("image/chevron-left.svg");
 }
 
-struct KeyData {
-    key: string,
-    shift-key: string,
-}
-
-component Button {
-    in property<string> key;
-    in property<image> image;
+component KbKey {
+    in property<string> text;
+    in property<bool> ok;
+    in property<bool> icon;
+    in property<bool> active; // CapsLock on.
 
     callback pressed();
 
-    Rectangle {
-        background: LocalConst.key-background-inactive;
-        border-radius: LocalConst.key-radius;
+    property<bool> highlighted: touch.has-hover || root.active;
+    property<length> u: LocalConst.unit;
 
-        if (root.key != "") : Text {
-            color: LocalConst.key-color;
-            text: root.key;
-        }
-
-        if (root.key == "") : Image {
-            source: root.image;
-            colorize: LocalConst.key-color;
-        }
+    if root.ok : Rectangle {
+        x: 0.7 * root.u;
+        y: 0.7 * root.u;
+        width: parent.width - 1.4 * root.u;
+        height: parent.height - 1.4 * root.u;
+        border-radius: 1 * root.u;
+        background: @linear-gradient(0deg, LocalConst.ok-color.with-alpha(0.5) 0%, LocalConst.ok-color 100%);
     }
 
-    TouchArea {
+    if root.highlighted || touch.pressed : Rectangle {
+        x: 0.7 * root.u;
+        y: 0.7 * root.u;
+        width: parent.width - 1.4 * root.u;
+        height: parent.height - 1.4 * root.u;
+        border-radius: 1 * root.u;
+        background: @linear-gradient(0deg, LocalConst.key-gradient-0 0%, LocalConst.key-gradient-1 100%);
+    }
+
+    Rectangle {
+        x: 0.5 * root.u;
+        y: 0.5 * root.u;
+        width: parent.width - 1 * root.u;
+        height: parent.height - 1 * root.u;
+        border-radius: 1 * root.u;
+        border-width: 2px;
+        border-color: #ffffff.with-alpha(root.highlighted || touch.pressed ? 1.0 : 0.251);
+    }
+
+    if !root.icon : Text {
+        text: root.text;
+        color: #ffffff.with-alpha(root.highlighted || touch.pressed ? 1.0 : 0.749);
+        font-family: Const.bs-font-slanted;
+        font-size: 3 * root.u;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.icon : Image {
+        x: (parent.width - self.width) / 2 - 1.9 * root.u; // ArrowOutline left of the middle.
+        width: 2.2 * root.u;
+        height: 2.4 * root.u;
+        source: LocalConst.arrow-up;
+        colorize: #ffffff.with-alpha(0.541);
+    }
+
+    touch := TouchArea {
         changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
-        if (self.has-hover) : Rectangle {
-            background: LocalConst.key-background-active;
-            border-radius: LocalConst.key-radius;
-            opacity: LocalConst.key-background-opacity;
-        }
-        
-        clicked => { UiFx.click();
+
+        clicked => {
+            UiFx.click();
             root.pressed();
         }
     }
 }
 
 export component VirtualKeyboardWindow inherits WindowBase {
-    default-font-family: Const.default-font-family;
-    default-font-size: Const.default-font-size;
-    background: Const.border-color;
+    default-font-family: Const.bs-font-slanted;
+    default-font-size: 30px;
+    background: transparent;
 
-    property<[[KeyData]]> keydatas-by-row: [        
-        [
-            { key: "`", shift-key: "~" },
-            { key: "1", shift-key: "!" },
-            { key: "2", shift-key: "@" },
-            { key: "3", shift-key: "#" },
-            { key: "4", shift-key: "$" },
-            { key: "5", shift-key: "%" },
-            { key: "6", shift-key: "^" },
-            { key: "7", shift-key: "&" },
-            { key: "8", shift-key: "*" },
-            { key: "9", shift-key: "(" },
-            { key: "0", shift-key: ")" },
-            { key: "-", shift-key: "_" },
-            { key: "=", shift-key: "+" },
-        ],
-        [
-            { key: "q", shift-key: "Q" },
-            { key: "w", shift-key: "W" },
-            { key: "e", shift-key: "E" },
-            { key: "r", shift-key: "R" },
-            { key: "t", shift-key: "T" },
-            { key: "y", shift-key: "Y" },
-            { key: "u", shift-key: "U" },
-            { key: "i", shift-key: "I" },
-            { key: "o", shift-key: "O" },
-            { key: "p", shift-key: "P" },
-            { key: "[", shift-key: "{" },
-            { key: "]", shift-key: "}" },
-            { key: "\\", shift-key: "|" },
-        ],
-        [
-            { key: "a", shift-key: "A" },
-            { key: "s", shift-key: "S" },
-            { key: "d", shift-key: "D" },
-            { key: "f", shift-key: "F" },
-            { key: "g", shift-key: "G" },
-            { key: "h", shift-key: "H" },
-            { key: "j", shift-key: "J" },
-            { key: "k", shift-key: "K" },
-            { key: "l", shift-key: "L" },
-            { key: ";", shift-key: ":" },
-            { key: "'", shift-key: "\"" },
-        ],
-        [
-            { key: "z", shift-key: "Z" },
-            { key: "x", shift-key: "X" },
-            { key: "c", shift-key: "C" },
-            { key: "v", shift-key: "V" },
-            { key: "b", shift-key: "B" },
-            { key: "n", shift-key: "N" },
-            { key: "m", shift-key: "M" },
-            { key: ",", shift-key: "<" },
-            { key: ".", shift-key: ">" },
-            { key: "/", shift-key: "?" },
-        ],
-    ];
-    in-out property<bool> shift;
+    in-out property<bool> shift; // CapsLock
     in-out property<string> value <=> line.text;
+    in property<bool> shown: false; // Modal shown (present) or hidden (dismiss), set when opened and closed.
 
     callback pressed(string);
     callback edited(string);
     callback enter();
 
-    forward-focus: line; // Set initial focus.
+    property<length> u: LocalConst.unit;
+    property<float> modal-p: root.shown ? 1 : 0;
+    animate modal-p { duration: root.shown ? BsModal.present-duration : BsModal.dismiss-duration; }
 
-    rect := Rectangle {
-        background: Const.content-background;
-        border-color: Const.border-color;
-        border-width: Const.border-width;
-        border-radius: 2 * Const.border-width;
+    forward-focus: line; // Physical keyboard (PC).
 
-        VerticalLayout {
-            width: rect.width - 2 * rect.border-width;
-            height: rect.height - 2 * rect.border-width;
-            spacing: LocalConst.key-spacing;
-            padding: LocalConst.key-spacing;
+    pure function letter(key: string) -> string {
+        root.shift ? key.to-uppercase() : key
+    }
 
-            line := LineEdit {
-                edited(value) => {
-                    root.edited(value);
-                }
+    // The text is shown by the window that opened the keyboard (like in Beat Saber).
+    line := LineEdit {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+
+        edited(value) => {
+            root.edited(value);
+        }
+    }
+
+    // KeyboardWrapper: RoundRect10 with the material UIFogBG (the blurred background).
+    Rectangle {
+        opacity: BsModal.alpha(root.shown, root.modal-p);
+        transform-scale-x: BsModal.scale-x(root.shown, root.modal-p);
+        transform-scale-y: BsModal.scale-y(root.shown, root.modal-p);
+        border-radius: 1 * root.u;
+        background: Const.bs-panel;
+
+        // Keyboard: 92 x 28 units, in the middle.
+        Rectangle {
+            x: 2 * root.u;
+            y: 2 * root.u;
+            width: 92 * root.u;
+            height: 28 * root.u;
+
+            // Letters, row 1: 10 keys of 6.9 units.
+            for k[i] in ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"] : KbKey {
+                x: i * 6.9 * root.u;
+                y: 0;
+                width: 6.9 * root.u;
+                height: 7 * root.u;
+                text: root.letter(k);
+                pressed => { root.pressed(self.text); }
             }
 
-            for keydatas[index] in root.keydatas-by-row : HorizontalLayout {
-                spacing: LocalConst.key-spacing;
-
-                if (index == 3) : Button { // Shift
-                    horizontal-stretch: 2.0;
-                    image: LocalConst.arrow-up;
-                    pressed => {
-                        root.shift = !root.shift;
-                    }
-                }
-
-                for keydata in keydatas : Button {
-                    key: !root.shift ? keydata.key : keydata.shift-key;
-                    pressed => {
-                        root.pressed(self.key);
-                    }
-                }
-
-                if (index == 0) : Button { // Backspace
-                    horizontal-stretch: 2.0;
-                    image: LocalConst.chevron-left;
-                    pressed => {
-                        root.pressed(Key.Backspace);
-                    }
-                }
-
-                if (index == 2) : Button { // Enter
-                    horizontal-stretch: 2.0;
-                    image: LocalConst.arrow-circle-o-left;
-                    pressed => {
-                        root.enter();
-                    }
-                }
-
-                if (index == 3) : Button { // Shift
-                    horizontal-stretch: 2.0;
-                    image: LocalConst.arrow-up;
-                    pressed => {
-                        root.shift = !root.shift;
-                    }
-                }
+            // Row 2: 9 keys, indented by 3 units.
+            for k[i] in ["a", "s", "d", "f", "g", "h", "j", "k", "l"] : KbKey {
+                x: (3 + i * 7) * root.u;
+                y: 7 * root.u;
+                width: 7 * root.u;
+                height: 7 * root.u;
+                text: root.letter(k);
+                pressed => { root.pressed(self.text); }
             }
 
-            HorizontalLayout {
-                padding-left: LocalConst.key-space-padding;
-                padding-right: LocalConst.key-space-padding;
+            // Row 3: CapsLock, z..m, del.
+            KbKey {
+                x: 0;
+                y: 14 * root.u;
+                width: 13.35 * root.u;
+                height: 7 * root.u;
+                icon: true;
+                active: root.shift;
+                pressed => { root.shift = !root.shift; }
+            }
 
-                Button { // Space
-                    key: " ";
-                    pressed => {
-                        root.pressed(self.key);
-                    }
-                }
+            for k[i] in ["z", "x", "c", "v", "b", "n", "m"] : KbKey {
+                x: (12.98 + i * 7) * root.u;
+                y: 14 * root.u;
+                width: 7 * root.u;
+                height: 7 * root.u;
+                text: root.letter(k);
+                pressed => { root.pressed(self.text); }
+            }
+
+            KbKey {
+                x: (12.98 + 7 * 7) * root.u;
+                y: 14 * root.u;
+                width: 7 * root.u;
+                height: 7 * root.u;
+                text: "del";
+                pressed => { root.pressed(Key.Backspace); }
+            }
+
+            // Row 4: space and Ok.
+            KbKey {
+                x: 9.5 * root.u;
+                y: 21 * root.u;
+                width: 35 * root.u;
+                height: 7 * root.u;
+                text: "___";
+                pressed => { root.pressed(" "); }
+            }
+
+            KbKey {
+                x: 44.5 * root.u;
+                y: 21 * root.u;
+                width: 15 * root.u;
+                height: 7 * root.u;
+                text: "Ok";
+                ok: true;
+                pressed => { root.enter(); }
+            }
+
+            // Numpad (right 21 units).
+            for k[i] in ["7", "8", "9", "4", "5", "6", "1", "2", "3"] : KbKey {
+                x: (71 + Math.mod(i, 3) * 7) * root.u;
+                y: Math.floor(i / 3) * 7 * root.u;
+                width: 7 * root.u;
+                height: 7 * root.u;
+                text: k;
+                pressed => { root.pressed(self.text); }
+            }
+
+            KbKey {
+                x: (71 + 7) * root.u;
+                y: 21 * root.u;
+                width: 7 * root.u;
+                height: 7 * root.u;
+                text: "0";
+                pressed => { root.pressed(self.text); }
             }
         }
     }

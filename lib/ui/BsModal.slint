@@ -1,0 +1,56 @@
+// Animations of Beat Saber's modal views (HMUI.ModalView: Show / Hide run the PanelAnimationSO
+// assets HMUI.DefaultPresentPanelAnimations and HMUI.DefaultDismissPanelAnimations with the parent
+// canvas animated). Curves of the assets (Unity Hermite keys: time, value, slope):
+// - present, 0.2 s: scale x (0, 0.854, 1.21) (0.305, 1.065, -0.32) (1, 1, 0); scale y (0, 0, 2.9)
+//   (0.477, 0.952, 0.66) (1, 1, 0); alpha (0, 0, 2) (0.5, 1, 2), then 1; parent alpha (0, 1, -1.89)
+//   (1, 0.2, 0),
+// - dismiss, 0.07 s: scale x (0, 1, -0.15) (1, 0.85, 0); scale y (0, 1, -0.5) (1, 0.5, 0);
+//   alpha (0, 1, -1) (1, 0, 0); parent alpha (0, 0.2, 0) (1, 1, 1.42).
+// A modal animates a progress p linearly (0 -> 1 in PRESENT_MS when shown, 1 -> 0 in DISMISS_MS
+// when hidden): present time = p, dismiss time = 1 - p.
+
+export global BsModal {
+    out property<duration> present-duration: 200ms;
+    out property<duration> dismiss-duration: 70ms;
+
+    // Segment of a Unity animation curve (Hermite) from (t0, v0, slope m0) to (t1, v1, slope m1).
+    pure function hermite(t: float, t0: float, v0: float, m0: float, t1: float, v1: float, m1: float) -> float {
+        let dt = t1 - t0;
+        let s = Math.clamp((t - t0) / dt, 0, 1);
+        let s2 = s * s;
+        let s3 = s2 * s;
+        (2 * s3 - 3 * s2 + 1) * v0 + (s3 - 2 * s2 + s) * dt * m0 + (-2 * s3 + 3 * s2) * v1 + (s3 - s2) * dt * m1
+    }
+
+    // shown: the modal is shown (present) or hidden (dismiss), p: progress (see above).
+    public pure function scale-x(shown: bool, p: float) -> float {
+        if shown {
+            if p < 0.305 { return hermite(p, 0, 0.854, 1.21, 0.305, 1.065, -0.32); }
+            return hermite(p, 0.305, 1.065, -0.32, 1, 1, 0);
+        }
+        hermite(1 - p, 0, 1, -0.15, 1, 0.85, 0)
+    }
+
+    public pure function scale-y(shown: bool, p: float) -> float {
+        if shown {
+            if p < 0.477 { return hermite(p, 0, 0, 2.9, 0.477, 0.952, 0.66); }
+            return hermite(p, 0.477, 0.952, 0.66, 1, 1, 0);
+        }
+        hermite(1 - p, 0, 1, -0.5, 1, 0.5, 0)
+    }
+
+    public pure function alpha(shown: bool, p: float) -> float {
+        if shown {
+            return Math.clamp(hermite(p, 0, 0, 2, 0.5, 1, 2), 0, 1);
+        }
+        Math.clamp(hermite(1 - p, 0, 1, -1, 1, 0, 0), 0, 1)
+    }
+
+    // Alpha of the view below the modal.
+    public pure function parent-alpha(shown: bool, p: float) -> float {
+        if shown {
+            return hermite(p, 0, 1, -1.89, 1, 0.2, 0);
+        }
+        hermite(1 - p, 0, 0.2, 0, 1, 1, 1.42)
+    }
+}
