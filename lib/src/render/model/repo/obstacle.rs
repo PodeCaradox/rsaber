@@ -223,6 +223,7 @@ struct Inner {
     scale: (f32, f32, f32),
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
+    shrink: f32, // Dissolve when the level failed: factor of the width and the height.
 }
 
 impl Obstacle {
@@ -245,8 +246,18 @@ impl Obstacle {
                 scale: (1.0, 1.0, 1.0),
                 pos: Vector3::zero(),
                 rot: Quaternion::one(),
+                shrink: 1.0,
             }),
         }
+    }
+
+    // Level failed: the wall dissolves (cutout 0: none, 1: dissolved). Beat Saber's wall shaders
+    // (ObstacleCoreLW, ParametricBoxFrameLW, ParametricBoxFakeGlow with ENABLE_CUTOUT) scale the
+    // object x and y (width and height, here x and z) by 1 - cutout^2, so the wall shrinks to its
+    // center line.
+    pub fn set_cutout(&self, cutout: f32) {
+        let c = cutout.clamp(0.0, 1.0);
+        self.inner.borrow_mut().shrink = 1.0 - c * c;
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -365,7 +376,8 @@ impl Model for Obstacle {
 
         let inner = self.inner.borrow();
         let scale = |size: f32| (size - CORE_OFFSET).max(0.001);
-        InstObstacleBuf::fill(&self.tint, &self.add, &Vector3::new(scale(inner.scale.0), scale(inner.scale.1), scale(inner.scale.2)), &inner.rot, &inner.pos)
+        let f = inner.shrink;
+        InstObstacleBuf::fill(&self.tint, &self.add, &Vector3::new((scale(inner.scale.0) * f).max(0.001), scale(inner.scale.1), (scale(inner.scale.2) * f).max(0.001)), &inner.rot, &inner.pos)
     }
 
     fn fill_fake_glow(&self, inst_index: u16) -> InstFakeGlowBuf {
@@ -375,7 +387,8 @@ impl Model for Obstacle {
 
         let inner = self.inner.borrow();
         let half = |size: f32| (size + GLOW_OFFSET) * 0.5;
-        let size = [half(inner.scale.0), half(inner.scale.1), half(inner.scale.2), self.param.edge_size * GLOW_EDGE_SIZE];
+        let f = inner.shrink;
+        let size = [half(inner.scale.0) * f, half(inner.scale.1), half(inner.scale.2) * f, self.param.edge_size * GLOW_EDGE_SIZE * f];
         InstFakeGlowBuf::fill(&self.glow_color, &size, &inner.rot, &inner.pos)
     }
 }

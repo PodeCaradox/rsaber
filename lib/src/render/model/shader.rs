@@ -821,7 +821,7 @@ impl InstEnvLitBuf {
 const INST_NOTE_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
     12 => Float32x4, // color
     10 => Float32x4, // param: smoothness, rim offset, rim scale, rim darkening
-    11 => Float32x4, // param2: rim camera distance offset, rim camera distance scale, rim blurs (0 or 1)
+    11 => Float32x4, // param2: rim camera distance offset, rim camera distance scale, rim blurs (0 or 1), cutout
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -885,11 +885,17 @@ impl InstNote {
         Box::from([
             (BindLayoutType::SingleSampler, 1), // 0
             (BindLayoutType::SingleTextureCube, 1), // 1
+            (BindLayoutType::SingleSampler, 1), // 2
+            (BindLayoutType::SingleTexture3D, 1), // 3
         ])
     }
 
     fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
         let (sampler, texture) = self.reflection_opt.as_ref().expect("Note reflection is not set");
+
+        // Dissolve when the level failed (Beat Saber: CutoutEffect of NoteHD/BombNoteHD with the
+        // global 3D noise of Noise3DTexturesGenerator, the same texture as the debris).
+        let (cutout_sampler, cutout) = crate::render::model::cutout_noise_texture(&output_device);
 
         output_device.create_bind_group(&BindGroupDescriptor {
             label: None,
@@ -902,6 +908,14 @@ impl InstNote {
                 BindGroupEntry {
                     binding: 1, // See vertex/fragment shader->@binding().
                     resource: BindingResource::TextureView(texture),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&cutout_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&cutout),
                 },
             ]
         })
@@ -925,6 +939,12 @@ impl InstNoteBuf {
             param2: [material.rim_camera_distance_offset, material.rim_camera_distance_scale, if material.rim_blurs { 1.0 } else { 0.0 }, 0.0],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
+    }
+
+    // Dissolve (Beat Saber: _Cutout of the CutoutEffect, 0: none, 1: dissolved), see pn_note.wgsl.
+    pub fn with_cutout(mut self, cutout: f32) -> Self {
+        self.param2[3] = cutout.clamp(0.0, 1.0);
+        self
     }
 }
 

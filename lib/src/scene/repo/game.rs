@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use cgmath::{Deg, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3};
 
+use crate::animcurve;
 use crate::asset::AssetManagerRc;
 use crate::audio::{adaptive_sfx_gain, ogg_vorbis_length, AudioEngineRc, AudioLoudness, AudioLoudnessHandle, AudioFile, AudioFileHandle, AudioLowPass, AudioLowPassHandle, AudioPitch, AudioPitchHandle, AudioTimestamp, AudioVolume, AudioVolumeHandle, HitSoundBank, HitSoundsHandle, LOWPASS_MUFFLED, LOWPASS_NORMAL};
 use crate::net::NetManager;
@@ -71,6 +72,28 @@ const ARC_FADE_WITH_NOTE: f32 = 0.4;
 const ARC_FADE_WITHOUT_NOTE: f32 = 1.0;
 // Beat Saber: StandardLevelFailedController, results 2 s after the level failed.
 const LEVEL_FAILED_DELAY: f32 = 2.0; // [s]
+
+// Beat Saber: BeatmapObjectManager.DissolveAllObjects (1.4 s) when the level failed: notes,
+// bombs, chains, arcs and walls dissolve (CutoutAnimateEffect with the _transitionCurve of the
+// prefab) while they move on, then they are gone.
+const DISSOLVE_DURATION: f32 = 1.4; // [s]
+// _transitionCurve of NormalGameNote, BurstSliderNote/HeadNote and Obstacle.
+const DISSOLVE_CURVE_NOTE: [animcurve::Key; 3] = [
+    animcurve::Key::new(0.0, 0.0, 2.0804591, 2.0804591),
+    animcurve::Key::new(0.1484663, 0.30887806, 1.5871192, 1.5871192),
+    animcurve::Key::new(1.0, 1.0, 0.81162018, 0.81162018),
+];
+// _transitionCurve of BombNote and the arcs (linear).
+const DISSOLVE_CURVE_LINEAR: [animcurve::Key; 2] = [
+    animcurve::Key::new(0.0, 0.0, 1.0, 1.0),
+    animcurve::Key::new(1.0, 1.0, 1.0, 1.0),
+];
+
+// Cutout of an object at time t [s] after the level failed (CutoutAnimateEffect: Lerp(0, 1,
+// curve(t / duration))).
+fn dissolve_cutout(curve: &[animcurve::Key], t: f32) -> f32 {
+    animcurve::eval(curve, (t / DISSOLVE_DURATION).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
 const PAUSE_UNIT: f32 = 0.02; // [m] Unit of the pause menu canvas (Beat Saber: scale 0.02).
 
 // Beat Saber: GameSongController.LateUpdate, the level ends 0.2 s before the end of the song.
@@ -447,6 +470,7 @@ struct Inner {
     paused: bool,
     failed: bool,
     fail_start_opt: Option<Instant>, // Level failed (energy reached zero).
+    dissolve_elapsed: f32, // Level failed: time of the last dissolve update [s].
     pause_hold_opt: Option<Instant>, // Pause button held since ("Pausedrücken-Dauer" Lang).
     resume_start_opt: Option<Instant>, // Resume animation after continue (pausefx).
     env_opt: Option<EnvRuntime>,
@@ -465,6 +489,15 @@ trait Obj {
     // Pause and level failed: the objects are hidden (Beat Saber: BeatmapObjectManager.
     // HideAllBeatmapObjects, DissolveAllObjects), resume shows them again.
     fn set_hidden(&self, hidden: bool);
+
+    // Level failed: the object moves on and dissolves (Beat Saber: IBeatmapObjectController.
+    // Dissolve, the song time goes on without the audio: AudioTimeSyncController.forcedNoAudioSync),
+    // it can't be cut anymore. t: time since the level failed [s]. By default the object is gone at
+    // once.
+    fn dissolve(&mut self, _audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats, _t: f32) -> UpdateResult {
+        self.set_hidden(true);
+        UpdateResult::Remove
+    }
 
     #[cfg(feature = "test")]
     fn get_type(&self) -> ObjType;
@@ -1447,6 +1480,7 @@ impl Game {
             paused: false,
             failed: false,
             fail_start_opt: None,
+            dissolve_elapsed: 0.0,
             pause_hold_opt: None,
             resume_start_opt: None,
             env_opt,
@@ -1499,6 +1533,41 @@ impl Game {
             audio_info_opt,
             inner: RefCell::new(inner),
         })
+    }
+
+    // Level failed: the objects move on and dissolve (Beat Saber: BeatmapObjectManager.
+    // DissolveAllObjects), after DISSOLVE_DURATION they are gone. Nothing is cut or scored.
+    fn dissolve_objs(&self, inner: &mut Inner, audio_ts: f32, elapsed: f32, scene_input: &SceneInput) {
+        let ts_diff = (elapsed - inner.dissolve_elapsed).max(0.0);
+        inner.dissolve_elapsed = elapsed;
+
+        let alive_objs = &mut inner.alive_objs;
+        let game_stats = &mut inner.game_stats;
+        let mut i = 0;
+
+        while i < alive_objs.len() {
+            let result = if elapsed < DISSOLVE_DURATION {
+                alive_objs[i].dissolve(audio_ts, ts_diff, scene_input, game_stats, elapsed)
+            } else {
+                // NoteController/ObstacleController/SliderController.DissolveCoroutine: done
+                // after the duration (noteDidDissolveEvent, the object is despawned).
+                alive_objs[i].set_hidden(true);
+                UpdateResult::Remove
+            };
+
+            match result {
+                UpdateResult::Keep => {
+                    i += 1;
+                },
+                UpdateResult::Remove => {
+                    alive_objs.swap_remove(i);
+                },
+                UpdateResult::Replace(mut new_alive_objs) => {
+                    alive_objs.swap_remove(i);
+                    alive_objs.append(&mut new_alive_objs);
+                },
+            }
+        }
     }
 
     fn update_objs(&self, inner: &mut Inner, audio_ts: f32, scene_input: &SceneInput) {
@@ -1865,9 +1934,9 @@ impl Game {
             saber_fx.update(None);
         }
 
-        for obj in inner.alive_objs.iter() {
-            obj.set_hidden(true);
-        }
+        // BeatmapObjectManager.DissolveAllObjects: the objects dissolve (see dissolve_objs), the
+        // beat effects stop (BeatmapObjectSpawnController.StopSpawning).
+        inner.dissolve_elapsed = 0.0;
         inner.beat_fx.set_hidden(true);
 
         // GameSongController.FailStopSong: the lights go off, the events of the map stop.
@@ -2057,6 +2126,10 @@ impl Scene for Game {
 
             // The environment goes on (rings), its events stay stopped (EnvRuntime::fail_stop).
             let ts = inner.prev_audio_ts + elapsed;
+
+            // The objects move on and dissolve.
+            self.dissolve_objs(inner, ts, elapsed, scene_input);
+
             if let Some(env) = inner.env_opt.as_mut() {
                 env.update(ts);
             }
@@ -2340,6 +2413,23 @@ impl Obj for CubeObj {
         self.cube_info.cube.set_visible(!hidden);
     }
 
+    fn dissolve(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, game_stats: &mut GameStats, t: f32) -> UpdateResult {
+        let cube_info = &self.cube_info;
+        let jv = cube_info.jv_opt.unwrap_or(game_stats.jv);
+        let state = self.jumper.update(&cube_info.spawn, &jv, audio_ts, game_stats);
+
+        if state.finished {
+            cube_info.cube.set_visible(false);
+            return UpdateResult::Remove;
+        }
+
+        cube_info.cube.set_pos(&state.pos);
+        cube_info.cube.set_rot(&state.rot);
+        cube_info.cube.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_NOTE, t));
+
+        UpdateResult::Keep
+    }
+
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
         cfg_select! {
             feature = "test" => {
@@ -2535,6 +2625,11 @@ impl Obj for CubeSlicedObj {
         if self.right { self.cube_info.cube.set_visible_r(!hidden) } else { self.cube_info.cube.set_visible_l(!hidden) }
     }
 
+    // Debris isn't a beatmap object, it flies on.
+    fn dissolve(&mut self, audio_ts: f32, ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats, _t: f32) -> UpdateResult {
+        self.update(audio_ts, ts_diff, scene_input, game_stats)
+    }
+
     fn update(&mut self, _audio_ts: f32, ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
         let cube_info = &self.cube_info;
 
@@ -2607,6 +2702,23 @@ impl LinkObj {
 impl Obj for LinkObj {
     fn set_hidden(&self, hidden: bool) {
         self.link_info.link.set_visible(!hidden);
+    }
+
+    fn dissolve(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, game_stats: &mut GameStats, t: f32) -> UpdateResult {
+        let link_info = &self.link_info;
+        let jv = game_stats.jv;
+        let state = self.jumper.update(&link_info.spawn, &jv, audio_ts, game_stats);
+
+        if state.finished {
+            link_info.link.set_visible(false);
+            return UpdateResult::Remove;
+        }
+
+        link_info.link.set_pos(&state.pos);
+        link_info.link.set_rot(&state.rot);
+        link_info.link.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_NOTE, t));
+
+        UpdateResult::Keep
     }
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
@@ -2750,6 +2862,11 @@ impl Obj for LinkSlicedObj {
         if self.right { self.link_info.link.set_visible_r(!hidden) } else { self.link_info.link.set_visible_l(!hidden) }
     }
 
+    // Debris isn't a beatmap object, it flies on.
+    fn dissolve(&mut self, audio_ts: f32, ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats, _t: f32) -> UpdateResult {
+        self.update(audio_ts, ts_diff, scene_input, game_stats)
+    }
+
     fn update(&mut self, _audio_ts: f32, ts_diff: f32, _scene_input: &SceneInput, _game_stats: &mut GameStats) -> UpdateResult {
         let link = &self.link_info.link;
 
@@ -2822,7 +2939,6 @@ impl Obj for ArcObj {
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
         let arc_info = &self.arc_info;
-        let jv = game_stats.jv;
 
         // The strips fade out at the player, so the arc is done after its tail.
 
@@ -2860,6 +2976,46 @@ impl Obj for ArcObj {
         };
 
         let attraction = if self.intensity.is_attracting() { 1.0 } else { 0.0 };
+        self.write(audio_ts, game_stats, intensity, &saber_point, attraction);
+        let arc_info = &self.arc_info;
+
+        // Beat Saber: SliderHapticFeedbackInteractionEffect, while attracting the saber vibrates
+        // every frame, if the interaction value (core times effect intensity) is above 0.2.
+
+        if self.intensity.interaction() > ARC_HAPTIC_MIN_INTENSITY && let Some(pose) = [scene_input.pose_l_opt, scene_input.pose_r_opt][arc_info.saber_index] {
+            pose.apply_haptic_preset(HAPTIC_ARC.0, HAPTIC_ARC.1);
+        }
+
+        UpdateResult::Keep
+    }
+
+    // Level failed: the arc moves on (its shader has no cutout, Beat Saber's SliderNoteCrossedStrips
+    // has no ENABLE_CUTOUT), without the saber, and is gone after the dissolve duration.
+    fn dissolve(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, game_stats: &mut GameStats, _t: f32) -> UpdateResult {
+        let arc_info = &self.arc_info;
+
+        if audio_ts > arc_info.tail_ts + 0.1 {
+            arc_info.arc.set_visible(false, arc_info.segments_index);
+            return UpdateResult::Remove;
+        }
+
+        self.intensity.update(audio_ts, arc_info.head_ts);
+        let intensity = self.intensity.color_intensity();
+        self.write(audio_ts, game_stats, intensity, &Vector3::new(0.0, -1000.0, 0.0), 0.0);
+
+        UpdateResult::Keep
+    }
+
+    #[cfg(feature = "test")]
+    fn get_type(&self) -> ObjType {
+        ObjType::Cube
+    }
+}
+
+impl ArcObj {
+    fn write(&self, audio_ts: f32, game_stats: &GameStats, intensity: f32, saber_point: &Vector3<f32>, attraction: f32) {
+        let arc_info = &self.arc_info;
+        let jv = game_stats.jv;
 
         // Beat Saber: the notes (and so the arcs) are moved up/down for the player height.
         let jump_offset_y = game_stats.jump_offset_y;
@@ -2885,20 +3041,6 @@ impl Obj for ArcObj {
                 [saber_point.x, saber_point.y, saber_point.z, attraction],
             ],
         });
-
-        // Beat Saber: SliderHapticFeedbackInteractionEffect, while attracting the saber vibrates
-        // every frame, if the interaction value (core times effect intensity) is above 0.2.
-
-        if self.intensity.interaction() > ARC_HAPTIC_MIN_INTENSITY && let Some(pose) = [scene_input.pose_l_opt, scene_input.pose_r_opt][arc_info.saber_index] {
-            pose.apply_haptic_preset(HAPTIC_ARC.0, HAPTIC_ARC.1);
-        }
-
-        UpdateResult::Keep
-    }
-
-    #[cfg(feature = "test")]
-    fn get_type(&self) -> ObjType {
-        ObjType::Cube
     }
 }
 
@@ -2920,9 +3062,46 @@ impl ObstacleObj {
     }
 }
 
+impl ObstacleObj {
+    // Movement like in Beat Saber (ObstacleController.GetPosForTime): the front arrives at
+    // the player at the start time, the walls are moved up/down for the player height
+    // (jumpOffsetY).
+    fn place(&self, song_time: f32, jv: &nm::JumpValues, game_stats: &GameStats) {
+        let obstacle_info = &self.obstacle_info;
+        let front = jv.obstacle_z(obstacle_info.ts_start, obstacle_info.duration, song_time) + game_stats.head[2];
+        let z = match obstacle_info.clamp_opt {
+            // Beat Saber (GetObstacleSpawnData): the bottom is at least 0.1 m, the top at most 3.1 m.
+            Some((bottom, height)) => {
+                let (y, h) = nm::obstacle_y_height_m(bottom, height, game_stats.jump_offset_y);
+                obstacle_info.obstacle.set_scale(obstacle_info.scale_xy.0, obstacle_info.scale_xy.1, h.max(OBSTACLE_SCALE_MIN));
+                y + 0.5 * h
+            },
+            None => obstacle_info.z + game_stats.jump_offset_y,
+        };
+
+        let pos = Vector3::new(obstacle_info.x, front + obstacle_info.offset_y, z);
+        obstacle_info.obstacle.set_pos(&pos);
+    }
+}
+
 impl Obj for ObstacleObj {
     fn set_hidden(&self, hidden: bool) {
         self.obstacle_info.obstacle.set_visible(!hidden);
+    }
+
+    fn dissolve(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, game_stats: &mut GameStats, t: f32) -> UpdateResult {
+        let obstacle_info = &self.obstacle_info;
+        let jv = obstacle_info.jv_opt.unwrap_or(game_stats.jv);
+
+        if audio_ts > jv.obstacle_end_time(obstacle_info.ts_start, obstacle_info.duration) {
+            obstacle_info.obstacle.set_visible(false);
+            return UpdateResult::Remove;
+        }
+
+        self.place(audio_ts, &jv, game_stats);
+        obstacle_info.obstacle.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_NOTE, t));
+
+        UpdateResult::Keep
     }
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
@@ -2950,19 +3129,7 @@ impl Obj for ObstacleObj {
         // (jumpOffsetY).
 
         let song_time = if !test { audio_ts } else { obstacle_info.ts_start };
-        let front = jv.obstacle_z(obstacle_info.ts_start, obstacle_info.duration, song_time) + game_stats.head[2];
-        let z = match obstacle_info.clamp_opt {
-            // Beat Saber (GetObstacleSpawnData): the bottom is at least 0.1 m, the top at most 3.1 m.
-            Some((bottom, height)) => {
-                let (y, h) = nm::obstacle_y_height_m(bottom, height, game_stats.jump_offset_y);
-                obstacle_info.obstacle.set_scale(obstacle_info.scale_xy.0, obstacle_info.scale_xy.1, h.max(OBSTACLE_SCALE_MIN));
-                y + 0.5 * h
-            },
-            None => obstacle_info.z + game_stats.jump_offset_y,
-        };
-
-        let pos = Vector3::new(obstacle_info.x, front + obstacle_info.offset_y, z);
-        obstacle_info.obstacle.set_pos(&pos);
+        self.place(song_time, &jv, game_stats);
 
         // Saber in the wall like in Beat Saber (ObstacleSaberSparkleEffectManager): rumble,
         // and sparkles where the blade enters the wall.
@@ -3025,6 +3192,22 @@ impl BombObj {
 impl Obj for BombObj {
     fn set_hidden(&self, hidden: bool) {
         self.bomb_info.bomb.set_visible(!hidden);
+    }
+
+    fn dissolve(&mut self, audio_ts: f32, _ts_diff: f32, _scene_input: &SceneInput, game_stats: &mut GameStats, t: f32) -> UpdateResult {
+        let bomb_info = &self.bomb_info;
+        let jv = bomb_info.jv_opt.unwrap_or(game_stats.jv);
+        let state = self.jumper.update(&bomb_info.spawn, &jv, audio_ts, game_stats);
+
+        if state.finished {
+            bomb_info.bomb.set_visible(false);
+            return UpdateResult::Remove;
+        }
+
+        bomb_info.bomb.set_pos(&state.pos);
+        bomb_info.bomb.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_LINEAR, t));
+
+        UpdateResult::Keep
     }
 
     fn update(&mut self, audio_ts: f32, _ts_diff: f32, scene_input: &SceneInput, game_stats: &mut GameStats) -> UpdateResult {
@@ -3694,6 +3877,19 @@ fn obstacle_effect_color(color: &Color) -> [f32; 3] {
 
 #[cfg(test)]
 mod practice_tests {
+    use super::*;
+
+    // Level failed: the cutout follows the transition curves of the prefabs over 1.4 s
+    // (CutoutAnimateEffect), notes and walls ease in, bombs and arcs are linear.
+    #[test]
+    fn dissolve_curves() {
+        assert_eq!(dissolve_cutout(&DISSOLVE_CURVE_NOTE, 0.0), 0.0);
+        assert!((dissolve_cutout(&DISSOLVE_CURVE_NOTE, 0.1484663 * DISSOLVE_DURATION) - 0.30887806).abs() < 1.0e-4);
+        assert!((dissolve_cutout(&DISSOLVE_CURVE_NOTE, DISSOLVE_DURATION) - 1.0).abs() < 1.0e-6);
+        assert_eq!(dissolve_cutout(&DISSOLVE_CURVE_NOTE, 3.0), 1.0);
+        assert!((dissolve_cutout(&DISSOLVE_CURVE_LINEAR, 0.7) - 0.5).abs() < 1.0e-5);
+    }
+
     use super::practice_start_times;
 
     #[test]

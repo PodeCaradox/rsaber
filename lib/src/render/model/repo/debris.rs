@@ -61,7 +61,7 @@ impl ModelFactory for NoteDebrisParam {
     fn create(self, handle: ModelHandle, output_device: OutputDeviceRc, inst_sh_impls: &mut [InstShaderImplType], _ui_manager: UIManagerRc) -> Self::Model {
         for inst_sh_impl in inst_sh_impls.iter_mut() {
             if let InstShaderImplType::NoteDebris(debris) = inst_sh_impl && !debris.has_textures() && let Some((sampler, reflection)) = self.models.get_reflection(&output_device) {
-                let (cutout_sampler, cutout) = create_cutout_texture(&output_device);
+                let (cutout_sampler, cutout) = cutout_noise_texture(&output_device);
                 debris.set_textures(&sampler, &reflection, &cutout_sampler, &cutout);
             }
         }
@@ -149,7 +149,8 @@ impl Model for NoteDebris {
     }
 }
 
-fn create_cutout_texture(output_device: &OutputDeviceRc) -> (Sampler, TextureView) {
+// Also used by the notes and bombs (dissolve when the level failed, see InstNote).
+pub fn cutout_noise_texture(output_device: &OutputDeviceRc) -> (Sampler, TextureView) {
     let size = NOISE_SIZE as usize;
     let mut data = vec![0u8; size * size * size];
 

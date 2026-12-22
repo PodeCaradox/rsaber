@@ -117,6 +117,7 @@ struct Inner {
     rot: Quaternion<f32>,
     rot_l: Quaternion<f32>,
     rot_r: Quaternion<f32>,
+    cutout: f32, // Dissolve when the level failed (Beat Saber: CutoutEffect).
 }
 
 impl ChainLink {
@@ -136,8 +137,16 @@ impl ChainLink {
                 rot: Quaternion::one(),
                 rot_l: Quaternion::one(),
                 rot_r: Quaternion::one(),
+                cutout: 0.0,
             }),
         }
+    }
+
+    // Level failed: the link dissolves (0: none, 1: dissolved), the dot goes at once (Beat
+    // Saber: ColorNoteVisuals hides arrow and circle when the dissolving starts).
+    pub fn set_cutout(&self, cutout: f32) {
+        self.inner.borrow_mut().cutout = cutout;
+        self.handle.set_visible(2, false);
     }
 
     // Ghost notes: the body is not drawn. Call it before set_visible.
@@ -222,7 +231,7 @@ impl Model for ChainLink {
         assert!(inst_index < 2);
 
         let (scale, pos, rot) = self.get_transform(inst_index);
-        InstNoteBuf::fill(&self.param.color, &NOTE_MATERIAL, &scale, &rot, &pos)
+        InstNoteBuf::fill(&self.param.color, &NOTE_MATERIAL, &scale, &rot, &pos).with_cutout(self.inner.borrow().cutout)
     }
 
     fn fill_note_glow(&self, inst_index: u16) -> InstNoteGlowBuf {
