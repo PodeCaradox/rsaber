@@ -378,8 +378,8 @@ mod tests {
         assert!((eval_curve(&LIGHT_INTENSITY_CURVE, 0.15) - 0.7).abs() < 1.0e-5);
         assert_eq!(eval_curve(&LIGHT_INTENSITY_CURVE, 2.0), 0.0);
         assert_eq!(eval_curve(&SPRITE_X_SCALE_CURVE, 0.95), 0.0);
-        // Linear key slopes: y scale 0 -> 20 with slope 20 is linear.
-        assert!((eval_curve(&SPRITE_Y_SCALE_CURVE, 0.5) - 10.0).abs() < 1.0e-4);
+        // Hermite: y scale 0 (out slope 20) -> 20 (in slope 0): 0.125 * 20 + 0.5 * 20 at the middle.
+        assert!((eval_curve(&SPRITE_Y_SCALE_CURVE, 0.5) - 12.5).abs() < 1.0e-4);
     }
 
     #[test]
