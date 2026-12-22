@@ -481,7 +481,7 @@ pub struct PackMat {
 // Surface moved by the spectrum of the song (Beat Saber: Custom/Spectrogram): the vertices move
 // by -(1 - value) * peak * uv.y (model space), the value is entry uv.x * 63 of the spectrogram
 // (index -1, Spectrogram), entry index (SpectrogramRow) or 0 (index -2: not driven).
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct PackSpectrogram {
     pub peak: [f32; 3],
     #[serde(default = "yes")]
