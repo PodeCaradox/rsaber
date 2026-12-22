@@ -127,7 +127,6 @@ impl LightMix {
 
 // Line of a light tube in the bloom pre-pass (Beat Saber: TubeBloomPrePassLight).
 #[derive(Clone, Copy)]
-#[derive(Clone)]
 pub struct Prepass {
     bloom: f32,
     white: f32,
