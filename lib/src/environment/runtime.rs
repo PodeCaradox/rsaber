@@ -6,8 +6,9 @@
 
 use std::rc::Rc;
 
-use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rotation3, Vector3, Zero};
+use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3, Zero};
 
+use crate::environment::carphys::{self, CarPose, CarSim, MovementSim};
 use crate::environment::evswitch::EventSwitches;
 use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
@@ -252,14 +253,19 @@ impl AnimState {
         }
     }
 
-    // scales: local scale per node set by float FX events (FloatLocalScaleEffect).
-    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>) {
+    // scales, positions: local scale and position per node set by float FX events
+    // (FloatLocalScaleEffect, MoveInDirectionEffect).
+    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>, positions_opt: Option<&[Option<Vector3<f32>>]>) {
         for index in 0..self.nodes.len() {
             let node = &self.nodes[index];
             let mut local = node.local;
 
             if let Some(Some(scale)) = scales_opt.and_then(|scales| scales.get(index)) {
                 local.scale = *scale;
+            }
+
+            if let Some(Some(pos)) = positions_opt.and_then(|positions| positions.get(index)) {
+                local.pos = *pos;
             }
 
             // Rotation groups set the local rotation (LightRotationEventHandler, transform mode 0).
@@ -323,6 +329,23 @@ enum GroupAnim {
         events: Box<[(f32, f32)]>, // (ts, value - 4, clamped)
     },
     Rotate(RotateParam),
+    // Index in cars (CarSim): the body, or the front wheels (CarWheel).
+    Car {
+        car: usize,
+        pivot: Vector3<f32>,
+        axis: Vector3<f32>, // Normalized.
+    },
+    CarWheel(usize),
+    StepGroup {
+        step: Vector3<f32>,
+        base: Vector3<f32>,
+        events: Box<[(f32, f32)]>, // (ts, clamped value)
+    },
+    Movement(usize), // Index in movements.
+    Floating {
+        param: [(f32, f32, f32); 3], // (offset, frequency, amplitude) per axis.
+        axes: [Vector3<f32>; 3],
+    },
     Static,
 }
 
@@ -696,6 +719,8 @@ pub struct EnvRuntime {
     glows: Box<[GlowInst]>,
     tubes: Box<[TubeInst]>,
     groups: Box<[GroupAnim]>,
+    cars: Vec<CarSim>,
+    movements: Vec<MovementSim>,
     poses: Vec<GroupPose>, // [group index]
     pairs: Box<[PairParam]>,
     ring_sets: Box<[RingSet]>,
@@ -889,9 +914,58 @@ impl EnvRuntime {
         // Animated groups.
 
         let mut pairs: Vec<PairParam> = Vec::new();
+        let mut cars: Vec<CarSim> = Vec::new();
+        let mut car_of_group: Vec<Option<usize>> = vec![None; pack.groups.len()];
+        let mut movements: Vec<MovementSim> = Vec::new();
+        let plain_events: Vec<(f32, i32, i32)> = events.iter().map(|(ts, event_type, value, _)| (*ts, *event_type, *value)).collect();
 
         let groups = Box::from_iter(pack.groups.iter().enumerate().map(|(group_index, group)| {
             match group {
+                PackGroup::Car(car) => {
+                    let mut seq = 0u32;
+                    let mut random = || {
+                        seq += 1;
+                        pseudo_random(group_index as u32 + 1000, seq)
+                    };
+                    car_of_group[group_index] = Some(cars.len());
+                    cars.push(CarSim::new(car, &plain_events, &mut random));
+                    let axis = to_vec(&car.axis);
+                    GroupAnim::Car {
+                        car: cars.len() - 1,
+                        pivot: to_vec(&car.pivot),
+                        axis: if axis.magnitude2() > 1e-6 { axis.normalize() } else { Vector3::unit_x() },
+                    }
+                },
+                PackGroup::CarWheel { car } => match car_of_group.get(*car as usize).copied().flatten() {
+                    Some(car) => GroupAnim::CarWheel(car),
+                    None => GroupAnim::Static,
+                },
+                PackGroup::StepGroup { event, step, base, clamp, min, max } => GroupAnim::StepGroup {
+                    step: to_vec(step),
+                    base: to_vec(base),
+                    events: Box::from_iter(events.iter().filter(|(_, event_type, _, _)| event_type == event).map(|(ts, _, value, _)| {
+                        let value = if *clamp { (*value).clamp(*min, (*max).max(*min)) } else { *value };
+                        (*ts, value as f32)
+                    })),
+                },
+                PackGroup::Movement { event, speed, offsets } => {
+                    let times: Vec<f32> = events.iter().filter(|(_, event_type, _, _)| event_type == event).map(|(ts, _, _, _)| *ts).collect();
+                    movements.push(MovementSim::new(*speed, offsets, &times));
+                    GroupAnim::Movement(movements.len() - 1)
+                },
+                PackGroup::Floating { amplitude, frequency, axes } => {
+                    // FloatingTransformEffect.Refresh: random offsets (0..2 pi) and values in the ranges.
+                    let r = |i: u32| pseudo_random(group_index as u32 + 2000, i);
+                    let range = |v: &[f32; 2], i: u32| v[0] + (v[1] - v[0]) * r(i);
+                    let param = [0usize, 1, 2].map(|axis| {
+                        let a = axis as u32;
+                        (r(a) * std::f32::consts::TAU, range(&frequency[axis], 3 + a), range(&amplitude[axis], 6 + a))
+                    });
+                    GroupAnim::Floating {
+                        param,
+                        axes: [to_vec(&axes[0]), to_vec(&axes[1]), to_vec(&axes[2])],
+                    }
+                },
                 PackGroup::CarJump { event, values, randomness, min_delay } => {
                     let mut jumps = Vec::new();
                     let mut last_ts = f32::NEG_INFINITY;
@@ -1095,6 +1169,8 @@ impl EnvRuntime {
             glows,
             tubes,
             groups,
+            cars,
+            movements,
             poses: vec![GroupPose::translation(Vector3::zero()); groups_len],
             pairs: pairs.into_boxed_slice(),
             ring_sets,
@@ -1142,6 +1218,14 @@ impl EnvRuntime {
 
         for ring_set in self.ring_sets.iter_mut() {
             ring_set.reset();
+        }
+
+        for car in self.cars.iter_mut() {
+            car.reset();
+        }
+
+        for movement in self.movements.iter_mut() {
+            movement.reset();
         }
 
         for particle_system in self.particle_systems.iter_mut() {
@@ -1277,7 +1361,7 @@ impl EnvRuntime {
         }
 
         if let Some(anim) = &mut self.anim_opt {
-            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]));
+            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]), self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]));
         }
 
         // Moving effects, simulated frame by frame (restart when the time jumps back).
@@ -1319,8 +1403,37 @@ impl EnvRuntime {
 
         // Group transforms.
 
+        let car_poses: Vec<CarPose> = self.cars.iter_mut().map(|car| car.update(ts)).collect();
+        let movement_offsets: Vec<[f32; 3]> = self.movements.iter_mut().map(|movement| movement.update(ts)).collect();
+
         for (group_index, (pose, group)) in self.poses.iter_mut().zip(self.groups.iter()).enumerate() {
             *pose = match group {
+                GroupAnim::Car { car, pivot, axis } => {
+                    let car_pose = car_poses[*car];
+                    GroupPose {
+                        rot: Quaternion::from_axis_angle(*axis, Rad(car_pose.body_angle)),
+                        pivot: *pivot,
+                        offset: Vector3::new(0.0, 0.0, car_pose.body_dy),
+                    }
+                },
+                GroupAnim::CarWheel(car) => GroupPose::translation(Vector3::new(0.0, 0.0, car_poses[*car].wheel_dy)),
+                GroupAnim::StepGroup { step, base, events } => {
+                    // The elements stay at their scene positions until the first tween (an event
+                    // with a next one) runs.
+                    if events.len() >= 2 && events[0].0 <= ts {
+                        GroupPose::translation(*step * smooth_step_at(events, ts) + *base)
+                    } else {
+                        GroupPose::translation(Vector3::zero())
+                    }
+                },
+                GroupAnim::Movement(movement) => {
+                    let o = movement_offsets[*movement];
+                    GroupPose::translation(Vector3::new(o[0], o[1], o[2]))
+                },
+                GroupAnim::Floating { param, axes } => {
+                    let p = carphys::floating_point(param, sim_ts);
+                    GroupPose::translation(axes[0] * p[0] + axes[1] * p[1] + axes[2] * p[2])
+                },
                 GroupAnim::CarJump { jumps } => {
                     let index = jumps.partition_point(|(jump_ts, _)| *jump_ts <= ts);
                     if index > 0 {

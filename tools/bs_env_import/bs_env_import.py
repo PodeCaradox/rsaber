@@ -138,6 +138,10 @@ def qrot(q, v):
     )
 
 
+def qinv(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
 def vadd(a, b):
     return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
@@ -657,7 +661,7 @@ def export_light_groups(scene):
                     entry.update({"group": g["id"], "element": element})
                     if trigger:
                         entry["trigger"] = True
-                    if entry["kind"] == "scale":
+                    if entry["kind"] in ("scale", "move"):
                         add_anim(entry["_node"])
                     fx_targets.append(entry)
 
@@ -682,7 +686,7 @@ def export_light_groups(scene):
     for t in rotation_targets + translation_targets:
         t["node"] = anim_index[id(t.pop("_node"))]
     for t in fx_targets:
-        if t["kind"] == "scale":
+        if t["kind"] in ("scale", "move"):
             t["node"] = anim_index[id(t.pop("_node"))]
 
     def anim_of(node):
@@ -754,6 +758,17 @@ def fx_target_entries(scene, tc, depth=0):
         # Beat Saber: the start scale is the local scale of the last transform (Awake).
         start = to_rs_s(vec3(nodes[-1].tr["m_LocalScale"]))
         return [{"kind": "scale", "_node": n, "scale": [round(c, 6) for c in start], "bounds": _bounds(tc, (1.0, 10.0))} for n in nodes]
+    if cls == "MoveInDirectionEffect":
+        # Local position = start + value * move scale * normalized(start - move origin) (Awake,
+        # Move).
+        n = scene.node_of_pptr(tc, tc.get("_transform"))
+        if n is None:
+            return []
+        start = vec3(n.tr["m_LocalPosition"])
+        d = vsub(start, vec3(tc.get("_moveOrigin", {"x": 0, "y": 0, "z": 0})))
+        length = math.sqrt(sum(c * c for c in d))
+        d = vscale(d, 1.0 / length) if length > 1e-5 else (0.0, 0.0, 0.0)
+        return [{"kind": "move", "_node": n, "start": to_rs_v(start), "dir": to_rs_v(vscale(d, tc.get("_moveScale", 1.0)))}]
     if cls == "SwitchGameObjectArrayEffectTarget":
         options = [(round(o.get("threshold", 0.0), 6), scene.node_of_pptr(tc, o.get("gameObject"))) for o in tc.get("gameObjects", []) if isinstance(o, dict)]
         return [{"kind": "switch", "_options": options}]
@@ -2206,6 +2221,87 @@ def menu_light_switches(scene):
     return res
 
 
+def export_hydraulic_car(scene, node, jump):
+    """A car of Interscope (HydraulicCarJumpEffect, HydraulicCarSuspensionEffect on the car):
+    rigid bodies of the body and the wheels with the spring joints between them. The body moves
+    up and pitches, the wheels move up (constraints of the rigid bodies), see carphys.rs."""
+    body_node = scene.node_of_pptr(jump, jump.get("_rigidbody"))
+    if body_node is None:
+        return None
+    body_rb = next((c for x, c in body_node.comps if x == 54), None)
+    if body_rb is None:
+        return None
+    susp = next((c for x, c in node.comps if x == "HydraulicCarSuspensionEffect"), None)
+    susp_joint = (susp or {}).get("_springJoint", {}).get("m_PathID")
+
+    def local_in_car(n):
+        # Position in the space of the car (the transform of the effect).
+        return qrot(qinv(node.rot), vsub(n.pos, node.pos))
+
+    body_pos = local_in_car(body_node)
+    joints = []
+    wheel_nodes = []
+    for x, j in body_node.comps:
+        if x != 145:
+            continue
+        wn = scene.node_of_pptr(j, j.get("m_ConnectedBody"))
+        wrb = next((c for y, c in wn.comps if y == 54), None) if wn is not None else None
+        if wn is None or wrb is None:
+            continue
+        wp = local_in_car(wn)
+        joints.append({
+            "anchor": [round(c, 5) for c in vec3(j["m_Anchor"])],
+            "connected_anchor": [round(c, 5) for c in vec3(j["m_ConnectedAnchor"])],
+            "spring": round(j.get("m_Spring", 0.0), 5),
+            "damper": round(j.get("m_Damper", 0.0), 5),
+            "min": round(j.get("m_MinDistance", 0.0), 5),
+            "max": round(j.get("m_MaxDistance", 0.0), 5),
+            "tolerance": round(j.get("m_Tolerance", 0.025), 5),
+            "suspension": j.get("__path_id") == susp_joint,
+            "wheel_pos": [round(c, 5) for c in wp],
+            "wheel_mass": round(wrb.get("m_Mass", 1.0), 5),
+            "wheel_radius": round(next((c.get("m_Radius", 0.0) * max(wn.scale) for y, c in wn.comps if y == 135), 0.0), 5),
+            "wheel_drag": round(wrb.get("m_LinearDamping", 0.0), 5),
+        })
+        wheel_nodes.append(wn)
+
+    # The floor collider of the car (BoxCollider): the wheels lie on its top.
+    floor_y = 0.0
+    for n in scene.nodes:
+        if n.parent is node:
+            box = next((c for y, c in n.comps if y == 65), None)
+            if box is not None:
+                floor_y = local_in_car(n)[1] + (box["m_Center"]["y"] + box["m_Size"]["y"] * 0.5) * n.scale[1]
+
+    front_index = max(range(len(joints)), key=lambda i: joints[i]["anchor"][2]) if joints else -1
+    axis = qrot(node.rot, (1, 0, 0))
+    body = {
+        "kind": "car",
+        "jump_event": jump["_event"],
+        "jump_values": list(jump.get("_eventValues", [])),
+        "impulse": round(vec3(jump["_impulse"])[1], 5),
+        "randomness": round(jump.get("_randomness", 0.0), 5),
+        "min_delay": round(jump.get("_minDelayBetweenEvents", 0.0), 5),
+        "force_z": round(vec3(jump.get("_position", {"x": 0, "y": 0, "z": 0}))[2] - body_pos[2], 5),
+        "contract_event": (susp or {}).get("_contractEvent", -1),
+        "contract_values": list((susp or {}).get("_contractEventValues", [])),
+        "contract": round((susp or {}).get("_contractDistance", 0.3), 5),
+        "expand_event": (susp or {}).get("_expandEvent", -1),
+        "expand_values": list((susp or {}).get("_expandEventValues", [])),
+        "expand": round((susp or {}).get("_expandDistance", 0.4), 5),
+        "mass": round(body_rb.get("m_Mass", 1.0), 5),
+        "angular_drag": round(body_rb.get("m_AngularDamping", 0.05), 5),
+        "body_y": round(body_pos[1], 5),
+        "body_z": round(body_pos[2], 5),
+        "floor_y": round(floor_y, 5),
+        "joints": joints,
+        "front": front_index,
+        "pivot": to_rs_v(body_node.pos),
+        "axis": to_rs_v(axis),
+    }
+    return {"body": body, "_body": body_node, "_front": wheel_nodes[front_index] if front_index >= 0 and wheel_nodes[front_index] is not body_node else None}
+
+
 def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     menu = scene_name == MENU_ENV_NAME
     if menu:
@@ -2290,17 +2386,75 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                 light_switch.append(entry)
 
             elif name == "HydraulicCarJumpEffect":
-                body = scene.node_of_pptr(comp, comp.get("_rigidbody"))
-                if body is not None:
+                car = export_hydraulic_car(scene, node, comp)
+                if car is not None:
+                    groups.append(car["body"])
+                    node_group[id(car["_body"])] = len(groups) - 1
+                    if car["_front"] is not None:
+                        groups.append({"kind": "car_wheel", "car": len(groups) - 1})
+                        node_group[id(car["_front"])] = len(groups) - 1
+
+            elif name == "SmoothStepPositionGroupEventEffect":
+                # Element i: local position = i * (movement vector * step size * value + base
+                # offset) (SetPosition), tweened to the next event of the type; the elements stay
+                # where they are until the first event.
+                for index, ptr in enumerate(comp.get("_elements", [])):
+                    en = scene.node_of_pptr(comp, ptr)
+                    if en is None or id(en) in node_group:
+                        continue
+                    prot = en.parent.rot if en.parent else (0, 0, 0, 1)
+                    pscale = en.parent.scale if en.parent else (1, 1, 1)
+                    to_world = lambda v: qrot(prot, vmul(pscale, v))
+                    step = vscale(vec3(comp.get("_movementVector", {"x": 0, "y": 1, "z": 0})), comp.get("_stepSize", 1.0) * index)
+                    base = vsub(vscale(vec3(comp.get("_baseOffset", {"x": 0, "y": 0, "z": 0})), index), vec3(en.tr["m_LocalPosition"]))
                     groups.append({
-                        "kind": "car_jump",
-                        "event": comp["_event"],
-                        "values": list(comp.get("_eventValues", [])),
-                        "strength": round(vec3(comp["_impulse"])[1], 4),
-                        "randomness": round(comp.get("_randomness", 0.0), 4),
-                        "min_delay": round(comp.get("_minDelayBetweenEvents", 0.0), 4),
+                        "kind": "step_group",
+                        "event": comp.get("_event", -1),
+                        "step": to_rs_v(to_world(step)),
+                        "base": to_rs_v(to_world(base)),
+                        "clamp": bool(comp.get("_clampValue", 0)),
+                        "min": int(comp.get("_eventValueMin", 0)),
+                        "max": int(comp.get("_eventValueMax", 1)),
                     })
-                    node_group[id(body)] = len(groups) - 1
+                    node_group[id(en)] = len(groups) - 1
+
+            elif name == "MovementBeatmapEventEffect":
+                # Local position = start + offset; the offset moves to the offset of the movement
+                # data (same type index of the event modulo the count) with LerpUnclamped(cur,
+                # target, fixed dt * speed) per physics step (FixedUpdate).
+                offsets = [vec3(m.get("_localPositionOffset", {"x": 0, "y": 0, "z": 0})) for m in comp.get("_movementData", []) if isinstance(m, dict)]
+                if offsets:
+                    for ptr in comp.get("_transforms", []):
+                        tn = scene.node_of_pptr(comp, ptr)
+                        if tn is None or id(tn) in node_group:
+                            continue
+                        prot = tn.parent.rot if tn.parent else (0, 0, 0, 1)
+                        pscale = tn.parent.scale if tn.parent else (1, 1, 1)
+                        groups.append({
+                            "kind": "movement",
+                            "event": comp.get("_beatmapEventType", -1),
+                            "speed": round(comp.get("_transitionSpeed", 1.0), 5),
+                            "offsets": [to_rs_v(qrot(prot, vmul(pscale, o))) for o in offsets],
+                        })
+                        node_group[id(tn)] = len(groups) - 1
+
+            elif name == "FloatingTransformEffect":
+                # Position = origin + TransformDirection(Scale(point, position multiplier)),
+                # point = sin((offset + t) * frequency) * amplitude per axis (random values from
+                # the ranges, Refresh; Beat Saber takes the max of the z amplitude from x).
+                if id(node) not in node_group and not comp.get("_rotationTransform", {}).get("m_PathID"):
+                    def rng(key):
+                        r = comp.get(key, {"x": 0.1, "y": 0.3})
+                        return [round(r.get("x", 0.1), 5), round(r.get("y", 0.3), 5)]
+                    amp_z = [rng("_zAmplitude")[0], rng("_xAmplitude")[1]]
+                    mul = vec3(comp.get("_positionMultiplier", {"x": 1, "y": 1, "z": 1}))
+                    groups.append({
+                        "kind": "floating",
+                        "amplitude": [rng("_xAmplitude"), rng("_yAmplitude"), amp_z],
+                        "frequency": [rng("_xFrequency"), rng("_yFrequency"), rng("_zFrequency")],
+                        "axes": [to_rs_v(vscale(qrot(node.rot, a), m)) for a, m in (((1, 0, 0), mul[0]), ((0, 1, 0), mul[1]), ((0, 0, 1), mul[2]))],
+                    })
+                    node_group[id(node)] = len(groups) - 1
 
             elif name == "SmoothStepPositionEventEffect":
                 # Position = start + movement vector * step size * (value - 4) in the parent space

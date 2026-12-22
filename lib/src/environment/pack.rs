@@ -653,6 +653,12 @@ pub enum PackFxKind {
         pair: bool,
         options: Vec<PackFxSwitchOption>,
     },
+    // Local position of an animated node: start + dir * value (Beat Saber: MoveInDirectionEffect).
+    Move {
+        node: u32,
+        start: [f32; 3],
+        dir: [f32; 3],
+    },
     // SDF point radius (sqrt): scale * clamp(value, bounds).
     Sdf {
         point: u32,
@@ -943,6 +949,63 @@ pub struct PackLightSwitch {
     pub highlight1_boost: Option<PackColorRef>,
 }
 
+// A spring joint of a hydraulic car between the body and a wheel (positions in the space of the
+// car, Unity axes, y up).
+#[derive(Deserialize, Clone)]
+pub struct PackCarJoint {
+    pub anchor: [f32; 3], // On the body (local).
+    #[serde(default)]
+    pub connected_anchor: [f32; 3], // On the wheel (local).
+    pub spring: f32,
+    pub damper: f32,
+    pub min: f32,
+    pub max: f32,
+    #[serde(default)]
+    pub tolerance: f32,
+    #[serde(default)]
+    pub suspension: bool, // Distance set by the suspension events.
+    pub wheel_pos: [f32; 3],
+    pub wheel_mass: f32,
+    pub wheel_radius: f32,
+    #[serde(default)]
+    pub wheel_drag: f32,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackCar {
+    pub jump_event: i32,
+    #[serde(default)]
+    pub jump_values: Vec<i32>,
+    pub impulse: f32, // Force of the jump (applied in one physics step).
+    #[serde(default)]
+    pub randomness: f32,
+    #[serde(default)]
+    pub min_delay: f32,
+    #[serde(default)]
+    pub force_z: f32, // Position of the jump force relative to the body (forward).
+    #[serde(default = "no_group")]
+    pub contract_event: i32,
+    #[serde(default)]
+    pub contract_values: Vec<i32>,
+    pub contract: f32,
+    #[serde(default = "no_group")]
+    pub expand_event: i32,
+    #[serde(default)]
+    pub expand_values: Vec<i32>,
+    pub expand: f32,
+    pub mass: f32,
+    #[serde(default)]
+    pub angular_drag: f32,
+    pub body_y: f32,
+    pub body_z: f32,
+    pub floor_y: f32,
+    pub joints: Vec<PackCarJoint>,
+    #[serde(default = "no_group")]
+    pub front: i32, // Joint of the front wheels (moved by the group car_wheel).
+    pub pivot: [f32; 3], // World position of the body (rsaber axes).
+    pub axis: [f32; 3], // World direction of the pitch axis (x of the car, rsaber axes).
+}
+
 // Effects which move parts of the environment.
 #[derive(Deserialize)]
 #[serde(tag = "kind")]
@@ -977,6 +1040,44 @@ pub enum PackGroup {
         min: i32,
         #[serde(default = "one_i32")]
         max: i32,
+    },
+    // Hydraulic car of Interscope (HydraulicCarJumpEffect, HydraulicCarSuspensionEffect): rigid
+    // bodies with spring joints, see carphys.rs. The group moves the body.
+    #[serde(rename = "car")]
+    Car(PackCar),
+    // The front wheels of a car (index of the car group).
+    #[serde(rename = "car_wheel")]
+    CarWheel {
+        car: u32,
+    },
+    // Beat Saber: SmoothStepPositionGroupEventEffect, one element: offset step * value + base,
+    // tweened to the next event of the type, no offset before the first event.
+    #[serde(rename = "step_group")]
+    StepGroup {
+        event: i32,
+        step: [f32; 3],
+        base: [f32; 3],
+        #[serde(default)]
+        clamp: bool,
+        #[serde(default)]
+        min: i32,
+        #[serde(default = "one_i32")]
+        max: i32,
+    },
+    // Beat Saber: MovementBeatmapEventEffect, one transform: offsets selected by the same type
+    // index of the event, approached per physics step.
+    #[serde(rename = "movement")]
+    Movement {
+        event: i32,
+        speed: f32,
+        offsets: Vec<[f32; 3]>,
+    },
+    // Beat Saber: FloatingTransformEffect: sine offsets along the axes of the transform.
+    #[serde(rename = "floating")]
+    Floating {
+        amplitude: [[f32; 2]; 3], // Random range per axis.
+        frequency: [[f32; 2]; 3],
+        axes: [[f32; 3]; 3], // World directions of the local axes (times the position multiplier).
     },
     // Rotating lasers (Beat Saber: LightPairRotationEventEffect, LightRotationEventEffect).
     #[serde(rename = "rotate")]
