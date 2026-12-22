@@ -79,6 +79,8 @@ pub struct Pack {
     #[serde(default)]
     pub particles: Vec<PackParticles>,
     #[serde(default)]
+    pub tex_particles: Vec<PackTexParticles>,
+    #[serde(default)]
     pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
     #[serde(default)]
     pub baked: Option<PackBaked>,
@@ -461,6 +463,71 @@ pub struct PackParticles {
     pub intensity: f32,
     #[serde(default)]
     pub square_alpha: bool,
+}
+
+// Particle system with textured quads driven by a light or by events (Beat Saber:
+// ParticleSystemLightWithId, ParticleSystemEventEffect), see TexParticleSystem.
+#[derive(Deserialize, Clone)]
+pub struct PackTexParticles {
+    pub shape: String, // sphere, hemisphere, box (unit cube), rect (unit square, local z 0)
+    pub matrix: [f32; 12], // Shape space (x, y, z) -> world, 3 rows of a 3x4 matrix.
+    pub axes: [f32; 9], // Local space of the system -> world (rotation), 3 rows.
+    #[serde(default = "one")]
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub thickness: f32,
+    #[serde(default)]
+    pub random_dir: f32, // ShapeModule.randomDirectionAmount
+    pub rate: f32,
+    pub max: u32,
+    pub duration: f32,
+    #[serde(default)]
+    pub prewarm: bool,
+    pub life: [f32; 2],
+    pub speed: [f32; 2],
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub roll: [f32; 2], // Start rotation (radians) of billboards.
+    pub color: [f32; 4], // Start color (linear rgb, alpha).
+    #[serde(default)]
+    pub alpha_keys: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub color_keys: Vec<[f32; 4]>,
+    #[serde(default = "one4")]
+    pub tint: [f32; 4],
+    #[serde(default = "one")]
+    pub alpha_mul: f32,
+    pub tex: String,
+    pub quad: [f32; 2], // Size of the quad (local x, z) at the start size 1.
+    pub align: String, // local: rotation of the system (rot), view: facing the eye
+    pub rot: [f32; 4],
+    #[serde(default)]
+    pub boost: [f32; 2], // _BaseColorBoost, threshold
+    #[serde(default)]
+    pub velocity: Option<[[f32; 3]; 2]>, // Velocity over the lifetime: random constant between min and max per axis.
+    #[serde(default)]
+    pub velocity_world: bool,
+    #[serde(default)]
+    pub tiles: Option<[u32; 2]>, // Texture sheet (x, y)
+    #[serde(default)]
+    pub frame: [f32; 2], // Random constant frame (0..1 over the whole sheet)
+    pub driver: PackParticleDriver,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PackParticleDriver {
+    // ParticleSystemLightWithId.ColorWasSet: the start color of all particles is the color of the light.
+    Light { id: i32, intensity: f32, min_alpha: f32, set_color_only: bool },
+    // ParticleSystemEventEffect: colors by the events of a classic light event type.
+    Event {
+        event: i32,
+        on_start: bool,
+        color0: Option<PackColorRef>,
+        color1: Option<PackColorRef>,
+        highlight0: Option<PackColorRef>,
+        highlight1: Option<PackColorRef>,
+    },
 }
 
 // Bloom fog of the environment (Beat Saber: BloomFogEnvironmentParams). Height is world z.
@@ -1247,6 +1314,7 @@ pub struct PackData {
     pub textures_opt: Option<EnvTextureArray>,
     pub noise_opt: Option<EnvNoise3D>,
     pub sprite_textures: Vec<Option<TexData>>, // [sprite light index]
+    pub tex_particle_textures: Vec<Option<TexData>>, // [tex particle system index]
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
 }
@@ -1441,6 +1509,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     // Baked glows with a texture outside of glow_texture_count are not shown (see EnvRuntime).
 
     // Sprites of the player platform (without texture they are not shown).
+    let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
     // Mesh colliders refer to the triangles of colliders.bin (without it they are dropped).
@@ -1471,6 +1540,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         noise_opt,
         glow_opt,
         sprite_textures,
+        tex_particle_textures,
         collider_tris,
     })
 }

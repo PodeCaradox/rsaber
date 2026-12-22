@@ -1416,6 +1416,16 @@ impl InstCustomSaberBuf {
             model_buf: ModelBuf::fill(&Vector3::new(1.0, 1.0, 1.0), model_rot, model_pos),
         }
     }
+
+    // Like fill(), with a model scale (textured particles, see texparticle.rs).
+    pub fn fill_scaled(color: [f32; 4], params: [f32; 4], st: [f32; 4], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            color,
+            params,
+            st,
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
 }
 
 // A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.

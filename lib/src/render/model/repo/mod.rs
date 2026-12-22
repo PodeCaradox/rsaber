@@ -60,6 +60,8 @@ mod saberglow;
 pub use saberglow::*;
 
 mod spritelight;
+mod texparticle;
+pub use texparticle::*;
 pub use spritelight::*;
 
 mod trail;
