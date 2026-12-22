@@ -1263,7 +1263,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     for target in &pack.fx_targets {
         let valid = match &target.kind {
             PackFxKind::Material { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
-            PackFxKind::Scale { node, .. } => (*node as usize) < anim_len,
+            PackFxKind::Scale { node, .. } | PackFxKind::Move { node, .. } => (*node as usize) < anim_len,
             PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
             PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
             PackFxKind::Unknown => true,
