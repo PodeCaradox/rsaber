@@ -75,6 +75,7 @@ pub struct Bomb {
 struct Inner {
     scale: f32,
     pos: Vector3<f32>,
+    cutout: f32,
 }
 
 impl Bomb {
@@ -85,6 +86,7 @@ impl Bomb {
             inner: RefCell::new(Inner {
                 scale: 1.0,
                 pos: Vector3::zero(),
+                cutout: 0.0,
             }),
         }
     }
@@ -100,6 +102,12 @@ impl Bomb {
     pub fn set_pos(&self, pos: &Vector3<f32>) {
         self.inner.borrow_mut().pos = *pos;
     }
+
+    // Dissolve when the level failed (Beat Saber: CutoutEffect, 0: none, 1: dissolved). Only with
+    // the imported model (note shader).
+    pub fn set_cutout(&self, cutout: f32) {
+        self.inner.borrow_mut().cutout = cutout;
+    }
 }
 
 // Beat Saber: BombNoteHD->_SimpleColor (0.251 in gamma space).
@@ -110,7 +118,7 @@ impl Model for Bomb {
         assert!(inst_index == 0);
 
         let inner = self.inner.borrow();
-        InstNoteBuf::fill(&BOMB_NOTE_COLOR, &BOMB_MATERIAL, &Vector3::new(inner.scale, inner.scale, inner.scale), &Quaternion::one(), &inner.pos)
+        InstNoteBuf::fill(&BOMB_NOTE_COLOR, &BOMB_MATERIAL, &Vector3::new(inner.scale, inner.scale, inner.scale), &Quaternion::one(), &inner.pos).with_cutout(inner.cutout)
     }
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {

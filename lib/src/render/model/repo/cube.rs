@@ -164,6 +164,7 @@ struct Inner {
     rot: Quaternion<f32>,
     rot_l: Quaternion<f32>,
     rot_r: Quaternion<f32>,
+    cutout: f32, // Dissolve when the level failed (Beat Saber: CutoutEffect).
 }
 
 // CubeMode variants don't encapsulate any mode specific data, since
@@ -198,7 +199,20 @@ impl Cube {
                 rot: Quaternion::one(),
                 rot_l: Quaternion::one(),
                 rot_r: Quaternion::one(),
+                cutout: 0.0,
             }),
+        }
+    }
+
+    // Level failed: the body dissolves (0: none, 1: dissolved), arrow, dot and glows go at once
+    // (Beat Saber: ColorNoteVisuals.HandleNoteControllerNoteDidStartDissolving hides arrow and circle).
+    pub fn set_cutout(&self, cutout: f32) {
+        self.inner.borrow_mut().cutout = cutout;
+        self.handle.set_visible(2, false);
+        self.handle.set_visible(3, false);
+
+        if self.glows {
+            self.handle.set_visible(4, false);
         }
     }
 
@@ -343,7 +357,7 @@ impl Model for Cube {
         assert!(self.body.contains(&inst_index));
 
         let (scale, pos, rot) = self.get_transform(inst_index);
-        InstNoteBuf::fill(&self.param.body_color, &NOTE_MATERIAL, &scale, &rot, &pos)
+        InstNoteBuf::fill(&self.param.body_color, &NOTE_MATERIAL, &scale, &rot, &pos).with_cutout(self.inner.borrow().cutout)
     }
 
     fn fill_phong_color(&self, inst_index: u16) -> InstPhongColorBuf {

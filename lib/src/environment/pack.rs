@@ -90,6 +90,33 @@ pub struct Pack {
     pub glow_texture_count: u32,
     #[serde(default)]
     pub rect_glows: Vec<PackRectGlow>, // Glowing rectangles of the player platform (RectangleFakeGlow).
+    #[serde(default)]
+    pub sprite_lights: Vec<PackSpriteLight>, // Sprites of the player platform with a light (SpriteLightWithId).
+}
+
+// Beat Saber: SpriteRenderer with SpriteLightWithId (e.g. the feet icon), see the importer.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackSpriteLight {
+    pub tex: String, // Alpha texture ("RTX1") in the pack
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub size: [f32; 2], // [m], in the local xz plane (Unity: xy)
+    pub pivot: [f32; 2],
+    pub color: [f32; 4], // SpriteRenderer.m_Color (sRGB), before the first light event
+    pub light: PackSpriteLightId,
+}
+
+// SpriteLightWithId fields.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackSpriteLightId {
+    pub id: i32,
+    pub intensity: f32,
+    pub min_alpha: f32,
+    pub multiply_color_by_alpha: i32, // 0: no, 1: before the min. alpha, 2: after it
+    pub set_color_only: bool,
+    pub set_alpha_only: bool,
+    pub hide_if_alpha_out_of_range: bool,
+    pub hide_alpha_range: [f32; 2],
 }
 
 // Beat Saber: RectangleFakeGlow (with RectangleFakeGlowLightWithId), see the importer.
@@ -869,6 +896,7 @@ pub struct PackData {
     pub probes: [Option<EnvTexture>; 2], // Cube maps
     pub textures_opt: Option<EnvTextureArray>,
     pub noise_opt: Option<EnvNoise3D>,
+    pub sprite_textures: Vec<Option<TexData>>, // [sprite light index]
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
 }
 
@@ -1028,6 +1056,9 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let glow_opt = pack.glow_texture.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..") && glow_count > 0).and_then(|file| load_tex_r8(&dir.join(file))).map(|tex| (tex, glow_count));
     // Baked glows with a texture outside of glow_texture_count are not shown (see EnvRuntime).
 
+    // Sprites of the player platform (without texture they are not shown).
+    let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
+
     // Texture layers of the surfaces must exist.
 
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
@@ -1047,6 +1078,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         textures_opt,
         noise_opt,
         glow_opt,
+        sprite_textures,
     })
 }
 
