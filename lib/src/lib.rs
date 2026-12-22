@@ -36,6 +36,9 @@ mod modifiers;
 
 mod net;
 
+// Overall player statistics (Beat Saber: PlayerAllOverallStatsData).
+mod playerstats;
+
 pub mod output;
 use output::{Frame, OutputDeviceRc};
 

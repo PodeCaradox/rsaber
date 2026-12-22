@@ -93,6 +93,7 @@ struct Inner {
     xr_waiter: openxr::FrameWaiter,
     xr_stream: openxr::FrameStream<openxr::Vulkan>,
     xr_swapchain: openxr::Swapchain<openxr::Vulkan>,
+    exit_requested: bool, // xrRequestExitSession called (quit from the main menu).
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -928,6 +929,7 @@ impl XROutput {
                 xr_waiter,
                 xr_stream,
                 xr_swapchain,
+                exit_requested: false,
             }),
             xr_space,
             xr_action_set,
@@ -978,6 +980,15 @@ impl XROutput {
         assert!(!matches!(old_state, State::Exit)); // Once exited, no more poll is possible.
 
         self.poll_impl(inner);
+
+        // Quit from the main menu: the runtime ends the session (STOPPING, then EXITING).
+        if crate::scene::quit_requested() && !inner.exit_requested && matches!(inner.state, State::Ready | State::Visible | State::Focused) {
+            inner.exit_requested = true;
+            if self.xr_session.request_exit().is_err() {
+                inner.state = State::Exit;
+            }
+        }
+
         let new_state = inner.state;
 
         match new_state {

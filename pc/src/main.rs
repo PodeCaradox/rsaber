@@ -132,6 +132,11 @@ impl ApplicationHandler for App {
                 }
             },
             WindowEvent::RedrawRequested => {
+                if rsaber_lib::scene::quit_requested() { // "Beenden" in the main menu.
+                    event_loop.exit();
+                    return;
+                }
+
                 // If we are minimized, we can still receive RedrawRequested. Do nothing
                 // in this case.
 

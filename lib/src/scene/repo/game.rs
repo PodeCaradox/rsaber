@@ -430,6 +430,9 @@ struct AudioInfo {
 
 struct Inner {
     start: bool,
+    level_load: Instant, // Beat Saber: Time.timeSinceLevelLoad (SaberActivityCounter).
+    hand_distance: crate::playerstats::HandDistance,
+    stats_recorded: bool, // The level was added to the player statistics.
     #[cfg(feature = "test")]
     start_time: Instant,
     alive_objs: AliveObjs,
@@ -1389,6 +1392,9 @@ impl Game {
 
         let inner = Inner {
             start: true,
+            level_load: Instant::now(),
+            hand_distance: Default::default(),
+            stats_recorded: false,
             #[cfg(feature = "test")]
             start_time: Instant::now(),
             alive_objs: Vec::new(),
@@ -1714,6 +1720,30 @@ impl Game {
         *prev_audio_ts = audio_ts;
     }
 
+    // Beat Saber: SoloFreePlayFlowCoordinator.ProcessLevelCompletionResultsAfterLevelDidFinish,
+    // PlayerAllOverallStatsData.UpdateSoloFreePlayOverallStatsData (cleared, failed, and quit or
+    // restarted from the pause menu).
+    fn record_stats(&self, inner: &mut Inner, end_state: crate::playerstats::LevelEndState) {
+        if inner.stats_recorded {
+            return;
+        }
+        inner.stats_recorded = true;
+
+        let scoring = inner.game_stats.get_scoring();
+        crate::playerstats::update_solo(&crate::playerstats::LevelCompletion {
+            end_state,
+            good_cuts: scoring.good_cuts,
+            bad_cuts: scoring.bad_cuts,
+            missed_cuts: scoring.misses,
+            modified_score: scoring.get_modified_score(self.no_fail),
+            full_combo: scoring.is_full_combo(self.no_fail),
+            end_song_time: inner.prev_audio_ts,
+            song_speed: inner.game_stats.song_speed,
+            hand_distance: inner.hand_distance.total(),
+            total_cut_score: 0,
+        });
+    }
+
     // Results of the level for the menu (like in Beat Saber).
     fn create_results(&self, inner: &Inner) -> LevelResults {
         let scoring = inner.game_stats.get_scoring();
@@ -1915,6 +1945,9 @@ impl Scene for Game {
                     audio_info.handle.pause();
                 }
 
+                let end_state = if inner.failed { crate::playerstats::LevelEndState::Failed } else { crate::playerstats::LevelEndState::Incomplete };
+                self.record_stats(inner, end_state);
+
                 match SongInfo::load(Arc::clone(&self.song_asset_mgr)) {
                     Ok(song_info) => {
                         scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice).with_practice_start_speed(self.practice, self.practice_start, self.practice_speed)).expect("Unable to load scene");
@@ -2065,6 +2098,10 @@ impl Scene for Game {
             Self::update_saber(&self.saber_l, &scene_input.pose_l_opt);
             Self::update_saber(&self.saber_r, &scene_input.pose_r_opt);
 
+            // Hand movement for the player statistics (SaberActivityCounter, handlePos).
+            let hands = [scene_input.pose_l_opt, scene_input.pose_r_opt].map(|pose_opt| pose_opt.filter(|pose| pose.get_render()).map(|pose| { let p = pose.get_pos(); [p.x, p.y, p.z] }));
+            inner.hand_distance.update(inner.level_load.elapsed().as_secs_f32(), hands);
+
             for (saber_fx, pose_opt) in inner.saber_fxs.iter_mut().zip([scene_input.pose_l_opt, scene_input.pose_r_opt]) {
                 saber_fx.update(pose_opt.filter(|pose| pose.get_render()).map(|pose| (pose.get_pos(), pose.get_rot())));
             }
@@ -2149,6 +2186,15 @@ impl Scene for Game {
             if let Some(audio_info) = &self.audio_info_opt {
                 audio_info.handle.pause();
             }
+
+            let end_state = if inner.failed {
+                crate::playerstats::LevelEndState::Failed
+            } else if results {
+                crate::playerstats::LevelEndState::Cleared
+            } else {
+                crate::playerstats::LevelEndState::Incomplete
+            };
+            self.record_stats(inner, end_state);
 
             let menu_param = if results { MenuParam::new().with_results(self.create_results(inner)) } else { MenuParam::new() };
             scene_mgr.load(menu_param).expect("Unable to load scene");

@@ -924,6 +924,57 @@ pub struct Beatmap {
     event_box_groups: Vec<EventBoxGroup>,
     bpm_events: Vec<(f32, f32)>, // BPM changes: (beat, bpm), see BPMInfo::with_bpm_events()
     njs_events: Vec<NjsEvent>,
+    rotation_events: Vec<RotationEvent>, // Only parsed (90/360 degree modes are not implemented yet).
+}
+
+// Spawn rotation event of 90 and 360 degree maps (Beat Saber: SpawnRotationBeatmapEventData).
+// v2: events of type 14 (early) and 15 (late), the value is an index into
+// RotationTimeProcessor._spawnRotations (-60, -45, -30, -15, 15, 30, 45, 60), other values are 0.
+// v3: rotationEvents (b, e: 0 early / 1 late, r: rotation). v4: spawnRotations (b, i) with
+// spawnRotationsData (t: 0 early / 1 late, r: rotation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RotationEvent {
+    pub bpm_pos: f32,
+    pub early: bool, // Applies to the objects at the same time (otherwise after them).
+    pub rotation: f32, // [deg]
+}
+
+const SPAWN_ROTATIONS: [f32; 8] = [-60.0, -45.0, -30.0, -15.0, 15.0, 30.0, 45.0, 60.0];
+
+// RotationTimeProcessor.SpawnRotationForEventValue.
+fn spawn_rotation_for_event_value(value: i32) -> f32 {
+    if (0..SPAWN_ROTATIONS.len() as i32).contains(&value) { SPAWN_ROTATIONS[value as usize] } else { 0.0 }
+}
+
+fn parse_v2_rotation_events(raw_events: &[Value]) -> Vec<RotationEvent> {
+    let mut events: Vec<RotationEvent> = raw_events.iter().filter_map(|raw_event| {
+        let event_type = json_i32_or_0(raw_event, "_type");
+        if event_type != 14 && event_type != 15 {
+            return None;
+        }
+        Some(RotationEvent { bpm_pos: json_f32(raw_event, "_time")?, early: event_type == 14, rotation: spawn_rotation_for_event_value(json_i32_or_0(raw_event, "_value")) })
+    }).collect();
+    events.sort_by(|a, b| a.bpm_pos.total_cmp(&b.bpm_pos));
+    events
+}
+
+fn parse_v3_rotation_events(raw_events: &[Value]) -> Vec<RotationEvent> {
+    let mut events: Vec<RotationEvent> = raw_events.iter().map(|raw_event| RotationEvent {
+        bpm_pos: json_f32(raw_event, "b").unwrap_or(0.0),
+        early: json_i32_or_0(raw_event, "e") == 0,
+        rotation: json_f32(raw_event, "r").unwrap_or(0.0),
+    }).collect();
+    events.sort_by(|a, b| a.bpm_pos.total_cmp(&b.bpm_pos));
+    events
+}
+
+fn parse_v4_rotation_events(raw_events: &[Value], raw_datas: &[Value]) -> Vec<RotationEvent> {
+    let mut events: Vec<RotationEvent> = raw_events.iter().filter_map(|raw_event| {
+        let data = raw_datas.get(json_i32_or_0(raw_event, "i").max(0) as usize)?;
+        Some(RotationEvent { bpm_pos: json_f32(raw_event, "b").unwrap_or(0.0), early: json_i32_or_0(data, "t") == 0, rotation: json_f32(data, "r").unwrap_or(0.0) })
+    }).collect();
+    events.sort_by(|a, b| a.bpm_pos.total_cmp(&b.bpm_pos));
+    events
 }
 
 // Change of the note jump speed (v4.1: njsEvents).
@@ -1182,7 +1233,19 @@ impl Beatmap {
             event_box_groups: Vec::new(),
             bpm_events: Vec::new(),
             njs_events: Vec::new(),
+            rotation_events: Vec::new(),
         }
+    }
+
+    fn with_rotation_events(mut self, rotation_events: Vec<RotationEvent>) -> Self {
+        self.rotation_events = rotation_events;
+        self
+    }
+
+    // Spawn rotations of 90 and 360 degree maps (not used yet).
+    #[allow(dead_code)]
+    pub fn get_rotation_events(&self) -> &[RotationEvent] {
+        &self.rotation_events
     }
 
     fn with_bpm_events(mut self, bpm_events: Vec<(f32, f32)>) -> Self {
@@ -1658,7 +1721,9 @@ impl Beatmap_V2 {
 
         let sliders = parse_v2_sliders(&self.sliders, &notes);
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(Vec::new(), sliders))
+        let rotation_events = parse_v2_rotation_events(&self.events);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(Vec::new(), sliders).with_rotation_events(rotation_events))
     }
 }
 
@@ -1756,6 +1821,8 @@ struct Beatmap_V3 {
     vfx_box_groups: Value,
     #[serde(rename = "_fxEventsCollection", default)]
     fx_events: Value,
+    #[serde(rename = "rotationEvents", default)]
+    rotation_events: Vec<Value>, // Spawn rotations (90/360 degrees), see parse_v3_rotation_events().
 }
 
 impl Beatmap_V3 {
@@ -1872,7 +1939,9 @@ impl Beatmap_V3 {
         });
         let event_box_groups = crate::lightbox::parse_v3(&box_value);
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders).with_event_box_groups(event_box_groups))
+        let rotation_events = parse_v3_rotation_events(&self.rotation_events);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders).with_event_box_groups(event_box_groups).with_rotation_events(rotation_events))
     }
 }
 
@@ -1984,6 +2053,10 @@ struct Beatmap_V4 {
     sliders: Vec<Value>, // Parsed leniently, see parse_v4_sliders().
     #[serde(rename = "arcsData", default)]
     slider_datas: Vec<Value>,
+    #[serde(rename = "spawnRotations", default)]
+    spawn_rotations: Vec<Value>, // Spawn rotations (90/360 degrees), see parse_v4_rotation_events().
+    #[serde(rename = "spawnRotationsData", default)]
+    spawn_rotation_datas: Vec<Value>,
 }
 
 // Element of a data array of a v4 beatmap (None: missing or invalid).
@@ -2049,7 +2122,9 @@ impl Beatmap_V4 {
             })
         }).collect();
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_njs_events(njs_events).with_chains_and_sliders(chains, sliders))
+        let rotation_events = parse_v4_rotation_events(&self.spawn_rotations, &self.spawn_rotation_datas);
+
+        Ok(Beatmap::new(notes, obstacles, bombs).with_njs_events(njs_events).with_chains_and_sliders(chains, sliders).with_rotation_events(rotation_events))
     }
 }
 
@@ -2749,5 +2824,39 @@ fn parse_noodle_pos(values_opt: Option<&[f32]>) -> Result<Option<(f32, f32)>> {
             Ok(Some((values[0], values[1])))
         },
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod rotation_event_tests {
+    use super::*;
+
+    #[test]
+    fn v2_rotation_events_like_beat_saber() {
+        let raw: Vec<Value> = serde_json::from_str(r#"[
+            {"_time": 4.0, "_type": 15, "_value": 7},
+            {"_time": 2.0, "_type": 14, "_value": 0},
+            {"_time": 3.0, "_type": 14, "_value": 9},
+            {"_time": 1.0, "_type": 1, "_value": 3}
+        ]"#).unwrap();
+        let events = parse_v2_rotation_events(&raw);
+        assert_eq!(events, vec![
+            RotationEvent { bpm_pos: 2.0, early: true, rotation: -60.0 },
+            RotationEvent { bpm_pos: 3.0, early: true, rotation: 0.0 }, // Out of the table.
+            RotationEvent { bpm_pos: 4.0, early: false, rotation: 60.0 },
+        ]);
+    }
+
+    #[test]
+    fn v3_and_v4_rotation_events() {
+        let raw: Vec<Value> = serde_json::from_str(r#"[{"b": 8.0, "e": 1, "r": 15.0}, {"b": 2.0, "e": 0, "r": -30.0}]"#).unwrap();
+        assert_eq!(parse_v3_rotation_events(&raw), vec![
+            RotationEvent { bpm_pos: 2.0, early: true, rotation: -30.0 },
+            RotationEvent { bpm_pos: 8.0, early: false, rotation: 15.0 },
+        ]);
+
+        let raw: Vec<Value> = serde_json::from_str(r#"[{"b": 1.0, "i": 1}, {"b": 2.0, "i": 5}]"#).unwrap();
+        let datas: Vec<Value> = serde_json::from_str(r#"[{"t": 0, "r": 45.0}, {"t": 1, "r": -15.0}]"#).unwrap();
+        assert_eq!(parse_v4_rotation_events(&raw, &datas), vec![RotationEvent { bpm_pos: 1.0, early: false, rotation: -15.0 }]);
     }
 }

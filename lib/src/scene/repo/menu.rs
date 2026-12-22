@@ -21,7 +21,7 @@ use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, Sce
 use crate::songdef::{CHAR_STANDARD, SongDifficulty, closest_difficulty_index};
 use crate::songinfo::{SongInfo, ColorScheme, music_volume_for_loudness};
 use crate::settings::{AUDIO_LATENCY_MAX, AUDIO_LATENCY_STEP, EnvEffects, Settings, get_highscore, update_highscore};
-use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowFilterRow, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
+use crate::ui::{LeaderboardWindow, MainMenuSprites, MainMenuWindow, PlayerStatsView, ResultsWindow, SearchWindow, SearchWindowBsPlaylist, SearchWindowCharacteristic, SearchWindowFilterRow, SearchWindowItem, SearchWindowLetter, SearchWindowMode, SearchWindowPack, SearchWindowPlaylist, SearchWindowStats, SettingsModifier, SettingsWindow, UILoop, UIManagerRc, VirtualKeyboardWindow};
 use crate::ui::slintimpl::{self, ComponentHandle as slintimpl_ComponentHandle, Model as slintimpl_Model, WindowUtil as slintimpl_WindowUtil};
 use crate::util::StatsRc;
 
@@ -2079,8 +2079,8 @@ impl Menu {
         let has_results = results_opt.is_some();
 
         let search_window = model_reg.create(window_param);
-        search_window.set_visible(in_solo && !has_results); // Results first (see below).
-        leaderboard_window.set_visible(in_solo && !has_results);
+        search_window.set_visible_animated(in_solo && !has_results); // Results first (see below).
+        leaderboard_window.set_visible_animated(in_solo && !has_results);
         set_screen_size(&search_window, 1600, 800); // MainScreen 160 x 80 units (level selection).
         place_on_screen_cylinder(&search_window, 0.0, SCREEN_HEIGHT);
 
@@ -2169,7 +2169,7 @@ impl Menu {
         });
 
         let results_window = model_reg.create(window_param);
-        results_window.set_visible(has_results);
+        results_window.set_visible_animated(has_results);
         set_screen_size(&results_window, 1600, 800); // MainScreen (StandardLevelResultsViewController 160 x 80 units).
         place_on_screen_cylinder(&results_window, 0.0, SCREEN_HEIGHT);
 
@@ -3876,6 +3876,27 @@ impl Menu {
     // Like the difficulty buttons of Beat Saber.
     // Main menu window like in Beat Saber (own function: keeps Menu::new small for the compiler).
     #[inline(never)]
+    // Tabs of the player statistics: Alle, Kampagne, Solo, Gruppe, Online.
+    fn player_stats_views() -> Vec<PlayerStatsView> {
+        use crate::playerstats::{format_count, format_distance, format_time, OverallStats};
+
+        let stats = crate::playerstats::get();
+        let view = |s: &OverallStats| PlayerStatsView {
+            played: format_count(s.played_levels).into(),
+            cleared: format_count(s.cleared_levels).into(),
+            failed: format_count(s.failed_levels).into(),
+            time: format_time(s.time_played).into(),
+            good_cuts: format_count(s.good_cuts).into(),
+            bad_cuts: format_count(s.bad_cuts).into(),
+            missed: format_count(s.missed_cuts).into(),
+            total_score: format_count(s.total_score).into(),
+            full_combos: format_count(s.full_combos).into(),
+            hand_distance: format_distance(s.hand_distance_travelled).into(),
+        };
+
+        vec![view(&stats.all()), view(&stats.campaign), view(&stats.solo), view(&stats.party), view(&stats.online)]
+    }
+
     fn create_main_menu_window(model_reg: &mut ModelRegistry, main_menu_tx: mailbox::Sender<MainMenuMessage>, in_solo: bool) -> Rc<Window> {
         // Beat Saber's main screen: 160 x 80 UI units (MenuCore/UI/ScreenSystem/ScreenContainer/MainScreen).
         let window_param = WindowParam::new(1600, 800, move || {
@@ -3929,11 +3950,27 @@ impl Menu {
                 }
             });
 
+            // HILFE: the player statistics (PlayerStatisticsViewController), refreshed when opened.
+            window.on_help_opened({
+                let window_weak = window.as_weak();
+
+                move || {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.set_stats(slintimpl::ModelRc::new(slintimpl::VecModel::from(Self::player_stats_views())));
+                    }
+                }
+            });
+
+            // Beat Saber: the exit button quits the game (FadeOutInstant, Application.Quit).
+            window.on_quit_clicked(|| {
+                crate::scene::request_quit();
+            });
+
             window
         });
 
         let main_menu_window = model_reg.create(window_param);
-        main_menu_window.set_visible(!in_solo);
+        main_menu_window.set_visible_animated(!in_solo);
         set_screen_size(&main_menu_window, 1600, 800); // MainScreen 160 x 80 units.
         place_on_screen_cylinder(&main_menu_window, 0.0, SCREEN_HEIGHT);
         main_menu_window
@@ -4117,9 +4154,9 @@ impl Menu {
                 match msg {
                     MainMenuMessage::Solo => {
                         self.main_menu_window.set_visible(false);
-                        self.search_window.set_visible(true);
-                        self.leaderboard_window.set_visible(true);
-                        self.settings_window.set_visible(true);
+                        self.search_window.set_visible_animated(true);
+                        self.leaderboard_window.set_visible_animated(true);
+                        self.settings_window.set_visible_animated(true);
                         self.set_settings_mode(0);
 
                         self.ui_loop.add_callback({
@@ -4134,7 +4171,7 @@ impl Menu {
                     },
                     MainMenuMessage::Settings => {
                         let open = !self.settings_window.is_visible();
-                        self.settings_window.set_visible(open);
+                        self.settings_window.set_visible_animated(open);
                         self.set_settings_mode(1);
 
                         self.ui_loop.add_callback({
@@ -4151,7 +4188,7 @@ impl Menu {
                         self.search_window.set_visible(false);
                         self.leaderboard_window.set_visible(false);
                         self.settings_window.set_visible(false);
-                        self.main_menu_window.set_visible(true);
+                        self.main_menu_window.set_visible_animated(true);
 
                         self.ui_loop.add_callback({
                             let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
@@ -4783,9 +4820,9 @@ impl Scene for Menu {
                     _ => {
                         inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
                         self.results_window.set_visible(false);
-                        self.search_window.set_visible(true);
-                        self.leaderboard_window.set_visible(true);
-                        self.settings_window.set_visible(true);
+                        self.search_window.set_visible_animated(true);
+                        self.leaderboard_window.set_visible_animated(true);
+                        self.settings_window.set_visible_animated(true);
                     },
                 }
             },

@@ -496,6 +496,11 @@ static HIGHSCORES: LazyLock<Mutex<std::collections::HashMap<String, u32>>> = Laz
         .unwrap_or_default())
 });
 
+// Path of a data file next to the settings (e.g. highscores.json, stats.json).
+pub fn get_data_path(file_name: &str) -> Option<PathBuf> {
+    get_path().map(|path| path.with_file_name(file_name))
+}
+
 fn get_highscores_path() -> Option<PathBuf> {
     get_path().map(|path| path.with_file_name("highscores.json"))
 }

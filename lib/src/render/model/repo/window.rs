@@ -84,6 +84,7 @@ pub struct Window {
     sampler_id: SamplerId,
     texture_id: TextureId,
     ui_window: UIWindow,
+    width_px: u32,
     inner: RefCell<Inner>,
 }
 
@@ -93,6 +94,18 @@ struct Inner {
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
     curve_radius: f32,
+    shown_opt: Option<std::time::Instant>, // Start of the present transition (set_visible_animated).
+}
+
+// Present transition of Beat Saber's view controllers (HMUI.ViewControllerTransitionHelpers:
+// DoHorizontalTransition, AnimationCoroutine): 0.4 s, Easing.OutQuart, the canvas alpha goes from
+// 0 to 1 and the view moves in from 2 UI units (moveOffset = 2 x moveOffsetMultiplier) on its x axis.
+pub const PRESENT_TRANSITION_DURATION: f32 = 0.4;
+pub const PRESENT_TRANSITION_OFFSET: f32 = 2.0; // [UI units]
+
+pub fn present_transition(elapsed: f32) -> f32 {
+    let t = (elapsed / PRESENT_TRANSITION_DURATION).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4) // Easing.OutQuart
 }
 
 impl Window {
@@ -123,18 +136,29 @@ impl Window {
             sampler_id,
             texture_id,
             ui_window,
+            width_px: width,
             inner: RefCell::new(Inner {
                 scale: (1.0, 1.0),
                 opacity: 1.0,
                 pos: Vector3::zero(),
                 rot: Quaternion::one(),
                 curve_radius: 0.0,
+                shown_opt: None,
             }),
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
         self.handle.set_visible(0, visible);
+    }
+
+    // Like set_visible(), but a window that becomes visible fades and moves in like a Beat Saber
+    // view controller (present transition, see present_transition()).
+    pub fn set_visible_animated(&self, visible: bool) {
+        if visible && !self.is_visible() {
+            self.inner.borrow_mut().shown_opt = Some(std::time::Instant::now());
+        }
+        self.set_visible(visible);
     }
 
     pub fn is_visible(&self) -> bool {
@@ -278,6 +302,30 @@ impl Model for Window {
         let inner = self.inner.borrow();
         // The window is flat (y = 0), so the y scale carries the opacity to the shader.
 
-        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, inner.opacity, inner.scale.1), &inner.rot, &inner.pos, inner.curve_radius)
+        let (opacity, pos) = match inner.shown_opt {
+            Some(shown) => {
+                let p = present_transition(shown.elapsed().as_secs_f32());
+                // 2 UI units = 2 x 10 px of the window texture along the window's x axis.
+                let px_size = inner.scale.0 / self.width_px.max(1) as f32;
+                let offset = inner.rot * Vector3::new(PRESENT_TRANSITION_OFFSET * 10.0 * px_size * (1.0 - p), 0.0, 0.0);
+                (inner.opacity * p, inner.pos + offset)
+            },
+            None => (inner.opacity, inner.pos),
+        };
+
+        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, opacity, inner.scale.1), &inner.rot, &pos, inner.curve_radius)
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn present_transition_like_beat_saber() {
+        assert_eq!(present_transition(0.0), 0.0);
+        assert!((present_transition(0.2) - (1.0 - 0.5f32.powi(4))).abs() < 1.0e-6); // OutQuart at half time.
+        assert_eq!(present_transition(0.4), 1.0);
+        assert_eq!(present_transition(1.0), 1.0);
     }
 }

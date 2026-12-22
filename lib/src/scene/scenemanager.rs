@@ -15,6 +15,19 @@ use crate::render::RenderGraph;
 use crate::ui::{UIManager, UIManagerRc, UISubr};
 use crate::util::StatsRc;
 
+// Quit of the application, requested by the "Beenden" button of the main menu (Beat Saber:
+// MainFlowCoordinator.HandleMainMenuViewControllerDidFinish, quit: FadeOutInstant and
+// Application.Quit). The outputs end their main loop when it is set.
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_quit() {
+    QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn quit_requested() -> bool {
+    QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub trait SceneFactory {
     type Scene: Scene + 'static;
     type Error;
