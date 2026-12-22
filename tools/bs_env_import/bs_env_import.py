@@ -2084,8 +2084,10 @@ def all_scene_names(bundle_dir):
 # and the fog ring are drawn by rsaber itself (they change with the menu lights).
 MENU_ENV_NAME = "MenuEnvironment"
 MENU_ENV_ROOTS = ("DefaultMenuEnvironment", "MenuEnvironmentCore", "DustPS")
-# The logo is drawn by rsaber's main menu window (ui/logo.png, see export_logo).
-MENU_ENV_SKIP = ("BasicMenuGround", "MenuFogRing", "MenuFogRing (1)", "Logo")
+# The logo (DefaultMenuEnvironment/Logo: sprites, neon tubes, the flickering E with sparks) is part
+# of the pack (see export_platform and export_logo_flicker); ui/logo.png (export_logo) stays the
+# 2D fallback of rsaber's main menu window.
+MENU_ENV_SKIP = ("BasicMenuGround", "MenuFogRing", "MenuFogRing (1)")
 # Light ids of the menu tubes without id (the neon letters of the logo): static colors.
 MENU_STATIC_LIGHT_ID = 1000
 
@@ -2280,6 +2282,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             static_switches.append(static_light_switch(light_id, (c["r"], c["g"], c["b"]), comp.get("_colorAlphaMultiplier", 1.0) * c.get("a", 1.0)))
             t = tube_entry(node, comp, node.pos, node.rot, node.scale, light_id)
             if t is not None:
+                # The neon tubes of the logo have a MeshRenderer but no MeshFilter: Beat Saber draws
+                # nothing for them, they only light the bloom pre-pass (the glow in the fog).
+                if not any(name == CLASS_MESHFILTER for name, _ in node.comps):
+                    t["mesh"] = False
                 tubes.append(t)
                 tube_nodes.append(node)
 
@@ -2476,11 +2482,16 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     noise_file = scene.noise3d.write(pack_dir)
     if noise_file is not None:
         pack["noise3d"] = noise_file
-    rect_glows, sprite_lights = export_platform(scene, pack_dir)
+    logo_sprites = {} if menu else None
+    rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites)
     if rect_glows:
         pack["rect_glows"] = rect_glows
     if sprite_lights:
         pack["sprite_lights"] = sprite_lights
+    if menu:
+        flicker = export_logo_flicker(scene, static_tube_ids, logo_sprites)
+        if flicker is not None:
+            pack["flicker"] = flicker
     glow_atlas = write_glow_textures(pack_dir)
     if glow_atlas is not None:
         pack["glow_texture"], pack["glow_texture_count"] = glow_atlas
@@ -2499,7 +2510,98 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
 # --- Player platform: rectangle glow and sprites with a light -----------------
 
-def export_platform(scene, pack_dir):
+def _cone_sparks(scene, node):
+    """Particle system of the sparks of the flickering E (EFlickering/SparksUp, SparksDown):
+    emitted by FlickeringNeonSign only (ParticleSystem.Emit), cone shape, material Sparkle."""
+    ps = next((c for x, c in node.comps if x == 198), None)
+    psr = next((c for x, c in node.comps if x == 199), None)
+    if ps is None or psr is None or not psr.get("m_Enabled", 1):
+        return None
+    init, shape = ps.get("InitialModule", {}), ps.get("ShapeModule", {})
+    if not shape.get("enabled") or shape.get("type") != 4:  # Cone (emitted from the base)
+        return None
+    life, speed, size = _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
+    start = init.get("startColor", {})
+    if None in (life, speed, size) or start.get("minMaxState", 0) != 0:
+        return None
+    color = start.get("maxColor", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+    alpha_keys = []
+    col_module = ps.get("ColorModule", {})
+    if col_module.get("enabled"):
+        grad = col_module.get("gradient", {})
+        if grad.get("minMaxState") == 1:
+            alpha_keys, _ = _gradient_keys(grad.get("maxGradient", {}))
+    srot = qmul(node.rot, _euler_q(shape.get("m_Rotation", {})))
+    return {
+        "pos": to_rs_v(node.pos),
+        "dir": to_rs_v(qrot(srot, (0.0, 0.0, 1.0))),  # Cone axis (Unity: local +z)
+        "angle": round(shape.get("angle", 25.0), 5),
+        "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+        "life": [round(life[0], 5), round(life[1], 5)],
+        "speed": [round(speed[0], 5), round(speed[1], 5)],
+        "size": round(size[1], 5),
+        "gravity": round(init.get("gravityModifier", {}).get("scalar", 0.0) * 9.81, 5),
+        "color": [round(color[k], 5) for k in "rgba"],  # sRGB, used as it is (particle renderer)
+        "alpha_keys": [[round(t, 5), round(a, 5)] for t, a in alpha_keys],
+        "velocity_scale": round(psr.get("m_VelocityScale", 0.0), 5),
+        "length_scale": round(psr.get("m_LengthScale", 1.0), 5),
+    }
+
+
+def export_logo_flicker(scene, static_tube_ids, logo_sprites):
+    """The flickering E of the menu logo (FlickeringNeonSign): its tube light (static light id), its
+    sprite (index in sprite_lights), the delays and the spark particle systems (2..7 particles each
+    when the E turns on, Random.Range(2, 8))."""
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "FlickeringNeonSign":
+                continue
+            sprite_node = scene.node_of_pptr(comp, comp.get("_flickeringSprite"))
+            light_node = scene.node_of_pptr(comp, comp.get("_light"))
+            if sprite_node is None or light_node is None or id(sprite_node) not in logo_sprites or id(light_node) not in static_tube_ids:
+                return None
+            sparks = []
+            for pptr in comp.get("_particleSystems", []):
+                pn = scene.node_of_pptr(comp, pptr)
+                spec = _cone_sparks(scene, pn) if pn is not None else None
+                if spec is not None:
+                    sparks.append(spec)
+            return {
+                "light_id": static_tube_ids[id(light_node)],
+                "sprite": logo_sprites[id(sprite_node)],
+                "on_delay": [round(comp.get("_minOnDelay", 0.05), 5), round(comp.get("_maxOnDelay", 0.4), 5)],
+                "off_delay": [round(comp.get("_minOffDelay", 0.05), 5), round(comp.get("_maxOffDelay", 0.4), 5)],
+                "emit": [2, 7],
+                "sparks": sparks,
+            }
+    return None
+
+
+def _in_logo(node):
+    while node is not None:
+        if node.name == "Logo":
+            return True
+        node = node.parent
+    return False
+
+
+def _sprite_blend(scene, sr):
+    """Blending of a sprite (Custom/CustomParticles): "add" (blend One One, e.g. AfterGeometrySprite
+    of the logo) with the white boost (_WHITEBOOSTTYPE_ALWAYS: _BaseColorBoost, threshold) or
+    "premul" (One OneMinusSrcAlpha, e.g. NoGlowNoFogSprite)."""
+    mats = sr.get("m_Materials") or []
+    mat = sr["__file"].deref(mats[0]) if mats else None
+    if mat is None:
+        return "premul", None
+    floats = mat_props(mat, "m_Floats")
+    blend = "add" if floats.get("_BlendDstFactor", 10.0) == 1.0 else "premul"
+    boost = None
+    if "_WHITEBOOSTTYPE_ALWAYS" in material_keywords(mat):
+        boost = [round(floats.get("_BaseColorBoost", 1.0), 5), round(floats.get("_BaseColorBoostThreshold", 0.1), 5)]
+    return blend, boost
+
+
+def export_platform(scene, pack_dir, logo_sprites=None):
     """Glowing rectangle around the platform and sprites lit by a light (PlayersPlace of most
     environments):
     - rect_glows: RectangleFakeGlow (Custom/ParametricBoxFakeGlow, texture ObstacleFakeGlow like the
@@ -2535,7 +2637,11 @@ def export_platform(scene, pack_dir):
             rect_glows.append(entry)
 
         light = comps.get("SpriteLightWithId")
-        if light is not None and light.get("_ID", -1) >= 0:
+        if light is not None and light.get("_ID", -1) < 0:
+            light = None
+        # Without a light: the sprites of the menu logo (static colors, see export_logo_flicker).
+        plain = light is None and logo_sprites is not None and CLASS_SPRITERENDERER in comps and _in_logo(node)
+        if light is not None or plain:
             sr = None
             for c in node.go["m_Component"]:
                 comp = node.go["__file"].deref(c["component"])
@@ -2560,7 +2666,7 @@ def export_platform(scene, pack_dir):
             ppu = sprite.get("m_PixelsToUnits", 100.0)
             pivot = sprite.get("m_Pivot", {"x": 0.5, "y": 0.5})
             col = sr.get("m_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
-            sprite_lights.append({
+            entry = {
                 "tex": name + ".tex",
                 "pos": to_rs_v(node.pos),
                 "rot": to_rs_q(node.rot),
@@ -2568,7 +2674,17 @@ def export_platform(scene, pack_dir):
                 "size": [round(rect["width"] / ppu * node.scale[0], 5), round(rect["height"] / ppu * node.scale[1], 5)],
                 "pivot": [round(pivot["x"], 5), round(pivot["y"], 5)],
                 "color": [round(col[k], 5) for k in ("r", "g", "b", "a")],
-                "light": {
+            }
+            blend, boost = _sprite_blend(scene, sr)
+            if blend != "premul":
+                entry["blend"] = blend
+            if boost is not None:
+                entry["boost"] = boost
+            if plain:
+                logo_sprites[id(node)] = len(sprite_lights)
+                sprite_lights.append(entry)
+                continue
+            entry["light"] = {
                     "id": light["_ID"],
                     "intensity": round(light.get("_intensity", 1.0), 5),
                     "min_alpha": round(light.get("_minAlpha", 0.0), 5),
@@ -2577,8 +2693,8 @@ def export_platform(scene, pack_dir):
                     "set_alpha_only": bool(light.get("_setAlphaOnly", 0)),
                     "hide_if_alpha_out_of_range": bool(light.get("_hideIfAlphaOutOfRange", 0)),
                     "hide_alpha_range": [round(light.get("_hideAlphaRangeMin", 0.0), 5), round(light.get("_hideAlphaRangeMax", 1.0), 5)],
-                },
-            })
+            }
+            sprite_lights.append(entry)
 
     return rect_glows, sprite_lights
 

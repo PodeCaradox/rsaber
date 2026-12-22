@@ -6,6 +6,10 @@
 // rgb = _Color * vertex color * a. Drawn with the premultiplied alpha blending of the custom
 // sabers (see pn_customsaber.wgsl, mask texture mode): the texture is squared when it is
 // uploaded and the alpha of the color is squared, so a = (alpha * texture)^2.
+//
+// The sprites of the menu logo (material AfterGeometrySprite: blend One One, _WHITEBOOSTTYPE_ALWAYS)
+// are added to the frame: rgb = color * a + a^2 * _BaseColorBoost - threshold (clamped), see the
+// additive mode of pn_customsaber.wgsl.
 
 use std::cell::RefCell;
 
@@ -95,6 +99,8 @@ impl ModelFactory for SpriteLightParam {
             handle,
             inner: RefCell::new(Inner {
                 color: [1.0; 4],
+                additive: false,
+                boost: [0.0, 0.0],
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
             }),
@@ -109,6 +115,8 @@ pub struct SpriteLight {
 
 struct Inner {
     color: [f32; 4], // rgb (linear), alpha (not squared)
+    additive: bool, // Blend One One with the white boost
+    boost: [f32; 2], // _BaseColorBoost, threshold
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
 }
@@ -123,6 +131,13 @@ impl SpriteLight {
     // Color of the sprite renderer: rgb (linear), alpha (the vertex alpha of Beat Saber).
     pub fn set_color(&self, color: [f32; 4]) {
         self.inner.borrow_mut().color = color;
+    }
+
+    // Added to the frame with the white boost (_BaseColorBoost, threshold), otherwise premultiplied.
+    pub fn set_blend(&self, additive: bool, boost: [f32; 2]) {
+        let mut inner = self.inner.borrow_mut();
+        inner.additive = additive;
+        inner.boost = boost;
     }
 
     pub fn set_transform(&self, rot: &Quaternion<f32>, pos: &Vector3<f32>) {
@@ -144,8 +159,9 @@ impl Model for SpriteLight {
         let c = inner.color;
         let a = c[3].clamp(0.0, 1.0);
 
-        // Not lit, no matcap, mask texture, not opaque.
-        InstCustomSaberBuf::fill([c[0], c[1], c[2], a * a], [0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0], &inner.rot, &inner.pos)
+        // Not lit, no matcap, mask texture, not opaque; additive: the white boost in x, y and mode 2.
+        let params = if inner.additive { [inner.boost[0], inner.boost[1], 2.0, 0.0] } else { [0.0, 0.0, 1.0, 0.0] };
+        InstCustomSaberBuf::fill([c[0], c[1], c[2], a * a], params, [1.0, 1.0, 0.0, 0.0], &inner.rot, &inner.pos)
     }
 }
 

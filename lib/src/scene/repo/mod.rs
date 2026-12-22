@@ -35,6 +35,8 @@ mod pausefx;
 
 mod results;
 
+mod logofx;
+
 mod menu;
 pub use menu::*;
 

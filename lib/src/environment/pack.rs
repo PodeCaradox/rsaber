@@ -91,7 +91,52 @@ pub struct Pack {
     #[serde(default)]
     pub rect_glows: Vec<PackRectGlow>, // Glowing rectangles of the player platform (RectangleFakeGlow).
     #[serde(default)]
-    pub sprite_lights: Vec<PackSpriteLight>, // Sprites of the player platform with a light (SpriteLightWithId).
+    pub sprite_lights: Vec<PackSpriteLight>, // Sprites of the player platform with a light (SpriteLightWithId), the sprites of the menu logo.
+    #[serde(default)]
+    pub flicker: Option<PackFlicker>, // The flickering E of the menu logo (FlickeringNeonSign).
+}
+
+// Beat Saber: FlickeringNeonSign (menu logo, the E): on for on_delay, off for off_delay (random);
+// off: the color of the light and of the sprite black, the sprite with the material
+// AfterGeometryNoGlowSprite. When it turns on, each spark particle system emits emit[0]..=emit[1]
+// particles.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackFlicker {
+    pub light_id: i32, // Light of the tube (static light switch)
+    pub sprite: usize, // Index in sprite_lights
+    pub on_delay: [f32; 2], // [s]
+    pub off_delay: [f32; 2], // [s]
+    pub emit: [u32; 2],
+    #[serde(default)]
+    pub sparks: Vec<PackSparks>,
+}
+
+// Particle system of sparks emitted from the base of a cone (Beat Saber: ParticleSystem with the
+// material Sparkle, stretched billboards).
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackSparks {
+    pub pos: [f32; 3],
+    pub dir: [f32; 3], // Axis of the cone
+    pub angle: f32, // [deg]
+    pub radius: f32, // [m]
+    pub life: [f32; 2], // [s]
+    pub speed: [f32; 2], // [m/s]
+    pub size: f32, // [m]
+    pub gravity: f32, // [m/s^2]
+    pub color: [f32; 4], // sRGB, used as it is
+    #[serde(default)]
+    pub alpha_keys: Vec<[f32; 2]>, // Alpha over the lifetime (time, alpha)
+    pub velocity_scale: f32,
+    pub length_scale: f32,
+}
+
+// Blending of a sprite (Custom/CustomParticles).
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SpriteBlend {
+    #[default]
+    Premul, // One OneMinusSrcAlpha (e.g. NoGlowNoFogSprite)
+    Add, // One One (e.g. AfterGeometrySprite of the logo)
 }
 
 // Beat Saber: SpriteRenderer with SpriteLightWithId (e.g. the feet icon), see the importer.
@@ -103,7 +148,12 @@ pub struct PackSpriteLight {
     pub size: [f32; 2], // [m], in the local xz plane (Unity: xy)
     pub pivot: [f32; 2],
     pub color: [f32; 4], // SpriteRenderer.m_Color (sRGB), before the first light event
-    pub light: PackSpriteLightId,
+    #[serde(default)]
+    pub light: Option<PackSpriteLightId>, // None: static color (the menu logo)
+    #[serde(default)]
+    pub blend: SpriteBlend,
+    #[serde(default)]
+    pub boost: Option<[f32; 2]>, // White boost (_WHITEBOOSTTYPE_ALWAYS): _BaseColorBoost, threshold
 }
 
 // SpriteLightWithId fields.
@@ -741,6 +791,8 @@ pub struct PackTube {
     pub baked_glow: Option<PackBakedGlow>,
     #[serde(default = "yes")]
     pub core: bool, // Tube core (Beat Saber: ParametricBoxController), otherwise only the baked glow.
+    #[serde(default = "yes")]
+    pub mesh: bool, // false: nothing drawn, only the line in the bloom pre-pass (the neon of the menu logo)
 }
 
 // Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite, a
@@ -1123,4 +1175,30 @@ pub fn load_tex_r8(path: &Path) -> Option<TexData> {
         mip_count,
         data,
     })
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::*;
+
+    #[test]
+    fn logo_sprite_and_flicker() {
+        // As written by the importer for the menu logo: a sprite without a light, added with the
+        // white boost, and the flickering E.
+        let sprite: PackSpriteLight = serde_json::from_str(r#"{"tex": "sprite_logoe.tex", "pos": [0, 26.1, 19], "rot": [0, 0, 0, 1], "size": [5.8, 5.8], "pivot": [0.5, 0.5], "color": [1, 0, 0, 1], "blend": "add", "boost": [1.0, 0.1]}"#).unwrap();
+        assert!(sprite.light.is_none());
+        assert_eq!(sprite.blend, SpriteBlend::Add);
+        assert_eq!(sprite.boost, Some([1.0, 0.1]));
+
+        let feet: PackSpriteLight = serde_json::from_str(r#"{"tex": "sprite_feeticon.tex", "pos": [0, 0, 0], "rot": [0, 0, 0, 1], "size": [1, 1], "pivot": [0.5, 0.5], "color": [1, 1, 1, 1], "light": {"id": 5, "intensity": 1, "min_alpha": 0, "multiply_color_by_alpha": 0, "set_color_only": false, "set_alpha_only": false, "hide_if_alpha_out_of_range": false, "hide_alpha_range": [0, 1]}}"#).unwrap();
+        assert_eq!(feet.blend, SpriteBlend::Premul);
+        assert_eq!(feet.light.map(|light| light.id), Some(5));
+
+        let flicker: PackFlicker = serde_json::from_str(r#"{"light_id": 1004, "sprite": 2, "on_delay": [0.05, 0.8], "off_delay": [0.05, 0.15], "emit": [2, 7], "sparks": [{"pos": [0, 26, 20], "dir": [-0.7, 0, 0.7], "angle": 75, "radius": 0.01, "life": [0.2, 0.4], "speed": [5, 10], "size": 0.05, "gravity": 9.81, "color": [1, 0.03, 0.03, 1], "alpha_keys": [[0, 1], [1, 0]], "velocity_scale": 0.07, "length_scale": 0.5}]}"#).unwrap();
+        assert_eq!(flicker.sparks.len(), 1);
+        assert_eq!(flicker.emit, [2, 7]);
+
+        let tube: PackTube = serde_json::from_str(r#"{"light_id": 1003, "pos": [0, 26, 14.8], "rot": [0, 0, 0, 1], "length": 11.95, "width": 1.2, "mesh": false}"#).unwrap();
+        assert!(!tube.mesh);
+    }
 }
