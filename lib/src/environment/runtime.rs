@@ -998,6 +998,16 @@ impl EnvRuntime {
         }
     }
 
+    // State (rgb, alpha) of a light id after the last update (black, if no light of the
+    // environment has it). Beat Saber: lights of the game scene with an id, e.g. the beat lines
+    // (BeatLine, id 5), get the color of the environment's light events.
+    pub fn light_state(&self, light_id: i32) -> Rgba {
+        match self.slots.binary_search(&light_id) {
+            Ok(slot) => self.states[slot],
+            Err(_) => [0.0; 4],
+        }
+    }
+
     pub fn update(&mut self, ts: f32) {
         // After the level failed the events of the map stop (their time stays), the simulation
         // (rings) goes on.

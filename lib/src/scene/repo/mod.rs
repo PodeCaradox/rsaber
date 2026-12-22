@@ -13,6 +13,8 @@ use crate::util::StatsRc;
 mod game;
 pub use game::*;
 
+mod beatfx;
+
 mod bombfx;
 
 mod burnfx;
