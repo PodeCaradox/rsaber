@@ -12,7 +12,7 @@ use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{Pack, PackAnimNode, PackData, PackGroup, PackMat, PackRingSet, PackTube};
+use crate::environment::pack::{Pack, PackAnimNode, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
 use crate::environment::particles::ParticleSystem;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
@@ -603,7 +603,8 @@ impl RingSet {
 // Sprite of the player platform with a light (Beat Saber: SpriteLightWithId).
 struct SpriteLightInst {
     model: Rc<SpriteLight>,
-    light: crate::environment::pack::PackSpriteLightId,
+    light_opt: Option<crate::environment::pack::PackSpriteLightId>, // None: static color (menu logo)
+    additive: bool, // Blend One One (with the white boost, see SpriteLight)
     base: [f32; 4], // Color of the renderer (linear rgb), until the light is set.
     set: std::cell::Cell<bool>, // The light was on once.
     rgb: std::cell::Cell<[f32; 3]>, // Last color of the light (linear).
@@ -635,6 +636,15 @@ fn sprite_light_color(light: &crate::environment::pack::PackSpriteLightId, rende
     ([srgb_to_linear(out[0]), srgb_to_linear(out[1]), srgb_to_linear(out[2]), out[3]], visible_opt)
 }
 
+// The flickering E of the menu logo (Beat Saber: FlickeringNeonSign), switched by the menu.
+struct FlickerInst {
+    pack: crate::environment::pack::PackFlicker,
+    slot_opt: Option<usize>, // Light of the tube
+    sprite: usize, // Index in sprite_lights
+    boost: [f32; 2], // White boost of the sprite when on
+    off: std::cell::Cell<bool>,
+}
+
 struct RectGlowInst {
     model: Rc<RectGlow>,
     light_opt: Option<(i32, f32, f32)>,
@@ -662,6 +672,7 @@ pub struct EnvRuntime {
     particle_systems: Box<[ParticleSystem]>,
     rect_glows: Box<[RectGlowInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
+    flicker_opt: Option<FlickerInst>,
 
     // Simulation state.
     rotate_states: Vec<RotateState>, // [group index]
@@ -675,6 +686,18 @@ pub struct EnvRuntime {
 }
 
 impl EnvRuntime {
+    // The flickering E of the menu logo (FlickeringNeonSign), None without it.
+    pub fn flicker(&self) -> Option<&PackFlicker> {
+        self.flicker_opt.as_ref().map(|flicker| &flicker.pack)
+    }
+
+    // Switches the flickering E of the menu logo (light and sprite), see FlickeringNeonSign.SetOn.
+    pub fn set_flicker_on(&self, on: bool) {
+        if let Some(flicker) = &self.flicker_opt {
+            flicker.off.set(!on);
+        }
+    }
+
     // events: (ts, event type, value, float value), sorted by ts.
     // event_box_groups: light group events of the map, beat_to_time: beat -> ts.
     pub fn new(
@@ -809,7 +832,7 @@ impl EnvRuntime {
 
             TubeInst {
                 model,
-                core: tube.core || glow_opt.is_none(),
+                core: tube.mesh && (tube.core || glow_opt.is_none()),
                 glow_opt,
                 prepass: Prepass::new(tube),
                 slot_opt: get_slot(tube.light_id),
@@ -988,9 +1011,20 @@ impl EnvRuntime {
             let c = sprite.color;
             let base = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
             model.set_color(base);
+            let additive = sprite.blend == SpriteBlend::Add;
+            model.set_blend(additive, sprite.boost.unwrap_or([0.0, 0.0]));
             model.set_visible(true);
-            Some(SpriteLightInst { model, light: sprite.light.clone(), base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
+            Some(SpriteLightInst { model, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]) })
         }).collect();
+
+        // The flickering E of the menu logo.
+        let flicker_opt = pack.flicker.as_ref().filter(|flicker| flicker.sprite < sprite_lights.len()).map(|flicker| FlickerInst {
+            pack: flicker.clone(),
+            slot_opt: get_slot(flicker.light_id),
+            sprite: flicker.sprite,
+            boost: pack.sprite_lights.get(flicker.sprite).and_then(|sprite| sprite.boost).unwrap_or([0.0, 0.0]),
+            off: std::cell::Cell::new(false),
+        });
 
         let slots_len = slots.len();
         let groups_len = groups.len();
@@ -1016,6 +1050,7 @@ impl EnvRuntime {
             particle_systems,
             rect_glows,
             sprite_lights,
+            flicker_opt,
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
             event_index: 0,
@@ -1111,15 +1146,26 @@ impl EnvRuntime {
         // Sprites with a light: SpriteLightWithId.ColorWasSet. Like the glowing rectangles, a light
         // that is off keeps its color; until the light was on, the sprite keeps the color of its
         // renderer.
-        for sprite in self.sprite_lights.iter() {
-            let state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(sprite.light.id, ts) };
+        for (sprite_index, sprite) in self.sprite_lights.iter().enumerate() {
+            // The flickering E of the menu logo: off with the color black and the material
+            // AfterGeometryNoGlowSprite (premultiplied alpha, so the E darkens what is behind it).
+            if let Some(flicker) = &self.flicker_opt && flicker.sprite == sprite_index {
+                let off = flicker.off.get();
+                sprite.model.set_blend(sprite.additive && !off, flicker.boost);
+                sprite.model.set_color(if off { [0.0, 0.0, 0.0, 1.0] } else { sprite.base });
+                continue;
+            }
+            let Some(light) = &sprite.light_opt else {
+                continue; // Static color (set at the start).
+            };
+            let state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(light.id, ts) };
             if state[3] > 0.0 {
                 sprite.rgb.set([state[0], state[1], state[2]]);
                 sprite.set.set(true);
             }
             if sprite.set.get() {
                 let rgb = sprite.rgb.get();
-                let (color, visible_opt) = sprite_light_color(&sprite.light, sprite.base, [rgb[0], rgb[1], rgb[2], state[3]]);
+                let (color, visible_opt) = sprite_light_color(light, sprite.base, [rgb[0], rgb[1], rgb[2], state[3]]);
                 sprite.model.set_color(color);
                 if let Some(visible) = visible_opt {
                     sprite.model.set_visible(visible);
@@ -1246,7 +1292,10 @@ impl EnvRuntime {
                 continue; // Switched off (float FX).
             }
 
-            let state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
+            let mut state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
+            if let Some(flicker) = &self.flicker_opt && flicker.off.get() && tube.slot_opt.is_some() && tube.slot_opt == flicker.slot_opt {
+                state = [0.0; 4]; // FlickeringNeonSign off: the color of the light black.
+            }
             let intensity = state[3] * tube.gain;
 
             let (rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {

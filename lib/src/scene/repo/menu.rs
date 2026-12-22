@@ -201,7 +201,9 @@ struct Inner {
     env_opt: Option<EnvRuntime>, // Beat Saber's menu environment (imported), see new().
     env_time: f32,
     ui_click: UiClickSound,
-    logo_flicker: LogoFlicker,
+    logo_flicker: LogoFlicker, // E of the 2D logo of the main menu window (without the 3D logo)
+    logo_fx_opt: Option<super::logofx::LogoFx>, // 3D logo of the menu environment (flickering E, sparks)
+    logo_2d_hidden: bool,
     smoke_opt: Option<MenuSmoke>,
     vkbd_modal_opt: Option<(bool, std::time::Instant)>, // Keyboard modal shown / hidden, since.
 }
@@ -2349,6 +2351,10 @@ impl Menu {
             EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false)
         });
 
+        // Beat Saber's 3D logo is part of the menu environment (DefaultMenuEnvironment/Logo); its
+        // flickering E with the sparks (FlickeringNeonSign) is run by LogoFx.
+        let logo_fx_opt = menu_env_opt.as_ref().and_then(|env| env.flicker()).map(|flicker| super::logofx::LogoFx::new(&mut model_reg, flicker));
+
         // Glowing ring around the menu (Beat Saber: MenuFogRing).
 
         let ring_tex_opt = models_opt.as_ref().and_then(|models| models.get_texture_repeat(MENU_FOG_RING_TEXTURE, &output_device));
@@ -2462,6 +2468,8 @@ impl Menu {
             env_time: 0.0,
             ui_click: UiClickSound::new(),
             logo_flicker: LogoFlicker::new(),
+            logo_fx_opt,
+            logo_2d_hidden: false,
             smoke_opt,
             vkbd_modal_opt: None,
         };
@@ -4847,9 +4855,28 @@ impl Scene for Menu {
             smoke.update(dt);
         }
 
-        // The flickering E of the logo.
+        // The flickering E of the logo: Beat Saber's 3D logo (imported), it replaces the 2D logo of
+        // the main menu window (Beat Saber shows only the 3D logo above the screens).
 
-        if let Some(on) = inner.logo_flicker.update(dt) {
+        if let Some(logo_fx) = inner.logo_fx_opt.as_mut() {
+            if let Some(on) = logo_fx.update(dt) && let Some(env) = &inner.env_opt {
+                env.set_flicker_on(on);
+            }
+
+            if !inner.logo_2d_hidden {
+                inner.logo_2d_hidden = true;
+                self.ui_loop.add_callback({
+                    let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
+
+                    move || {
+                        if let Some(window) = window_weak.upgrade() {
+                            window.set_has_logo(false);
+                            window.set_has_logo_e_off(false);
+                        }
+                    }
+                });
+            }
+        } else if let Some(on) = inner.logo_flicker.update(dt) {
             self.ui_loop.add_callback({
                 let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
 

@@ -24,7 +24,7 @@ struct VertexIn {
     @location(4) vcolor: vec4<f32>,
     // Per-instance
     @location(10) color: vec4<f32>, // rgb (linear), alpha
-    @location(11) params: vec4<f32>, // lit, matcap, alpha texture, opaque
+    @location(11) params: vec4<f32>, // lit, matcap, alpha texture (1: mask, 2: mask added with white boost), opaque
     @location(12) st: vec4<f32>, // texture scale, offset
     @location(13) model_scale: vec3<f32>,
     @location(14) model_rot: vec4<f32>,
@@ -78,13 +78,23 @@ struct VertexOut {
     let view_up = cross(right, view_dir);
     let matcap_uv = vec2<f32>(dot(n, right), -dot(n, view_up)) * 0.5 + 0.5;
 
+    // Sprite added to the frame (menu logo, Beat Saber: AfterGeometrySprite, blend One One,
+    // _WHITEBOOSTTYPE_ALWAYS, no fog): params.x _BaseColorBoost, params.y threshold.
+    let additive = in.params.z > 1.5;
+
     // Textures are sampled in uniform control flow.
-    let uv = select(in.uv, matcap_uv, in.params.y > 0.5);
+    let uv = select(in.uv, matcap_uv, in.params.y > 0.5 && !additive);
     let texel = textureSample(tex, tex_smp, uv);
     let fog_rgb = fog_color(in.fog_clip);
 
     var rgb = in.color.rgb;
     var a = in.color.a;
+
+    if additive {
+        let aa = clamp(a * texel.r * texel.a, 0.0, 1.0);
+        let boost = aa * aa * in.params.x - in.params.y;
+        return vec4<f32>(clamp(rgb * aa + vec3<f32>(boost), vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+    }
 
     if in.params.z > 0.5 {
         a *= texel.r * texel.a; // Mask texture.
