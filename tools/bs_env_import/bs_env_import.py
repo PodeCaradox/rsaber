@@ -474,6 +474,40 @@ def builtin_mesh_id(owner, pptr):
     return None
 
 
+def color_array_index(u, v, offset):
+    """Entry of the color array of a vertex (Beat Saber COLOR_ARRAY: round_ne(uv1.x * 10 +
+    uv1.y + _ColorsArrayOffset), the offset is added in the vertex shader)."""
+    x = u * 10.0 + v + offset
+    r = round(x)  # Python rounds half to even like round_ne.
+    return int(r)
+
+
+def color_array_renderers(scene):
+    """ColorArrayLightWithIds: a color per light id in a material array (_ColorsArray), the
+    renderers of its i-th MaterialPropertyBlockController get the offset i * (lights /
+    controllers) (SetColorArrayOffsetToMaterialPropertyBlocks). Returns {(file, path id of the
+    renderer): (offset, [light id per entry])}."""
+    out = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "ColorArrayLightWithIds":
+                continue
+            ids = [e.get("_lightId", -1) for e in comp.get("_colorArrayLightWithIds", [])]
+            ctrls = comp.get("_materialPropertyBlockControllers", [])
+            if not ids or not ctrls:
+                continue
+            step = len(ids) // len(ctrls)
+            for i, pptr in enumerate(ctrls):
+                ctrl = comp["__file"].deref(pptr)
+                if ctrl is None:
+                    continue
+                for rp in ctrl.get("_renderers", []):
+                    r = ctrl["__file"].deref(rp)
+                    if r is not None:
+                        out[(r["__file"].name, r["__path_id"])] = (i * step, ids)
+    return out
+
+
 class MeshStore:
     def __init__(self):
         self.meshes = []
@@ -501,6 +535,36 @@ class MeshStore:
         if key in self.index:
             return self.index[key]
         return self._add(key, decode_mesh(mesh_obj, mesh_obj["__file"]), mesh_obj)
+
+    def add_color_array_parts(self, mesh_obj, offset):
+        """Parts of a mesh by the entry of a color array (Beat Saber COLOR_ARRAY, disassembled
+        Custom/CustomParticles: index = round(uv1.x * 10 + uv1.y + _ColorsArrayOffset)), each
+        with its own vertices. Returns {entry index: mesh index}."""
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"], "color_array", offset)
+        if key in self.index:
+            return self.index[key]
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        uv1 = m.get("uv1")
+        parts = {}
+        if uv1:
+            idx = [i for sub in m["submeshes"] for i in sub]
+            for t in range(0, len(idx) - 2, 3):
+                tri = idx[t:t + 3]
+                u = uv1[tri[0]]
+                entry = color_array_index(u[0], u[1], offset)
+                parts.setdefault(entry, []).extend(tri)
+        result = {}
+        for entry, tris in sorted(parts.items()):
+            remap = {}
+            sub_idx = [remap.setdefault(i, len(remap)) for i in tris]
+            order = sorted(remap, key=remap.get)
+            sub = {"positions": [m["positions"][i] for i in order], "submeshes": [sub_idx]}
+            for name in ("normals", "uv0", "uv1", "colors"):
+                if m.get(name):
+                    sub[name] = [m[name][i] for i in order]
+            result[entry] = self._add(key + (entry,), sub, mesh_obj)
+        self.index[key] = result
+        return result
 
     def _add(self, key, m, mesh_obj):
         pos = m["positions"]
@@ -1276,8 +1340,11 @@ def export_spectro_animators(scene, renderer_nodes):
         for name, comp in node.comps:
             if name != "SpectrogramRowPropertyAnimator" or not comp.get("m_Enabled", 1):
                 continue
-            if comp.get("_propertyName") != "_DisplacementStrength":
-                _fx_unsupported.add("{} {}".format(name, comp.get("_propertyName")))
+            # _DistortionStrength: the distortion of the emission texture (DISTORTION_SIMPLE,
+            # _DISTORTION_TARGET_EMISSIONTEX, e.g. Monstercat2's screens).
+            prop = comp.get("_propertyName")
+            if prop not in ("_DisplacementStrength", "_DistortionStrength"):
+                _fx_unsupported.add("{} {}".format(name, prop))
                 continue
             ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController"))
             if ctrl is None:
@@ -1289,7 +1356,7 @@ def export_spectro_animators(scene, renderer_nodes):
                      for k in (comp.get("_animationCurve") or {}).get("m_Curve", []) if isinstance(k, dict)]
             index_of[(comp["__file"].name, comp["__path_id"])] = len(out)
             out.append({"renderers": renderers, "index": max(0, min(63, int(comp.get("_dataIndex", 0)))), "curve": curve,
-                        "multiplier": round(comp.get("_multiplier", 5.0), 6)})
+                        "multiplier": round(comp.get("_multiplier", 5.0), 6), "distortion": prop == "_DistortionStrength"})
     return out, index_of
 
 
@@ -1827,6 +1894,8 @@ def _texture_rgba_image(env, tex):
             img = Image.frombytes("RGBA", (w, h), data[:w * h * 4])
         elif fmt == 5:  # ARGB32
             img = Image.frombytes("RGBA", (w, h), data[:w * h * 4], "raw", "ARGB")
+        elif fmt == 7:  # RGB565 (little endian, e.g. Monstercat2's CatHead)
+            img = Image.frombytes("RGB", (w, h), data[:w * h * 2], "raw", "BGR;16").convert("RGBA")
         elif fmt == 10:  # DXT1
             img = Image.frombytes("RGBA", (w, h), _decode_dxt1(data, w, h)[:w * h * 4])
         elif fmt in (12, 25):  # DXT5, BC7
@@ -3528,6 +3597,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     scene.textures = TextureStore(env)
     scene.noise3d = Noise3DStore(env)
     spectro_renderers = spectrogram_renderers(scene)
+    color_arrays = color_array_renderers(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
@@ -3557,87 +3627,135 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         if mesh is None:
             continue
 
-        node_lights = [(lid, inten, prop) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0]
-        emissive = None
-        if scene.shader_name(mats[0]) in EMISSIVE_SHADERS:
-            emissive = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop in ("_Color", "_TintColor")), None)
-            label = "{} {}".format(node.name, mesh.get("m_Name", "")).lower()
-            vertex_count = (mesh.get("m_VertexData") or {}).get("m_VertexCount", 0)
-            if emissive is None or (vertex_count <= 8 and any(g in label for g in GLOW_NAMES)):
-                continue  # Soft glow quads are left out.
-        elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
+        # ColorArrayLightWithIds on a Custom/CustomParticles mesh (e.g. Panic2's windows,
+        # RockMixtape's mountain glows): each part of the mesh glows in the color of its entry,
+        # drawn as one emissive renderer per entry. With SPECTROGRAM_COLOR (equalizers) the
+        # spectrogram also scales the color, not supported here.
+        ca = color_arrays.get((mr["__file"].name, mr["__path_id"]))
+        if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" not in material_keywords(mats[0]):
+            offset, ids = ca
+            try:
+                parts = store.add_color_array_parts(mesh, offset)
+            except Exception as e:
+                print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                parts = {}
+            anim, rel = anim_of(node)
+            for entry_index, mesh_index in sorted(parts.items()):
+                if mesh_index is None or not 0 <= entry_index < len(ids) or ids[entry_index] < 0:
+                    continue
+                part = {
+                    "name": "{} {}".format(node.name, entry_index),
+                    "mesh": mesh_index,
+                    "pos": to_rs_v(node.pos),
+                    "rot": to_rs_q(node.rot),
+                    "scale": to_rs_s(node.scale),
+                    "color": [0.02, 0.02, 0.02],
+                    "lights": [],
+                    "group": group_of(node),
+                    "emissive": [ids[entry_index], 1.0],
+                }
+                if anim >= 0:
+                    part.update(rs_trs(rel))
+                    part["anim"] = anim
+                renderers.append(part)
+                renderer_nodes.append(node)
             continue
-        try:
-            mesh_index = store.add_builtin_quad() if builtin_quad else store.add(mesh)
-        except Exception as e:
-            print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
-            continue
-        if mesh_index is None:
-            continue
 
-        col = mat_props(mats[0], "m_Colors")
-        base = col.get("_Color", {"r": 0.5, "g": 0.5, "b": 0.5})
-        emis = col.get("_EmissionColor", {"r": 0, "g": 0, "b": 0})
-        tint = col.get("_TintColor")
-        if tint is not None and scene.shader_name(mats[0]) == "Custom/Mirror":
-            base = tint
-        color = [max(0.02, min(1.0, base[k] * 0.22 + emis[k] * 0.08)) for k in ("r", "g", "b")]
+        # SimpleLit with COLOR_ARRAY (e.g. Monstercat2's head lights, disassembled: the array
+        # color replaces _EmissionTexColor): one renderer per entry with its light on the
+        # emission; otherwise one part (the whole mesh).
+        parts_list = [(None, [])]
+        if ca is not None and scene.shader_name(mats[0]) == "Custom/SimpleLit":
+            offset, ids = ca
+            try:
+                ca_parts = store.add_color_array_parts(mesh, offset)
+            except Exception as e:
+                print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                ca_parts = {}
+            parts_list = [(mi, [(ids[ei], 1.0, "_EmissionTexColor")]) for ei, mi in sorted(ca_parts.items())
+                          if mi is not None and 0 <= ei < len(ids) and ids[ei] >= 0]
+        for part_mesh, part_lights in parts_list:
+            node_lights = [(lid, inten, prop) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0] + part_lights
+            emissive = None
+            if scene.shader_name(mats[0]) in EMISSIVE_SHADERS:
+                emissive = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop in ("_Color", "_TintColor")), None)
+                label = "{} {}".format(node.name, mesh.get("m_Name", "")).lower()
+                vertex_count = (mesh.get("m_VertexData") or {}).get("m_VertexCount", 0)
+                if emissive is None or (vertex_count <= 8 and any(g in label for g in GLOW_NAMES)):
+                    continue  # Soft glow quads are left out.
+            elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
+                continue
+            try:
+                mesh_index = part_mesh if part_mesh is not None else store.add_builtin_quad() if builtin_quad else store.add(mesh)
+            except Exception as e:
+                print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                continue
+            if mesh_index is None:
+                continue
 
-        me = store.meshes[mesh_index]
-        center = vadd(node.pos, qrot(node.rot, vmul(node.scale, me["center"])))
-        radius = vlen(vmul(node.scale, me["extent"]))
+            col = mat_props(mats[0], "m_Colors")
+            base = col.get("_Color", {"r": 0.5, "g": 0.5, "b": 0.5})
+            emis = col.get("_EmissionColor", {"r": 0, "g": 0, "b": 0})
+            tint = col.get("_TintColor")
+            if tint is not None and scene.shader_name(mats[0]) == "Custom/Mirror":
+                base = tint
+            color = [max(0.02, min(1.0, base[k] * 0.22 + emis[k] * 0.08)) for k in ("r", "g", "b")]
 
-        weights = {}
-        for t in tubes:
-            d = seg_dist(center, *t["_seg"])
-            r0 = 3.0 + 0.5 * radius
-            w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
-            weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
-        weights = {lid: min(1.5, w) for lid, w in weights.items()}
-        emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor", 3: "_EmissionTexColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
-        for lid, inten, prop in node_lights:
-            # The light colors the emission (texture) or lights the mesh like a point light.
-            if prop == emission_prop:
-                continue  # Emission of the material (see material_emission).
-            if prop in ("_EmissionTexColor", "_EmissionColor"):
-                weights[lid] = weights.get(lid, 0.0) + 4.0 * inten
-            elif "PointLight" in prop:
-                weights[lid] = weights.get(lid, 0.0) + 2.0 * inten
-        lights = [[lid, round(w, 4)] for lid, w in sorted(weights.items()) if w > 0.02]
+            me = store.meshes[mesh_index]
+            center = vadd(node.pos, qrot(node.rot, vmul(node.scale, me["center"])))
+            radius = vlen(vmul(node.scale, me["extent"]))
 
-        entry = {
-            "name": node.name,
-            "mesh": mesh_index,
-            "pos": to_rs_v(node.pos),
-            "rot": to_rs_q(node.rot),
-            "scale": to_rs_s(node.scale),
-            "color": [round(c, 4) for c in color],
-            "lights": lights,
-            "group": group_of(node),
-        }
-        if mr.get("m_LightmapIndex", 0xFFFF) < 0xFFFE:
-            st = mr.get("m_LightmapTilingOffset", {})
-            entry["lightmap_st"] = [round(st.get(k, d), 6) for k, d in (("x", 1.0), ("y", 1.0), ("z", 0.0), ("w", 0.0))]
-        if emissive is not None:
-            entry["emissive"] = emissive
-            entry["lights"] = []
-        else:
-            mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
-            if "spectrogram" in mat:
-                # Data index: -1 the array (Spectrogram), >= 0 one value (SpectrogramRow), -2 not
-                # driven by a spectrogram (the values stay 0).
-                if mat["spectrogram"].get("index") != -3:
-                    mat["spectrogram"]["index"] = spectro_renderers.get((mr["__file"].name, mr["__path_id"]), -2)
-            color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
-            if color_light is not None:
-                mat["color_light"] = color_light
-            entry["mat"] = mat
-        anim, rel = anim_of(node)
-        if anim >= 0:
-            entry.update(rs_trs(rel))
-            entry["anim"] = anim
-        renderers.append(entry)
-        renderer_nodes.append(node)
+            weights = {}
+            for t in tubes:
+                d = seg_dist(center, *t["_seg"])
+                r0 = 3.0 + 0.5 * radius
+                w = t["intensity"] * min(1.0, t["width"] * 2.5 + 0.2) / (1.0 + (d / r0) ** 2)
+                weights[t["light_id"]] = weights.get(t["light_id"], 0.0) + w
+            weights = {lid: min(1.5, w) for lid, w in weights.items()}
+            emission_prop = {1: "_EmissionTexColor", 2: "_EmissionColor", 3: "_EmissionTexColor"}.get(emission_mode(mats[0]) if scene.shader_name(mats[0]) == "Custom/SimpleLit" else 0)
+            for lid, inten, prop in node_lights:
+                # The light colors the emission (texture) or lights the mesh like a point light.
+                if prop == emission_prop:
+                    continue  # Emission of the material (see material_emission).
+                if prop in ("_EmissionTexColor", "_EmissionColor"):
+                    weights[lid] = weights.get(lid, 0.0) + 4.0 * inten
+                elif "PointLight" in prop:
+                    weights[lid] = weights.get(lid, 0.0) + 2.0 * inten
+            lights = [[lid, round(w, 4)] for lid, w in sorted(weights.items()) if w > 0.02]
+
+            entry = {
+                "name": node.name,
+                "mesh": mesh_index,
+                "pos": to_rs_v(node.pos),
+                "rot": to_rs_q(node.rot),
+                "scale": to_rs_s(node.scale),
+                "color": [round(c, 4) for c in color],
+                "lights": lights,
+                "group": group_of(node),
+            }
+            if mr.get("m_LightmapIndex", 0xFFFF) < 0xFFFE:
+                st = mr.get("m_LightmapTilingOffset", {})
+                entry["lightmap_st"] = [round(st.get(k, d), 6) for k, d in (("x", 1.0), ("y", 1.0), ("z", 0.0), ("w", 0.0))]
+            if emissive is not None:
+                entry["emissive"] = emissive
+                entry["lights"] = []
+            else:
+                mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
+                if "spectrogram" in mat:
+                    # Data index: -1 the array (Spectrogram), >= 0 one value (SpectrogramRow), -2 not
+                    # driven by a spectrogram (the values stay 0).
+                    if mat["spectrogram"].get("index") != -3:
+                        mat["spectrogram"]["index"] = spectro_renderers.get((mr["__file"].name, mr["__path_id"]), -2)
+                color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
+                if color_light is not None:
+                    mat["color_light"] = color_light
+                entry["mat"] = mat
+            anim, rel = anim_of(node)
+            if anim >= 0:
+                entry.update(rs_trs(rel))
+                entry["anim"] = anim
+            renderers.append(entry)
+            renderer_nodes.append(node)
 
     rings = export_rings(scene, store)
 

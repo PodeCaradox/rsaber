@@ -817,6 +817,7 @@ pub const ENVLIT_FX_GRADIENT_INTENSITY: u32 = 8; // _EmissionGradientIntensity
 pub const ENVLIT_FX_SDF_POINT_INTENSITY: u32 = 9; // _SDFPointIntensity
 pub const ENVLIT_FX_SDF_NEGATIVE_INTENSITY: u32 = 10; // _SDFNegativeIntensity
 pub const ENVLIT_FX_DISPLACEMENT_STRENGTH: u32 = 11; // _DisplacementStrength (SpectrogramRowPropertyAnimator)
+pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (SpectrogramRowPropertyAnimator)
 
 impl InstEnvLitBuf {
     #[allow(clippy::too_many_arguments)]
