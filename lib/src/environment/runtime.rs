@@ -15,6 +15,7 @@ use crate::environment::evswitch::EventSwitches;
 use crate::environment::fire::{FireEffect, FireKind, FireState, Flipbook, billboard_up};
 use crate::environment::fogenv::{self, BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
+use crate::environment::lightning::{Lightning, Noise, Transform};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
@@ -23,7 +24,7 @@ use crate::environment::pack::PackParticleDriver;
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, EnvFire, EnvFireParam, FireData, FireLook, FirePart, FireTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, ENVLIT_FX_TIME_OFFSET, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -48,6 +49,7 @@ const ROTATION_SPEED_SCALE: f32 = 20.0; // [deg/s] per event value
 enum Surface {
     Phong(Rc<EnvMesh>),
     Lit(Rc<EnvLitMesh>, Rc<SurfaceMat>),
+    None, // Drawn by an effect (LightningInst).
 }
 
 impl Surface {
@@ -55,6 +57,7 @@ impl Surface {
         match self {
             Surface::Phong(model) => model.set_transform(scale, rot, pos),
             Surface::Lit(model, _) => model.set_transform(scale, rot, pos),
+            Surface::None => (),
         }
     }
 
@@ -62,6 +65,7 @@ impl Surface {
         match self {
             Surface::Phong(model) => model.set_visible(visible),
             Surface::Lit(model, _) => model.set_visible(visible),
+            Surface::None => (),
         }
     }
 
@@ -104,6 +108,7 @@ impl Surface {
                 model.set_reflection(&mat.reflection(lights, states));
                 model.set_emission(&mat.emission(states));
             },
+            Surface::None => (),
         }
     }
 }
@@ -128,7 +133,7 @@ struct FireInst {
 }
 
 struct FireRenderer {
-    model: Rc<EnvFire>,
+    model: Rc<EnvFx>,
     mat: Rc<FireMat>,
     scale: Vector3<f32>,
     rot: Quaternion<f32>,
@@ -189,53 +194,129 @@ impl FireMat {
         }
     }
 
-    fn get_look(&self, state: &FireState, ts: f32) -> FireLook {
+    fn get_look(&self, state: &FireState, ts: f32) -> EnvFxLook {
         let (offset, weights) = self.flipbook.eval(ts + self.time_offset - state.start);
         // _SongTime.x is the song time / 20.
         let gradient = (self.gradient[0] + self.gradient[1] * (ts + self.time_offset) * 0.05).rem_euclid(1.0).clamp(self.half_texel, 1.0 - self.half_texel);
 
-        FireLook {
-            st: [1.0 / self.flipbook.cols, self.split / self.flipbook.rows, offset[0], offset[1] * self.split],
+        // See pn_fire.wgsl.
+        [
+            [1.0 / self.flipbook.cols, self.split / self.flipbook.rows, offset[0], offset[1] * self.split],
             weights,
-            color: [self.intensity, self.intensity, self.intensity, state.alpha],
-            params: [self.alpha_mul, self.split + gradient * (1.0 - self.split), self.white_boost, self.flags as f32],
-            dissolve: self.dissolve,
-        }
+            [self.intensity, self.intensity, self.intensity, state.alpha],
+            [self.alpha_mul, self.split + gradient * (1.0 - self.split), self.white_boost, self.flags as f32],
+            self.dissolve,
+        ]
     }
 }
 
-// Mesh and texture data of the fires and the (mesh, material) of its parts, None without fires.
-fn create_fire_data(pack: &Pack, vertex_data: &[u8], index_data: &[u8], textures: Vec<Option<FireTexture>>) -> Option<(Rc<FireData>, Vec<(u32, u32)>)> {
-    const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
+// Lightning, see lightning.rs. Its pack renderer has no model (Surface::None).
+struct LightningInst {
+    model: Rc<EnvFx>,
+    lightning: Lightning,
+    renderer: usize, // Transform, float FX, event switches
+    target: Vector3<f32>,
+    target_group_opt: Option<usize>,
+    target_anim_opt: Option<usize>,
+    slot_opt: Option<usize>,
+    intensity: f32,
+}
 
-    // Every material needs its texture.
-    let textures: Vec<FireTexture> = textures.into_iter().collect::<Option<Vec<_>>>()?;
-    let mut keys: Vec<(u32, u32)> = pack.fires.iter().flat_map(|fire| fire.renderers.iter().map(|renderer| (renderer.mesh, renderer.mat))).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    if keys.is_empty() {
-        return None;
+// The parts (mesh, texture) of the effect meshes.
+struct EnvFxParts {
+    data: Rc<EnvFxData>,
+    fires: Vec<(u32, u32)>, // (mesh, fire material)
+    lightnings: Vec<u32>, // Mesh
+}
+
+impl EnvFxParts {
+    // None without effect meshes.
+    fn new(pack: &Pack, vertex_data: &[u8], index_data: &[u8], fire_textures: Vec<Option<RgbaTexture>>, lightning_texture: Option<RgbaTexture>) -> Option<Self> {
+        const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
+
+        // Every fire material needs its texture.
+        let mut textures: Vec<RgbaTexture> = fire_textures.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default();
+        let mut fires: Vec<(u32, u32)> = pack.fires.iter().flat_map(|fire| fire.renderers.iter().map(|renderer| (renderer.mesh, renderer.mat))).filter(|(_, mat)| (*mat as usize) < textures.len()).collect();
+        fires.sort_unstable();
+        fires.dedup();
+
+        let mut lightnings: Vec<u32> = pack.renderers.iter().filter(|renderer| renderer.lightning.is_some() && lightning_texture.is_some()).map(|renderer| renderer.mesh).collect();
+        lightnings.sort_unstable();
+        lightnings.dedup();
+        let lightning_index = textures.len();
+        textures.extend(lightning_texture);
+
+        let part = |mesh: u32, texture: usize, shader: InstShaderType| {
+            let mesh = &pack.meshes[mesh as usize];
+            let (vertex_start, index_start) = (mesh.vertex_start as usize, mesh.index_start as usize);
+            EnvFxPart {
+                vertex_data: vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec(),
+                index_data: index_data[index_start * 2..(index_start + mesh.index_count as usize) * 2].to_vec(),
+                texture,
+                shader,
+            }
+        };
+        let parts: Vec<EnvFxPart> = fires.iter().map(|(mesh, mat)| part(*mesh, *mat as usize, InstShaderType::Fire))
+            .chain(lightnings.iter().map(|mesh| part(*mesh, lightning_index, InstShaderType::Lightning))).collect();
+
+        (!parts.is_empty()).then(|| Self {
+            data: Rc::new(EnvFxData::new(&parts, textures)),
+            fires,
+            lightnings,
+        })
     }
 
-    let parts: Vec<FirePart> = keys.iter().map(|(mesh, mat)| {
-        let mesh = &pack.meshes[*mesh as usize];
-        let (vertex_start, index_start) = (mesh.vertex_start as usize, mesh.index_start as usize);
-        FirePart {
-            vertex_data: vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec(),
-            index_data: index_data[index_start * 2..(index_start + mesh.index_count as usize) * 2].to_vec(),
-            texture: *mat as usize,
-        }
-    }).collect();
+    fn create_fire(&self, model_reg: &mut ModelRegistry, mesh: u32, mat: u32) -> Option<Rc<EnvFx>> {
+        let part = self.fires.binary_search(&(mesh, mat)).ok()?;
+        Some(self.create(model_reg, part))
+    }
 
-    Some((Rc::new(FireData::new(&parts, textures)), keys))
+    fn create_lightning(&self, model_reg: &mut ModelRegistry, mesh: u32) -> Option<Rc<EnvFx>> {
+        let part = self.fires.len() + self.lightnings.binary_search(&mesh).ok()?;
+        Some(self.create(model_reg, part))
+    }
+
+    fn create(&self, model_reg: &mut ModelRegistry, part: usize) -> Rc<EnvFx> {
+        let model = model_reg.create(EnvFxParam::new(Rc::clone(&self.data), part as u16));
+        model.set_visible(false);
+        model
+    }
+}
+
+fn create_lightning(model_reg: &mut ModelRegistry, pack: &Pack, parts: &EnvFxParts, get_slot: &dyn Fn(i32) -> Option<usize>, get_group: &dyn Fn(i32) -> Option<usize>, fx_renderers: &[FxRenderer], pack_index: usize) -> Option<LightningInst> {
+    let pack_renderer = &pack.renderers[pack_index];
+    let lightning = pack_renderer.lightning.as_ref()?;
+    let Some(FxRenderer::Lit(renderer)) = fx_renderers.get(pack_index) else {
+        return None;
+    };
+    let noise = |v: &[f32; 3]| Noise { scale: v[0], speed: v[1], strength: v[2] };
+
+    Some(LightningInst {
+        model: parts.create_lightning(model_reg, pack_renderer.mesh)?,
+        lightning: Lightning {
+            extrude: lightning.extrude,
+            small: noise(&lightning.small),
+            big: noise(&lightning.big),
+            x_strength: lightning.x_strength,
+            edge_fade: lightning.edge_fade,
+            color_boost: lightning.color_boost,
+            white_boost: lightning.white_boost,
+            time_offset_opt: lightning.time_offset,
+        },
+        renderer: *renderer,
+        target: to_vec(&lightning.target),
+        target_group_opt: get_group(lightning.target_group),
+        target_anim_opt: usize::try_from(lightning.target_anim).ok(),
+        slot_opt: get_slot(lightning.light.0),
+        intensity: lightning.light.1,
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
 fn create_fires(
     model_reg: &mut ModelRegistry,
     pack: &Pack,
-    data: &Rc<FireData>,
-    parts: &[(u32, u32)],
+    parts: &EnvFxParts,
     group_events: &lightgroups::LightGroupEvents,
     get_slot: &dyn Fn(i32) -> Option<usize>,
     get_group: &dyn Fn(i32) -> Option<usize>,
@@ -256,12 +337,8 @@ fn create_fires(
         Some(FireInst {
             effect: FireEffect::new(kind, to_keys(&fire.curve), to_keys(&fire.bloom_curve), &events),
             renderers: Box::from_iter(fire.renderers.iter().filter_map(|renderer| {
-                let part = parts.binary_search(&(renderer.mesh, renderer.mat)).ok()?;
-                let model = model_reg.create(EnvFireParam::new(Rc::clone(data), part as u16));
-                model.set_visible(false);
-
                 Some(FireRenderer {
-                    model,
+                    model: parts.create_fire(model_reg, renderer.mesh, renderer.mat)?,
                     mat: Rc::clone(&mats[renderer.mat as usize]),
                     scale: to_vec(&renderer.scale),
                     rot: to_quat(&renderer.rot),
@@ -1196,6 +1273,8 @@ pub struct EnvRuntime {
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
     fires: Box<[FireInst]>,
+    lightnings: Box<[LightningInst]>,
+    lightning_timing: Box<[f32]>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
     reflections: Box<[ReflectInst]>,
     reflect_values: Box<[Option<f32>]>, // Start value of the ColliderEventEffect per collider
@@ -1285,7 +1364,8 @@ impl EnvRuntime {
         });
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
             .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id)))
-            .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id))).collect();
+            .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id)))
+            .chain(pack.renderers.iter().filter_map(|renderer| renderer.lightning.as_ref().map(|lightning| lightning.light.0))).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -1293,8 +1373,8 @@ impl EnvRuntime {
         let get_group = |group: i32| usize::try_from(group).ok().filter(|group| *group < pack.groups.len());
         let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
 
-        // The fires need the vertexes of their meshes.
-        let fire_data_opt = if fog_opt.is_some() { create_fire_data(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures) } else { None };
+        // Fires and lightnings have their own copy of the vertexes of their meshes.
+        let fx_parts_opt = EnvFxParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures, pack_data.lightning_texture);
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
 
@@ -1345,7 +1425,11 @@ impl EnvRuntime {
 
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
-                let model = create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot, baked, renderer.lightmap_st);
+                let model = if renderer.lightning.is_some() {
+                    Surface::None
+                } else {
+                    create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot, baked, renderer.lightmap_st)
+                };
 
                 let scale = to_vec(&renderer.scale);
                 let rot = to_quat(&renderer.rot);
@@ -1622,7 +1706,7 @@ impl EnvRuntime {
                 fx_renderers.push(FxRenderer::Glow(glow_index));
                 glow_index += 1;
             } else {
-                fx_renderers.push(if renderer.mat.is_some() { FxRenderer::Lit(renderer_index) } else { FxRenderer::Other(renderer_index) });
+                fx_renderers.push(if renderer.mat.is_some() || renderer.lightning.is_some() { FxRenderer::Lit(renderer_index) } else { FxRenderer::Other(renderer_index) });
                 renderer_index += 1;
             }
         }
@@ -1650,7 +1734,10 @@ impl EnvRuntime {
         }));
 
         // Fires (Pyro, Metallica), started by the color events of their light group element.
-        let fires = fire_data_opt.map_or_else(|| Box::from([]), |(data, parts)| create_fires(model_reg, &pack, &data, &parts, &group_events, &get_slot, &get_group, &fx_renderers, &renderers));
+        let fires = fx_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| create_fires(model_reg, &pack, parts, &group_events, &get_slot, &get_group, &fx_renderers, &renderers));
+        // Lightnings (Gaga, Halloween 2026, Metallica).
+        let lightnings = fx_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| Box::from_iter((0..pack.renderers.len()).filter_map(|index| create_lightning(model_reg, &pack, parts, &get_slot, &get_group, &fx_renderers, index))));
+        let lightning_timing = pack.lightning_tex.as_ref().map_or_else(|| Box::from([]), |tex| tex.timing.clone().into_boxed_slice());
 
         // Objects switched by events (Beat Saber removes the events without effects).
         let switch_events: Vec<(f32, i32, i32)> = if matches!(effects, EnvEffects::None) {
@@ -1782,6 +1869,8 @@ impl EnvRuntime {
             sprite_lights,
             flicker_opt,
             fires,
+            lightnings,
+            lightning_timing,
             colliders_opt,
             reflections,
             reflect_values,
@@ -2414,6 +2503,7 @@ impl EnvRuntime {
         }
 
         self.update_fires(&fire_states, ts);
+        self.update_lightnings(ts);
 
         // Rings (interpolated between the fixed steps).
 
@@ -2464,6 +2554,48 @@ impl EnvRuntime {
                 system.set_start_color(event.particle_color);
             }
             system.update(dt, &mut || rng.value(), &self.eye, eye_rot_opt.as_ref());
+        }
+    }
+
+    fn update_lightnings(&self, ts: f32) {
+        for lightning in self.lightnings.iter() {
+            let index = lightning.renderer;
+            let mut color = lightning.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
+            color[3] *= lightning.intensity;
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[index]) || self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[index]);
+
+            if color[3] <= 0.0 || off {
+                lightning.model.set_visible(false);
+                continue;
+            }
+
+            let transform = |scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>, group_opt: Option<usize>, anim_opt: Option<usize>| {
+                let (scale, rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = anim_opt {
+                    anim.apply(node, scale, rot, pos)
+                } else if let Some(group) = group_opt {
+                    let (rot, pos) = self.poses[group].apply(rot, pos);
+                    (*scale, rot, pos)
+                } else {
+                    (*scale, *rot, *pos)
+                };
+                Transform { scale, rot, pos }
+            };
+
+            let renderer = &self.renderers[index];
+            let xf = transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+            let target = transform(&Vector3::new(1.0, 1.0, 1.0), &Quaternion::one(), &lightning.target, lightning.target_group_opt, lightning.target_anim_opt).pos;
+
+            // FloatMaterialPropertyEffectTarget: _TimeOffset.
+            let time_offset_opt = self.fx_opt.as_ref().and_then(|fx| {
+                let prop = fx.output.renderer_props[index].iter().position(|prop| *prop == ENVLIT_FX_TIME_OFFSET)?;
+                fx.output.renderer_values[index][prop]
+            });
+
+            let look = lightning.lightning.get_look(&xf, &target, time_offset_opt, ts, &self.lightning_timing, color);
+            let (center, radius) = lightning.lightning.get_bounds(&xf, &target);
+            lightning.model.set(&look, &xf.scale, &xf.rot, &xf.pos);
+            lightning.model.set_bounds(center, radius);
+            lightning.model.set_visible(true);
         }
     }
 

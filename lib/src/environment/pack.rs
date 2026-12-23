@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, FireTexture, TexData};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -118,6 +118,8 @@ pub struct Pack {
     pub fires: Vec<PackFire>, // BurstFireEffect, ContinuousFireEffect (see fire.rs).
     #[serde(default)]
     pub fire_mats: Vec<PackFireMat>,
+    #[serde(default)]
+    pub lightning_tex: Option<PackLightningTex>, // Texture of PackRenderer::lightning.
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -1232,6 +1234,34 @@ pub struct PackRenderer {
     pub mat: Option<PackMat>,
     #[serde(default = "lightmap_st")]
     pub lightmap_st: [f32; 4], // Scale and offset of the lightmap texture coordinates.
+    #[serde(default)]
+    pub lightning: Option<PackLightning>,
+}
+
+// Lightning to a target (Custom/SimpleLightning with ENABLE_TARGET_POINT), see lightning.rs.
+#[derive(Deserialize)]
+pub struct PackLightning {
+    pub target: [f32; 3],
+    #[serde(default = "no_group")]
+    pub target_group: i32,
+    #[serde(default = "no_group")]
+    pub target_anim: i32,
+    pub extrude: f32,
+    pub small: [f32; 3], // Noise: scale, speed, strength
+    pub big: [f32; 3],
+    pub x_strength: f32,
+    pub edge_fade: f32,
+    pub color_boost: f32,
+    pub white_boost: f32,
+    #[serde(default)]
+    pub time_offset: Option<f32>, // ENABLE_TIME_OFFSET
+    pub light: (i32, f32), // (light id, intensity)
+}
+
+#[derive(Deserialize)]
+pub struct PackLightningTex {
+    pub tex: String,
+    pub timing: Vec<f32>, // _TimingTex
 }
 
 fn lightmap_st() -> [f32; 4] {
@@ -1672,7 +1702,8 @@ pub struct PackData {
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
     pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
-    pub fire_textures: Vec<Option<FireTexture>>, // [fire material index]
+    pub fire_textures: Vec<Option<RgbaTexture>>, // [fire material index]
+    pub lightning_texture: Option<RgbaTexture>,
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -1810,7 +1841,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     if pack.anim_clips.iter().any(|clip| clip.node as usize >= anim_len || !(clip.rate > 0.0) || !(clip.length >= 0.0)) {
         return Err("Environment animation clip is invalid".to_string());
     }
-    if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
+    if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32 || renderer.lightning.as_ref().is_some_and(|lightning| lightning.target_anim >= anim_len as i32)) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
         || pack.sprite_lights.iter().any(|sprite| sprite.anim >= anim_len as i32)
         || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
         return Err("Environment refers to unknown animated node".to_string());
@@ -1896,7 +1927,9 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
-    let fire_textures = pack.fire_mats.iter().map(|mat| Some(&mat.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)))).collect();
+    let load_rgba = |file: &String| Some(file).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)));
+    let fire_textures = pack.fire_mats.iter().map(|mat| load_rgba(&mat.tex)).collect();
+    let lightning_texture = pack.lightning_tex.as_ref().and_then(|tex| load_rgba(&tex.tex));
 
     // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
     // they are kept, the float FX targets refer to the colliders by index).
@@ -1945,12 +1978,13 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         collider_tris,
         song_clips,
         fire_textures,
+        lightning_texture,
     })
 }
 
 // RGBA texture file ("RTX5", see the importer): width, height, mip count, linear RGBA8 data of all
 // mip levels.
-fn load_tex_rgba(path: &Path) -> Option<FireTexture> {
+fn load_tex_rgba(path: &Path) -> Option<RgbaTexture> {
     let bin = fs::read(path).ok()?;
     if bin.len() < 16 || &bin[0..4] != b"RTX5" {
         return None;
@@ -1965,7 +1999,7 @@ fn load_tex_rgba(path: &Path) -> Option<FireTexture> {
 
     let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize * 4).sum();
     let data = bin[16..].to_vec();
-    (data.len() == len).then_some(FireTexture {
+    (data.len() == len).then_some(RgbaTexture {
         width,
         height,
         mip_count,

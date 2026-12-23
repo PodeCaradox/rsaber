@@ -2814,6 +2814,96 @@ def _fire_texture(env, mat, pack_dir, index):
     return name, h, g_rows
 
 
+def lightning_entry(scene, node, mat, anim_of, group_of):
+    """Lightning with a moving end (Beat Saber: Custom/SimpleLightning with ENABLE_TARGET_POINT,
+    MaterialPropertyBlockPositionUpdater sets _TargetPoint to the position of a transform every
+    frame), None for other meshes."""
+    if scene.shader_name(mat) != "Custom/SimpleLightning" or "ENABLE_TARGET_POINT" not in material_keywords(mat):
+        return None
+    comp = next((c for name, c in node.comps if name == "MaterialPropertyBlockPositionUpdater" and c.get("_property") == "_TargetPoint"), None)
+    target = scene.node_of_pptr(comp, comp.get("_targetTransform")) if comp is not None else None
+    if target is None:
+        return None
+    fl = mat_props(mat, "m_Floats")
+    setter = next((c for name, c in node.comps if name == "MaterialPropertyBlockColorSetter"), {})
+
+    def f(name):
+        return round(fl.get(name, 0.0), 6)
+
+    entry = {
+        "target": to_rs_v(target.pos),
+        "extrude": f("_Extrude"),
+        "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
+        "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
+        "x_strength": f("_XNoiseOffsetStrength"),
+        "edge_fade": f("_EdgeFadeStrength"),
+        "color_boost": f("_ColorBoost"),
+        "white_boost": f("_WhiteBoost"),
+        "hide_off": bool(setter.get("_disableOnZeroAlpha")),
+    }
+    if "ENABLE_TIME_OFFSET" in material_keywords(mat):
+        entry["time_offset"] = f("_TimeOffset")  # Without the time, see float FX (_TimeOffset).
+    anim, rel = anim_of(target)
+    if anim >= 0:
+        entry["target"] = to_rs_v(rel[0])
+        entry["target_anim"] = anim
+    elif group_of(target) >= 0:
+        entry["target_group"] = group_of(target)
+    return entry
+
+
+LIGHTNING_MAIN_ROWS = 64
+LIGHTNING_NOISE_SIZE = 512
+LIGHTNING_ROWS = 768
+
+
+def export_lightning_texture(scene, pack_dir, renderers, renderer_nodes):
+    """Texture of the lightnings ("RTX5", 512 x 768): rows 0..64 the profile over the width of the
+    strip (_MainTex, sampled with uv.yx; 32 or 64 texels, stretched), clamped up to row 128, rows 128..640
+    _NoiseTex; the rest is the clamped profile again. _TimingTex (one row, point sampling) goes to
+    the JSON. Returns {tex, timing} or None. All lightnings of Beat Saber share these textures."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    result, key = None, None
+    for entry, node in zip(renderers, renderer_nodes):
+        if "lightning" not in entry:
+            continue
+        mat = _node_material(node)
+        texs = [_tex_env(mat, name) for name in ("_MainTex", "_NoiseTex", "_TimingTex")]
+        if any(t is None for t in texs):
+            print("  {}: lightning {} without textures".format(scene.sf.name, node.name))
+            continue
+        names = tuple(t.get("m_Name") for t in texs)
+        if key is not None:
+            if names != key:
+                print("  {}: lightning {} with other textures ({}) not supported".format(scene.sf.name, node.name, ", ".join(names)))
+            continue
+        main, noise = [_texture_rgba_image(scene.env, t) for t in texs[:2]]
+        timing = _texture_channel(scene.env, texs[2], "r")
+        if main is None or noise is None or timing is None or main.height > LIGHTNING_MAIN_ROWS or noise.size != (LIGHTNING_NOISE_SIZE,) * 2:
+            print("  {}: textures of lightning {} not supported".format(scene.sf.name, node.name))
+            continue
+        # The mesh reaches both columns (uv.y 0 and 1), they are the same but for the last bit.
+        main = main.convert("RGBA").resize((1, main.height), Image.BOX).resize((1, LIGHTNING_MAIN_ROWS), Image.BILINEAR).resize((LIGHTNING_NOISE_SIZE, LIGHTNING_MAIN_ROWS), Image.NEAREST)
+        comp = Image.new("RGBA", (LIGHTNING_NOISE_SIZE, LIGHTNING_ROWS))
+        comp.paste(main, (0, 0))
+        last = main.crop((0, LIGHTNING_MAIN_ROWS - 1, LIGHTNING_NOISE_SIZE, LIGHTNING_MAIN_ROWS))
+        first = main.crop((0, 0, LIGHTNING_NOISE_SIZE, 1))
+        comp.paste(last.resize((LIGHTNING_NOISE_SIZE, 64), Image.NEAREST), (0, 64))
+        comp.paste(noise.convert("RGBA"), (0, 128))
+        comp.paste(first.resize((LIGHTNING_NOISE_SIZE, 128), Image.NEAREST), (0, 640))
+        name = "lightning.tex"
+        with open(os.path.join(pack_dir, name), "wb") as f:
+            f.write(b"RTX5" + struct.pack("<3I", comp.width, comp.height, 5))  # 5 mip levels: 4 rows of the profile
+            for mip in range(5):
+                f.write(comp.resize((comp.width >> mip, comp.height >> mip), Image.BOX).tobytes())
+        key = names
+        result = {"tex": name, "timing": [round(v / 255.0, 6) for v in timing[2][:timing[0]]]}
+    return result
+
+
 def _node_material(node):
     """First material of the MeshRenderer of a node, None without it."""
     mr = next((c for cn, c in node.comps if cn == CLASS_MESHRENDERER), None)
@@ -3805,7 +3895,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         if mr.get("m_LightmapIndex", 0xFFFF) < 0xFFFE:
             st = mr.get("m_LightmapTilingOffset", {})
             entry["lightmap_st"] = [round(st.get(k, d), 6) for k, d in (("x", 1.0), ("y", 1.0), ("z", 0.0), ("w", 0.0))]
-        if emissive is not None:
+        lightning = lightning_entry(scene, node, mats[0], anim_of, group_of) if emissive is not None else None
+        if lightning is not None:
+            lightning["light"] = emissive
+            entry["lightning"] = lightning
+            entry["lights"] = []
+        elif emissive is not None:
             entry["emissive"] = emissive
             entry["lights"] = []
         else:
@@ -3871,6 +3966,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         with open(vfile) as f:
             version = f.read().strip()
 
+    lightning_tex = export_lightning_texture(scene, pack_dir, renderers, renderer_nodes)
     fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
 
     pack = {
@@ -3906,6 +4002,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     if colliders:
         pack["colliders"] = colliders
+    if lightning_tex is not None:
+        pack["lightning_tex"] = lightning_tex
     if fires:
         pack["fires"] = fires
         pack["fire_mats"] = fire_mats
