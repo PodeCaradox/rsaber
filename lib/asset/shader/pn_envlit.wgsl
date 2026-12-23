@@ -58,6 +58,7 @@ const VARIANT_MASK2: u32 = 0x4000u;
 const VARIANT_GRADIENT: u32 = 0x8000u;
 const VARIANT_SPECTRO: u32 = 0x10000u;
 const VARIANT_DISPLACEMENT_MASK: u32 = 0x20000u;
+const VARIANT_FLIPBOOK: u32 = 0x40000u;
 
 // Input
 
@@ -97,9 +98,9 @@ struct Surface {
     emission: vec4<f32>, // mode, texture layer, brightness, fog suppression
     emission_st: vec4<f32>,
     emission2: vec4<f32>, // texture: speed (uv per 20 s), vertex color: threshold, strength
-    emission3: vec4<f32>, // noise: offset, intensity
+    emission3: vec4<f32>, // noise: offset, intensity; flipbook: columns, rows, speed, nonloopable cells
     antiflicker: vec4<f32>, // distance offset, distance scale, strength (0: off)
-    emission4: vec4<f32>, // noise: panning, scale
+    emission4: vec4<f32>, // noise: panning, scale; flipbook: vertex color threshold, strength, alpha factor
     emission5: vec4<f32>, // uv0 multiplier, time frozen, time offset
     distortion: vec4<f32>, // texture layer (< 0: none), strength, axes
     distortion_st: vec4<f32>,
@@ -150,6 +151,7 @@ const EMISSION_NOISE: u32 = 3u;
 const EMISSION_MASK_ADD: u32 = 1u;
 const EMISSION_MASK2_ADD: u32 = 2u;
 const EMISSION_GRADIENT_ALPHA: u32 = 4u;
+const EMISSION_FLIPBOOK: u32 = 8u;
 
 // Beat Saber: the lightmaps hold the light / 2 in gamma space, 2^2.2.
 const LIGHTMAP_SCALE: f32 = 4.5947933;
@@ -340,6 +342,41 @@ fn sdf_emission(world_pos: vec3<f32>, point_intensity: f32, negative_intensity: 
     return vec2<f32>(positive, negative);
 }
 
+// Cell of a flipbook without blending (Beat Saber: _EMISSIONTEXTURE_FLIPBOOK with
+// FLIPBOOK_BLENDING_OFF) at time t: the first nonloopable cells are only shown once.
+// flipbook: columns, rows, cells per second, nonloopable cells.
+fn flipbook_frame(t: f32, flipbook: vec4<f32>) -> f32 {
+    let frame = t * flipbook.z;
+    let count = trunc(flipbook.x * flipbook.y);
+    if frame < count {
+        return frame;
+    }
+    let loop_count = trunc(count - flipbook.w);
+    return loop_count * fract((frame - flipbook.w) / loop_count) + flipbook.w;
+}
+
+// Emission of a flipbook: a cell holds 4 frames in its channels. The texture is not filtered
+// (filter mode point).
+fn flipbook_emission(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>, t: f32, flipbook: vec4<f32>, st: vec4<f32>, layer: i32) -> f32 {
+    if uv.x + uv.y <= 0.01 {
+        return 0.0;
+    }
+    let frame = flipbook_frame(t, flipbook);
+    let column = trunc(frame) - trunc(trunc(frame) / flipbook.x) * flipbook.x;
+    let row = flipbook.y - 1.0 - floor(frame / flipbook.x);
+    let scale = st.xy / flipbook.xy;
+    let uv_f = (uv + vec2<f32>(column, row)) * scale + st.zw;
+
+    let size = vec2<f32>(textureDimensions(surface_tex));
+    let dx = uv_dx * scale * size;
+    let dy = uv_dy * scale * size;
+    let lod = i32(clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)) + 0.5, 0.0, f32(textureNumLevels(surface_tex)) - 1.0));
+    let level_size = vec2<i32>(textureDimensions(surface_tex, lod));
+    let texel = clamp(vec2<i32>(floor(uv_f * vec2<f32>(level_size))), vec2<i32>(0), level_size - 1);
+    let value = textureLoad(surface_tex, texel, layer, lod);
+    return value[u32(clamp(fract(frame) * 4.0, 0.0, 3.0))];
+}
+
 // Light of the 6 bake ids, weighted by the channels of the baked textures.
 fn bake_sum(c1: vec3<f32>, c2: vec3<f32>, colors: array<vec4<f32>, 6>) -> vec3<f32> {
     return c1.r * colors[0].rgb + c1.g * colors[1].rgb + c1.b * colors[2].rgb + c2.r * colors[3].rgb + c2.g * colors[4].rgb + c2.b * colors[5].rgb;
@@ -495,7 +532,10 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         let emission_flags = u32((*surf).distortion2.z + 0.5);
 
         var value: vec2<f32>;
-        if emission_mode == EMISSION_TEXTURE {
+        let flipbook = variant_has(VARIANT_FLIPBOOK, emission_mode == EMISSION_TEXTURE && (emission_flags & EMISSION_FLIPBOOK) != 0u);
+        if flipbook {
+            value = vec2<f32>(flipbook_emission(in.uv0, uv0_dx, uv0_dy, t, (*surf).emission3, (*surf).emission_st, i32((*surf).emission.y + 0.5)));
+        } else if emission_mode == EMISSION_TEXTURE {
             var uv_e = uv;
             if variant_has(VARIANT_DISTORTION, (*surf).distortion.x >= 0.0) {
                 let st = (*surf).distortion_st;
@@ -538,6 +578,14 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
         color += rgb * in.emission.rgb * in.emission.a;
         fog_suppression = e * (*surf).emission.w * in.emission.a;
+        if flipbook {
+            // Also _VERTEXMODE_EMISSION, in the same color with another alpha.
+            let x = clamp((in.vertex_color.g - (*surf).emission4.x) / max(1.0 - (*surf).emission4.x, 0.0001), 0.0, 1.0);
+            let ev = x * x * (3.0 - 2.0 * x) * (*surf).emission4.y;
+            let a = in.emission.a * (*surf).emission4.z;
+            color += ev * in.emission.rgb * a;
+            fog_suppression += ev * (*surf).emission.w * a * a;
+        }
     } else if emission_mode == EMISSION_VERTEX {
         let x = clamp((in.vertex_color.g - (*surf).emission2.z) / max(1.0 - (*surf).emission2.z, 0.0001), 0.0, 1.0);
         let e = x * x * (3.0 - 2.0 * x) * (*surf).emission2.w;

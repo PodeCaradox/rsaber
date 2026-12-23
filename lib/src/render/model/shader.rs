@@ -610,6 +610,7 @@ pub const ENVLIT_EMISSION_NOISE: u32 = 3;
 pub const ENVLIT_EMISSION_MASK_ADD: u32 = 1;
 pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
 pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
+pub const ENVLIT_EMISSION_FLIPBOOK: u32 = 8; // Emission texture is a flipbook (_EMISSIONTEXTURE_FLIPBOOK).
 
 // GPU resources of the environment surfaces (see EnvMeshData): sampler of the baked lighting,
 // lightmap 1, 2 (2D), reflection probe 1, 2 (cube), repeating sampler, textures of the surfaces
@@ -725,9 +726,9 @@ pub struct EnvLitParam {
     pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
     pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates
     pub emission2: [f32; 4], // texture: speed (uv per 20 s), vertex color: threshold, strength
-    pub emission3: [f32; 4], // noise: offset, intensity
+    pub emission3: [f32; 4], // noise: offset, intensity; flipbook: columns, rows, speed, nonloopable cells
     pub antiflicker: [f32; 4], // distance offset, distance scale, strength (0: off), unused
-    pub emission4: [f32; 4], // noise: panning, scale
+    pub emission4: [f32; 4], // noise: panning, scale; flipbook: vertex color threshold, strength, alpha factor
     pub emission5: [f32; 4], // uv0 multiplier, time frozen (1: only the offset), time offset
     pub distortion: [f32; 4], // texture layer (< 0: none), strength, axes
     pub distortion_st: [f32; 4],
@@ -772,7 +773,8 @@ impl EnvLitParam {
     // materials): the features the surface uses are compile-time constants of its pipeline, so
     // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
-    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask, 31: specialized.
+    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
+    // 18: emission flipbook, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -788,6 +790,7 @@ impl EnvLitParam {
             (15, self.gradient[0] >= 0.0),
             (16, self.spectro2[0] > 0.5),
             (17, self.spectro2[3] > 0.5 && (self.disp_mask[0] >= 0.0 || self.disp_mask[0] < -1.5)),
+            (18, emission_mode == ENVLIT_EMISSION_TEXTURE && (self.distortion2[2] as u32) & ENVLIT_EMISSION_FLIPBOOK != 0),
         ] {
             if used {
                 variant |= 1 << bit;

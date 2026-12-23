@@ -362,6 +362,13 @@ pub struct PackEmission {
     pub time_freeze: bool,
     #[serde(default)]
     pub time_offset: f32,
+    // Emission texture: flipbook without blending (columns, rows, cells per second, cells only
+    // shown once), each cell has 4 frames in its channels.
+    #[serde(default)]
+    pub flipbook: Option<[f32; 4]>,
+    // Flipbook: also emission of the vertex color (threshold, strength, alpha / alpha of color).
+    #[serde(default)]
+    pub vertex: Option<[f32; 3]>,
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
     #[serde(default)]

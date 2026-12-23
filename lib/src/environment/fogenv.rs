@@ -10,7 +10,7 @@ use cgmath::Vector3;
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -348,6 +348,12 @@ impl SurfaceMat {
             lit.emission4 = [e.noise_panning[0], e.noise_panning[1], e.noise_panning[2], e.noise_scale];
             lit.emission5 = [e.uv_mul[0], e.uv_mul[1], if e.time_freeze { 1.0 } else { 0.0 }, e.time_offset];
             lit.sdf = [e.sdf[0], e.sdf[1], 0.0, 0.0];
+            if e.mode == ENVLIT_EMISSION_TEXTURE && let Some(flipbook) = e.flipbook {
+                // The parameters of the noise are not used by the emission texture.
+                lit.emission3 = [flipbook[0].max(1.0), flipbook[1].max(1.0), flipbook[2], flipbook[3]];
+                lit.emission4 = e.vertex.map_or([0.0; 4], |v| [v[0], v[1], v[2], 0.0]);
+                emission_flags |= ENVLIT_EMISSION_FLIPBOOK;
+            }
 
             if let Some(d) = &e.distortion {
                 lit.distortion = [d.tex as f32, d.strength, d.axes[0], d.axes[1]];
@@ -754,4 +760,27 @@ fn eval_gradient(elements: &[([f32; 4], f32, f32)], t: f32) -> [f32; 4] {
     }
 
     elements[elements.len() - 1].0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surface(json: &str) -> SurfaceMat {
+        let mat: PackMat = serde_json::from_str(json).expect("material");
+        SurfaceMat::new(&mat, &|_| None, BakedAvail::default(), [1.0, 1.0, 0.0, 0.0])
+    }
+
+    #[test]
+    fn flipbook_emission() {
+        // RockMixtape's screens: flipbook and vertex color emission.
+        let s = surface(r#"{"color": [0.1, 0.1, 0.1], "nominal": [0, 0, 0], "emission": {"mode": 1, "tex": 3,
+            "color": [1, 0, 0, 1], "flipbook": [8, 2, 2.5, 0], "vertex": [0.25, 1, 0.3]}}"#);
+        assert_eq!(s.lit.emission3, [8.0, 2.0, 2.5, 0.0]);
+        assert_eq!(s.lit.emission4, [0.25, 1.0, 0.3, 0.0]);
+        assert_ne!(s.lit.get_variant() & 1 << 18, 0);
+
+        let s = surface(r#"{"color": [0.1, 0.1, 0.1], "nominal": [0, 0, 0], "emission": {"mode": 1, "tex": 3, "color": [1, 0, 0, 1]}}"#);
+        assert_eq!(s.lit.get_variant() & 1 << 18, 0);
+    }
 }
