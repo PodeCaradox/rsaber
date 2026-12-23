@@ -2183,6 +2183,19 @@ def export_tex_particles(scene, pack_dir):
             if ps_node is not None:
                 drivers[id(ps_node)] = driver
 
+    # Sub emitters (birth): the parent particle system emits moving emitters, the sub system emits
+    # at their positions (e.g. the stars of BTS from StarEmitterPS with noise).
+    parents = {}
+    for node in scene.nodes:
+        ps = next((c for x, c in node.comps if x == 198), None)
+        if ps is None or not node.active or not ps.get("SubModule", {}).get("enabled"):
+            continue
+        for sub in ps["SubModule"].get("subEmitters", []):
+            sub_ps = ps["__file"].deref(sub.get("emitter"))
+            sub_node = scene.by_go.get((sub_ps["__file"].name, sub_ps["m_GameObject"]["m_PathID"])) if sub_ps is not None else None
+            if sub_node is not None and sub.get("type", 0) == 0:
+                parents[id(sub_node)] = (node, ps)
+
     out, textures = [], {}
     for n in scene.nodes:
         driver = drivers.get(id(n))
@@ -2319,6 +2332,10 @@ def export_tex_particles(scene, pack_dir):
             "boost": [round(floats.get("_BaseColorBoost", 1.0), 5), round(floats.get("_BaseColorBoostThreshold", 0.1), 5)] if "_WHITEBOOSTTYPE_ALWAYS" in kws else [0.0, 0.0],
             "driver": driver,
         }
+        if id(n) in parents:
+            emitter = _sub_emitter_parent(scene, *parents[id(n)])
+            if emitter is not None:
+                entry["emitter"] = emitter
         if size_keys is not None:
             entry["size_curve"] = size_keys
             entry["size_curve_y"] = size_keys_y
@@ -2356,6 +2373,52 @@ def export_tex_particles(scene, pack_dir):
             entry["frame"] = [round(frame[0], 5), round(frame[1], 5)]  # Random constant frame (0..1 over the sheet).
         out.append(entry)
     return out
+
+
+def _sub_emitter_parent(scene, n, ps):
+    """Parent of a birth sub emitter: its particles are only emitters (moving points), see rsaber's
+    PackEmitter. None if its modules are not supported."""
+    init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+    kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
+    rate, life, speed = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed"))
+    if kind is None or None in (rate, life, speed) or emission.get("m_Bursts") or init.get("gravityModifier", {}).get("scalar", 0.0):
+        print("  {}: sub emitter parent {} not supported".format(scene.sf.name, n.name))
+        return None
+    srot = _euler_q(shape.get("m_Rotation", {}))
+    spos = vec3(shape.get("m_Position", {"x": 0.0, "y": 0.0, "z": 0.0}))
+    sscale = vec3(shape.get("m_Scale", {"x": 1.0, "y": 1.0, "z": 1.0}))
+
+    def to_world(v, point):
+        local = vmul(sscale, qrot(srot, v))
+        if point:
+            local = vadd(spos, local)
+        w = qrot(n.rot, vmul(n.scale, local))
+        return vadd(n.pos, w) if point else w
+
+    cols = [to_world(e, False) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+    origin = to_world((0.0, 0.0, 0.0), True)
+    matrix = []
+    for axis in (0, 2, 1):
+        matrix += [round(cols[0][axis], 6), round(cols[1][axis], 6), round(cols[2][axis], 6), round(origin[axis], 5)]
+    emitter = {
+        "shape": kind,
+        "matrix": matrix,
+        "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+        "thickness": round(shape.get("radiusThickness", 1.0), 5),
+        "rate": round(rate[1], 5),
+        "max": int(init.get("maxNumParticles", 10)),
+        "duration": round(ps.get("lengthInSec", 5.0), 5),
+        "prewarm": bool(ps.get("prewarm", False)) and bool(ps.get("looping", True)),
+        "life": [round(life[0], 5), round(life[1], 5)],
+        "speed": [round(speed[0], 5), round(speed[1], 5)],
+    }
+    noise = ps.get("NoiseModule", {})
+    if noise.get("enabled"):
+        strength = _minmax(noise.get("strength"))
+        scroll = _minmax(noise.get("scrollSpeed"))
+        if strength is not None:
+            emitter["noise"] = [round(strength[0], 5), round(strength[1], 5), round(noise.get("frequency", 0.5), 5), round(scroll[1] if scroll else 0.0, 5)]
+    return emitter
 
 
 def export_unlit_spectrograms(scene):

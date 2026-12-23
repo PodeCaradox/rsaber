@@ -530,6 +530,29 @@ pub struct PackTexParticles {
     pub dissolve: Option<[f32; 6]>, // DISSOLVE: axis (world), _DissolveOffset, _DissolveGradientWidth, sign
     #[serde(default)]
     pub height_fog: Option<[f32; 4]>, // HEIGHT_FOG (_FOGTYPE_ALPHA): _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+    #[serde(default)]
+    pub emitter: Option<PackEmitter>, // Parent of a birth sub emitter: the particles are emitted at its moving particles.
+}
+
+// Particle system whose particles are only emitters of a sub emitter (Unity: SubModule, type Birth):
+// they move (start speed in the shape's direction, noise) and the sub system emits at their position.
+#[derive(Deserialize, Clone)]
+pub struct PackEmitter {
+    pub shape: String,
+    pub matrix: [f32; 12],
+    #[serde(default = "one")]
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub thickness: f32,
+    pub rate: f32,
+    pub max: u32,
+    pub duration: f32,
+    #[serde(default)]
+    pub prewarm: bool,
+    pub life: [f32; 2],
+    pub speed: [f32; 2],
+    #[serde(default)]
+    pub noise: Option<[f32; 4]>, // NoiseModule: strength (min, max), frequency, scroll speed
 }
 
 // Spectrogram with Custom/UnlitSpectrogram (Interscope, LinkinPark): an alpha blended bar mask.

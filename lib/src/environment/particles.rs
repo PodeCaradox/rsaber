@@ -3,7 +3,7 @@ use std::rc::Rc;
 use cgmath::{InnerSpace, Matrix3, Quaternion, Rad, Rotation3, Vector3};
 
 use crate::animcurve::{self, Key};
-use crate::environment::pack::{PackFog, PackParticleDriver, PackParticles, PackTexParticles};
+use crate::environment::pack::{PackEmitter, PackFog, PackParticleDriver, PackParticles, PackTexParticles};
 use crate::render::model::{Billboard, BillboardParam, ModelRegistry, TexData, TexParticleDyn, create_tex_particle};
 
 const MAX_PARTICLES: u32 = 2000;
@@ -86,10 +86,6 @@ impl ParticleSystem {
 
         // Emission: like Unity, particles beyond the maximum are not emitted.
 
-        if !self.emitting {
-            self.emit_acc = 0.0;
-            return;
-        }
         self.emit_acc += self.param.rate.max(0.0) * dt;
         while self.emit_acc >= 1.0 {
             self.emit_acc -= 1.0;
@@ -235,6 +231,64 @@ pub struct TexParticleSystem {
     size_y: Box<[Key]>,
     emitting: bool,
     fog: Option<PackFog>, // Bloom fog of the environment (for HEIGHT_FOG).
+    emitters: Vec<Emitter>, // Particles of the parent system (sub emitter), see PackEmitter.
+    emitter_acc: f32,
+    time: f32, // For the noise.
+}
+
+// Particle of the parent of a sub emitter.
+struct Emitter {
+    pos: Vector3<f32>,
+    vel: Vector3<f32>,
+    noise: f32, // Strength
+    age: f32,
+    life: f32,
+    acc: f32, // Emission of the sub system at this emitter.
+}
+
+// Position (shape space) and direction of an emitted particle (Unity's shapes, see PackTexParticles.shape).
+fn shape_sample(shape: &str, radius: f32, thickness: f32, random: &mut dyn FnMut() -> f32) -> (Vector3<f32>, Vector3<f32>) {
+    match shape {
+        "box" => (Vector3::new(random() - 0.5, random() - 0.5, random() - 0.5), Vector3::new(0.0, 0.0, 1.0)),
+        "rect" => (Vector3::new(random() - 0.5, random() - 0.5, 0.0), Vector3::new(0.0, 0.0, 1.0)),
+        shape => {
+            let dir = random_dir(random);
+            let inner = (1.0 - thickness.clamp(0.0, 1.0)).powi(3);
+            let r = radius * (inner + (1.0 - inner) * random()).cbrt();
+            let mut local = dir * r;
+            if shape == "hemisphere" {
+                local.z = local.z.abs();
+            }
+            (local, local / r.max(1e-6))
+        }
+    }
+}
+
+fn mat3x4(m: &[f32; 12], v: Vector3<f32>) -> Vector3<f32> {
+    Vector3::new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z)
+}
+
+// Smooth value noise in -1..1 (approximates Unity's noise module, which is not documented exactly).
+fn noise_hash(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ (z as u32).wrapping_mul(0xCB1A_B31F) ^ seed;
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5BD1_E995);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+fn value_noise(p: Vector3<f32>, seed: u32) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (ix, iy, iz) = (fx as i32, fy as i32, fz as i32);
+    let s = |v: f32| v * v * (3.0 - 2.0 * v);
+    let (u, v, w) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c = |dx: i32, dy: i32, dz: i32| noise_hash(ix + dx, iy + dy, iz + dz, seed);
+    l(l(l(c(0, 0, 0), c(1, 0, 0), u), l(c(0, 1, 0), c(1, 1, 0), u), v), l(l(c(0, 0, 1), c(1, 0, 1), u), l(c(0, 1, 1), c(1, 1, 1), u), v), w)
+}
+
+fn noise_vec(p: Vector3<f32>) -> Vector3<f32> {
+    Vector3::new(value_noise(p, 0x1234_5678), value_noise(p, 0x9ABC_DEF0), value_noise(p, 0x0F1E_2D3C))
 }
 
 // Tangent of half the vertical field of view, for the maximum particle size (a part of the view
@@ -347,6 +401,9 @@ impl TexParticleSystem {
             size_y: curve_keys(if param.size_curve_y.is_some() { &param.size_curve_y } else { &param.size_curve }),
             emitting: true,
             fog: None,
+            emitters: Vec::new(),
+            emitter_acc: 0.0,
+            time: 0.0,
         })
     }
 
@@ -383,9 +440,14 @@ impl TexParticleSystem {
         self.particles.clear();
         self.emit_acc = 0.0;
         self.emitting = true; // playOnAwake
+        self.emitters.clear();
+        self.emitter_acc = 0.0;
+        self.time = 0.0;
 
-        if self.param.prewarm {
-            let steps = (self.param.duration / PREWARM_STEP).ceil() as u32;
+        let prewarm = self.param.emitter.as_ref().map_or(self.param.prewarm, |emitter| emitter.prewarm);
+        let duration = self.param.emitter.as_ref().map_or(self.param.duration, |emitter| emitter.duration);
+        if prewarm {
+            let steps = (duration / PREWARM_STEP).ceil() as u32;
             for _ in 0..steps {
                 self.simulate(PREWARM_STEP, random);
             }
@@ -460,6 +522,16 @@ impl TexParticleSystem {
         }
         self.particles.retain(|particle| particle.age < particle.life);
 
+        if !self.emitting {
+            self.emit_acc = 0.0;
+            return;
+        }
+
+        if let Some(e) = self.param.emitter.clone() {
+            self.simulate_emitters(&e, dt, random);
+            return;
+        }
+
         self.emit_acc += self.param.rate.max(0.0) * dt;
         while self.emit_acc >= 1.0 {
             self.emit_acc -= 1.0;
@@ -470,28 +542,72 @@ impl TexParticleSystem {
         }
     }
 
+    // The parent's particles (emitters): emitted, moved (start speed, noise) and each emits the
+    // particles of this system at its rate (Unity: sub emitter of the type Birth emits continuously
+    // at the position of each living parent particle).
+    fn simulate_emitters(&mut self, e: &PackEmitter, dt: f32, random: &mut dyn FnMut() -> f32) {
+        self.time += dt;
+        let noise_opt = e.noise;
+        let time = self.time;
+        for emitter in self.emitters.iter_mut() {
+            emitter.age += dt;
+            emitter.pos += emitter.vel * dt;
+            if let Some(noise) = noise_opt {
+                let p = emitter.pos * noise[2] + Vector3::new(time, time, time) * noise[3];
+                emitter.pos += noise_vec(p) * (emitter.noise * dt);
+            }
+        }
+        self.emitters.retain(|emitter| emitter.age < emitter.life);
+
+        self.emitter_acc += e.rate.max(0.0) * dt;
+        while self.emitter_acc >= 1.0 {
+            self.emitter_acc -= 1.0;
+            if self.emitters.len() < e.max as usize {
+                let (local, dir) = shape_sample(&e.shape, e.radius, e.thickness, random);
+                let m = &e.matrix;
+                let mut dir = mat3x4(m, dir);
+                if dir.magnitude2() > 1e-12 {
+                    dir = dir.normalize();
+                }
+                self.emitters.push(Emitter {
+                    pos: mat3x4(m, local) + Vector3::new(m[3], m[7], m[11]),
+                    vel: dir * lerp(e.speed[0], e.speed[1], random()),
+                    noise: noise_opt.map_or(0.0, |noise| lerp(noise[0], noise[1], random())),
+                    age: 0.0,
+                    life: lerp(e.life[0], e.life[1], random()).max(0.01),
+                    acc: 0.0,
+                });
+            }
+        }
+
+        let rate = self.param.rate.max(0.0);
+        for i in 0..self.emitters.len() {
+            self.emitters[i].acc += rate * dt;
+            while self.emitters[i].acc >= 1.0 {
+                self.emitters[i].acc -= 1.0;
+                if self.particles.len() < self.models.len() {
+                    let origin = self.emitters[i].pos;
+                    let particle = self.emit_at(random, Some(origin));
+                    self.particles.push(particle);
+                }
+            }
+        }
+    }
+
     fn emit(&self, random: &mut dyn FnMut() -> f32) -> TexParticle {
+        self.emit_at(random, None)
+    }
+
+    // origin_opt: position of the emitter (sub emitter), the shape is around it.
+    fn emit_at(&self, random: &mut dyn FnMut() -> f32, origin_opt: Option<Vector3<f32>>) -> TexParticle {
         let p = &self.param;
 
         // Position and direction in the shape space.
-        let (local, dir) = match p.shape.as_str() {
-            "box" => (Vector3::new(random() - 0.5, random() - 0.5, random() - 0.5), Vector3::new(0.0, 0.0, 1.0)),
-            "rect" => (Vector3::new(random() - 0.5, random() - 0.5, 0.0), Vector3::new(0.0, 0.0, 1.0)),
-            shape => {
-                let dir = random_dir(random);
-                let inner = (1.0 - p.thickness.clamp(0.0, 1.0)).powi(3);
-                let r = p.radius * (inner + (1.0 - inner) * random()).cbrt();
-                let mut local = dir * r;
-                if shape == "hemisphere" {
-                    local.z = local.z.abs();
-                }
-                (local, local / r.max(1e-6))
-            }
-        };
+        let (local, dir) = shape_sample(&p.shape, p.radius, p.thickness, random);
 
         let m = &p.matrix;
-        let mat = |v: Vector3<f32>| Vector3::new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z);
-        let pos = mat(local) + Vector3::new(m[3], m[7], m[11]);
+        let mat = |v: Vector3<f32>| mat3x4(m, v);
+        let pos = mat(local) + origin_opt.unwrap_or(Vector3::new(m[3], m[7], m[11]));
 
         // ShapeModule.randomDirectionAmount: the direction is blended to a random direction.
         let mut dir = mat(dir);
@@ -620,6 +736,7 @@ mod tests {
             emit_event: None,
             dissolve: None,
             height_fog: None,
+            emitter: None,
         }
     }
 
@@ -648,6 +765,9 @@ mod tests {
             size_y: Box::from([]),
             emitting: true,
             fog: None,
+            emitters: Vec::new(),
+            emitter_acc: 0.0,
+            time: 0.0,
         }
     }
 
@@ -818,5 +938,41 @@ mod tests {
         s.set_emitting(true);
         s.simulate(1.0, &mut r);
         assert_eq!(s.particles.len(), 7);
+    }
+
+    // Sub emitter: the particles are emitted at the moving emitters (BTS stars).
+    #[test]
+    fn sub_emitters() {
+        let mut p = param("sphere");
+        p.prewarm = false;
+        p.rate = 4.0;
+        p.matrix = [0.1, 0.0, 0.0, 100.0, 0.0, 0.1, 0.0, 100.0, 0.0, 0.0, 0.1, 100.0];
+        p.emitter = Some(PackEmitter {
+            shape: "sphere".to_string(),
+            matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0],
+            radius: 1.0,
+            thickness: 1.0,
+            rate: 1.0,
+            max: 2,
+            duration: 5.0,
+            prewarm: false,
+            life: [50.0, 50.0],
+            speed: [0.0, 0.0],
+            noise: Some([1.0, 1.0, 0.1, 0.0]),
+        });
+        let mut s = system(p);
+        s.models = (0..200).map(|_| Rc::new(NullModel) as Rc<dyn TexParticleDyn>).collect();
+        let mut r = rng(7);
+        for _ in 0..300 {
+            s.simulate(1.0 / 30.0, &mut r);
+        }
+        // At most 2 emitters (max), each emits 4 per second.
+        assert_eq!(s.emitters.len(), 2);
+        assert!(s.particles.len() >= 50 && s.particles.len() <= 72, "{}", s.particles.len());
+        // Around the emitters (radius 0.1), not at the system's position (100, 100, 100).
+        for particle in s.particles.iter() {
+            let near = s.emitters.iter().any(|e| (particle.pos - e.pos).magnitude() < 3.0);
+            assert!(near && particle.pos.x < 50.0);
+        }
     }
 }
