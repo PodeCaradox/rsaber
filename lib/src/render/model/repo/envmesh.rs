@@ -7,7 +7,7 @@ use wgpu::{AddressMode, BufferUsages, Face, FilterMode, FrontFace, MipmapFilterM
 
 use crate::asset::AssetManagerRc;
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
-use crate::render::model::{Color, EnvLitParam, EnvLitResources, EnvLitSource, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, EnvLitParam, EnvLitResources, EnvLitSource, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Texture of the baked lighting of an environment: RGB8 (sRGB) with all mip levels, cube maps
@@ -478,8 +478,8 @@ impl ModelFactory for EnvLitMeshParam {
                 color: self.color,
                 reflection: [0.0; 3],
                 emission: [0.0; 4],
-                fx: [0.0; 4],
-                fx_slots: 0,
+                fx: [0.0; ENVLIT_FX_SLOTS],
+                fx_slots: [0; 2],
                 scale: Vector3::new(1.0, 1.0, 1.0),
                 rot: Quaternion::one(),
                 pos: Vector3::zero(),
@@ -500,22 +500,23 @@ struct LitInner {
     color: [f32; 3],
     reflection: [f32; 3],
     emission: [f32; 4],
-    fx: [f32; 4],
-    fx_slots: u32, // 0: no material property is set by float FX events
+    fx: [f32; ENVLIT_FX_SLOTS],
+    fx_slots: [u32; 2], // 0: no material property is set by float FX events
     scale: Vector3<f32>,
     rot: Quaternion<f32>,
     pos: Vector3<f32>,
 }
 
 impl EnvLitMesh {
-    // Material properties set by float FX events (ENVLIT_FX_*, up to 4), see set_fx().
+    // Material properties set by float FX events (ENVLIT_FX_*, up to ENVLIT_FX_SLOTS), see set_fx().
     pub fn set_fx_slots(&self, props: &[u32]) {
         let mut inner = self.inner.borrow_mut();
-        inner.fx_slots = props.iter().take(4).enumerate().fold(0, |slots, (index, prop)| slots | ((prop & 0xff) << (index * 8)));
+        let pack = |props: &[u32]| props.iter().take(4).enumerate().fold(0, |slots, (index, prop)| slots | ((prop & 0xff) << (index * 8)));
+        inner.fx_slots = [pack(props), pack(props.get(4..).unwrap_or(&[]))];
     }
 
     pub fn set_fx(&self, index: usize, value: f32) {
-        if index < 4 {
+        if index < ENVLIT_FX_SLOTS {
             self.inner.borrow_mut().fx[index] = value;
         }
     }

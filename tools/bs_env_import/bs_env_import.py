@@ -508,6 +508,35 @@ def color_array_renderers(scene):
     return out
 
 
+def mesh_packing_ids(scene):
+    """_MeshPackingId of the renderers set by a MaterialPropertyValuesSetter (as float or int):
+    {(file, path id of the renderer): id}."""
+    out = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "MaterialPropertyValuesSetter":
+                continue
+            value = next((e.get("value") for key in ("_floats", "_ints") for e in comp.get(key) or [] if e.get("_propertyName") == "_MeshPackingId"), None)
+            ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController")) if value is not None else None
+            for rp in (ctrl or {}).get("_renderers", []):
+                r = ctrl["__file"].deref(rp)
+                if r is not None:
+                    out[(r["__file"].name, r["__path_id"])] = float(value)
+    return out
+
+
+def sub_mesh(m, tris):
+    """Decoded mesh with the triangles tris (vertex indices) only."""
+    remap = {}
+    sub_idx = [remap.setdefault(i, len(remap)) for i in tris]
+    order = sorted(remap, key=remap.get)
+    sub = {"positions": [m["positions"][i] for i in order], "normals": None, "submeshes": [sub_idx]}
+    for name in ("normals", "uv0", "uv1", "colors"):
+        if m.get(name):
+            sub[name] = [m[name][i] for i in order]
+    return sub
+
+
 class MeshStore:
     def __init__(self):
         self.meshes = []
@@ -536,6 +565,24 @@ class MeshStore:
             return self.index[key]
         return self._add(key, decode_mesh(mesh_obj, mesh_obj["__file"]), mesh_obj)
 
+    def add_packed(self, mesh_obj, packing_id):
+        """Part of a mesh with several packed parts (MESH_PACKING, disassembled SimpleLit vertex
+        shader): the vertices with |uv1.y - _MeshPackingId| > 0.1 collapse to the origin, so only
+        the triangles of the part are visible. Unity: without UV1 the shader gets UV0."""
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"], "packed", packing_id)
+        if key in self.index:
+            return self.index[key]
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        uv = m.get("uv1") or m.get("uv0")
+        if not uv:
+            return self.add(mesh_obj)
+        idx = [i for sub in m["submeshes"] for i in sub]
+        tris = [i for t in range(0, len(idx) - 2, 3) if all(abs(uv[i][1] - packing_id) <= 0.1 for i in idx[t:t + 3]) for i in idx[t:t + 3]]
+        if not tris:
+            self.index[key] = None
+            return None
+        return self._add(key, sub_mesh(m, tris), mesh_obj)
+
     def add_color_array_parts(self, mesh_obj, offset):
         """Parts of a mesh by the entry of a color array (Beat Saber COLOR_ARRAY, disassembled
         Custom/CustomParticles: index = round(uv1.x * 10 + uv1.y + _ColorsArrayOffset)), each
@@ -555,14 +602,7 @@ class MeshStore:
                 parts.setdefault(entry, []).extend(tri)
         result = {}
         for entry, tris in sorted(parts.items()):
-            remap = {}
-            sub_idx = [remap.setdefault(i, len(remap)) for i in tris]
-            order = sorted(remap, key=remap.get)
-            sub = {"positions": [m["positions"][i] for i in order], "submeshes": [sub_idx]}
-            for name in ("normals", "uv0", "uv1", "colors"):
-                if m.get(name):
-                    sub[name] = [m[name][i] for i in order]
-            result[entry] = self._add(key + (entry,), sub, mesh_obj)
+            result[entry] = self._add(key + (entry,), sub_mesh(m, tris), mesh_obj)
         self.index[key] = result
         return result
 
@@ -995,6 +1035,7 @@ FX_PROPS = {
     "_EmissionGradientIntensity": 8,
     "_SDFPointIntensity": 9,
     "_SDFNegativeIntensity": 10,
+    "_DisplacementStrength": 11,
 }
 
 _fx_unsupported = set()
@@ -1090,6 +1131,20 @@ def fx_target_entries(scene, tc, depth=0):
         if animator is None:
             return []
         return [{"kind": "spectro_multiplier", "_animator": (animator["__file"].name, animator["__path_id"])}]
+    if cls == "VertexDisplacementFloatFxGroupEffectTarget":
+        # _DisplacementAxisMultiplier = (x curve(value) * range x, y curve(value) * range y,
+        # z curve(value) * range z) (CalculateDisplacementVector, e.g. Lattice's cubes).
+        ctrl = tc["__file"].deref(tc.get("_displacementController"))
+        if ctrl is None:
+            return []
+        nodes = [rn for rn in (scene.node_of_pptr(ctrl, rp) for rp in ctrl.get("_renderers", [])) if rn is not None]
+        curves = [[[round(k.get(f, 0.0), 6) for f in ("time", "value", "inSlope", "outSlope")]
+                   for k in (tc.get(c) or {}).get("m_Curve", []) if isinstance(k, dict)]
+                  for c in ("_xAnimationCurve", "_zAnimationCurve", "_yAnimationCurve")]  # rsaber axes
+        if not nodes or not all(curves):
+            return []
+        ranges = tc.get("_displacementRanges") or {}
+        return [{"kind": "displacement", "_nodes": nodes, "ranges": [round(ranges.get(k, 0.0), 6) for k in ("x", "z", "y")], "curves": curves}]
     if cls == "AlphaFloatFxGroupEffectTarget":
         # SetColor(_staticColor.ColorWithAlpha(value)) on the property of the controllers'
         # renderers (The Rolling Stones' lips: _EmissionTexColor).
@@ -1377,7 +1432,7 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index, animat
     for t in fx_targets:
         t = dict(t)
         kind = t["kind"]
-        if kind in ("material", "emission_alpha"):
+        if kind in ("material", "emission_alpha", "displacement"):
             t["renderers"] = sorted({i for n in t.pop("_nodes") for i in renderer_of.get(id(n), [])})
             if not t["renderers"]:
                 continue
@@ -2112,6 +2167,8 @@ def emission_mode(mat, kws=None):
     (_EMISSIONTEXTURE_SIMPLE), 3 3D noise (_EMISSION_TEXTURE_SOURCE_SDF), 2 vertex color
     (_VERTEXMODE_EMISSION), 0 none."""
     kws = material_keywords(mat) if kws is None else kws
+    if "_EMISSIONTEXTURE_FLIPBOOK" in kws and "FLIPBOOK_BLENDING_OFF" in kws:
+        return 1  # See material_emission.
     if "_EMISSIONTEXTURE_SIMPLE" in kws:
         if "_EMISSION_TEXTURE_SOURCE_SDF" in kws:
             return 3
@@ -2161,6 +2218,16 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             out["tex"] = layer
             out["st"] = TextureStore.st(mat, "_EmissionTex")
             out["speed"] = _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
+            if "_EMISSIONTEXTURE_FLIPBOOK" in kws:
+                # Flipbook without blending (RockMixtape's screens, disassembled): the cells of the
+                # texture (columns, rows) are shown speed per second (song time with
+                # _CUSTOM_TIME_SONG_TIME), each quarter of a cell in one channel (r, g, b, a). The
+                # first nonloopable frames are only shown once. Vertices with uv.x + uv.y <= 0.01
+                # don't glow. The uv is not multiplied nor moved by _EmissionTexSpeed.
+                out["speed"] = [0.0, 0.0]
+                out["uv_mul"] = [1.0, 1.0]
+                out["flipbook"] = [round(fl.get("_FlipbookColumns", 1.0), 5), round(fl.get("_FlipbookRows", 1.0), 5),
+                                   round(fl.get("_FlipbookSpeed", 1.0), 5), round(fl.get("_FlipbookNonloopableFrames", 0.0), 5)]
             if "DISTORTION_SIMPLE" in kws and "_DISTORTION_TARGET_EMISSIONTEX" in kws:
                 layer = textures.add(mat, "_DistortionTex")
                 if layer is not None:
@@ -2221,6 +2288,15 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
     light = next((e for e in light_entries if e[2] == prop), None)
     if light is not None:
         out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    if mode == 1 and "flipbook" in out and "_VERTEXMODE_EMISSION" in kws:
+        # Also the emission of the vertex color. Only one emission color per instance: supported if
+        # both are set by the same light with another alpha multiplier (RockMixtape's screens).
+        light2 = next((e for e in light_entries if e[2] == "_EmissionColor"), None)
+        opts, opts2 = (light[3] if light else None), (light2[3] if light2 else None)
+        if opts and opts2 and light[0] == light2[0] and list(opts)[1:] == list(opts2)[1:] and opts[1] == 0.0 and not any(opts[k] for k in (2, 4, 5)) and opts[0] > 0.0:
+            out["vertex"] = [round(fl.get("_EmissionThreshold", 0.0), 5), round(fl.get("_EmissionStrength", 1.0), 5), round(opts2[0] / opts[0], 5)]
+        else:
+            print("  Material {}: the vertex color emission is not supported".format(mat.get("m_Name")))
     return out
 
 
@@ -2287,8 +2363,12 @@ def material_entry(scene, mat, light_entries=()):
         # (object space), shaded as usual. value: the spectrogram (_SPECTROGRAM_FLAT, set by a
         # SpectrogramRow), else 1 (index -3); the strength can be set by a
         # SpectrogramRowPropertyAnimator (e.g. Monstercat2's teeth).
-        # The other displacement modes (masks, bidirectional, spatial, e.g. Coldplay's ribbons) are
-        # not supported.
+        # Spatial and bidirectional (Lattice's cubes, Coldplay's ribbons): vertex += (vertex color
+        # rgb * 2 - 1) * _DisplacementAxisMultiplier * _DisplacementStrength [* mask texture].
+        # Not supported: spatial only (Queen's tunnel bricks: vertex color * strength^2, strength
+        # 0.0003, not visible).
+        # With _VERTEXDISPLACEMENT_MASK_SOURCE_3D_TEXTURE (Coldplay's spheres) the displacement
+        # along the normal is multiplied by a 3D noise texture at the world position.
         spectro = "_SPECTROGRAM_FLAT" in kws and fl.get("_UseSpectrogram", 1.0) > 0.5
         plain = not any(k in kws for k in ("VERTEXDISPLACEMENT_MASK", "DISPLACEMENT_BIDIRECTIONAL", "DISPLACEMENT_SPATIAL")) and not any(k.startswith("_VERTEXDISPLACEMENT_MASK_SOURCE") for k in kws)
         if "_VERTEXMODE_DISPLACEMENT" in kws and (spectro or plain):
@@ -2297,6 +2377,36 @@ def material_entry(scene, mat, light_entries=()):
             entry["spectrogram"] = {"peak": to_rs_v(axis), "strength": strength, "falloff": True, "displace": True}
             if not spectro:
                 entry["spectrogram"]["index"] = -3
+        elif "_VERTEXMODE_DISPLACEMENT" in kws and "DISPLACEMENT_SPATIAL" in kws and "DISPLACEMENT_BIDIRECTIONAL" in kws \
+                and not any(k.startswith("_VERTEXDISPLACEMENT_MASK_SOURCE") for k in kws):
+            axis = vec4_xyz(col.get("_DisplacementAxisMultiplier") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.0})
+            sp = {"peak": to_rs_v(axis), "strength": round(fl.get("_DisplacementStrength", 1.0), 6), "falloff": True, "displace": True, "spatial": True, "index": -3}
+            layer = textures.add(mat, "_VertexDisplacementMask") if "VERTEXDISPLACEMENT_MASK" in kws and textures is not None else None
+            if "VERTEXDISPLACEMENT_MASK" not in kws or layer is not None:
+                if layer is not None:
+                    sp["mask"] = {
+                        "tex": layer,
+                        "st": TextureStore.st(mat, "_VertexDisplacementMask"),
+                        "speed": _uv2(col.get("_VertexDisplacementMaskSpeed"), [0.0, 0.0]) + [0.0],
+                        "mul": round(fl.get("_VertexDisplacementMaskMultiplier", 1.0), 5),
+                        "offset": round(fl.get("_VertexDisplacementMaskOffset", 0.0), 5),
+                    }
+                entry["spectrogram"] = sp
+        elif "_VERTEXMODE_DISPLACEMENT" in kws and "VERTEXDISPLACEMENT_MASK" in kws and "_VERTEXDISPLACEMENT_MASK_SOURCE_3D_TEXTURE" in kws \
+                and "DISPLACEMENT_SPATIAL" not in kws and "DISPLACEMENT_BIDIRECTIONAL" not in kws:
+            noise = getattr(scene, "noise3d", None)
+            if noise is not None and noise.add(mat, "_VertexDisplacement3DTexture"):
+                axis = vec4_xyz(col.get("_DisplacementAxisMultiplier") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.0})
+                entry["spectrogram"] = {
+                    "peak": to_rs_v(axis), "strength": round(fl.get("_DisplacementStrength", 1.0), 6), "falloff": True, "displace": True, "index": -3,
+                    "mask": {
+                        "noise": True,
+                        "st": [round(c, 6) for c in vec4_xyz(col.get("_VertexDisplacement3DTexOffset"))] + [round(fl.get("_VertexDisplacement3DTexScale", 1.0), 6)],
+                        "speed": [round(c, 6) for c in vec4_xyz(col.get("_VertexDisplacement3DTexPanning"))],
+                        "mul": round(fl.get("_VertexDisplacementMaskMultiplier", 1.0), 5),
+                        "offset": round(fl.get("_VertexDisplacementMaskOffset", 0.0), 5),
+                    },
+                }
         return entry
 
     if shader in SPECTROGRAM_SHADERS:
@@ -3598,6 +3708,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     scene.noise3d = Noise3DStore(env)
     spectro_renderers = spectrogram_renderers(scene)
     color_arrays = color_array_renderers(scene)
+    packing_ids = mesh_packing_ids(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
@@ -3686,7 +3797,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
                 continue
             try:
-                mesh_index = part_mesh if part_mesh is not None else store.add_builtin_quad() if builtin_quad else store.add(mesh)
+                if part_mesh is not None:
+                    mesh_index = part_mesh
+                elif builtin_quad:
+                    mesh_index = store.add_builtin_quad()
+                elif "MESH_PACKING" in material_keywords(mats[0]):
+                    packing_id = packing_ids.get((mr["__file"].name, mr["__path_id"]), mat_props(mats[0], "m_Floats").get("_MeshPackingId", 0.0))
+                    mesh_index = store.add_packed(mesh, packing_id)
+                else:
+                    mesh_index = store.add(mesh)
             except Exception as e:
                 print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
                 continue

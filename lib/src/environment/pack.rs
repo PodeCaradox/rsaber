@@ -794,6 +794,33 @@ pub struct PackSpectrogram {
     // SpectrogramRowPropertyAnimator. Older packs: 1 (the strength is in the peak).
     #[serde(default = "one")]
     pub strength: f32,
+    // DISPLACEMENT_SPATIAL with DISPLACEMENT_BIDIRECTIONAL (e.g. Lattice's cubes, disassembled):
+    // vertex += (vertex color rgb * 2 - 1) * _DisplacementAxisMultiplier * _DisplacementStrength
+    // (object space), without the normal and the spectrogram.
+    #[serde(default)]
+    pub spatial: bool,
+    // VERTEXDISPLACEMENT_MASK of the displacement (e.g. Coldplay's ribbons and spheres).
+    #[serde(default)]
+    pub mask: Option<PackDisplacementMask>,
+}
+
+// The spatial displacement is multiplied by the texture (rgb: x, y, z in Unity's axes) * mul +
+// offset, texture coordinates uv1 * st.xy + st.zw + time / 20 s * speed * st.xy. With noise, the
+// displacement along the normal is multiplied by the 3D noise of the environment at the world
+// position * st.w + st.xyz + time / 10 s * speed (Unity's axes, e.g. Coldplay's spheres).
+#[derive(Deserialize, Clone)]
+pub struct PackDisplacementMask {
+    #[serde(default)]
+    pub tex: u32,
+    #[serde(default)]
+    pub noise: bool,
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub speed: [f32; 3],
+    #[serde(default = "one")]
+    pub mul: f32,
+    #[serde(default)]
+    pub offset: f32,
 }
 
 // SpectrogramRowPropertyAnimator (e.g. the teeth of Monstercat2's runway rings): every frame
@@ -933,6 +960,14 @@ pub enum PackFxKind {
     EmissionAlpha {
         renderers: Vec<u32>,
         color: [f32; 3],
+    },
+    // _DisplacementAxisMultiplier of renderers (VertexDisplacementFloatFxGroupEffectTarget):
+    // (curve x (value) * range x, curve y (value) * range y, curve z (value) * range z), rsaber
+    // axes (ranges and curves already in rsaber's order x, z, y).
+    Displacement {
+        renderers: Vec<u32>,
+        ranges: [f32; 3],
+        curves: [Vec<[f32; 4]>; 3], // Keys: time, value, in slope, out slope
     },
     // Multiplier of a SpectrogramRowPropertyAnimator (SpectrogramMultiplierFloatFxEffectTarget:
     // SetValue and TriggerValue set _multiplier to the value).
@@ -1731,6 +1766,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tube_len = pack.tubes.len() as u32;
     for target in &pack.fx_targets {
         let valid = match &target.kind {
+            PackFxKind::Displacement { renderers, curves, .. } => renderers.iter().all(|renderer| *renderer < renderer_len) && curves.iter().all(|curve| !curve.is_empty()),
             PackFxKind::Material { renderers, .. } | PackFxKind::EmissionAlpha { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
             PackFxKind::Scale { node, .. } | PackFxKind::Move { node, .. } => (*node as usize) < anim_len,
             PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),

@@ -22,7 +22,7 @@ use crate::environment::pack::PackParticleDriver;
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -72,9 +72,9 @@ impl Surface {
     }
 
     // Material properties set by float FX events (only lit surfaces, see FxState).
-    fn set_fx(&self, props: &[u32; 4], values: &[Option<f32>; 4]) {
+    fn set_fx(&self, props: &[u32; ENVLIT_FX_SLOTS], values: &[Option<f32>; ENVLIT_FX_SLOTS]) {
         if let Surface::Lit(model, _) = self {
-            let mut active = [0u32; 4];
+            let mut active = [0u32; ENVLIT_FX_SLOTS];
             for (index, (prop, value_opt)) in props.iter().zip(values.iter()).enumerate() {
                 if let Some(value) = value_opt {
                     active[index] = *prop;

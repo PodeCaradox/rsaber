@@ -579,13 +579,15 @@ impl InstMirrorBuf {
 // Environment surface like Beat Saber's Custom/SimpleLit (see pn_envlit.wgsl). The static
 // parameters of the surfaces are in a storage buffer (EnvLitParam, see EnvMeshData), the
 // instances have the dynamic colors and the index of their surface.
-const INST_ENVLIT_ATTRS: [VertexAttribute; 9] = vertex_attr_array![ // See vertex shader->@location().
+const INST_ENVLIT_ATTRS: [VertexAttribute; 11] = vertex_attr_array![ // See vertex shader->@location().
     8 => Float32x3, // color
     9 => Float32x3, // reflection
     10 => Float32x4, // emission: color (linear), alpha
     11 => Uint32, // surface (index of EnvLitParam)
     12 => Float32x4, // fx: values of material properties set by float FX events
     7 => Uint32, // fx_slots: ENVLIT_FX_* of the 4 values (8 bits each, 0: none)
+    5 => Float32x4, // fx2: 4 more values, the first one also for the fragment shader
+    6 => Uint32, // fx_slots2
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
@@ -738,7 +740,10 @@ pub struct EnvLitParam {
     pub gradient_st: [f32; 4],
     pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
     pub spectro: [f32; 4], // Spectrogram: peak offset (model space), displacement strength
-    pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), 1 = displacement along the normal
+    pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), 1 = displacement along the normal, 2 = spatial displacement
+    pub disp_mask: [f32; 4], // Displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
+    pub disp_mask_st: [f32; 4], // 3D noise: offset, scale
+    pub disp_mask_speed: [f32; 4], // uv per 20 s; 3D noise: panning per 10 s
 }
 
 impl EnvLitParam {
@@ -749,7 +754,15 @@ impl EnvLitParam {
             let length = (self.spectro[0] * self.spectro[0] + self.spectro[1] * self.spectro[1] + self.spectro[2] * self.spectro[2]).sqrt();
             // Displacement: the strength can be set at runtime (SpectrogramRowPropertyAnimator),
             // the bound allows 4 times the material's.
-            if self.spectro2[3] > 0.5 { length * self.spectro[3].abs().max(1.0) * 4.0 } else { length }
+            // Spatial displacement: the axis can be set at runtime too
+            // (VertexDisplacementFloatFxGroupEffectTarget), at least 1 m.
+            if self.spectro2[3] > 1.5 {
+                length.max(1.0) * self.spectro[3].abs().max(1.0) * 4.0
+            } else if self.spectro2[3] > 0.5 {
+                length * self.spectro[3].abs().max(1.0) * 4.0
+            } else {
+                length
+            }
         } else {
             0.0
         }
@@ -759,7 +772,7 @@ impl EnvLitParam {
     // materials): the features the surface uses are compile-time constants of its pipeline, so
     // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
-    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 31: specialized.
+    // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -774,6 +787,7 @@ impl EnvLitParam {
             (14, self.mask2[0] >= 0.0),
             (15, self.gradient[0] >= 0.0),
             (16, self.spectro2[0] > 0.5),
+            (17, self.spectro2[3] > 0.5 && (self.disp_mask[0] >= 0.0 || self.disp_mask[0] < -1.5)),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -801,6 +815,8 @@ pub struct InstEnvLitBuf {
     surface: u32,
     fx: [f32; 4],
     fx_slots: u32,
+    fx2: [f32; 4],
+    fx_slots2: u32,
     model_buf: ModelBuf,
 }
 
@@ -818,17 +834,30 @@ pub const ENVLIT_FX_SDF_POINT_INTENSITY: u32 = 9; // _SDFPointIntensity
 pub const ENVLIT_FX_SDF_NEGATIVE_INTENSITY: u32 = 10; // _SDFNegativeIntensity
 pub const ENVLIT_FX_DISPLACEMENT_STRENGTH: u32 = 11; // _DisplacementStrength (SpectrogramRowPropertyAnimator)
 pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (SpectrogramRowPropertyAnimator)
+// _DisplacementAxisMultiplier x, y, z in rsaber's axes (VertexDisplacementFloatFxGroupEffectTarget).
+pub const ENVLIT_FX_DISPLACEMENT_AXIS: [u32; 3] = [13, 14, 15];
+
+// Properties which can be set per instance: the fragment shader reads the first 5.
+pub const ENVLIT_FX_SLOTS: usize = 8;
+pub const ENVLIT_FX_FRAGMENT_SLOTS: usize = 5;
+
+// Properties only read by the vertex shader.
+pub fn envlit_fx_vertex_only(prop: u32) -> bool {
+    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
+}
 
 impl InstEnvLitBuf {
     #[allow(clippy::too_many_arguments)]
-    pub fn fill(surface: u32, color: &[f32; 3], reflection: &[f32; 3], emission: &[f32; 4], fx: &[f32; 4], fx_slots: u32, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+    pub fn fill(surface: u32, color: &[f32; 3], reflection: &[f32; 3], emission: &[f32; 4], fx: &[f32; ENVLIT_FX_SLOTS], fx_slots: [u32; 2], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
         Self {
             color: *color,
             reflection: *reflection,
             emission: *emission,
             surface,
-            fx: *fx,
-            fx_slots,
+            fx: [fx[0], fx[1], fx[2], fx[3]],
+            fx_slots: fx_slots[0],
+            fx2: [fx[4], fx[5], fx[6], fx[7]],
+            fx_slots2: fx_slots[1],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
         }
     }

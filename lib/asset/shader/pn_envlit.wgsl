@@ -57,6 +57,7 @@ const VARIANT_MASK: u32 = 0x2000u;
 const VARIANT_MASK2: u32 = 0x4000u;
 const VARIANT_GRADIENT: u32 = 0x8000u;
 const VARIANT_SPECTRO: u32 = 0x10000u;
+const VARIANT_DISPLACEMENT_MASK: u32 = 0x20000u;
 
 // Input
 
@@ -77,6 +78,8 @@ struct VertexIn {
     @location(11) surface: u32,
     @location(12) fx: vec4<f32>, // Values of material properties (float FX events)
     @location(7) fx_slots: u32, // FX_* of the values (8 bits each, 0: none)
+    @location(5) fx2: vec4<f32>, // 4 more values: the first one also for the fragment shader
+    @location(6) fx_slots2: u32,
     @location(13) model_scale: vec3<f32>,
     @location(14) model_rot: vec4<f32>,
     @location(15) model_pos: vec3<f32>,
@@ -110,6 +113,9 @@ struct Surface {
     sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
     spectro: vec4<f32>, // spectrogram: peak offset (model space), displacement strength
     spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none, -3: 1), light falloff, displacement
+    disp_mask: vec4<f32>, // displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
+    disp_mask_st: vec4<f32>, // uv1; 3D noise: offset, scale
+    disp_mask_speed: vec4<f32>, // uv per 20 s; 3D noise: panning per 10 s
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -162,6 +168,7 @@ struct VertexOut {
     @location(9) @interpolate(flat) surface: u32,
     @location(10) @interpolate(flat) fx: vec4<f32>,
     @location(11) @interpolate(flat) fx_slots: u32,
+    @location(12) @interpolate(flat) fx_extra: vec2<f32>, // 5th value, its FX_*
 }
 
 // Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
@@ -177,23 +184,65 @@ fn spectrogram_value(index: f32, u: f32) -> f32 {
     return uni.spectrogram[j / 4u][j % 4u];
 }
 
+// Material property set by a float FX event in the vertex shader, or the value of the surface.
+fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, surface_value: f32) -> f32 {
+    var value = surface_value;
+    for (var i = 0u; i < 4u; i++) {
+        if ((slots >> (i * 8u)) & 0xffu) == prop {
+            value = fx[i];
+        }
+        if ((slots2 >> (i * 8u)) & 0xffu) == prop {
+            value = fx2[i];
+        }
+    }
+    return value;
+}
+
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
     var model_pos = in.pos;
     // Beat Saber Custom/Spectrogram: vertex -= (1 - value) * _PeakOffset * uv.y (object space).
     if variant_has(VARIANT_SPECTRO, surfaces[in.surface].spectro2.x > 0.5) {
         let surf = &surfaces[in.surface];
         let value = spectrogram_value((*surf).spectro2.y, in.uv0.x);
-        if (*surf).spectro2.w > 0.5 {
+        if (*surf).spectro2.w > 1.5 {
+            // SimpleLit DISPLACEMENT_SPATIAL + DISPLACEMENT_BIDIRECTIONAL: vertex += (vertex
+            // color rgb * 2 - 1) * _DisplacementAxisMultiplier * _DisplacementStrength (object
+            // space, rsaber axes x, z, y). The axis can be set per instance
+            // (VertexDisplacementFloatFxGroupEffectTarget).
+            let axis = vec3<f32>(
+                vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISPLACEMENT_AXIS_X, (*surf).spectro.x),
+                vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISPLACEMENT_AXIS_X + 1u, (*surf).spectro.y),
+                vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISPLACEMENT_AXIS_X + 2u, (*surf).spectro.z),
+            );
+            let strength = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISPLACEMENT_STRENGTH, (*surf).spectro.w);
+            let c = in.vertex_color.rgb;
+            var mask = vec3<f32>(1.0);
+            if variant_has(VARIANT_DISPLACEMENT_MASK, (*surf).disp_mask.x >= 0.0) {
+                // VERTEXDISPLACEMENT_MASK: texture (uv1, moving with _Time.x + _TimeOffset / 20)
+                // * _VertexDisplacementMaskMultiplier + _VertexDisplacementMaskOffset, rgb per
+                // axis.
+                let t = select(uni.time, 0.0, (*surf).emission5.z > 0.5) + vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_TIME_OFFSET, (*surf).emission5.w);
+                let st = (*surf).disp_mask_st;
+                let uv = in.uv1 * st.xy + st.zw + t * 0.05 * (*surf).disp_mask_speed.xy * st.xy;
+                let m = textureSampleLevel(surface_tex, repeat_smp, uv, i32((*surf).disp_mask.x + 0.5), 0.0).rgb;
+                mask = m.rbg * (*surf).disp_mask.y + (*surf).disp_mask.z;
+            }
+            model_pos += (vec3<f32>(c.r, c.b, c.g) * 2.0 - 1.0) * mask * axis * strength;
+        } else if (*surf).spectro2.w > 0.5 {
             // SimpleLit _VERTEXMODE_DISPLACEMENT: vertex += normal * value * vertex color b *
             // _DisplacementStrength * _DisplacementAxisMultiplier (value: SpectrogramRow, or 1).
-            // The strength can be set per instance (SpectrogramRowPropertyAnimator).
-            var strength = (*surf).spectro.w;
-            for (var i = 0u; i < 4u; i++) {
-                if ((in.fx_slots >> (i * 8u)) & 0xffu) == FX_DISPLACEMENT_STRENGTH {
-                    strength = in.fx[i];
-                }
+            // The strength can be set per instance (SpectrogramRowPropertyAnimator, float FX).
+            let strength = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISPLACEMENT_STRENGTH, (*surf).spectro.w);
+            var mask = 1.0;
+            if variant_has(VARIANT_DISPLACEMENT_MASK, (*surf).disp_mask.x < -1.5) {
+                // _VERTEXDISPLACEMENT_MASK_SOURCE_3D_TEXTURE: gray 3D noise at the world position
+                // (Unity axes) of the vertex.
+                let t = select(uni.time, 0.0, (*surf).emission5.z > 0.5) + vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_TIME_OFFSET, (*surf).emission5.w);
+                let p = apply_all(in.pos, in.model_scale, in.model_rot, in.model_pos);
+                let uvw = vec3<f32>(p.x, p.z, p.y) * (*surf).disp_mask_st.w + (*surf).disp_mask_speed.xyz * t * 0.1 + (*surf).disp_mask_st.xyz;
+                mask = textureSampleLevel(noise_tex, repeat_smp, uvw, 0.0).r * (*surf).disp_mask.y + (*surf).disp_mask.z;
             }
-            model_pos += in.normal * (value * in.vertex_color.b * strength) * (*surf).spectro.xyz;
+            model_pos += in.normal * (value * mask * in.vertex_color.b * strength) * (*surf).spectro.xyz;
         } else {
             model_pos -= (1.0 - value) * (*surf).spectro.xyz * in.uv0.y;
         }
@@ -214,6 +263,7 @@ fn spectrogram_value(index: f32, u: f32) -> f32 {
     out.surface = in.surface;
     out.fx = in.fx;
     out.fx_slots = in.fx_slots;
+    out.fx_extra = vec2<f32>(in.fx2.x, f32(in.fx_slots2 & 0xffu));
 
     return out;
 }
@@ -232,6 +282,7 @@ const FX_SDF_POINT_INTENSITY: u32 = 9u;
 const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
 const FX_DISPLACEMENT_STRENGTH: u32 = 11u; // Vertex shader only.
 const FX_DISTORTION_STRENGTH: u32 = 12u;
+const FX_DISPLACEMENT_AXIS_X: u32 = 13u; // Vertex shader only, also 14 (y), 15 (z).
 
 // Surface fields that float FX events can set (all are emission parameters).
 struct FxFields {
@@ -429,6 +480,9 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         var fx = FxFields((*surf).emission.z, (*surf).emission5.w, (*surf).gradient.y, (*surf).emission4.w, (*surf).emission3.w, (*surf).mask.y, (*surf).mask2.y, (*surf).gradient.w, (*surf).sdf.x, (*surf).sdf.y, (*surf).distortion.y);
         if in.fx_slots != 0u {
             apply_fx(&fx, in.fx_slots, in.fx);
+            if in.fx_extra.y > 0.5 {
+                apply_fx(&fx, u32(in.fx_extra.y + 0.5), vec4<f32>(in.fx_extra.x, 0.0, 0.0, 0.0));
+            }
         }
 
         // Beat Saber: _Time.y (s) + _TimeOffset, frozen (_CUSTOM_TIME_FREEZE): only _TimeOffset.

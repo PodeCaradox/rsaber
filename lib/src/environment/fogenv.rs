@@ -318,12 +318,20 @@ impl SurfaceMat {
             mask2_st: [1.0, 1.0, 0.0, 0.0],
             gradient: [-1.0, 0.0, 0.0, 0.0],
             gradient_st: [1.0, 1.0, 0.0, 0.0],
+            disp_mask: [-1.0, 1.0, 0.0, 0.0],
+            disp_mask_st: [1.0, 1.0, 0.0, 0.0],
             ..Default::default()
         };
         // Spectrogram (Beat Saber: Custom/Spectrogram).
         if let Some(spectro) = &mat.spectrogram {
             lit.spectro = [spectro.peak[0], spectro.peak[1], spectro.peak[2], spectro.strength];
-            lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, if spectro.displace { 1.0 } else { 0.0 }];
+            lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, if spectro.spatial { 2.0 } else if spectro.displace { 1.0 } else { 0.0 }];
+
+            if let Some(mask) = &spectro.mask {
+                lit.disp_mask = [if mask.noise { -2.0 } else { mask.tex as f32 }, mask.mul, mask.offset, 0.0];
+                lit.disp_mask_st = mask.st;
+                lit.disp_mask_speed = [mask.speed[0], mask.speed[1], mask.speed[2], 0.0];
+            }
         }
         // Emission.
 

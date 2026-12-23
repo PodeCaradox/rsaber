@@ -10,7 +10,7 @@
 use cgmath::Vector3;
 
 use crate::animcurve::{self, Key};
-use crate::render::model::{Color, ENVLIT_FX_DISPLACEMENT_STRENGTH, ENVLIT_FX_DISTORTION_STRENGTH};
+use crate::render::model::{Color, envlit_fx_vertex_only, ENVLIT_FX_DISPLACEMENT_AXIS, ENVLIT_FX_DISPLACEMENT_STRENGTH, ENVLIT_FX_DISTORTION_STRENGTH, ENVLIT_FX_FRAGMENT_SLOTS, ENVLIT_FX_SLOTS};
 
 use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
 use crate::environment::pack::{Pack, PackFxKind};
@@ -72,6 +72,31 @@ enum FxKind {
     SpectroMultiplier {
         animator: usize,
     },
+    Displacement {
+        renderers: Box<[(usize, [usize; 3])]>, // (renderer instance, index of the values x, y, z)
+        ranges: [f32; 3],
+        curves: [Box<[Key]>; 3],
+    },
+}
+
+// Slot of a material property of a renderer (the existing one or a free one): the properties of the
+// fragment shader are in the first ENVLIT_FX_FRAGMENT_SLOTS slots, those which only the vertex
+// shader reads are taken from the end.
+fn slot_of(props: &mut [u32; ENVLIT_FX_SLOTS], prop: u32) -> Option<usize> {
+    let free = |index: &usize| props[*index] == 0;
+    let index = props.iter().position(|p| *p == prop).or_else(|| if envlit_fx_vertex_only(prop) {
+        (0..ENVLIT_FX_SLOTS).rev().find(free)
+    } else {
+        (0..ENVLIT_FX_FRAGMENT_SLOTS).find(free)
+    })?;
+    props[index] = prop;
+    Some(index)
+}
+
+// VertexDisplacementFloatFxGroupEffectTarget.CalculateDisplacementVector: the axis multiplier
+// per axis is curve(value) * range.
+pub fn displacement_axis(curves: &[Box<[Key]>; 3], ranges: &[f32; 3], value: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| animcurve::eval(&curves[i], value) * ranges[i])
 }
 
 // SpectrogramRowPropertyAnimator.Update: _DisplacementStrength = curve(samples[index]) * multiplier.
@@ -95,8 +120,8 @@ struct FxTarget {
 
 // Results of an update, applied by the runtime.
 pub struct FxOutput {
-    pub renderer_props: Box<[[u32; 4]]>, // Material properties (ENVLIT_FX_*) per lit renderer instance.
-    pub renderer_values: Box<[[Option<f32>; 4]]>,
+    pub renderer_props: Box<[[u32; ENVLIT_FX_SLOTS]]>, // Material properties (ENVLIT_FX_*) per lit renderer instance.
+    pub renderer_values: Box<[[Option<f32>; ENVLIT_FX_SLOTS]]>,
     pub renderer_off: Box<[bool]>,
     pub glow_off: Box<[bool]>,
     pub tube_off: Box<[bool]>,
@@ -139,14 +164,7 @@ impl FxState {
             return None;
         }
 
-        let mut renderer_props = vec![[0u32; 4]; renderer_count];
-
-        // Up to 4 properties per renderer: the slot of prop (the existing one or a free one).
-        fn slot_of(props: &mut [u32; 4], prop: u32) -> Option<usize> {
-            let index = props.iter().position(|p| *p == prop).or_else(|| props.iter().position(|p| *p == 0))?;
-            props[index] = prop;
-            Some(index)
-        }
+        let mut renderer_props = vec![[0u32; ENVLIT_FX_SLOTS]; renderer_count];
 
         let animators = Box::from_iter(pack.spectro_animators.iter().map(|animator| SpectroAnimator {
             renderers: Box::from_iter(animator.renderers.iter().filter_map(|pack_renderer| match renderers.get(*pack_renderer as usize).copied() {
@@ -170,11 +188,7 @@ impl FxState {
                             continue;
                         };
 
-                        // Up to 4 properties per renderer.
-                        let props = &mut renderer_props[renderer];
-                        let index_opt = props.iter().position(|p| p == prop).or_else(|| props.iter().position(|p| *p == 0));
-                        if let Some(index) = index_opt {
-                            props[index] = *prop;
+                        if let Some(index) = slot_of(&mut renderer_props[renderer], *prop) {
                             list.push((renderer, index));
                         }
                     }
@@ -239,6 +253,23 @@ impl FxState {
                 PackFxKind::SpectroMultiplier { animator } => FxKind::SpectroMultiplier {
                     animator: *animator as usize,
                 },
+                PackFxKind::Displacement { renderers: pack_renderers, ranges, curves } => {
+                    let mut list = Vec::new();
+                    for pack_renderer in pack_renderers.iter() {
+                        let Some(FxRenderer::Lit(renderer)) = renderers.get(*pack_renderer as usize).copied() else {
+                            continue;
+                        };
+                        let slots = ENVLIT_FX_DISPLACEMENT_AXIS.map(|prop| slot_of(&mut renderer_props[renderer], prop));
+                        if let [Some(x), Some(y), Some(z)] = slots {
+                            list.push((renderer, [x, y, z]));
+                        }
+                    }
+                    FxKind::Displacement {
+                        renderers: list.into_boxed_slice(),
+                        ranges: *ranges,
+                        curves: curves.clone().map(|keys| Box::from_iter(keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])))),
+                    }
+                },
                 PackFxKind::Unknown => continue,
             };
 
@@ -262,7 +293,7 @@ impl FxState {
             timelines: timelines.into_boxed_slice(),
             sdf_base,
             output: FxOutput {
-                renderer_values: vec![[None; 4]; renderer_count].into_boxed_slice(),
+                renderer_values: vec![[None; ENVLIT_FX_SLOTS]; renderer_count].into_boxed_slice(),
                 renderer_props: renderer_props.into_boxed_slice(),
                 renderer_off: vec![false; renderer_count].into_boxed_slice(),
                 glow_off: vec![false; glow_count].into_boxed_slice(),
@@ -372,6 +403,15 @@ impl FxState {
                         *slot = value_opt;
                     }
                 },
+                FxKind::Displacement { renderers, ranges, curves } => {
+                    // Beat Saber: OnEnable sets the vector for the value 0.
+                    let axis = displacement_axis(curves, ranges, value_opt.unwrap_or(0.0));
+                    for (renderer, slots) in renderers.iter() {
+                        for i in 0..3 {
+                            output.renderer_values[*renderer][slots[i]] = Some(axis[i]);
+                        }
+                    }
+                },
                 FxKind::SpectroMultiplier { animator } => {
                     // Before the first event of a trigger group the prefab's multiplier stays.
                     if let Some(multiplier) = output.spectro_multipliers.get_mut(*animator) {
@@ -404,8 +444,37 @@ impl FxState {
 
 #[cfg(test)]
 mod tests {
-    use super::{emission_alpha, material_value, spectro_animator_value};
+    use super::{displacement_axis, emission_alpha, material_value, slot_of, spectro_animator_value};
     use crate::animcurve::Key;
+
+    #[test]
+    fn displacement_axis_vector() {
+        // The middle keys of Lattice's cubes: x off until 0.5, then up to 1; y triangle at 0.5.
+        let x: Box<[Key]> = Box::from([Key::new(0.0, 0.0, 0.0, 0.0), Key::new(0.5, 0.0, 0.0, 2.0), Key::new(1.0, 1.0, 2.0, 2.0)]);
+        let y: Box<[Key]> = Box::from([Key::new(0.0, 0.0, -2.0, 2.0), Key::new(0.5, 1.0, 2.0, 0.0), Key::new(1.0, 1.0, 0.0, 2.0)]);
+        let curves = [x.clone(), y, x];
+        let ranges = [0.2, 0.3, 0.4];
+        assert_eq!(displacement_axis(&curves, &ranges, 0.0), [0.0, 0.0, 0.0]);
+        let v = displacement_axis(&curves, &ranges, 0.25);
+        assert!(v[0].abs() < 1e-6 && (v[1] - 0.15).abs() < 1e-5 && v[2].abs() < 1e-6);
+        let v = displacement_axis(&curves, &ranges, 0.75);
+        assert!((v[0] - 0.1).abs() < 1e-5 && (v[1] - 0.3).abs() < 1e-5 && (v[2] - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn material_property_slots() {
+        // Coldplay's ribbons: 5 properties of the fragment shader and the displacement strength.
+        let mut props = [0u32; 8];
+        for (index, prop) in [2, 3, 4, 5, 7].iter().enumerate() {
+            assert_eq!(slot_of(&mut props, *prop), Some(index));
+        }
+        assert_eq!(slot_of(&mut props, 11), Some(7));
+        assert_eq!(slot_of(&mut props, 11), Some(7)); // The same slot again.
+        assert_eq!(slot_of(&mut props, 6), None); // No more slots of the fragment shader.
+        // Displacement axis (13, 14, 15) of Lattice's cubes.
+        let mut props = [0u32; 8];
+        assert_eq!([13, 14, 15].map(|prop| slot_of(&mut props, prop)), [Some(7), Some(6), Some(5)]);
+    }
 
     #[test]
     fn spectro_animator() {
