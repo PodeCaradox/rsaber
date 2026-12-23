@@ -11,7 +11,7 @@ use crate::render::model::{InstEnvFxBuf, InstShaderImplType, InstShaderType, Mes
 use crate::ui::UIManagerRc;
 
 // Effect meshes of an environment, added to the frame: the fires (environment/fire.rs,
-// pn_fire.wgsl) and lightnings (environment/lightning.rs, pn_lightning.wgsl). Every used mesh with
+// pn_fire.wgsl) and lightnings (environment/lightning.rs, pn_lightning.wgsl), equalizers (pn_spectro.wgsl). Every used mesh with
 // its texture is a submesh (part), so all effects with the same part are one draw call.
 
 const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
@@ -28,7 +28,7 @@ pub struct EnvFxPart {
     pub vertex_data: Vec<u8>, // VertexPosNormalExt
     pub index_data: Vec<u8>, // u16, relative to vertex_data
     pub texture: usize,
-    pub shader: InstShaderType, // Fire or Lightning
+    pub shader: InstShaderType, // Fire, Lightning, SpectroAdd or SpectroMax
 }
 
 struct PartInfo {

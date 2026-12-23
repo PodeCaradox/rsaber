@@ -797,6 +797,8 @@ impl ModelRenderer {
             (MenuSmoke, fill_fog_ring),
             (Fire, fill_env_fx),
             (Lightning, fill_env_fx),
+            (SpectroAdd, fill_env_fx),
+            (SpectroMax, fill_env_fx),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),
             (CustomSaberAdd, fill_custom_saber)

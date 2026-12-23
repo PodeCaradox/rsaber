@@ -566,6 +566,43 @@ class MeshStore:
         self.index[key] = result
         return result
 
+    def add_spectro_parts(self, mesh_obj, offset, fog, mask_strength):
+        """Parts of a mesh with a color array and SPECTROGRAM_COLOR, four array entries each (see
+        pn_spectro.wgsl): uv1 = uv2 (spectrogram index / 63, threshold), color.r = the entry in
+        the part, normal = fog height offset, fog height scale (0: no fog), mask strength.
+        Returns [(mesh index, [array entries])]."""
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"], "spectro", offset, tuple(fog), mask_strength)
+        if key in self.index:
+            return self.index[key]
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        result = []
+        uv1, uv2 = m.get("uv1"), m.get("uv2")
+        if uv1 and uv2:
+            entries = {}
+            idx = [i for sub in m["submeshes"] for i in sub]
+            for t in range(0, len(idx) - 2, 3):
+                tri = idx[t:t + 3]
+                entries.setdefault(color_array_index(uv1[tri[0]][0], uv1[tri[0]][1], offset), []).append(tri)
+            order = sorted(entries)
+            for start in range(0, len(order), 4):
+                part = order[start:start + 4]
+                remap, tris = {}, []
+                for local, entry in enumerate(part):
+                    for tri in entries[entry]:
+                        tris += [remap.setdefault((i, local), len(remap)) for i in tri]
+                verts = sorted(remap, key=remap.get)
+                sub = {
+                    "positions": [m["positions"][i] for i, _ in verts],
+                    "normals": [(fog[0], mask_strength, fog[1])] * len(verts),  # Written as x, z, y.
+                    "uv0": [m["uv0"][i] for i, _ in verts] if m.get("uv0") else None,
+                    "uv1": [uv2[i] for i, _ in verts],
+                    "colors": [(local / 255.0, 1.0, 1.0, 1.0) for _, local in verts],
+                    "submeshes": [tris],
+                }
+                result.append((self._add(key + (start,), sub, mesh_obj), part))
+        self.index[key] = result
+        return result
+
     def _add(self, key, m, mesh_obj):
         pos = m["positions"]
         nrm = m["normals"]
@@ -2883,6 +2920,91 @@ def _fire_texture(env, mat, pack_dir, index):
     return name, h, g_rows
 
 
+def spectro_entry(scene, mat, mesh, color_array, store):
+    """Equalizer (Beat Saber: Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR, e.g.
+    the visors of DaftPunk, RockMixtape's runway): the spectrogram switches and scales the cells
+    of the mesh, each in the color of a light. None if not supported (with a message)."""
+    offset, ids = color_array
+    kws = material_keywords(mat)
+    fl, col = mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+
+    def f(name, default=0.0):
+        return round(fl.get(name, default), 6)
+
+    problems = []
+    main = _tex_env(mat, "_MainTex")
+    if main is not None and main["m_Width"] * main["m_Height"] > 1:
+        problems.append("_MainTex")
+    extra = kws - {"COLOR_ARRAY", "SPECTROGRAM_COLOR", "MAIN_TEXTURE", "MASK", "SQUARE_ALPHA", "HEIGHT_FOG", "_ALPHACHANNEL_RED", "_FOGTYPE_ALPHA",
+                   "_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT", "REMAP_WHITEBOOST_START"}
+    problems += sorted(extra)
+    if "SQUARE_ALPHA" not in kws:
+        problems.append("without SQUARE_ALPHA")
+    if fl.get("_BlendOp", 0.0) not in (0.0, 4.0) or fl.get("_BlendSrcFactor") != 1.0 or fl.get("_BlendDstFactor") != 1.0:
+        problems.append("blend mode")
+    # REMAP_WHITEBOOST_START: (alpha - start) / (1 - start); with the start 1 there is no boost.
+    remap = "REMAP_WHITEBOOST_START" in kws
+    if remap and fl.get("_WhiteboostRemapStart", 0.0) < 1.0:
+        problems.append("_WhiteboostRemapStart")
+    mask = _tex_env(mat, "_MaskTex") if "MASK" in kws else None
+    mask_st = next((e["second"] for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == "_MaskTex"), None)
+    if mask is not None and mask_st is not None:
+        st = [mask_st["m_Scale"][k] for k in ("x", "y")] + [mask_st["m_Offset"][k] for k in ("x", "y")]
+        if st != [1.0, 1.0, 0.0, 0.0] or any((col.get("_MaskPanning") or {}).get(k) for k in ("r", "g")):
+            problems.append("_MaskTex_ST")
+    if problems:
+        print("  {}: equalizer material {} not supported: {}".format(scene.sf.name, mat.get("m_Name"), ", ".join(problems)))
+        return None
+
+    main_red = 1.0
+    if main is not None:
+        rgba = _texture_rgba_image(scene.env, main)
+        main_red = _srgb_to_linear(rgba.getpixel((0, 0))[0] / 255.0) if rgba is not None else 1.0
+    fog = (f("_FogHeightOffset"), f("_FogHeightScale", 1.0)) if "HEIGHT_FOG" in kws else (0.0, 0.0)
+    parts = store.add_spectro_parts(mesh, offset, fog, f("_MaskStrength", 1.0) if mask is not None else 0.0)
+    parts = [{"mesh": mi, "lights": [ids[e] if 0 <= e < len(ids) else -1 for e in entries]} for mi, entries in parts if mi is not None]
+    if not parts:
+        return None
+    entry = {
+        "parts": parts,
+        "base": f("_SpectrogramBaseValue"),
+        "range": f("_SpectrogramRange"),
+        "intensity": f("_Intensity", 1.0),
+        "alpha_mul": round(f("_AlphaMultiplier", 1.0) * main_red, 6),
+        "white_boost": f("_QuestWhiteboostMultiplier", 1.0) if kws & {"_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT"} and not remap else 0.0,
+        "max": fl.get("_BlendOp", 0.0) == 4.0,  # BlendOp.Max
+    }
+    if mask is not None:
+        entry["_mask"] = mask
+    return entry
+
+
+def export_spectro_masks(scene, pack_dir, renderers):
+    """Mask textures of the equalizers ("RTX5", the alpha is used)."""
+    names = {}
+    for entry in renderers:
+        spectro = entry.get("spectro")
+        mask = spectro.pop("_mask", None) if spectro else None
+        if mask is None:
+            continue
+        key = (mask["__file"].name, mask["__path_id"])
+        if key not in names:
+            img = _texture_rgba_image(scene.env, mask)
+            if img is None:
+                print("  {}: mask {} of an equalizer not supported".format(scene.sf.name, mask.get("m_Name")))
+                names[key] = ""
+            else:
+                names[key] = "spectro_mask_{}.tex".format(len(names))
+                levels = [img]
+                while max(levels[-1].size) > 1:
+                    levels.append(levels[-1].resize((max(1, levels[-1].width // 2), max(1, levels[-1].height // 2))))
+                with open(os.path.join(pack_dir, names[key]), "wb") as fh:
+                    fh.write(b"RTX5" + struct.pack("<3I", img.width, img.height, len(levels)))
+                    for level in levels:
+                        fh.write(level.tobytes())
+        spectro["mask"] = names[key]
+
+
 def lightning_entry(scene, node, mat, anim_of, group_of):
     """Lightning with a moving end (Beat Saber: Custom/SimpleLightning with ENABLE_TARGET_POINT,
     MaterialPropertyBlockPositionUpdater sets _TargetPoint to the position of a transform every
@@ -3907,8 +4029,20 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         # ColorArrayLightWithIds on a Custom/CustomParticles mesh (e.g. Panic2's windows,
         # RockMixtape's mountain glows): each part of the mesh glows in the color of its entry,
         # drawn as one emissive renderer per entry. With SPECTROGRAM_COLOR (equalizers) the
-        # spectrogram also scales the color, not supported here.
+        # spectrogram also scales the color, see spectro_entry().
         ca = color_arrays.get((mr["__file"].name, mr["__path_id"]))
+        if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" in material_keywords(mats[0]):
+            spectro = spectro_entry(scene, mats[0], mesh, ca, store)
+            if spectro is not None:
+                entry = {"name": node.name, "mesh": spectro["parts"][0]["mesh"], "pos": to_rs_v(node.pos), "rot": to_rs_q(node.rot), "scale": to_rs_s(node.scale),
+                         "color": [0.02, 0.02, 0.02], "lights": [], "group": group_of(node), "spectro": spectro}
+                anim, rel = anim_of(node)
+                if anim >= 0:
+                    entry.update(rs_trs(rel))
+                    entry["anim"] = anim
+                renderers.append(entry)
+                renderer_nodes.append(node)
+            continue
         if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" not in material_keywords(mats[0]):
             offset, ids = ca
             try:
@@ -4084,6 +4218,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         with open(vfile) as f:
             version = f.read().strip()
 
+    export_spectro_masks(scene, pack_dir, renderers)
     lightning_tex = export_lightning_texture(scene, pack_dir, renderers, renderer_nodes)
     fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
 

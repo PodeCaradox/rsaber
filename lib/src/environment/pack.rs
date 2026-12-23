@@ -1238,6 +1238,29 @@ pub struct PackRenderer {
     pub lightmap_st: [f32; 4], // Scale and offset of the lightmap texture coordinates.
     #[serde(default)]
     pub lightning: Option<PackLightning>,
+    #[serde(default)]
+    pub spectro: Option<PackSpectro>,
+}
+
+// Equalizer (Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR), see pn_spectro.wgsl.
+#[derive(Deserialize)]
+pub struct PackSpectro {
+    pub parts: Vec<PackSpectroPart>,
+    pub base: f32, // _SpectrogramBaseValue
+    pub range: f32, // _SpectrogramRange
+    pub intensity: f32,
+    pub alpha_mul: f32,
+    pub white_boost: f32,
+    #[serde(default)]
+    pub max: bool, // BlendOp.Max instead of Add
+    #[serde(default)]
+    pub mask: Option<String>, // Texture file
+}
+
+#[derive(Deserialize)]
+pub struct PackSpectroPart {
+    pub mesh: u32,
+    pub lights: Vec<i32>, // Light ids of the vertexes (vertex color r), up to 4
 }
 
 // Lightning to a target (Custom/SimpleLightning with ENABLE_TARGET_POINT), see lightning.rs.
@@ -1706,6 +1729,7 @@ pub struct PackData {
     pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
     pub fire_textures: Vec<Option<RgbaTexture>>, // [fire material index]
     pub lightning_texture: Option<RgbaTexture>,
+    pub spectro_masks: Vec<Option<RgbaTexture>>, // [renderer index], None: no mask
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -1829,7 +1853,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     }
 
     for renderer in &pack.renderers {
-        if renderer.mesh as usize >= pack.meshes.len() {
+        if renderer.mesh as usize >= pack.meshes.len() || renderer.spectro.as_ref().is_some_and(|spectro| spectro.parts.iter().any(|part| part.mesh as usize >= pack.meshes.len() || part.lights.len() > 4)) {
             return Err("Environment renderer refers to unknown mesh".to_string());
         }
     }
@@ -1931,6 +1955,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
 
     let load_rgba = |file: &String| Some(file).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)));
     let fire_textures = pack.fire_mats.iter().map(|mat| load_rgba(&mat.tex)).collect();
+    let spectro_masks = pack.renderers.iter().map(|renderer| renderer.spectro.as_ref().and_then(|spectro| spectro.mask.as_ref()).and_then(&load_rgba)).collect();
     let lightning_texture = pack.lightning_tex.as_ref().and_then(|tex| load_rgba(&tex.tex));
 
     // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
@@ -1981,6 +2006,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         song_clips,
         fire_textures,
         lightning_texture,
+        spectro_masks,
     })
 }
 

@@ -49,7 +49,7 @@ const ROTATION_SPEED_SCALE: f32 = 20.0; // [deg/s] per event value
 enum Surface {
     Phong(Rc<EnvMesh>),
     Lit(Rc<EnvLitMesh>, Rc<SurfaceMat>),
-    None, // Drawn by an effect (LightningInst).
+    None, // Drawn by an effect (LightningInst, SpectroInst).
 }
 
 impl Surface {
@@ -222,16 +222,25 @@ struct LightningInst {
     intensity: f32,
 }
 
+// Equalizer (pn_spectro.wgsl). Its pack renderer has no model (Surface::None).
+struct SpectroInst {
+    renderer: usize, // Transform, event switches
+    parts: Box<[(Rc<EnvFx>, [Option<usize>; 4])]>, // (model, light slots)
+    params: [f32; 4],
+    alpha_mul: f32,
+}
+
 // The parts (mesh, texture) of the effect meshes.
 struct EnvFxParts {
     data: Rc<EnvFxData>,
     fires: Vec<(u32, u32)>, // (mesh, fire material)
     lightnings: Vec<u32>, // Mesh
+    spectros: Vec<(usize, usize)>, // (pack renderer, part of the equalizer)
 }
 
 impl EnvFxParts {
     // None without effect meshes.
-    fn new(pack: &Pack, vertex_data: &[u8], index_data: &[u8], fire_textures: Vec<Option<RgbaTexture>>, lightning_texture: Option<RgbaTexture>) -> Option<Self> {
+    fn new(pack: &Pack, vertex_data: &[u8], index_data: &[u8], fire_textures: Vec<Option<RgbaTexture>>, lightning_texture: Option<RgbaTexture>, spectro_masks: Vec<Option<RgbaTexture>>) -> Option<Self> {
         const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
 
         // Every fire material needs its texture.
@@ -256,13 +265,29 @@ impl EnvFxParts {
                 shader,
             }
         };
+        // Equalizers: each with its mask, white without one.
+        let mut spectros = Vec::new();
+        let mut spectro_parts = Vec::new();
+        for ((index, renderer), mask) in pack.renderers.iter().enumerate().zip(spectro_masks) {
+            let Some(spectro) = &renderer.spectro else {
+                continue;
+            };
+            let texture = textures.len();
+            textures.push(mask.unwrap_or_else(|| RgbaTexture { width: 1, height: 1, mip_count: 1, data: vec![255; 4] }));
+            for (part_index, spectro_part) in spectro.parts.iter().enumerate() {
+                spectros.push((index, part_index));
+                spectro_parts.push(part(spectro_part.mesh, texture, if spectro.max { InstShaderType::SpectroMax } else { InstShaderType::SpectroAdd }));
+            }
+        }
+
         let parts: Vec<EnvFxPart> = fires.iter().map(|(mesh, mat)| part(*mesh, *mat as usize, InstShaderType::Fire))
-            .chain(lightnings.iter().map(|mesh| part(*mesh, lightning_index, InstShaderType::Lightning))).collect();
+            .chain(lightnings.iter().map(|mesh| part(*mesh, lightning_index, InstShaderType::Lightning))).chain(spectro_parts).collect();
 
         (!parts.is_empty()).then(|| Self {
             data: Rc::new(EnvFxData::new(&parts, textures)),
             fires,
             lightnings,
+            spectros,
         })
     }
 
@@ -273,6 +298,11 @@ impl EnvFxParts {
 
     fn create_lightning(&self, model_reg: &mut ModelRegistry, mesh: u32) -> Option<Rc<EnvFx>> {
         let part = self.fires.len() + self.lightnings.binary_search(&mesh).ok()?;
+        Some(self.create(model_reg, part))
+    }
+
+    fn create_spectro(&self, model_reg: &mut ModelRegistry, pack_renderer: usize, spectro_part: usize) -> Option<Rc<EnvFx>> {
+        let part = self.fires.len() + self.lightnings.len() + self.spectros.binary_search(&(pack_renderer, spectro_part)).ok()?;
         Some(self.create(model_reg, part))
     }
 
@@ -1275,6 +1305,7 @@ pub struct EnvRuntime {
     fires: Box<[FireInst]>,
     lightnings: Box<[LightningInst]>,
     lightning_timing: Box<[f32]>,
+    spectros: Box<[SpectroInst]>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
     reflections: Box<[ReflectInst]>,
     reflect_values: Box<[Option<f32>]>, // Start value of the ColliderEventEffect per collider
@@ -1321,7 +1352,7 @@ impl EnvRuntime {
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
-        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
+        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.spectro.is_some() || renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
         let has_transform_spectrograms = !pack.spectrogram_targets.is_empty() || !pack.spectro_animators.is_empty(); // Also SpectrogramRowPropertyAnimator.
 
         let glow_ctx = BakedGlowCtx {
@@ -1365,7 +1396,8 @@ impl EnvRuntime {
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
             .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id)))
             .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id)))
-            .chain(pack.renderers.iter().filter_map(|renderer| renderer.lightning.as_ref().map(|lightning| lightning.light.0))).collect();
+            .chain(pack.renderers.iter().filter_map(|renderer| renderer.lightning.as_ref().map(|lightning| lightning.light.0)))
+            .chain(pack.renderers.iter().flat_map(|renderer| renderer.spectro.iter().flat_map(|spectro| spectro.parts.iter().flat_map(|part| part.lights.iter().copied())))).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -1374,7 +1406,7 @@ impl EnvRuntime {
         let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
 
         // Fires and lightnings have their own copy of the vertexes of their meshes.
-        let fx_parts_opt = EnvFxParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures, pack_data.lightning_texture);
+        let fx_parts_opt = EnvFxParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures, pack_data.lightning_texture, pack_data.spectro_masks);
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
 
@@ -1425,7 +1457,7 @@ impl EnvRuntime {
 
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
-                let model = if renderer.lightning.is_some() {
+                let model = if renderer.lightning.is_some() || renderer.spectro.is_some() {
                     Surface::None
                 } else {
                     create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot, baked, renderer.lightmap_st)
@@ -1737,6 +1769,22 @@ impl EnvRuntime {
         let fires = fx_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| create_fires(model_reg, &pack, parts, &group_events, &get_slot, &get_group, &fx_renderers, &renderers));
         // Lightnings (Gaga, Halloween 2026, Metallica).
         let lightnings = fx_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| Box::from_iter((0..pack.renderers.len()).filter_map(|index| create_lightning(model_reg, &pack, parts, &get_slot, &get_group, &fx_renderers, index))));
+        // Equalizers (DaftPunk, RockMixtape).
+        let spectros: Box<[SpectroInst]> = fx_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| pack.renderers.iter().enumerate().filter_map(|(index, renderer)| {
+            let spectro = renderer.spectro.as_ref()?;
+            let Some(FxRenderer::Other(renderer)) = fx_renderers.get(index) else {
+                return None;
+            };
+            Some(SpectroInst {
+                renderer: *renderer,
+                parts: spectro.parts.iter().enumerate().filter_map(|(part_index, part)| {
+                    let slots = std::array::from_fn(|i| part.lights.get(i).and_then(|light| get_slot(*light)));
+                    Some((parts.create_spectro(model_reg, index, part_index)?, slots))
+                }).collect(),
+                params: [spectro.base, spectro.range, spectro.intensity, spectro.white_boost],
+                alpha_mul: spectro.alpha_mul,
+            })
+        }).collect());
         let lightning_timing = pack.lightning_tex.as_ref().map_or_else(|| Box::from([]), |tex| tex.timing.clone().into_boxed_slice());
 
         // Objects switched by events (Beat Saber removes the events without effects).
@@ -1871,6 +1919,7 @@ impl EnvRuntime {
             fires,
             lightnings,
             lightning_timing,
+            spectros,
             colliders_opt,
             reflections,
             reflect_values,
@@ -2504,6 +2553,7 @@ impl EnvRuntime {
 
         self.update_fires(&fire_states, ts);
         self.update_lightnings(ts);
+        self.update_spectros();
 
         // Rings (interpolated between the fixed steps).
 
@@ -2557,6 +2607,46 @@ impl EnvRuntime {
         }
     }
 
+    // World transform of an effect mesh (animated node, group or static).
+    fn get_transform(&self, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>, group_opt: Option<usize>, anim_opt: Option<usize>) -> Transform {
+        let (scale, rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = anim_opt {
+            anim.apply(node, scale, rot, pos)
+        } else if let Some(group) = group_opt {
+            let (rot, pos) = self.poses[group].apply(rot, pos);
+            (*scale, rot, pos)
+        } else {
+            (*scale, *rot, *pos)
+        };
+        Transform { scale, rot, pos }
+    }
+
+    // Equalizers: the lights of the color array, the spectrogram is in the uniform buffer.
+    fn update_spectros(&self) {
+        for spectro in self.spectros.iter() {
+            let index = spectro.renderer;
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[index]) || self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[index]);
+            let renderer = &self.renderers[index];
+            let xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+
+            for (model, slots) in spectro.parts.iter() {
+                let mut look = [[0.0; 4]; 5];
+                for (color, slot_opt) in look.iter_mut().zip(slots.iter()) {
+                    if let Some(slot) = slot_opt {
+                        let state = self.states[*slot];
+                        *color = [state[0], state[1], state[2], (state[3] * spectro.alpha_mul).max(0.0)];
+                    }
+                }
+
+                let visible = !off && look.iter().any(|color| color[3] > 0.0);
+                if visible {
+                    look[4] = spectro.params;
+                    model.set(&look, &xf.scale, &xf.rot, &xf.pos);
+                }
+                model.set_visible(visible);
+            }
+        }
+    }
+
     fn update_lightnings(&self, ts: f32) {
         for lightning in self.lightnings.iter() {
             let index = lightning.renderer;
@@ -2569,21 +2659,9 @@ impl EnvRuntime {
                 continue;
             }
 
-            let transform = |scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>, group_opt: Option<usize>, anim_opt: Option<usize>| {
-                let (scale, rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = anim_opt {
-                    anim.apply(node, scale, rot, pos)
-                } else if let Some(group) = group_opt {
-                    let (rot, pos) = self.poses[group].apply(rot, pos);
-                    (*scale, rot, pos)
-                } else {
-                    (*scale, *rot, *pos)
-                };
-                Transform { scale, rot, pos }
-            };
-
             let renderer = &self.renderers[index];
-            let xf = transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
-            let target = transform(&Vector3::new(1.0, 1.0, 1.0), &Quaternion::one(), &lightning.target, lightning.target_group_opt, lightning.target_anim_opt).pos;
+            let xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+            let target = self.get_transform(&Vector3::new(1.0, 1.0, 1.0), &Quaternion::one(), &lightning.target, lightning.target_group_opt, lightning.target_anim_opt).pos;
 
             // FloatMaterialPropertyEffectTarget: _TimeOffset.
             let time_offset_opt = self.fx_opt.as_ref().and_then(|fx| {
@@ -2607,14 +2685,7 @@ impl EnvRuntime {
                     continue;
                 };
 
-                let (scale, mut rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
-                    anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos)
-                } else if let Some(group) = renderer.group_opt {
-                    let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
-                    (renderer.scale, rot, pos)
-                } else {
-                    (renderer.scale, renderer.rot, renderer.pos)
-                };
+                let Transform { scale, mut rot, pos } = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
 
                 if renderer.mat.billboard_y {
                     // The turn is before the scale; the flames have the same scale in x and y.
