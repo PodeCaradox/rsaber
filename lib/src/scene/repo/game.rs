@@ -1344,7 +1344,7 @@ impl Game {
 
             let beat_to_time = |beat: f32| bpm_info.get_ts(beat);
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom)
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom)
         });
 
         // Setup sabers.

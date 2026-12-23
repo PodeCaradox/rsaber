@@ -1050,6 +1050,7 @@ impl EnvRuntime {
         palette: &EnvPalette,
         events: &[(f32, i32, i32, f32)],
         boost_events: Vec<(f32, bool)>,
+        keywords: &[String], // Special event keywords of the map (GameObjectKeywordSwitchEffect).
         event_box_groups: &[EventBoxGroup],
         beat_to_time: &dyn Fn(f32) -> Option<f32>,
         effects: EnvEffects,
@@ -1059,7 +1060,7 @@ impl EnvRuntime {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
         let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
-        let has_transform_spectrograms = !pack.spectrogram_targets.is_empty();
+        let has_transform_spectrograms = !pack.spectrogram_targets.is_empty() || !pack.spectro_animators.is_empty(); // Also SpectrogramRowPropertyAnimator.
 
         let glow_ctx = BakedGlowCtx {
             count: pack_data.glow_opt.as_ref().map_or(0, |(_, count)| *count),
@@ -1468,7 +1469,7 @@ impl EnvRuntime {
             events.iter().map(|(ts, event_type, value, _)| (*ts, *event_type, *value)).collect()
         };
         let switch_boosts: &[(f32, bool)] = if matches!(effects, EnvEffects::None) { &[] } else { &switch_boost_events };
-        let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts);
+        let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts, keywords);
 
         // Glowing rectangles of the player platform (RectangleFakeGlow).
         let unlit_spectros: Box<[UnlitSpectroInst]> = if fog_env_opt.is_some() {
@@ -1911,6 +1912,7 @@ impl EnvRuntime {
 
         if let Some(fx) = &mut self.fx_opt {
             fx.update(ts);
+            fx.update_spectro(&self.spectrogram.get());
 
             if let Some(fog_env) = &self.fog_env_opt {
                 fog_env.set_sdf_points(&fx.output.sdf_points);

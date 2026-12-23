@@ -737,7 +737,7 @@ pub struct EnvLitParam {
     pub gradient: [f32; 4], // texture layer (< 0: none), position, speed (per 20 s), intensity
     pub gradient_st: [f32; 4],
     pub sdf: [f32; 4], // 3D noise: intensity of the positive, negative SDF points
-    pub spectro: [f32; 4], // Spectrogram: peak offset (model space), unused
+    pub spectro: [f32; 4], // Spectrogram: peak offset (model space), displacement strength
     pub spectro2: [f32; 4], // Spectrogram: 1 = on, data index (-1: array by uv.x, -2: 0), light falloff (1 = on), 1 = displacement along the normal
 }
 
@@ -746,7 +746,10 @@ impl EnvLitParam {
     // bounding sphere of the view frustum culling).
     pub fn spectrogram_extent(&self) -> f32 {
         if self.spectro2[0] > 0.5 {
-            (self.spectro[0] * self.spectro[0] + self.spectro[1] * self.spectro[1] + self.spectro[2] * self.spectro[2]).sqrt()
+            let length = (self.spectro[0] * self.spectro[0] + self.spectro[1] * self.spectro[1] + self.spectro[2] * self.spectro[2]).sqrt();
+            // Displacement: the strength can be set at runtime (SpectrogramRowPropertyAnimator),
+            // the bound allows 4 times the material's.
+            if self.spectro2[3] > 0.5 { length * self.spectro[3].abs().max(1.0) * 4.0 } else { length }
         } else {
             0.0
         }
@@ -813,6 +816,7 @@ pub const ENVLIT_FX_MASK2_INTENSITY: u32 = 7; // _SecondaryEmissionMaskIntensity
 pub const ENVLIT_FX_GRADIENT_INTENSITY: u32 = 8; // _EmissionGradientIntensity
 pub const ENVLIT_FX_SDF_POINT_INTENSITY: u32 = 9; // _SDFPointIntensity
 pub const ENVLIT_FX_SDF_NEGATIVE_INTENSITY: u32 = 10; // _SDFNegativeIntensity
+pub const ENVLIT_FX_DISPLACEMENT_STRENGTH: u32 = 11; // _DisplacementStrength (SpectrogramRowPropertyAnimator)
 
 impl InstEnvLitBuf {
     #[allow(clippy::too_many_arguments)]

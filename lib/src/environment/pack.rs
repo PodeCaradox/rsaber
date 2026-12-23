@@ -71,6 +71,8 @@ pub struct Pack {
     #[serde(default)]
     pub material_light_mixes: Vec<PackMaterialLightMix>, // MaterialLightWithIds (emission color)
     #[serde(default)]
+    pub spectro_animators: Vec<PackSpectroAnimator>, // SpectrogramRowPropertyAnimator
+    #[serde(default)]
     pub sdf_points: Vec<PackSdfPoint>,
     #[serde(default)]
     pub fog: Option<PackFog>,
@@ -142,8 +144,23 @@ pub enum PackEventSwitch {
         #[serde(default)]
         off: Vec<PackSwitchSet>,
     },
+    // GameObjectKeywordSwitchEffect: items shown when the map enables their special event
+    // keyword, the default objects when none is enabled.
+    Keyword {
+        #[serde(default)]
+        default: Vec<PackSwitchSet>,
+        #[serde(default)]
+        items: Vec<PackKeywordItem>,
+    },
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Deserialize)]
+pub struct PackKeywordItem {
+    pub keyword: String,
+    #[serde(default)]
+    pub sets: Vec<PackSwitchSet>,
 }
 
 #[derive(Deserialize)]
@@ -769,8 +786,30 @@ pub struct PackSpectrogram {
     pub index: i32,
     // Displacement along the vertex normal (SimpleLit with _VERTEXMODE_DISPLACEMENT, value
     // scaled by vertex color b), shaded as usual. Otherwise the Custom/Spectrogram bars.
+    // Index -3: without a spectrogram (the value is 1), the displacement is
+    // _DisplacementStrength * _DisplacementAxisMultiplier.
     #[serde(default)]
     pub displace: bool,
+    // _DisplacementStrength (displacement: peak is the axis multiplier); set at runtime by a
+    // SpectrogramRowPropertyAnimator. Older packs: 1 (the strength is in the peak).
+    #[serde(default = "one")]
+    pub strength: f32,
+}
+
+// SpectrogramRowPropertyAnimator (e.g. the teeth of Monstercat2's runway rings): every frame
+// _DisplacementStrength = curve(ProcessedSamples[_dataIndex]) * _multiplier on the renderers; the
+// multiplier is set by a SpectrogramMultiplierFloatFxEffectTarget (FX kind spectro_multiplier).
+#[derive(Deserialize, Clone)]
+pub struct PackSpectroAnimator {
+    pub renderers: Vec<u32>,
+    pub index: u32, // _dataIndex
+    pub curve: Vec<[f32; 4]>, // _animationCurve keys: time, value, in slope, out slope
+    #[serde(default = "five")]
+    pub multiplier: f32, // _multiplier (Beat Saber's default 5)
+}
+
+fn five() -> f32 {
+    5.0
 }
 
 fn minus_one() -> i32 {
@@ -892,6 +931,11 @@ pub enum PackFxKind {
     EmissionAlpha {
         renderers: Vec<u32>,
         color: [f32; 3],
+    },
+    // Multiplier of a SpectrogramRowPropertyAnimator (SpectrogramMultiplierFloatFxEffectTarget:
+    // SetValue and TriggerValue set _multiplier to the value).
+    SpectroMultiplier {
+        animator: u32,
     },
     // SDF point radius (sqrt): scale * clamp(value, bounds).
     Sdf {
@@ -1691,6 +1735,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
             PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
             PackFxKind::GlowWidth { tubes, .. } => tubes.iter().all(|tube| *tube < tube_len),
             PackFxKind::Collider { collider } => (*collider as usize) < pack.colliders.len(),
+            PackFxKind::SpectroMultiplier { animator } => (*animator as usize) < pack.spectro_animators.len(),
             PackFxKind::Unknown => true,
         };
         if !valid {
@@ -1706,11 +1751,16 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         return Err("Environment laser reflection refers to unknown tube".to_string());
     }
 
+    if pack.spectro_animators.iter().any(|animator| animator.index >= 64 || animator.renderers.iter().any(|renderer| *renderer >= renderer_len)) {
+        return Err("Environment spectrogram animator is invalid".to_string());
+    }
+
     let set_valid = |set: &PackSwitchSet| set.renderers.iter().all(|renderer| *renderer < renderer_len) && set.tubes.iter().all(|tube| *tube < tube_len);
     for switch in &pack.event_switches {
         let valid = match switch {
             PackEventSwitch::Int { lists, .. } => lists.iter().all(|list| set_valid(&list.set)),
             PackEventSwitch::Boost { on, off } | PackEventSwitch::Renderer { on, off, .. } => on.iter().chain(off.iter()).all(set_valid),
+            PackEventSwitch::Keyword { default, items } => default.iter().chain(items.iter().flat_map(|item| item.sets.iter())).all(set_valid),
             PackEventSwitch::Unknown => true,
         };
         if !valid {
