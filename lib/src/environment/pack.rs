@@ -67,7 +67,7 @@ pub struct Pack {
     #[serde(default)]
     pub fx_targets: Vec<PackFxTarget>,
     #[serde(default)]
-    pub material_light_mixes: Vec<PackLightMix>, // MaterialLightWithIds (emission color)
+    pub material_light_mixes: Vec<PackMaterialLightMix>, // MaterialLightWithIds (emission color)
     #[serde(default)]
     pub sdf_points: Vec<PackSdfPoint>,
     #[serde(default)]
@@ -226,7 +226,7 @@ pub struct PackSpriteLight {
 // MaterialLightWithIds (RuntimeLightWithIds): the emission color of renderers from several
 // lights, see matlights.rs.
 #[derive(Deserialize, Clone, Debug)]
-pub struct PackLightMix {
+pub struct PackMaterialLightMix {
     pub renderers: Vec<u32>,
     pub lights: Vec<(i32, f32)>, // (light id, _intensity of the entry)
     pub intensity: f32,
