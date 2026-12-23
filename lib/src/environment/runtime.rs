@@ -10,18 +10,18 @@ use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rad, Rotation3, Vect
 
 use crate::environment::carphys::{self, CarPose, CarSim, MovementSim};
 use crate::animcurve::{self, Key};
-use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs};
+use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs, reflect};
 use crate::environment::evswitch::EventSwitches;
 use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
+use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem};
 use crate::environment::pack::PackParticleDriver;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -169,6 +169,27 @@ struct TubeCollision {
     collided: std::cell::Cell<bool>, // The last frame was cut (the core transform was changed).
 }
 
+// Laser reflected by colliders (TubeBloomPrePassLightReflectionEffect, see PackReflection).
+struct ReflectInst {
+    tube: usize, // Main tube
+    origin: Vector3<f32>, // From the start of the main tube, in its frame
+    dir: Vector3<f32>, // Normalized, in the frame of the main tube
+    mask: u32,
+    hit: TubeCollision, // Hit point of the main tube (only hit_opt is used)
+    bounces: Box<[(usize, f32, TubeCollision)]>, // Tube, _center, hit point
+}
+
+// Pose of a tube set by a reflection for this frame (instead of its own).
+#[derive(Clone, Copy)]
+struct TubeForced {
+    visible: bool,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>, // Start of the tube
+    length: f32, // [m]
+    frac_opt: Option<f32>, // Cut at frac * length (collision)
+    state: Rgba, // Color of the light (bounces: the color of the main tube)
+}
+
 // Hit point of a laser: InstancedMaterialLightWithId with the intensity of the curve, the quad
 // (a sprite of sprite_lights, Custom/CustomParticles blend One One).
 struct HitPointInst {
@@ -268,6 +289,62 @@ struct AnimNodeInst {
     rotations: Vec<(usize, Vector3<f32>, bool)>, // (timeline, rsaber axis, mirror)
     translations: Vec<(usize, usize, [f32; 2], [f32; 2], bool)>, // (timeline, Unity axis, limits, distribution limits, mirror)
     spectro_opt: Option<SpectroMove>,
+    clip_opt: Option<AnimClip>,
+}
+
+// Legacy Animation clip of an animated node (see PackAnimClip).
+struct AnimClip {
+    rate: f32,
+    length: f32,
+    wrap: AnimWrap,
+    offset: f32, // Start time [s] (RandomAnimationStartTime: normalizedTime random * length)
+    pos: Box<[Vector3<f32>]>,
+    rot: Box<[Quaternion<f32>]>,
+    scale: Box<[Vector3<f32>]>,
+}
+
+// Time in the clip for the time since the start (Unity WrapMode: Loop, PingPong, ClampForever;
+// Once stops at the end and rewinds to the start).
+fn clip_time(t: f32, length: f32, wrap: AnimWrap) -> f32 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    match wrap {
+        AnimWrap::Loop => t.rem_euclid(length),
+        AnimWrap::Pingpong => {
+            let p = t.rem_euclid(2.0 * length);
+            if p > length { 2.0 * length - p } else { p }
+        },
+        AnimWrap::Clamp => t.clamp(0.0, length),
+        AnimWrap::Once => if t >= length || t < 0.0 { 0.0 } else { t },
+    }
+}
+
+impl AnimClip {
+    // Frame index and the fraction to the next one.
+    fn frame(&self, t: f32, len: usize) -> (usize, usize, f32) {
+        let f = clip_time(t + self.offset, self.length, self.wrap) * self.rate;
+        let i = (f.floor().max(0.0) as usize).min(len.saturating_sub(1));
+        let j = (i + 1).min(len.saturating_sub(1));
+        (i, j, (f - i as f32).clamp(0.0, 1.0))
+    }
+
+    fn apply(&self, t: f32, local: &mut Trs) {
+        if !self.pos.is_empty() {
+            let (i, j, x) = self.frame(t, self.pos.len());
+            local.pos = self.pos[i] + (self.pos[j] - self.pos[i]) * x;
+        }
+        if !self.rot.is_empty() {
+            let (i, j, x) = self.frame(t, self.rot.len());
+            let (a, b) = (self.rot[i], self.rot[j]);
+            let b = if a.dot(b) < 0.0 { -b } else { b };
+            local.rot = (a * (1.0 - x) + b * x).normalize();
+        }
+        if !self.scale.is_empty() {
+            let (i, j, x) = self.frame(t, self.scale.len());
+            local.scale = self.scale[i] + (self.scale[j] - self.scale[i]) * x;
+        }
+    }
 }
 
 // TransformSpectrogram: the local position follows a sample of the spectrogram.
@@ -306,7 +383,25 @@ impl AnimState {
             rotations: Vec::new(),
             translations: Vec::new(),
             spectro_opt: None,
+            clip_opt: None,
         }).collect();
+
+        // Legacy Animation clips; RandomAnimationStartTime starts them at a random time.
+        let mut rng = Rng::new(0xA417_C11B);
+        for clip in pack.anim_clips.iter() {
+            if let Some(node) = nodes.get_mut(clip.node as usize) {
+                let offset = if clip.random { rng.value() * clip.length } else { 0.0 };
+                node.clip_opt = Some(AnimClip {
+                    rate: clip.rate,
+                    length: clip.length,
+                    wrap: clip.wrap,
+                    offset,
+                    pos: clip.pos.iter().map(|p| Vector3::new(p[0], p[1], p[2])).collect(),
+                    rot: clip.rot.iter().map(to_quat).collect(),
+                    scale: clip.scale.iter().map(|p| Vector3::new(p[0], p[1], p[2])).collect(),
+                });
+            }
+        }
 
         for target in pack.spectrogram_targets.iter() {
             if let Some(node) = nodes.get_mut(target.node as usize) && target.axis < 3 {
@@ -351,6 +446,10 @@ impl AnimState {
         for index in 0..self.nodes.len() {
             let node = &self.nodes[index];
             let mut local = node.local;
+
+            if let Some(clip) = &node.clip_opt {
+                clip.apply(ts, &mut local);
+            }
 
             if let Some(Some(scale)) = scales_opt.and_then(|scales| scales.get(index)) {
                 local.scale = *scale;
@@ -757,7 +856,7 @@ impl RingSet {
 
 // Sprite of the player platform with a light (Beat Saber: SpriteLightWithId).
 struct SpriteLightInst {
-    model: Rc<SpriteLight>,
+    model: Rc<dyn SpriteLightDyn>,
     hit: bool, // Hit point of a laser (see TubeCollision)
     light_opt: Option<crate::environment::pack::PackSpriteLightId>, // None: static color (menu logo)
     additive: bool, // Blend One One (with the white boost, see SpriteLight)
@@ -840,6 +939,8 @@ pub struct EnvRuntime {
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
+    reflections: Box<[ReflectInst]>,
+    reflect_values: Box<[Option<f32>]>, // Start value of the ColliderEventEffect per collider
     sprite_index: Box<[Option<usize>]>, // [pack sprite index] -> index in sprite_lights
 
     // Simulation state.
@@ -1280,11 +1381,16 @@ impl EnvRuntime {
         // Sprites of the player platform with a light (SpriteLightWithId), e.g. the feet icon.
         let mut sprite_index = vec![None; pack.sprite_lights.len()];
         let mut sprite_count = 0usize;
-        let sprite_lights: Box<[SpriteLightInst]> = pack.sprite_lights.iter().zip(pack_data.sprite_textures.into_iter()).enumerate().filter_map(|(index, (sprite, tex_opt))| {
+        // Sprites with the same texture share a texture slot (one model type per texture).
+        let sprite_slots = sprite_light_slots(pack.sprite_lights.iter().map(|sprite| sprite.tex.as_str()));
+        let sprite_lights: Box<[SpriteLightInst]> = pack.sprite_lights.iter().zip(pack_data.sprite_textures.into_iter()).zip(sprite_slots).enumerate().filter_map(|(index, ((sprite, tex_opt), slot_opt))| {
             let tex = tex_opt?;
+            let Some(model) = slot_opt.and_then(|slot| create_sprite_light(model_reg, slot, tex, sprite.size, sprite.pivot)) else {
+                eprintln!("environment: too many sprite textures, sprite {} ({}) not shown", index, sprite.tex);
+                return None;
+            };
             sprite_index[index] = Some(sprite_count);
             sprite_count += 1;
-            let model = model_reg.create(SpriteLightParam::new(tex, sprite.size, sprite.pivot));
             model.set_transform(&to_quat(&sprite.rot), &to_vec(&sprite.pos));
             let c = sprite.color;
             let base = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
@@ -1306,15 +1412,28 @@ impl EnvRuntime {
             off: std::cell::Cell::new(false),
         });
 
+        // Lasers reflected by colliders.
+        let mut reflections: Box<[ReflectInst]> = pack.reflections.iter().filter(|reflection| (reflection.tube as usize) < tubes.len()).map(reflect_inst).collect();
+
         // Hit points of the lasers: their sprites.
+        let set_sprite = |collision: &mut TubeCollision| if let Some(hit) = &mut collision.hit_opt {
+            hit.sprite_opt = usize::try_from(hit.pack.sprite).ok().and_then(|index| sprite_index.get(index).copied().flatten());
+        };
         for tube in tubes.iter_mut() {
-            if let Some(collision) = &mut tube.collision_opt && let Some(hit) = &mut collision.hit_opt {
-                hit.sprite_opt = usize::try_from(hit.pack.sprite).ok().and_then(|index| sprite_index.get(index).copied().flatten());
+            if let Some(collision) = &mut tube.collision_opt {
+                set_sprite(collision);
+            }
+        }
+        for reflection in reflections.iter_mut() {
+            set_sprite(&mut reflection.hit);
+            for (_, _, hit) in reflection.bounces.iter_mut() {
+                set_sprite(hit);
             }
         }
 
         // Colliders hit by the lasers.
-        let colliders_opt = (!pack.colliders.is_empty() && pack.tubes.iter().any(|tube| tube.collision.is_some())).then(|| create_colliders(&pack, &pack_data.collider_tris, &|group| get_group(group)));
+        let colliders_opt = (!pack.colliders.is_empty() && (pack.tubes.iter().any(|tube| tube.collision.is_some()) || !reflections.is_empty())).then(|| create_colliders(&pack, &pack_data.collider_tris, &|group| get_group(group)));
+        let reflect_values: Box<[Option<f32>]> = pack.colliders.iter().map(|collider| collider.reflect).collect();
 
         let slots_len = slots.len();
         let groups_len = groups.len();
@@ -1350,6 +1469,8 @@ impl EnvRuntime {
             sprite_lights,
             flicker_opt,
             colliders_opt,
+            reflections,
+            reflect_values,
             sprite_index: sprite_index.into_boxed_slice(),
             rotate_states: vec![RotateState::default(); groups_len],
             pair_states: vec![PairState::default(); pairs_len],
@@ -1445,6 +1566,81 @@ impl EnvRuntime {
         if let Some(fog_env) = &self.fog_env_opt {
             fog_env.set_spectrogram(values);
         }
+    }
+
+    // Pose of a tube (animated node, group or static): rotation and the start of the tube.
+    fn tube_pose(&self, tube: &TubeInst) -> (Quaternion<f32>, Vector3<f32>) {
+        if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {
+            let (_, rot, pos) = anim.apply(node, &Vector3::new(1.0, 1.0, 1.0), &tube.rot, &tube.pos);
+            (rot, pos)
+        } else if let Some(group) = tube.group_opt {
+            self.poses[group].apply(&tube.rot, &tube.pos)
+        } else {
+            (tube.rot, tube.pos)
+        }
+    }
+
+    // TubeBloomPrePassLightReflectionEffect.LateUpdate: only when the main tube has enabled
+    // renderers (otherwise its bounces are hidden here). The main tube is cut at the hit (with its
+    // hit point); a hit collider with a ColliderEventEffect value > 0 activates the next bounce
+    // with the color of the main tube (SetActive, SetData), and so on.
+    fn reflect_tubes(&self, ts: f32) -> Vec<Option<TubeForced>> {
+        let mut forced = vec![None; if self.reflections.is_empty() { 0 } else { self.tubes.len() }];
+        let Some((colliders, _)) = &self.colliders_opt else {
+            return forced;
+        };
+        let values = |collider: usize| {
+            self.fx_opt.as_ref().and_then(|fx| fx.output.collider_values.get(collider).copied().flatten())
+                .or_else(|| self.reflect_values.get(collider).copied().flatten())
+        };
+
+        for reflection in self.reflections.iter() {
+            let tube = &self.tubes[reflection.tube];
+            let state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
+            let visible = state[3] * tube.gain > MIN_VISIBLE || tube.glow_opt.as_ref().is_some_and(|glow| (state[3] * glow.alpha_mul).max(glow.min_alpha) > 0.001);
+            let hidden = TubeForced { visible: false, rot: tube.rot, pos: tube.pos, length: 0.0, frac_opt: None, state };
+            if !visible {
+                self.update_hit_point(&reflection.hit, None, ts);
+                for (bounce, _, hit) in reflection.bounces.iter() {
+                    if let Some(slot) = forced.get_mut(*bounce) {
+                        *slot = Some(hidden);
+                    }
+                    self.update_hit_point(hit, None, ts);
+                }
+                continue;
+            }
+
+            let (rot, pos) = self.tube_pose(tube);
+            let length = tube.scale.z;
+            let origin = pos + rot * reflection.origin;
+            let dir = rot * reflection.dir;
+            let hit = reflect_raycast(colliders, &values, origin, dir, length, reflection.mask);
+            // The ray starts at the effect: the cut from the start of the tube.
+            let start_dist = (origin - pos).dot(dir);
+            let frac_opt = hit.map(|(dist, ..)| ((start_dist + dist) / length.max(1e-6)).clamp(0.0, 1.0));
+            forced[reflection.tube] = Some(TubeForced { visible: true, rot, pos, length, frac_opt, state });
+            self.update_hit_point(&reflection.hit, hit.map(|(dist, point, normal, _)| (point, normal, (dist / length.max(1e-6)).clamp(0.0, 1.0))), ts);
+
+            let centers: Vec<f32> = reflection.bounces.iter().map(|(_, center, _)| *center).collect();
+            let bounces = reflect_bounces(colliders, &values, reflection.mask, &centers, dir, length, hit);
+            for ((bounce, _, hit_point), result) in reflection.bounces.iter().zip(bounces.into_iter()) {
+                let Some(slot) = forced.get_mut(*bounce) else {
+                    continue;
+                };
+                match result {
+                    Some((start, rot, len, frac_opt, hit)) => {
+                        *slot = Some(TubeForced { visible: true, rot, pos: start, length: len, frac_opt, state });
+                        self.update_hit_point(hit_point, hit.map(|(dist, point, normal, _)| (point, normal, (dist / len.max(1e-6)).clamp(0.0, 1.0))), ts);
+                    },
+                    None => {
+                        *slot = Some(hidden);
+                        self.update_hit_point(hit_point, None, ts);
+                    },
+                }
+            }
+        }
+
+        forced
     }
 
     // Hit point of a laser (TubeBloomPrePassLightCollisionEffect.UpdateExternal and the
@@ -1725,6 +1921,10 @@ impl EnvRuntime {
             switches.update(sim_ts, self.fail_ts_opt);
         }
 
+        // Lasers reflected by colliders (TubeBloomPrePassLightReflectionEffect.LateUpdate): the
+        // poses of their tubes for this frame.
+        let forced = self.reflect_tubes(ts);
+
         for (tube_index, tube) in self.tubes.iter().enumerate() {
             if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false))
                 || self.switches_opt.as_ref().is_some_and(|switches| switches.tube_off[tube_index]) {
@@ -1735,24 +1935,33 @@ impl EnvRuntime {
                 continue; // Switched off (float FX).
             }
 
+            let forced_opt = forced.get(tube_index).copied().flatten();
+            if forced_opt.is_some_and(|f| !f.visible) {
+                tube.model.set_visible(false);
+                if let Some(glow) = &tube.glow_opt {
+                    glow.hide();
+                }
+                continue; // Bounce of a reflection that isn't reached.
+            }
+
             let mut state = tube.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
             if let Some(flicker) = &self.flicker_opt && flicker.off.get() && tube.slot_opt.is_some() && tube.slot_opt == flicker.slot_opt {
                 state = [0.0; 4]; // FlickeringNeonSign off: the color of the light black.
             }
+            if let Some(f) = forced_opt {
+                state = f.state;
+            }
             let intensity = state[3] * tube.gain;
 
-            let (rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = tube.anim_opt {
-                let (_, rot, pos) = anim.apply(node, &Vector3::new(1.0, 1.0, 1.0), &tube.rot, &tube.pos);
-                (rot, pos)
-            } else if let Some(group) = tube.group_opt {
-                self.poses[group].apply(&tube.rot, &tube.pos)
-            } else {
-                (tube.rot, tube.pos)
+            let (rot, pos) = match forced_opt {
+                Some(f) => (f.rot, f.pos),
+                None => self.tube_pose(tube),
             };
+            let length = forced_opt.map_or(tube.scale.z, |f| f.length);
 
             // Collision (TubeBloomPrePassLightCollisionEffect): only tubes with enabled renderers
             // cast their ray (NeedsUpdate). frac: collision length / length of the tube.
-            let mut frac_opt = None;
+            let mut frac_opt = forced_opt.and_then(|f| f.frac_opt);
             if let Some(collision) = &tube.collision_opt {
                 let visible = intensity > MIN_VISIBLE || tube.glow_opt.as_ref().is_some_and(|glow| (state[3] * glow.alpha_mul).max(glow.min_alpha) > 0.001);
                 let hit_opt = if visible && let Some((colliders, _)) = &self.colliders_opt {
@@ -1767,11 +1976,13 @@ impl EnvRuntime {
             if let Some(glow) = &tube.glow_opt {
                 // Parametric3SliceSpriteWidthEndFloatFxEffectTarget: widthEnd of the sprite.
                 glow.model.set_width_end(self.fx_opt.as_ref().and_then(|fx| fx.output.glow_width_end.get(tube_index).copied().flatten()));
-                glow.update_collided(&state, &rot, &pos, frac_opt.map(|frac| frac * tube.scale.z));
+                // A reflected tube: its length is set by the reflection (cut there).
+                let cut_opt = if forced_opt.is_some() { Some(frac_opt.unwrap_or(1.0) * length) } else { frac_opt.map(|frac| frac * length) };
+                glow.update_collided(&state, &rot, &pos, cut_opt);
             }
 
-            let collided_changed = tube.collision_opt.as_ref().is_some_and(|collision| collision.collided.replace(frac_opt.is_some()) || frac_opt.is_some());
-            let scale = Vector3::new(tube.scale.x, tube.scale.y, tube.scale.z * frac_opt.unwrap_or(1.0));
+            let collided_changed = forced_opt.is_some() || tube.collision_opt.as_ref().is_some_and(|collision| collision.collided.replace(frac_opt.is_some()) || frac_opt.is_some());
+            let scale = Vector3::new(tube.scale.x, tube.scale.y, length * frac_opt.unwrap_or(1.0));
 
             if !tube.core {
                 tube.model.set_visible(false);
@@ -1791,7 +2002,7 @@ impl EnvRuntime {
                 match frac_opt {
                     // calculatedCollisionLength, the end alpha at the cut (collisionEndAlpha).
                     Some(frac) => fog_env.add_line(&tube.prepass.collided(frac), &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, scale.z))),
-                    None => fog_env.add_line(&tube.prepass, &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, tube.scale.z))),
+                    None => fog_env.add_line(&tube.prepass, &state, &pos, &(pos + rot * Vector3::new(0.0, 0.0, length))),
                 }
             }
         }
@@ -2097,6 +2308,80 @@ fn back_face_culling(pack: &Pack) -> Vec<bool> {
     }
 
     cull.into_iter().map(|entry| entry.unwrap_or(false)).collect()
+}
+
+fn hit_point_inst(hit: &PackCollisionHit) -> HitPointInst {
+    HitPointInst {
+        pack: hit.clone(),
+        curve: hit.curve.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect(),
+        sprite_opt: None, // Set with the sprite index map (see EnvRuntime::new).
+    }
+}
+
+// A collision that only places the hit point (of a reflection).
+fn hit_only(hit_opt: Option<&PackCollisionHit>) -> TubeCollision {
+    TubeCollision {
+        origin: Vector3::zero(),
+        ray: Vector3::unit_z(),
+        mask: 0,
+        hit_opt: hit_opt.map(hit_point_inst),
+        collided: std::cell::Cell::new(false),
+    }
+}
+
+fn reflect_inst(reflection: &PackReflection) -> ReflectInst {
+    let dir = to_vec(&reflection.dir);
+    ReflectInst {
+        tube: reflection.tube as usize,
+        origin: to_vec(&reflection.origin),
+        dir: if dir.magnitude2() > 1e-12 { dir.normalize() } else { Vector3::unit_z() },
+        mask: reflection.mask,
+        hit: hit_only(reflection.hit.as_ref()),
+        bounces: reflection.bounces.iter().map(|bounce| (bounce.tube as usize, bounce.center, hit_only(bounce.hit.as_ref()))).collect(),
+    }
+}
+
+// One step of TubeBloomPrePassLightReflectionEffect.RaycastAndSetLightLength: the hit of the ray
+// from o along the normalized dir with the given length, as (distance [m], point, normal, the
+// hit collider reflects: its ColliderEventEffect value > 0).
+fn reflect_raycast(colliders: &Colliders, values: &dyn Fn(usize) -> Option<f32>, o: Vector3<f32>, dir: Vector3<f32>, length: f32, mask: u32) -> Option<(f32, Vector3<f32>, Vector3<f32>, bool)> {
+    if length <= 1e-6 {
+        return None;
+    }
+    let hit = colliders.raycast(o, dir * length, mask)?;
+    Some((hit.dist * length, hit.point, hit.normal, values(hit.collider).is_some_and(|value| value > 0.0)))
+}
+
+// The bounces of a reflection: (start of the tube, rotation, length, cut fraction, hit) per
+// bounce, None from the first bounce that isn't reached. hit_opt: the hit of the main tube
+// (distance, point, normal, reflects), length: of the main tube.
+fn reflect_bounces(colliders: &Colliders, values: &dyn Fn(usize) -> Option<f32>, mask: u32, centers: &[f32], dir: Vector3<f32>, length: f32,
+    hit_opt: Option<(f32, Vector3<f32>, Vector3<f32>, bool)>) -> Vec<Option<(Vector3<f32>, Quaternion<f32>, f32, Option<f32>, Option<(f32, Vector3<f32>, Vector3<f32>, bool)>)>> {
+    let mut out = Vec::with_capacity(centers.len());
+    let mut remaining = length;
+    let mut dir = dir;
+    let mut last = hit_opt;
+    for center in centers.iter() {
+        match last {
+            Some((dist, point, normal, true)) => {
+                // SetActive(true), SetData(length - distance, ..., point, Reflect(dir, normal)).
+                remaining -= dist;
+                dir = reflect(dir, normal).normalize();
+                let start = point - dir * (center * remaining);
+                let rot = Quaternion::from_arc(Vector3::unit_z(), dir, None);
+                let hit = reflect_raycast(colliders, values, point, dir, remaining, mask);
+                // Cut from the start of the tube (the ray starts at the transform).
+                let frac = hit.map(|(d, ..)| ((center * remaining + d) / remaining.max(1e-6)).clamp(0.0, 1.0));
+                out.push(Some((start, rot, remaining, frac, hit)));
+                last = hit;
+            },
+            _ => {
+                out.push(None);
+                last = None;
+            },
+        }
+    }
+    out
 }
 
 fn tube_collision(collision: &PackCollision) -> TubeCollision {
@@ -2661,5 +2946,81 @@ mod particle_event_tests {
         // On at the start.
         let s = ParticleEventState::new(true, [C0, C1, H0, H1]);
         assert_eq!(s.particle_color, C0);
+    }
+}
+
+#[cfg(test)]
+mod reflect_tests {
+    use super::*;
+
+    fn mirror_and_wall() -> Colliders {
+        let xf = ColliderXf { pos: Vector3::new(0.0, 0.0, 0.0), rot: Quaternion::new(1.0, 0.0, 0.0, 0.0), scale: Vector3::new(1.0, 1.0, 1.0) };
+        // Mirror (collider 0) at z 4.5..5.5, a wall without an effect (collider 1) at z -2.5..-1.5.
+        let mirror = Collider { shape: ColliderShape::Box { center: Vector3::new(0.0, 0.0, 5.0), half: Vector3::new(1.0, 1.0, 0.5) }, layer_bit: 1, xf };
+        let wall = Collider { shape: ColliderShape::Box { center: Vector3::new(0.0, 0.0, -2.0), half: Vector3::new(1.0, 1.0, 0.5) }, layer_bit: 1, xf };
+        Colliders { colliders: Box::from([mirror, wall]) }
+    }
+
+    #[test]
+    fn bounce_at_mirror() {
+        let colliders = mirror_and_wall();
+        let values = |collider: usize| (collider == 0).then_some(1.0);
+        let dir = Vector3::new(0.0, 0.0, 1.0);
+        let hit = reflect_raycast(&colliders, &values, Vector3::new(0.0, 0.0, 0.0), dir, 10.0, 1).unwrap();
+        assert!((hit.0 - 4.5).abs() < 1e-4 && hit.3);
+
+        let bounces = reflect_bounces(&colliders, &values, 1, &[0.0, 0.0], dir, 10.0, Some(hit));
+        let (start, rot, len, frac, bounce_hit) = bounces[0].unwrap();
+        assert!((start - Vector3::new(0.0, 0.0, 4.5)).magnitude() < 1e-4);
+        assert!((len - 5.5).abs() < 1e-4);
+        assert!((rot * Vector3::unit_z() - Vector3::new(0.0, 0.0, -1.0)).magnitude() < 1e-4);
+        // Back to the wall at z -1.5: 6 m away, longer than the rest (5.5 m): no hit.
+        assert!(frac.is_none() && bounce_hit.is_none());
+        // The second bounce isn't reached.
+        assert!(bounces[1].is_none());
+    }
+
+    #[test]
+    fn no_bounce_without_effect_value() {
+        let colliders = mirror_and_wall();
+        let values = |_collider: usize| Some(0.0);
+        let dir = Vector3::new(0.0, 0.0, 1.0);
+        let hit = reflect_raycast(&colliders, &values, Vector3::new(0.0, 0.0, 0.0), dir, 10.0, 1);
+        assert!(hit.is_some_and(|h| !h.3));
+        assert!(reflect_bounces(&colliders, &values, 1, &[0.0], dir, 10.0, hit)[0].is_none());
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    #[test]
+    fn wrap_modes() {
+        assert!((clip_time(2.5, 2.0, AnimWrap::Loop) - 0.5).abs() < 1e-6);
+        assert!((clip_time(2.5, 2.0, AnimWrap::Pingpong) - 1.5).abs() < 1e-6);
+        assert!((clip_time(2.5, 2.0, AnimWrap::Clamp) - 2.0).abs() < 1e-6);
+        assert_eq!(clip_time(2.5, 2.0, AnimWrap::Once), 0.0);
+        assert!((clip_time(-0.5, 2.0, AnimWrap::Loop) - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sample_between_frames() {
+        let clip = AnimClip {
+            rate: 2.0,
+            length: 1.0,
+            wrap: AnimWrap::Loop,
+            offset: 0.0,
+            pos: Box::from([Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0), Vector3::new(1.0, 2.0, 0.0)]),
+            rot: Box::from([]),
+            scale: Box::from([]),
+        };
+        let mut local = Trs::identity();
+        clip.apply(0.25, &mut local); // Frame 0.5
+        assert!((local.pos - Vector3::new(0.5, 0.0, 0.0)).magnitude() < 1e-5);
+        clip.apply(0.75, &mut local); // Frame 1.5
+        assert!((local.pos - Vector3::new(1.0, 1.0, 0.0)).magnitude() < 1e-5);
+        clip.apply(1.25, &mut local); // Loop: frame 0.5 again
+        assert!((local.pos - Vector3::new(0.5, 0.0, 0.0)).magnitude() < 1e-5);
     }
 }

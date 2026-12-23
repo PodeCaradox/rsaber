@@ -54,6 +54,9 @@ enum FxKind {
         start: Vector3<f32>,
         dir: Vector3<f32>,
     },
+    Collider {
+        collider: usize,
+    },
     Sdf {
         point: usize,
         scale: f32,
@@ -78,6 +81,7 @@ pub struct FxOutput {
     pub scales: Box<[Option<Vector3<f32>>]>, // Local scale per animated node.
     pub positions: Box<[Option<Vector3<f32>>]>, // Local position per animated node (MoveInDirectionEffect).
     pub glow_width_end: Box<[Option<f32>]>, // End width of the baked glow per tube (Parametric3SliceSpriteWidthEndFloatFxEffectTarget).
+    pub collider_values: Box<[Option<f32>]>, // Value of the ColliderEventEffect per collider (None: its start value).
     pub sdf_points: [[f32; 4]; 3],
 }
 
@@ -172,6 +176,7 @@ impl FxState {
                     start: Vector3::new(start[0], start[1], start[2]),
                     dir: Vector3::new(dir[0], dir[1], dir[2]),
                 },
+                PackFxKind::Collider { collider } => FxKind::Collider { collider: *collider as usize },
                 PackFxKind::Sdf { point, scale, bounds } => FxKind::Sdf {
                     point: *point as usize,
                     scale: *scale,
@@ -207,6 +212,7 @@ impl FxState {
                 scales: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 positions: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 glow_width_end: vec![None; pack.tubes.len()].into_boxed_slice(),
+                collider_values: vec![None; pack.colliders.len()].into_boxed_slice(),
                 sdf_points: sdf_base,
             },
         })
@@ -287,6 +293,14 @@ impl FxState {
                     // a trigger group the scene position stays.
                     if let Some(position) = output.positions.get_mut(*node) {
                         *position = value_opt.map(|value| *start + *dir * value);
+                    }
+                },
+                FxKind::Collider { collider } => {
+                    // Beat Saber: ColliderEventEffect.SetValue / TriggerValue store the value (read
+                    // by TubeBloomPrePassLightReflectionEffect). Before the first event of a
+                    // trigger group the start value stays.
+                    if let Some(slot) = output.collider_values.get_mut(*collider) {
+                        *slot = value_opt;
                     }
                 },
                 FxKind::Sdf { point, scale, bounds } => {

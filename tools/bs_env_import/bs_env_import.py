@@ -545,6 +545,116 @@ def rs_trs(t):
     return {"pos": to_rs_v(t[0]), "rot": to_rs_q(t[1]), "scale": to_rs_s(t[2])}
 
 
+# --- Legacy Animation clips --------------------------------------------------------
+
+CLASS_ANIMATION = 111
+ANIM_WRAP = {0: "once", 1: "once", 2: "loop", 4: "pingpong", 8: "clamp"}
+
+
+def _curve_eval(keys, t, comp):
+    """Unity AnimationCurve.Evaluate (Hermite, non-weighted) of one component of a curve."""
+    def val(k):
+        v = k["value"]
+        return v[comp] if isinstance(v, dict) else v
+
+    def slope(k, name):
+        v = k[name]
+        return v[comp] if isinstance(v, dict) else v
+
+    if not keys:
+        return None
+    if t <= keys[0]["time"]:
+        return val(keys[0])
+    if t >= keys[-1]["time"]:
+        return val(keys[-1])
+    for k0, k1 in zip(keys, keys[1:]):
+        if k0["time"] <= t <= k1["time"]:
+            dt = k1["time"] - k0["time"]
+            if dt <= 1e-9:
+                return val(k1)
+            m0, m1 = slope(k0, "outSlope"), slope(k1, "inSlope")
+            if math.isinf(m0) or math.isinf(m1) or math.isnan(m0) or math.isnan(m1):
+                return val(k0)  # Stepped key.
+            x = (t - k0["time"]) / dt
+            x2, x3 = x * x, x * x * x
+            return ((2 * x3 - 3 * x2 + 1) * val(k0) + (x3 - 2 * x2 + x) * m0 * dt
+                    + (-2 * x3 + 3 * x2) * val(k1) + (x3 - x2) * m1 * dt)
+    return val(keys[-1])
+
+
+def _find_path(node, path):
+    n = node
+    for part in [p for p in (path or "").split("/") if p]:
+        n = next((c for c in n.children if c.name == part), None)
+        if n is None:
+            return None
+    return n
+
+
+def collect_anim_clips(scene):
+    """Legacy Animation clips of the active objects that play (m_PlayAutomatically, or started by
+    RandomAnimationStartTime: a random normalized start time). Baked per animated transform at the
+    sample rate of the clip, in rsaber space: [{"_node", "rate", "length", "wrap", "random",
+    "pos"/"rot"/"scale": frames or missing}]."""
+    random_anims = set()
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "RandomAnimationStartTime" and comp.get("m_Enabled", 1):
+                a = comp["__file"].deref(comp.get("_animation"))
+                if a is not None:
+                    random_anims.add((a["__file"].name, a["__path_id"]))
+
+    clips = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != CLASS_ANIMATION or not comp.get("m_Enabled", 1):
+                continue
+            key = (comp["__file"].name, comp["__path_id"])
+            random = key in random_anims
+            if not comp.get("m_PlayAutomatically", 0) and not random:
+                continue
+            clip = comp["__file"].deref(comp.get("m_Animation"))
+            if clip is None or not clip.get("m_Legacy", 0) or clip.get("m_Compressed", 0):
+                continue
+            rate = float(clip.get("m_SampleRate", 60.0)) or 60.0
+            wrap = comp.get("m_WrapMode", 0) or clip.get("m_WrapMode", 0)
+            channels = {}  # id(target) -> (target, {"pos"|"rot"|"euler"|"scale": keys})
+            length = 0.0
+            for field, channel in (("m_PositionCurves", "pos"), ("m_RotationCurves", "rot"), ("m_EulerCurves", "euler"), ("m_ScaleCurves", "scale")):
+                for c in clip.get(field, []):
+                    keys = (c.get("curve") or {}).get("m_Curve", [])
+                    if not keys:
+                        continue
+                    if any(k.get("weightedMode", 0) for k in keys):
+                        print("  Animation clip {}: weighted keys not supported".format(clip.get("m_Name")))
+                    target = _find_path(node, c.get("path"))
+                    if target is None:
+                        continue
+                    channels.setdefault(id(target), (target, {}))[1][channel] = keys
+                    length = max(length, keys[-1]["time"])
+            if length <= 0.0:
+                continue
+            frames = int(round(length * rate)) + 1
+            for target, curves in channels.values():
+                lpos, lrot, lscale = local_of(target)
+                entry = {"_node": target, "rate": round(rate, 5), "length": round(length, 6), "wrap": ANIM_WRAP.get(wrap, "loop"), "random": random}
+                times = [min(i / rate, length) for i in range(frames)]
+                if "pos" in curves:
+                    entry["pos"] = [to_rs_v(tuple(_curve_eval(curves["pos"], t, c) for c in "xyz")) for t in times]
+                if "rot" in curves:
+                    entry["rot"] = [to_rs_q(tuple(_curve_eval(curves["rot"], t, c) for c in "xyzw")) for t in times]
+                elif "euler" in curves:
+                    entry["rot"] = [to_rs_q(_euler_q({c: _curve_eval(curves["euler"], t, c) for c in "xyz"})) for t in times]
+                if "scale" in curves:
+                    entry["scale"] = [to_rs_s(tuple(_curve_eval(curves["scale"], t, c) for c in "xyz")) for t in times]
+                clips.append(entry)
+    return clips
+
+
 def export_light_groups(scene):
     """Light groups with their color, rotation and translation elements. Beat Saber sets the local
     rotation (rotation groups) and the local position (translation groups) of the element
@@ -705,6 +815,12 @@ def export_light_groups(scene):
 
     # Animated nodes, parents first (scene.nodes is in depth first order).
     order = {id(n): i for i, n in enumerate(scene.nodes)}
+    # Legacy Animation clips (Animation component, played automatically or by
+    # RandomAnimationStartTime): the animated transforms become animated nodes.
+    scene.anim_clips = collect_anim_clips(scene)
+    for clip in scene.anim_clips:
+        add_anim(clip["_node"])
+
     anim_order.sort(key=lambda n: order[id(n)])
     anim_nodes = []
     for index, node in enumerate(anim_order):
@@ -726,6 +842,8 @@ def export_light_groups(scene):
     for t in fx_targets:
         if t["kind"] in ("scale", "move"):
             t["node"] = anim_index[id(t.pop("_node"))]
+    for clip in scene.anim_clips:
+        clip["node"] = anim_index[id(clip.pop("_node"))]
 
     def anim_of(node):
         """Nearest animated node (the node itself or an ancestor) and the transform relative to it."""
@@ -802,6 +920,13 @@ def fx_target_entries(scene, tc, depth=0):
         if not nodes:
             return []
         return [{"kind": "material", "_nodes": nodes, "prop": prop, "step": [round(factor, 6), round(tc.get("_stepSize", 1.0), 6)], "bounds": [-1.0e9, 1.0e9]}]
+    if cls == "ColliderEventEffect":
+        # Value of the collider (SetValue / TriggerValue), read by
+        # TubeBloomPrePassLightReflectionEffect (resolved in export_collisions()).
+        col = tc["__file"].deref(tc.get("_effectCollider"))
+        if col is None:
+            return []
+        return [{"kind": "collider", "_collider": (col["__file"].name, col["__path_id"])}]
     if cls == "Parametric3SliceSpriteWidthEndFloatFxEffectTarget":
         # widthEnd of the baked glow sprite of a tube = Clamp(value * _valueMultiplier,
         # _valueBounds) (e.g. the spot lasers of Britney).
@@ -1140,6 +1265,22 @@ def resolve_event_switches(entries, renderer_nodes, tube_nodes):
             if any(st["renderers"] for st in on + off):
                 out.append({"kind": "renderer", "event": e["event"], "on": on, "off": off})
     return out
+
+
+def reflection_bounce_nodes(scene):
+    """Ids of the nodes of the bounce tubes of TubeBloomPrePassLightReflectionEffect."""
+    ids = set()
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "TubeBloomPrePassLightReflectionEffect" or not comp.get("m_Enabled", 1):
+                continue
+            for data in comp.get("_tubeBloomPrePassLightBounces", []):
+                bn = scene.node_of_pptr(comp, data.get("light"))
+                if bn is not None:
+                    ids.add(id(bn))
+    return ids
 
 
 def switch_active(node, switch_ids):
@@ -2934,6 +3075,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
     event_switches, event_switch_nodes, event_switch_renderers = collect_event_switches(scene)
     switch_ids |= event_switch_nodes
+    # The bounce tubes of the laser reflections are inactive in the scene (activated by
+    # TubeBloomPrePassLightWithHitPoint.SetActive): exported, the runtime shows them.
+    switch_ids |= reflection_bounce_nodes(scene)
     renderer_nodes = []
     tube_nodes = []
 
@@ -3107,7 +3251,17 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     pack_dir = os.path.join(out_dir, scene_name)
     os.makedirs(pack_dir, exist_ok=True)
-    colliders, hit_sprites = export_collisions(scene, pack_dir, tubes, group_of, anim_of)
+    colliders, hit_sprites, reflections, collider_index = export_collisions(scene, pack_dir, tubes, group_of, anim_of)
+    # Float FX targets of the ColliderEventEffects: the collider by index (dropped without it).
+    resolved = []
+    for t in fx_targets:
+        if t.get("kind") == "collider":
+            index = collider_index.get(t.pop("_collider"))
+            if index is None or "reflect" not in colliders[index]:
+                continue  # Not exported, or no ColliderEventEffect registered (inactive).
+            t["collider"] = index
+        resolved.append(t)
+    fx_targets = resolved
 
     for t in tubes:
         del t["_seg"]
@@ -3139,6 +3293,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "rings": rings,
         "light_groups": light_groups,
         "anim_nodes": anim_nodes,
+        "anim_clips": scene.anim_clips,
         "rotation_targets": rotation_targets,
         "translation_targets": translation_targets,
         "spectrogram_targets": spectro_targets,
@@ -3174,6 +3329,14 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     for tube_index, sprite in hit_sprites:
         pack["tubes"][tube_index]["collision"]["hit"]["sprite"] = len(sprite_lights)
         sprite_lights.append(sprite)
+    for r in reflections:
+        for e in [r] + r["bounces"]:
+            hit = e.get("hit")
+            if hit is not None:
+                hit["sprite"] = len(sprite_lights)
+                sprite_lights.append(hit.pop("_sprite"))
+    if reflections:
+        pack["reflections"] = reflections
     if rect_glows:
         pack["rect_glows"] = rect_glows
     if sprite_lights:
@@ -3332,7 +3495,11 @@ def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
       the start of the tube), the length of the ray, the layer mask, the hit point.
     - colliders: boxes, spheres and meshes (triangles in colliders.bin) of the layers, with their
       transform (relative to the animated node or in the space of the group).
-    Returns (colliders, [(tube index, hit sprite)])."""
+    Lasers reflected by colliders (TubeBloomPrePassLightReflectionEffect): the ray from the
+    effect along its up axis, the main tube and the bounce tubes with their hit points, see
+    PackReflection; a collider with a registered ColliderEventEffect (active) gets its start value
+    ("reflect"), the float FX targets of the effects get the collider index.
+    Returns (colliders, [(tube index, hit sprite)], reflections, collider index by key)."""
     effects = {}
     for node in scene.nodes:
         if not node.active:
@@ -3343,8 +3510,10 @@ def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
             tl = comp["__file"].deref(comp.get("_tubeBloomPrePassLight"))
             if tl is not None:
                 effects[(tl["__file"].name, tl["__path_id"])] = (node, comp, tl)
-    if not effects:
-        return [], []
+    reflection_effects = [(node, comp) for node in scene.nodes if node.active for name, comp in node.comps
+                          if name == "TubeBloomPrePassLightReflectionEffect" and comp.get("m_Enabled", 1)]
+    if not effects and not reflection_effects:
+        return [], [], [], {}
 
     masks = 0
     hits = []
@@ -3379,8 +3548,67 @@ def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
                 hits.append((index, hit[1]))
         t["collision"] = entry
 
+    # Reflections: the tubes by their TubeBloomPrePassLight.
+    tube_of = {t.get("_tl"): index for index, t in enumerate(tubes) if t.get("_tl") is not None}
+    reflections = []
+    for node, comp in reflection_effects:
+        mask = int(comp.get("_environmentLayerMask", {}).get("m_Bits", 0))
+        main = comp.get("_mainTubeBloomPrePassLight") or {}
+        ml = comp["__file"].deref(main.get("light"))
+        mi = tube_of.get((ml["__file"].name, ml["__path_id"])) if ml is not None else None
+        if mask == 0 or mi is None or tubes[mi].get("_node") is None:
+            continue
+        masks |= mask
+        tube_node = tubes[mi]["_node"]
+        start = tubes[mi]["_seg"][0]
+        inv = qconj(tube_node.rot)
+
+        def with_hit(entry, data):
+            if not data.get("showHitPoint", 0):
+                return
+            adapter = {
+                "__file": comp["__file"],
+                "_hitPointGameObject": data.get("hitPointGameObject"),
+                "_hitPointTransform": data.get("hitPointTransform"),
+                "_hitPointLightWithId": data.get("hitPointLightWithId"),
+                "_hitPointDistanceToAlphaCurve": data.get("hitPointDistanceToAlphaCurve"),
+            }
+            hit = _collision_hit(scene, pack_dir, adapter, (1.0, 1.0, 1.0))
+            if hit is not None:
+                entry["hit"] = dict(hit[0], _sprite=hit[1])
+
+        entry = {
+            "tube": mi,
+            "origin": to_rs_v(qrot(inv, vsub(node.pos, start))),
+            "dir": to_rs_v(qrot(inv, qrot(node.rot, (0.0, 1.0, 0.0)))),
+            "mask": mask,
+            "bounces": [],
+        }
+        with_hit(entry, main)
+        for data in comp.get("_tubeBloomPrePassLightBounces", []):
+            bl = comp["__file"].deref(data.get("light"))
+            bi = tube_of.get((bl["__file"].name, bl["__path_id"])) if bl is not None else None
+            if bi is None:
+                break  # The chain stops at a tube that isn't exported.
+            bounce = {"tube": bi, "center": round(bl.get("_center", 0.0), 5)}
+            with_hit(bounce, data)
+            entry["bounces"].append(bounce)
+        reflections.append(entry)
+
+    # ColliderEventEffect registered in Start (active objects): the start value per collider.
+    event_values = {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "ColliderEventEffect" and comp.get("m_Enabled", 1):
+                col = comp["__file"].deref(comp.get("_effectCollider"))
+                if col is not None:
+                    event_values.setdefault((col["__file"].name, col["__path_id"]), float(comp.get("_value", 0.0)))
+
     # Colliders of the layers of the effects (Physics.Raycast: also triggers).
     colliders = []
+    collider_index = {}
     tris = []
     mesh_tris = {}
     for node in scene.nodes:
@@ -3424,6 +3652,10 @@ def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
             else:
                 entry.update(rs_trs((node.pos, node.rot, node.scale)))
             entry["group"] = group_of(node)
+            key = (comp["__file"].name, comp["__path_id"])
+            if key in event_values:
+                entry["reflect"] = round(event_values[key], 5)
+            collider_index[key] = len(colliders)
             colliders.append(entry)
 
     if tris:
@@ -3433,7 +3665,7 @@ def export_collisions(scene, pack_dir, tubes, group_of, anim_of):
                 f.write(struct.pack("<9f", *tri))
     elif os.path.exists(os.path.join(pack_dir, COLLIDERS_FILE)):
         os.remove(os.path.join(pack_dir, COLLIDERS_FILE))
-    return colliders, hits
+    return colliders, hits, reflections, collider_index
 
 
 # --- Player platform: rectangle glow and sprites with a light -----------------
