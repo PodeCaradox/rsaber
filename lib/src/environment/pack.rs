@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, TexData};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -114,6 +114,96 @@ pub struct Pack {
     pub reflections: Vec<PackReflection>, // Lasers reflected by colliders.
     #[serde(default)]
     pub song_audio: Option<PackSongAudio>, // EnvironmentStartEndSongAudioEffect (see songaudio.rs).
+    #[serde(default)]
+    pub fires: Vec<PackFire>, // BurstFireEffect, ContinuousFireEffect (see fire.rs).
+    #[serde(default)]
+    pub fire_mats: Vec<PackFireMat>,
+    #[serde(default)]
+    pub lightning_tex: Option<PackLightningTex>, // Texture of PackRenderer::lightning.
+    #[serde(default)]
+    pub mesh_particles: Vec<PackMeshParticles>, // ParticleSystemEmitEventEffect (see meshparticles.rs).
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum PackFireKind {
+    Burst,
+    Continuous,
+}
+
+#[derive(Deserialize)]
+pub struct PackFire {
+    pub kind: PackFireKind,
+    pub group: i32, // Light group and element whose color events start the fire.
+    pub element: i32,
+    pub renderers: Vec<PackFireRenderer>,
+    pub fade_out: f32, // [s]
+    #[serde(default)]
+    pub fade_in: f32, // [s], continuous only
+    #[serde(default)]
+    pub sustain: f32, // [s], continuous only
+    pub curve: Vec<[f32; 4]>, // Alpha of the flipbook (see animcurve.rs).
+    pub bloom_curve: Vec<[f32; 4]>, // Alpha of the light.
+    #[serde(default)]
+    pub light: Option<PackFireLight>,
+    #[serde(default)]
+    pub lit: Option<PackFireLit>,
+}
+
+#[derive(Deserialize)]
+pub struct PackFireRenderer {
+    pub mesh: u32,
+    pub mat: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    #[serde(default = "minus_one")]
+    pub group: i32,
+    #[serde(default = "minus_one")]
+    pub anim: i32,
+}
+
+// The light id that gets the color of the fire (FireEffect._customLightColorContribution).
+#[derive(Deserialize)]
+pub struct PackFireLight {
+    pub id: i32,
+    pub color: [f32; 3], // sRGB
+}
+
+// Surfaces lit by the fire: emission (_EmissionTexColor) or private point light (PackMat::light2).
+#[derive(Deserialize)]
+pub struct PackFireLit {
+    pub renderers: Vec<u32>,
+    pub emission: bool,
+    pub color: [f32; 4], // sRGB (HDR)
+}
+
+#[derive(Deserialize)]
+pub struct PackFireMat {
+    pub tex: String,
+    pub rows_main: u32, // Rows of the flipbook and of the color gradient above it.
+    pub rows_gradient: u32,
+    pub cols: f32,
+    pub rows: f32,
+    pub nonloop: f32,
+    pub speed: f32,
+    pub alpha_mul: f32,
+    pub intensity: f32,
+    pub gradient: [f32; 2], // Position, panning speed
+    #[serde(default)]
+    pub blend: bool,
+    #[serde(default)]
+    pub vertex_alpha: bool,
+    #[serde(default)]
+    pub square_alpha: bool,
+    #[serde(default)]
+    pub billboard_y: bool,
+    #[serde(default)]
+    pub white_boost: f32,
+    #[serde(default)]
+    pub time_offset: f32,
+    #[serde(default)]
+    pub dissolve: Option<[f32; 6]>, // Axis, offset, gradient width, inverted
 }
 
 // Objects switched by the classic events of the map (Beat Saber: GameObjectIntSwitchEventEffect,
@@ -1252,6 +1342,95 @@ pub struct PackRenderer {
     pub lightmap_st: [f32; 4], // Scale and offset of the lightmap texture coordinates.
     #[serde(default)]
     pub uv_random: Option<PackUvRandom>,
+    #[serde(default)]
+    pub lightning: Option<PackLightning>,
+    #[serde(default)]
+    pub spectro: Option<PackSpectro>,
+}
+
+// Equalizer (Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR), see pn_spectro.wgsl.
+#[derive(Deserialize)]
+pub struct PackSpectro {
+    pub parts: Vec<PackSpectroPart>,
+    pub base: f32, // _SpectrogramBaseValue
+    pub range: f32, // _SpectrogramRange
+    pub intensity: f32,
+    pub alpha_mul: f32,
+    pub white_boost: f32,
+    #[serde(default)]
+    pub max: bool, // BlendOp.Max instead of Add
+    #[serde(default)]
+    pub mask: Option<String>, // Texture file
+}
+
+#[derive(Deserialize)]
+pub struct PackSpectroPart {
+    pub mesh: u32,
+    pub lights: Vec<i32>, // Light ids of the vertexes (vertex color r), up to 4
+}
+
+// Lightning to a target (Custom/SimpleLightning with ENABLE_TARGET_POINT), see lightning.rs.
+#[derive(Deserialize)]
+pub struct PackLightning {
+    pub target: [f32; 3],
+    #[serde(default = "no_group")]
+    pub target_group: i32,
+    #[serde(default = "no_group")]
+    pub target_anim: i32,
+    pub extrude: f32,
+    pub small: [f32; 3], // Noise: scale, speed, strength
+    pub big: [f32; 3],
+    pub x_strength: f32,
+    pub edge_fade: f32,
+    pub color_boost: f32,
+    pub white_boost: f32,
+    #[serde(default)]
+    pub time_offset: Option<f32>, // ENABLE_TIME_OFFSET
+    pub light: (i32, f32), // (light id, intensity)
+}
+
+// Mesh particles started by an event, Unity's space (see meshparticles.rs).
+#[derive(Deserialize)]
+pub struct PackMeshParticles {
+    pub event: i32,
+    pub max: u32, // Systems
+    pub count: u32,
+    pub mesh: u32,
+    pub mat: PackMat,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub life: f32,
+    pub speed: [f32; 2],
+    pub size: [[f32; 2]; 3],
+    pub uniform: bool,
+    pub start_rot: [[f32; 2]; 3],
+    pub rot_speed: [[f32; 2]; 3],
+    pub velocity: [[f32; 2]; 3],
+    pub speed_mod: [Vec<[f32; 4]>; 2],
+    pub gravity: f32,
+    pub radius: f32,
+    pub angle: f32, // [deg]
+    pub shape_rot: [f32; 4],
+    #[serde(default)]
+    pub noise: Option<PackMeshParticleNoise>,
+}
+
+#[derive(Deserialize)]
+pub struct PackMeshParticleNoise {
+    pub strength: f32,
+    pub frequency: f32,
+    pub scroll: f32,
+    pub octaves: u32,
+    pub octave_mul: f32,
+    pub octave_scale: f32,
+    pub position: f32,
+    pub rotation: f32,
+}
+
+#[derive(Deserialize)]
+pub struct PackLightningTex {
+    pub tex: String,
+    pub timing: Vec<f32>, // _TimingTex
 }
 
 // Additive offset of texture coordinates (see PackMat::add_uv_offset()), random when the
@@ -1702,6 +1881,9 @@ pub struct PackData {
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
     pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
+    pub fire_textures: Vec<Option<RgbaTexture>>, // [fire material index]
+    pub lightning_texture: Option<RgbaTexture>,
+    pub spectro_masks: Vec<Option<RgbaTexture>>, // [renderer index], None: no mask
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -1825,9 +2007,13 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     }
 
     for renderer in &pack.renderers {
-        if renderer.mesh as usize >= pack.meshes.len() {
+        if renderer.mesh as usize >= pack.meshes.len() || renderer.spectro.as_ref().is_some_and(|spectro| spectro.parts.iter().any(|part| part.mesh as usize >= pack.meshes.len() || part.lights.len() > 4)) {
             return Err("Environment renderer refers to unknown mesh".to_string());
         }
+    }
+
+    if pack.mesh_particles.iter().any(|particles| particles.mesh as usize >= pack.meshes.len() || particles.max > 16 || particles.count > 256 || !(particles.life > 0.0)) {
+        return Err("Environment mesh particles are invalid".to_string());
     }
 
     let anim_len = pack.anim_nodes.len();
@@ -1839,7 +2025,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     if pack.anim_clips.iter().any(|clip| clip.node as usize >= anim_len || !(clip.rate > 0.0) || !(clip.length >= 0.0)) {
         return Err("Environment animation clip is invalid".to_string());
     }
-    if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
+    if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32 || renderer.lightning.as_ref().is_some_and(|lightning| lightning.target_anim >= anim_len as i32)) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
         || pack.sprite_lights.iter().any(|sprite| sprite.anim >= anim_len as i32)
         || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
         return Err("Environment refers to unknown animated node".to_string());
@@ -1862,6 +2048,14 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         if !valid {
             return Err("Environment float FX target is invalid".to_string());
         }
+    }
+
+    let fires_valid = pack.fires.iter().all(|fire| {
+        fire.renderers.iter().all(|renderer| (renderer.mesh as usize) < pack.meshes.len() && (renderer.mat as usize) < pack.fire_mats.len() && renderer.anim < anim_len as i32)
+            && fire.lit.as_ref().is_none_or(|lit| lit.renderers.iter().all(|renderer| *renderer < renderer_len))
+    }) && pack.fire_mats.iter().all(|mat| mat.cols >= 1.0 && mat.rows >= 1.0 && mat.rows_main >= 1 && mat.rows_gradient >= 1);
+    if !fires_valid {
+        return Err("Environment fire is invalid".to_string());
     }
 
     if pack.material_light_mixes.iter().any(|mix| mix.renderers.iter().any(|renderer| *renderer >= renderer_len)) {
@@ -1918,6 +2112,11 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
+    let load_rgba = |file: &String| Some(file).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)));
+    let fire_textures = pack.fire_mats.iter().map(|mat| load_rgba(&mat.tex)).collect();
+    let spectro_masks = pack.renderers.iter().map(|renderer| renderer.spectro.as_ref().and_then(|spectro| spectro.mask.as_ref()).and_then(&load_rgba)).collect();
+    let lightning_texture = pack.lightning_tex.as_ref().and_then(|tex| load_rgba(&tex.tex));
+
     // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
     // they are kept, the float FX targets refer to the colliders by index).
     let collider_tris = if pack.colliders.iter().any(|collider| collider.kind == PackColliderKind::Mesh) {
@@ -1935,7 +2134,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     // Texture layers of the surfaces must exist.
 
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
-    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
+    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref()))).chain(pack.mesh_particles.iter().map(|particles| &particles.mat));
     for mat in mats {
         if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.layers().any(|layer| layer >= layer_count)) {
             return Err("Environment refers to unknown texture".to_string());
@@ -1964,6 +2163,34 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         tex_particle_textures,
         collider_tris,
         song_clips,
+        fire_textures,
+        lightning_texture,
+        spectro_masks,
+    })
+}
+
+// RGBA texture file ("RTX5", see the importer): width, height, mip count, linear RGBA8 data of all
+// mip levels.
+fn load_tex_rgba(path: &Path) -> Option<RgbaTexture> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX5" {
+        return None;
+    }
+
+    let width = u32::from_le_bytes(bin[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bin[8..12].try_into().ok()?);
+    let mip_count = u32::from_le_bytes(bin[12..16].try_into().ok()?);
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() {
+        return None;
+    }
+
+    let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize * 4).sum();
+    let data = bin[16..].to_vec();
+    (data.len() == len).then_some(RgbaTexture {
+        width,
+        height,
+        mip_count,
+        data,
     })
 }
 
@@ -1989,6 +2216,21 @@ pub fn load_tex_r8(path: &Path) -> Option<TexData> {
         mip_count,
         data,
     })
+}
+
+#[cfg(test)]
+mod fire_tests {
+    use super::*;
+
+    #[test]
+    fn fire_of_the_importer() {
+        let fire: PackFire = serde_json::from_str(r#"{"kind": "continuous", "group": 38, "element": 0, "renderers": [{"mesh": 11, "mat": 1, "pos": [0, 0, 4.7], "rot": [0, 0, 0, 1], "scale": [12.5, 12.5, 10], "anim": 572}], "fade_in": 0.3, "fade_out": 0.4, "sustain": 2.0, "curve": [[0, 1, 0, 0]], "bloom_curve": [[0, 0, 1.9, 1.9]], "light": {"id": 376, "color": [1, 0.3, 0]}, "lit": {"renderers": [212], "emission": true, "color": [3, 1, 0, 1]}}"#).unwrap();
+        assert_eq!(fire.kind, PackFireKind::Continuous);
+        assert_eq!((fire.renderers[0].anim, fire.renderers[0].group), (572, -1));
+
+        let mat: PackFireMat = serde_json::from_str(r#"{"tex": "fire_0.tex", "rows_main": 1024, "rows_gradient": 64, "cols": 16.0, "rows": 4.0, "nonloop": 31.5, "speed": 12.0, "alpha_mul": 1.0, "intensity": 1.0, "gradient": [0.5, 0.0], "blend": true, "vertex_alpha": true, "square_alpha": true, "billboard_y": false, "white_boost": 0.0, "time_offset": 0.0, "dissolve": [0.0, 0.0, 1.0, 0.0, 1.0, 1.0]}"#).unwrap();
+        assert!(mat.dissolve.is_some() && mat.blend);
+    }
 }
 
 #[cfg(test)]

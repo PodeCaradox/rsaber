@@ -14,6 +14,7 @@ mod collision;
 mod songaudio;
 pub use songaudio::{SongAudio, SongAudioAction};
 mod evswitch;
+mod fire;
 mod fogenv;
 pub use fogenv::gamma_to_linear;
 mod fx;
@@ -21,9 +22,11 @@ mod fx;
 mod lightgroups;
 pub use lightgroups::ease; // Also used for the note jump speed events of the maps.
 
+mod lightning;
 mod lightshow;
 
 mod matlights;
+mod meshparticles;
 pub use lightshow::EnvPalette;
 
 mod pack;

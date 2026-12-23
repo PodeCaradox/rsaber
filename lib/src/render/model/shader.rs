@@ -1482,6 +1482,40 @@ impl InstCustomSaberBuf {
     }
 }
 
+// Effect mesh of an environment (see repo/envfx.rs), 5 vectors with the parameters of the shader:
+// pn_fire.wgsl: st (cell scale, offset), weights of the texture channels, color (rgb * intensity,
+// alpha), params (alpha multiplier, gradient v, white boost multiplier, flags), dissolve plane.
+// pn_lightning.wgsl, pn_spectro.wgsl: see there.
+const INST_ENVFX_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See vertex shader->@location().
+    8 => Float32x4,
+    9 => Float32x4,
+    10 => Float32x4,
+    11 => Float32x4,
+    12 => Float32x4,
+    13 => Float32x3, // model_scale
+    14 => Float32x4, // model_rot
+    15 => Float32x3, // model_pos
+];
+
+pub const FIRE_VERTEX_ALPHA: u32 = 1;
+pub const FIRE_SQUARE_ALPHA: u32 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct InstEnvFxBuf {
+    params: [[f32; 4]; 5],
+    model_buf: ModelBuf,
+}
+
+impl InstEnvFxBuf {
+    pub fn fill(params: &[[f32; 4]; 5], model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>) -> Self {
+        Self {
+            params: *params,
+            model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
+        }
+    }
+}
+
 // A texture (e.g. of a fake glow), sampler at binding 0, texture at binding 1.
 pub struct InstTexture {
     texture_opt: Option<(Sampler, TextureView)>,
@@ -1566,6 +1600,10 @@ pub mod InstShaderSize {
     pub static EnvGlow: usize = mem::size_of::<super::InstEnvGlowBuf>();
     pub static FogRing: usize = mem::size_of::<super::InstFogRingBuf>();
     pub static MenuSmoke: usize = mem::size_of::<super::InstFogRingBuf>();
+    pub static Fire: usize = mem::size_of::<super::InstEnvFxBuf>();
+    pub static Lightning: usize = mem::size_of::<super::InstEnvFxBuf>();
+    pub static SpectroAdd: usize = mem::size_of::<super::InstEnvFxBuf>();
+    pub static SpectroMax: usize = mem::size_of::<super::InstEnvFxBuf>();
     pub static CustomSaber: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberBlend: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberAdd: usize = mem::size_of::<super::InstCustomSaberBuf>();
@@ -1598,6 +1636,10 @@ pub enum InstShaderType {
     EnvGlow, // Added to the frame.
     FogRing, // Added to the frame.
     MenuSmoke, // Added to the frame (smoke of the menu, same instance data as FogRing).
+    Fire, // Added to the frame (fire of an environment).
+    Lightning, // Added to the frame (lightning of an environment).
+    SpectroAdd, // Added to the frame (equalizer of an environment).
+    SpectroMax, // Like SpectroAdd, blended with the maximum (Beat Saber: BlendOp.Max).
     CustomSaber, // Opaque part of a custom saber.
     CustomSaberBlend, // Alpha blended part of a custom saber.
     CustomSaberAdd, // Part of a custom saber added to the frame.
@@ -1608,7 +1650,7 @@ impl InstShaderType {
     pub fn get_category(&self) -> usize {
         match self {
             InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
-            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke => 1,
+            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => 1,
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
             InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
             InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
@@ -1641,6 +1683,9 @@ impl InstShaderType {
             InstShaderType::EnvGlow => "envglow",
             InstShaderType::FogRing => "fogring",
             InstShaderType::MenuSmoke => "menusmoke",
+            InstShaderType::Fire => "fire",
+            InstShaderType::Lightning => "lightning",
+            InstShaderType::SpectroAdd | InstShaderType::SpectroMax => "spectro",
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => "customsaber",
         }
     }
@@ -1671,6 +1716,10 @@ impl InstShaderType {
             InstShaderType::EnvGlow => (InstShaderSize::EnvGlow, INST_ENVGLOW_ATTRS.as_slice()),
             InstShaderType::FogRing => (InstShaderSize::FogRing, INST_FOGRING_ATTRS.as_slice()),
             InstShaderType::MenuSmoke => (InstShaderSize::MenuSmoke, INST_FOGRING_ATTRS.as_slice()),
+            InstShaderType::Fire => (InstShaderSize::Fire, INST_ENVFX_ATTRS.as_slice()),
+            InstShaderType::Lightning => (InstShaderSize::Lightning, INST_ENVFX_ATTRS.as_slice()),
+            InstShaderType::SpectroAdd => (InstShaderSize::SpectroAdd, INST_ENVFX_ATTRS.as_slice()),
+            InstShaderType::SpectroMax => (InstShaderSize::SpectroMax, INST_ENVFX_ATTRS.as_slice()),
             InstShaderType::CustomSaber => (InstShaderSize::CustomSaber, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberBlend => (InstShaderSize::CustomSaberBlend, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberAdd => (InstShaderSize::CustomSaberAdd, INST_CUSTOMSABER_ATTRS.as_slice()),
@@ -1705,7 +1754,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
-            InstShaderType::FogRing | InstShaderType::MenuSmoke => false, // See is_late().
+            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => false, // See is_late().
             InstShaderType::CustomSaber => false,
             InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
@@ -1716,7 +1765,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke)
+        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1732,13 +1781,28 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
                         src_factor: BlendFactor::One,
                         dst_factor: BlendFactor::One,
                         operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::Zero,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                },
+            },
+            InstShaderType::SpectroMax => ShaderPipelineConfig {
+                depth_write_enabled: false,
+                blend_state: BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Max,
                     },
                     alpha: BlendComponent {
                         src_factor: BlendFactor::Zero,
@@ -1810,6 +1874,7 @@ impl InstShaderType {
             InstShaderType::EnvGlow => InstShaderImplType::Texture(InstTexture::new()), // Glow textures of the environment.
             InstShaderType::FogRing => InstShaderImplType::Texture(InstTexture::new()), // MenuFogRing texture.
             InstShaderType::MenuSmoke => InstShaderImplType::Texture(InstTexture::new()), // SmokeParticle texture.
+            InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => InstShaderImplType::Texture(InstTexture::new()), // See repo/envfx.rs.
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
         }
     }

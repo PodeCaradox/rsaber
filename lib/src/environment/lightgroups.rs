@@ -28,6 +28,18 @@ pub struct ColorEvent {
     beat_duration: f32, // [s] at the time of the event
 }
 
+// (time, brightness) of the events; events with "use previous" have the brightness of the
+// previous event (LightColorBeatmapEventData.CopyBrightnessAndColorFrom).
+pub fn get_brightnesses(events: &[ColorEvent]) -> Vec<(f32, f32)> {
+    let mut brightness = 0.0;
+    events.iter().map(|event| {
+        if !event.use_previous {
+            brightness = event.brightness;
+        }
+        (event.time, brightness)
+    }).collect()
+}
+
 #[derive(Clone, Copy)]
 pub struct RotationEvent {
     pub time: f32,

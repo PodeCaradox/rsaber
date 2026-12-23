@@ -606,6 +606,43 @@ class MeshStore:
         self.index[key] = result
         return result
 
+    def add_spectro_parts(self, mesh_obj, offset, fog, mask_strength):
+        """Parts of a mesh with a color array and SPECTROGRAM_COLOR, four array entries each (see
+        pn_spectro.wgsl): uv1 = uv2 (spectrogram index / 63, threshold), color.r = the entry in
+        the part, normal = fog height offset, fog height scale (0: no fog), mask strength.
+        Returns [(mesh index, [array entries])]."""
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"], "spectro", offset, tuple(fog), mask_strength)
+        if key in self.index:
+            return self.index[key]
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        result = []
+        uv1, uv2 = m.get("uv1"), m.get("uv2")
+        if uv1 and uv2:
+            entries = {}
+            idx = [i for sub in m["submeshes"] for i in sub]
+            for t in range(0, len(idx) - 2, 3):
+                tri = idx[t:t + 3]
+                entries.setdefault(color_array_index(uv1[tri[0]][0], uv1[tri[0]][1], offset), []).append(tri)
+            order = sorted(entries)
+            for start in range(0, len(order), 4):
+                part = order[start:start + 4]
+                remap, tris = {}, []
+                for local, entry in enumerate(part):
+                    for tri in entries[entry]:
+                        tris += [remap.setdefault((i, local), len(remap)) for i in tri]
+                verts = sorted(remap, key=remap.get)
+                sub = {
+                    "positions": [m["positions"][i] for i, _ in verts],
+                    "normals": [(fog[0], mask_strength, fog[1])] * len(verts),  # Written as x, z, y.
+                    "uv0": [m["uv0"][i] for i, _ in verts] if m.get("uv0") else None,
+                    "uv1": [uv2[i] for i, _ in verts],
+                    "colors": [(local / 255.0, 1.0, 1.0, 1.0) for _, local in verts],
+                    "submeshes": [tris],
+                }
+                result.append((self._add(key + (start,), sub, mesh_obj), part))
+        self.index[key] = result
+        return result
+
     def _add(self, key, m, mesh_obj):
         pos = m["positions"]
         nrm = m["normals"]
@@ -2824,6 +2861,11 @@ def export_tex_particles(scene, pack_dir):
         if ps is None or psr is None or not psr.get("m_Enabled", 1) or not ps.get("playOnAwake", True):
             continue
         init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+        if not emission.get("enabled", 1):
+            # E.g. Billie's SplashMesh (sub emitter of the rain ripples): the emission module is
+            # off and no component switches it on, so there are never particles.
+            print("  {}: particle system {} has no emission".format(scene.sf.name, n.name))
+            continue
         kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
         rate, life, speed, size = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
         roll = _minmax(init.get("startRotation"))
@@ -2837,7 +2879,8 @@ def export_tex_particles(scene, pack_dir):
         if emission.get("m_Bursts") or any(ps.get(m, {}).get("enabled") for m in ("NoiseModule", "RotationModule", "ForceModule", "ClampVelocityModule")):
             print("  {}: particle system {} uses unsupported modules".format(scene.sf.name, n.name))
             continue
-        if ps.get("SubModule", {}).get("enabled"):
+        subs = [ps["__file"].deref(e.get("emitter")) for e in ps["SubModule"].get("subEmitters", [])] if ps.get("SubModule", {}).get("enabled") else []
+        if any(s is not None and s.get("EmissionModule", {}).get("enabled", 1) for s in subs):
             print("  {}: sub emitters of particle system {} are not supported (skipped)".format(scene.sf.name, n.name))
         size_keys = None
         size_mod = ps.get("SizeModule", {})
@@ -3037,6 +3080,458 @@ def _sub_emitter_parent(scene, n, ps):
         if strength is not None:
             emitter["noise"] = [round(strength[0], 5), round(strength[1], 5), round(noise.get("frequency", 0.5), 5), round(scroll[1] if scroll else 0.0, 5)]
     return emitter
+
+
+def _fire_texture(env, mat, pack_dir, index):
+    """Flipbook texture of a fire material, written as "RTX5" (RGBA8, linear, all mip levels):
+    the _MainTex (frames in the channels R, G, B, A of each cell) on top of the _ColorGradient,
+    stacked in v. The gradient takes the rows h .. h + g (g = h / 16, at least 4), so the mip levels
+    stay apart (see pn_fire.wgsl). Returns (file, main rows, gradient rows) or None."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    tex = _tex_env(mat, "_MainTex")
+    if tex is None:
+        return None
+    rgba = _texture_rgba(env, tex)
+    if rgba is None:
+        img = _texture_rgba_image(env, tex)
+        if img is None:
+            return None
+        rgba = (img.width, img.height, img.tobytes())
+    w, h, data = rgba
+    img = Image.frombytes("RGBA", (w, h), data)
+    if max(w, h) > 2048:
+        k = 2048.0 / max(w, h)
+        w, h = max(1, int(w * k)), max(1, int(h * k))
+        img = img.resize((w, h), Image.BOX)
+    if tex.get("m_ColorSpace", 1) == 1:
+        # sRGB texture: Unity samples rgb converted to linear (alpha unchanged).
+        lut = [int(round(255.0 * (((i / 255.0) / 12.92) if i / 255.0 <= 0.04045 else ((i / 255.0 + 0.055) / 1.055) ** 2.4))) for i in range(256)]
+        r, g, b, a = img.split()
+        img = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), a))
+
+    g_rows = max(4, h // 16)
+    grad = Image.new("RGBA", (w, g_rows), (255, 255, 255, 255))
+    gtex = _tex_env(mat, "_ColorGradient")
+    if gtex is not None:
+        gimg = _texture_rgba_image(env, gtex)
+        if gimg is not None:
+            if gtex.get("m_ColorSpace", 1) == 1:
+                lut = [int(round(255.0 * (((i / 255.0) / 12.92) if i / 255.0 <= 0.04045 else ((i / 255.0 + 0.055) / 1.055) ** 2.4))) for i in range(256)]
+                r, gg, b, a = gimg.split()
+                gimg = Image.merge("RGBA", (r.point(lut), gg.point(lut), b.point(lut), a))
+            grad = gimg.resize((w, g_rows), Image.BILINEAR)
+
+    comp = Image.new("RGBA", (w, h + g_rows))
+    comp.paste(img, (0, 0))  # Rows as stored by Unity: v = 0 is the first row.
+    comp.paste(grad, (0, h))
+
+    levels = [comp.tobytes()]
+    mw, mh = comp.width, comp.height
+    cur = comp
+    while mw > 1 or mh > 1:
+        mw, mh = max(1, mw // 2), max(1, mh // 2)
+        cur = cur.resize((mw, mh), Image.BOX)
+        levels.append(cur.tobytes())
+    name = "fire_{}.tex".format(index)
+    with open(os.path.join(pack_dir, name), "wb") as f:
+        f.write(b"RTX5" + struct.pack("<3I", comp.width, comp.height, len(levels)))
+        for level in levels:
+            f.write(level)
+    return name, h, g_rows
+
+
+def export_mesh_particles(scene, store):
+    """Mesh particle systems started by events (Beat Saber: ParticleSystemEmitEventEffect with the
+    prefab of ParticleSystemEmitEventEffectInstaller, the balloons of Lizzo), see
+    meshparticles.rs. Their Custom/SimpleLit material is shaded like the other surfaces."""
+    prefab = None
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name == "ParticleSystemEmitEventEffectInstaller" and node.active:
+                prefab = comp["__file"].deref(comp.get("_particleSystemEventControllerPrefab"))
+    ps = prefab["__file"].deref(prefab.get("_particleSystem")) if prefab is not None else None
+    if ps is None:
+        return []
+
+    f = ps["__file"]
+    go = f.deref(ps["m_GameObject"])
+    psr = next((c for c in (f.deref(e["component"]) for e in go["m_Component"]) if c is not None and f.objects[c["__path_id"]].class_id == CLASS_PARTICLESYSTEMRENDERER), None)
+    tr = next((c for c in (f.deref(e["component"]) for e in go["m_Component"]) if c is not None and f.objects[c["__path_id"]].class_id == 4), None)
+    label = "{}: mesh particles {}".format(scene.sf.name, go.get("m_Name"))
+
+    init, shape, emission = ps["InitialModule"], ps["ShapeModule"], ps["EmissionModule"]
+    vel, rotation, noise = ps.get("VelocityModule", {}), ps.get("RotationModule", {}), ps.get("NoiseModule", {})
+    handled = {"InitialModule", "ShapeModule", "EmissionModule", "VelocityModule", "RotationModule", "NoiseModule", "CollisionModule"}
+    problems = [k for k, v in ps.items() if k.endswith("Module") and k not in handled and isinstance(v, dict) and v.get("enabled")]
+    # The collision with planes does nothing without planes (the plane of the prefab isn't set).
+    collision = ps.get("CollisionModule", {})
+    if collision.get("enabled") and (collision.get("type", 0) != 0 or any((p or {}).get("m_PathID") for p in collision.get("m_Planes", []))):
+        problems.append("CollisionModule")
+    bursts = emission.get("m_Bursts", [])
+    if psr is None or psr.get("m_RenderMode") != 4 or psr.get("m_RenderAlignment") != 1 or any(psr.get("m_Pivot", {}).get(k) for k in "xyz"):
+        problems.append("renderer")
+    if len(bursts) != 1 or bursts[0].get("time") or bursts[0].get("cycleCount", 1) != 1 or _minmax(emission.get("rateOverTime")) != (0.0, 0.0):
+        problems.append("emission")
+    if not shape.get("enabled") or shape.get("type") != 4 or shape.get("radiusThickness", 1.0) != 1.0:
+        problems.append("shape")
+    if tr is not None and (vec3(tr["m_LocalPosition"]) != (0, 0, 0) or vec3(tr["m_LocalScale"]) != (1, 1, 1) or abs(tr["m_LocalRotation"]["w"]) != 1.0):
+        problems.append("transform")
+
+    def r2(v, digits=6):
+        mm = _minmax(v)
+        if mm is None:
+            problems.append("curve")
+            return [0.0, 0.0]
+        return [round(mm[0], digits), round(mm[1], digits)]
+
+    def keys(curve, scalar):
+        return [[round(k["time"], 6), round(k["value"] * scalar, 6), round(k["inSlope"] * scalar, 6), round(k["outSlope"] * scalar, 6)] for k in curve.get("m_Curve", [])]
+
+    mod = vel.get("speedModifier", {}) if vel.get("enabled") else {}
+    if mod.get("minMaxState") == 2:
+        speed_mod = [keys(mod["minCurve"], mod["minScalar"]), keys(mod["maxCurve"], mod["scalar"])]
+    else:
+        c = r2(mod) if mod else [1.0, 1.0]
+        speed_mod = [[[0.0, v, 0.0, 0.0]] for v in c]
+    size3d, rot3d = bool(init.get("size3D")), bool(init.get("rotation3D"))
+    rot_on = rotation.get("enabled")
+    zero = [0.0, 0.0]
+    mat = next((m for m in (f.deref(p) for p in (psr or {}).get("m_Materials", [])) if m is not None), None)
+    mesh = f.deref(psr.get("m_Mesh")) if psr is not None else None
+    if mat is None or mesh is None or scene.shader_name(mat) != "Custom/SimpleLit":
+        problems.append("material")
+    entry = {
+        "count": int(_minmax(bursts[0].get("countCurve"))[1]) if bursts else 0,
+        "life": round((_minmax(init["startLifetime"]) or (0.0, 5.0))[1], 5),
+        "speed": r2(init["startSpeed"]),
+        "size": [r2(init["startSize"]), r2(init["startSizeY"]), r2(init["startSizeZ"])] if size3d else [r2(init["startSize"])] * 3,
+        "uniform": not size3d,
+        "start_rot": [r2(init["startRotationX"]) if rot3d else zero, r2(init["startRotationY"]) if rot3d else zero, r2(init["startRotation"])],
+        "rot_speed": ([r2(rotation["x"]), r2(rotation["y"])] if rot_on and rotation.get("separateAxes") else [zero, zero]) + [r2(rotation["curve"]) if rot_on else zero],
+        "velocity": [r2(vel[k]) for k in "xyz"] if vel.get("enabled") else [zero] * 3,
+        "speed_mod": speed_mod,
+        "gravity": r2(init.get("gravityModifier"))[1],
+        "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+        "angle": round(shape.get("angle", 0.0), 5),
+        "shape_rot": [round(v, 6) for v in _euler_q(shape.get("m_Rotation", {}))],
+    }
+    if noise.get("enabled"):
+        if noise.get("separateAxes") or noise.get("remapEnabled") or noise.get("sizeAmount", {}).get("scalar", 0.0):
+            problems.append("noise")
+        entry["noise"] = {"strength": r2(noise["strength"])[1], "frequency": round(noise["frequency"], 6), "scroll": r2(noise["scrollSpeed"])[1],
+                          "octaves": int(noise["octaves"]), "octave_mul": round(noise["octaveMultiplier"], 6), "octave_scale": round(noise["octaveScale"], 6),
+                          "position": r2(noise["positionAmount"])[1], "rotation": r2(noise["rotationAmount"])[1]}
+    if problems:
+        print("  {} not supported: {}".format(label, ", ".join(sorted(set(problems)))))
+        return []
+
+    entry["mesh"] = store.add(mesh)
+    if entry["mesh"] is None:
+        return []
+    entry["mat"] = material_entry(scene, mat)
+    out = []
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name == "ParticleSystemEmitEventEffect" and node.active:
+                parent = scene.node_of_pptr(comp, comp.get("_particleSystemParentTransform")) or node
+                # Unity's space (see meshparticles.rs).
+                out.append(dict(entry, event=int(comp.get("_beatmapEvent", -1)), max=int(comp.get("_particleSystemMaxSpawnedSystems", 4)),
+                                pos=[round(v, 5) for v in parent.pos], rot=[round(v, 6) for v in parent.rot]))
+    return out
+
+
+def spectro_entry(scene, mat, mesh, color_array, store):
+    """Equalizer (Beat Saber: Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR, e.g.
+    the visors of DaftPunk, RockMixtape's runway): the spectrogram switches and scales the cells
+    of the mesh, each in the color of a light. None if not supported (with a message)."""
+    offset, ids = color_array
+    kws = material_keywords(mat)
+    fl, col = mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+
+    def f(name, default=0.0):
+        return round(fl.get(name, default), 6)
+
+    problems = []
+    main = _tex_env(mat, "_MainTex")
+    if main is not None and main["m_Width"] * main["m_Height"] > 1:
+        problems.append("_MainTex")
+    extra = kws - {"COLOR_ARRAY", "SPECTROGRAM_COLOR", "MAIN_TEXTURE", "MASK", "SQUARE_ALPHA", "HEIGHT_FOG", "_ALPHACHANNEL_RED", "_FOGTYPE_ALPHA",
+                   "_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT", "REMAP_WHITEBOOST_START"}
+    problems += sorted(extra)
+    if "SQUARE_ALPHA" not in kws:
+        problems.append("without SQUARE_ALPHA")
+    if fl.get("_BlendOp", 0.0) not in (0.0, 4.0) or fl.get("_BlendSrcFactor") != 1.0 or fl.get("_BlendDstFactor") != 1.0:
+        problems.append("blend mode")
+    # REMAP_WHITEBOOST_START: (alpha - start) / (1 - start); with the start 1 there is no boost.
+    remap = "REMAP_WHITEBOOST_START" in kws
+    if remap and fl.get("_WhiteboostRemapStart", 0.0) < 1.0:
+        problems.append("_WhiteboostRemapStart")
+    mask = _tex_env(mat, "_MaskTex") if "MASK" in kws else None
+    mask_st = next((e["second"] for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == "_MaskTex"), None)
+    if mask is not None and mask_st is not None:
+        st = [mask_st["m_Scale"][k] for k in ("x", "y")] + [mask_st["m_Offset"][k] for k in ("x", "y")]
+        if st != [1.0, 1.0, 0.0, 0.0] or any((col.get("_MaskPanning") or {}).get(k) for k in ("r", "g")):
+            problems.append("_MaskTex_ST")
+    if problems:
+        print("  {}: equalizer material {} not supported: {}".format(scene.sf.name, mat.get("m_Name"), ", ".join(problems)))
+        return None
+
+    main_red = 1.0
+    if main is not None:
+        rgba = _texture_rgba_image(scene.env, main)
+        main_red = _srgb_to_linear(rgba.getpixel((0, 0))[0] / 255.0) if rgba is not None else 1.0
+    fog = (f("_FogHeightOffset"), f("_FogHeightScale", 1.0)) if "HEIGHT_FOG" in kws else (0.0, 0.0)
+    parts = store.add_spectro_parts(mesh, offset, fog, f("_MaskStrength", 1.0) if mask is not None else 0.0)
+    parts = [{"mesh": mi, "lights": [ids[e] if 0 <= e < len(ids) else -1 for e in entries]} for mi, entries in parts if mi is not None]
+    if not parts:
+        return None
+    entry = {
+        "parts": parts,
+        "base": f("_SpectrogramBaseValue"),
+        "range": f("_SpectrogramRange"),
+        "intensity": f("_Intensity", 1.0),
+        "alpha_mul": round(f("_AlphaMultiplier", 1.0) * main_red, 6),
+        "white_boost": f("_QuestWhiteboostMultiplier", 1.0) if kws & {"_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT"} and not remap else 0.0,
+        "max": fl.get("_BlendOp", 0.0) == 4.0,  # BlendOp.Max
+    }
+    if mask is not None:
+        entry["_mask"] = mask
+    return entry
+
+
+def export_spectro_masks(scene, pack_dir, renderers):
+    """Mask textures of the equalizers ("RTX5", the alpha is used)."""
+    names = {}
+    for entry in renderers:
+        spectro = entry.get("spectro")
+        mask = spectro.pop("_mask", None) if spectro else None
+        if mask is None:
+            continue
+        key = (mask["__file"].name, mask["__path_id"])
+        if key not in names:
+            img = _texture_rgba_image(scene.env, mask)
+            if img is None:
+                print("  {}: mask {} of an equalizer not supported".format(scene.sf.name, mask.get("m_Name")))
+                names[key] = ""
+            else:
+                names[key] = "spectro_mask_{}.tex".format(len(names))
+                levels = [img]
+                while max(levels[-1].size) > 1:
+                    levels.append(levels[-1].resize((max(1, levels[-1].width // 2), max(1, levels[-1].height // 2))))
+                with open(os.path.join(pack_dir, names[key]), "wb") as fh:
+                    fh.write(b"RTX5" + struct.pack("<3I", img.width, img.height, len(levels)))
+                    for level in levels:
+                        fh.write(level.tobytes())
+        spectro["mask"] = names[key]
+
+
+def lightning_entry(scene, node, mat, anim_of, group_of):
+    """Lightning with a moving end (Beat Saber: Custom/SimpleLightning with ENABLE_TARGET_POINT,
+    MaterialPropertyBlockPositionUpdater sets _TargetPoint to the position of a transform every
+    frame), None for other meshes."""
+    if scene.shader_name(mat) != "Custom/SimpleLightning" or "ENABLE_TARGET_POINT" not in material_keywords(mat):
+        return None
+    comp = next((c for name, c in node.comps if name == "MaterialPropertyBlockPositionUpdater" and c.get("_property") == "_TargetPoint"), None)
+    target = scene.node_of_pptr(comp, comp.get("_targetTransform")) if comp is not None else None
+    if target is None:
+        return None
+    fl = mat_props(mat, "m_Floats")
+    setter = next((c for name, c in node.comps if name == "MaterialPropertyBlockColorSetter"), {})
+
+    def f(name):
+        return round(fl.get(name, 0.0), 6)
+
+    entry = {
+        "target": to_rs_v(target.pos),
+        "extrude": f("_Extrude"),
+        "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
+        "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
+        "x_strength": f("_XNoiseOffsetStrength"),
+        "edge_fade": f("_EdgeFadeStrength"),
+        "color_boost": f("_ColorBoost"),
+        "white_boost": f("_WhiteBoost"),
+        "hide_off": bool(setter.get("_disableOnZeroAlpha")),
+    }
+    if "ENABLE_TIME_OFFSET" in material_keywords(mat):
+        entry["time_offset"] = f("_TimeOffset")  # Without the time, see float FX (_TimeOffset).
+    anim, rel = anim_of(target)
+    if anim >= 0:
+        entry["target"] = to_rs_v(rel[0])
+        entry["target_anim"] = anim
+    elif group_of(target) >= 0:
+        entry["target_group"] = group_of(target)
+    return entry
+
+
+LIGHTNING_MAIN_ROWS = 64
+LIGHTNING_NOISE_SIZE = 512
+LIGHTNING_ROWS = 768
+
+
+def export_lightning_texture(scene, pack_dir, renderers, renderer_nodes):
+    """Texture of the lightnings ("RTX5", 512 x 768): rows 0..64 the profile over the width of the
+    strip (_MainTex, sampled with uv.yx; 32 or 64 texels, stretched), clamped up to row 128, rows 128..640
+    _NoiseTex; the rest is the clamped profile again. _TimingTex (one row, point sampling) goes to
+    the JSON. Returns {tex, timing} or None. All lightnings of Beat Saber share these textures."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    result, key = None, None
+    for entry, node in zip(renderers, renderer_nodes):
+        if "lightning" not in entry:
+            continue
+        mat = _node_material(node)
+        texs = [_tex_env(mat, name) for name in ("_MainTex", "_NoiseTex", "_TimingTex")]
+        if any(t is None for t in texs):
+            print("  {}: lightning {} without textures".format(scene.sf.name, node.name))
+            continue
+        names = tuple(t.get("m_Name") for t in texs)
+        if key is not None:
+            if names != key:
+                print("  {}: lightning {} with other textures ({}) not supported".format(scene.sf.name, node.name, ", ".join(names)))
+            continue
+        main, noise = [_texture_rgba_image(scene.env, t) for t in texs[:2]]
+        timing = _texture_channel(scene.env, texs[2], "r")
+        if main is None or noise is None or timing is None or main.height > LIGHTNING_MAIN_ROWS or noise.size != (LIGHTNING_NOISE_SIZE,) * 2:
+            print("  {}: textures of lightning {} not supported".format(scene.sf.name, node.name))
+            continue
+        # The mesh reaches both columns (uv.y 0 and 1), they are the same but for the last bit.
+        main = main.convert("RGBA").resize((1, main.height), Image.BOX).resize((1, LIGHTNING_MAIN_ROWS), Image.BILINEAR).resize((LIGHTNING_NOISE_SIZE, LIGHTNING_MAIN_ROWS), Image.NEAREST)
+        comp = Image.new("RGBA", (LIGHTNING_NOISE_SIZE, LIGHTNING_ROWS))
+        comp.paste(main, (0, 0))
+        last = main.crop((0, LIGHTNING_MAIN_ROWS - 1, LIGHTNING_NOISE_SIZE, LIGHTNING_MAIN_ROWS))
+        first = main.crop((0, 0, LIGHTNING_NOISE_SIZE, 1))
+        comp.paste(last.resize((LIGHTNING_NOISE_SIZE, 64), Image.NEAREST), (0, 64))
+        comp.paste(noise.convert("RGBA"), (0, 128))
+        comp.paste(first.resize((LIGHTNING_NOISE_SIZE, 128), Image.NEAREST), (0, 640))
+        name = "lightning.tex"
+        with open(os.path.join(pack_dir, name), "wb") as f:
+            f.write(b"RTX5" + struct.pack("<3I", comp.width, comp.height, 5))  # 5 mip levels: 4 rows of the profile
+            for mip in range(5):
+                f.write(comp.resize((comp.width >> mip, comp.height >> mip), Image.BOX).tobytes())
+        key = names
+        result = {"tex": name, "timing": [round(v / 255.0, 6) for v in timing[2][:timing[0]]]}
+    return result
+
+
+def _node_material(node):
+    """First material of the MeshRenderer of a node, None without it."""
+    mr = next((c for cn, c in node.comps if cn == CLASS_MESHRENDERER), None)
+    if mr is None:
+        return None
+    return next((m for m in (mr["__file"].deref(ref) for ref in mr.get("m_Materials", [])) if m is not None), None)
+
+
+def export_fire_effects(scene, store, pack_dir, renderers_out, renderer_nodes, anim_of, group_of):
+    """Fire of Pyro and Metallica (Beat Saber: BurstFireEffect, ContinuousFireEffect): flipbook
+    meshes (Custom/CustomParticles with TEXTURE_FLIPBOOK and _CUSTOM_TIME_SONG_TIME) started by the
+    color events of a light group element. The bloom renderers only draw into the bloom pre-pass
+    (off without post-processing); their curve drives the light with _lightId (fog, lightmap), the
+    private point light of the pipes (Pyro) and the emission of the lamps (Metallica).
+    Returns (fires, fire_mats)."""
+    fires, mats, mat_index = [], [], {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name not in ("BurstFireEffect", "ContinuousFireEffect") or not comp.get("m_Enabled", 1):
+                continue
+            ctl = comp["__file"].deref(comp.get("_flipBookPropertyBlockController"))
+            if ctl is None:
+                continue
+            renderers = []
+            for ref in ctl.get("_renderers", []):
+                mr = ctl["__file"].deref(ref)
+                rn = scene.node_of_pptr(ctl, ref)
+                if mr is None or rn is None:
+                    continue
+                mf = next((c for cn, c in rn.comps if cn == CLASS_MESHFILTER), None)
+                mesh = mf["__file"].deref(mf.get("m_Mesh")) if mf is not None else None
+                ms = [mr["__file"].deref(m) for m in mr.get("m_Materials", [])]
+                mat = next((m for m in ms if m is not None), None)
+                if mesh is None or mat is None or scene.shader_name(mat) != "Custom/CustomParticles":
+                    continue
+                kws = material_keywords(mat)
+                if "TEXTURE_FLIPBOOK" not in kws:
+                    print("  {}: fire material {} without TEXTURE_FLIPBOOK not supported".format(scene.sf.name, mat.get("m_Name")))
+                    continue
+                key = (mat["__file"].name, mat["__path_id"])
+                if key not in mat_index:
+                    tex = _fire_texture(scene.env, mat, pack_dir, len(mats))
+                    if tex is None:
+                        print("  {}: texture of fire material {} not supported".format(scene.sf.name, mat.get("m_Name")))
+                        continue
+                    fl = {f["first"]: f["second"] for f in mat["m_SavedProperties"]["m_Floats"]}
+                    col = mat_props(mat, "m_Colors")
+                    entry = {  # _Color is set by the effect: (1, 1, 1, alpha).
+                        "tex": tex[0], "rows_main": tex[1], "rows_gradient": tex[2],
+                        "cols": fl.get("_FlipbookColumns", 1.0), "rows": fl.get("_FlipbookRows", 1.0),
+                        "nonloop": fl.get("_FlipbookNonloopableFrames", 0.0), "speed": fl.get("_FlipbookSpeed", 1.0),
+                        "alpha_mul": round(fl.get("_AlphaMultiplier", 1.0), 5), "intensity": round(fl.get("_Intensity", 1.0), 5),
+                        "gradient": [round(fl.get("_GradientPosition", 0.5), 5), round(fl.get("_GradientPanningSpeed", 0.0), 5)],
+                        "blend": "FLIPBOOK_BLENDING_OFF" not in kws,
+                        "vertex_alpha": "VERTEX_COLOR" in kws,
+                        "square_alpha": "SQUARE_ALPHA" in kws,
+                        "billboard_y": "_BILLBOARD_Y_AXIS" in kws,
+                        "white_boost": round(fl.get("_QuestWhiteboostMultiplier", 1.0), 5) if kws & {"_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT"} else 0.0,
+                        "time_offset": round(fl.get("_TimeOffset", 0.0), 5),
+                    }
+                    if "DISSOLVE" in kws:
+                        ax = col.get("_DissolveAxisVector", {"r": 0.0, "g": 1.0, "b": 0.0})
+                        # Object space axis, Unity (x, y, z) -> rsaber (x, z, y) like the vertices.
+                        entry["dissolve"] = [ax["r"], ax["b"], ax["g"], fl.get("_DissolveOffset", 0.0),
+                                             fl.get("_DissolveGradientWidth", 1.0), 1.0 if fl.get("_InvertDissolve", 0.0) > 0.5 else 0.0]
+                    mat_index[key] = len(mats)
+                    mats.append(entry)
+                try:
+                    mesh_i = store.add(mesh)
+                except Exception as e:
+                    print("  Fire mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                    continue
+                if mesh_i is None:
+                    continue
+                entry = {"mesh": mesh_i, "mat": mat_index[key], "pos": to_rs_v(rn.pos), "rot": to_rs_q(rn.rot), "scale": to_rs_s(rn.scale)}
+                anim, rel = anim_of(rn)
+                if anim >= 0:
+                    entry.update(rs_trs(rel))
+                    entry["anim"] = anim
+                elif group_of(rn) >= 0:
+                    entry["group"] = group_of(rn)
+                renderers.append(entry)
+            if not renderers:
+                continue
+            burst = name == "BurstFireEffect"
+            fire = {"kind": "burst" if burst else "continuous", "group": comp.get("_groupId", -1), "element": comp.get("_elementId", -1),
+                    "renderers": renderers}
+            if burst:
+                fire["fade_out"] = round(comp.get("_fadeOutDuration", 1.0), 5)
+                fire["curve"] = _curve_keys(comp.get("_flipbookFadeOutCurve"))
+                fire["bloom_curve"] = _curve_keys(comp.get("_bloomFadeOutCurve"))
+            else:
+                fire["fade_in"] = round(comp.get("_fadeInDuration", 1.0), 5)
+                fire["fade_out"] = round(comp.get("_fadeOutDuration", 1.0), 5)
+                fire["sustain"] = round(comp.get("_sustainDuration", 1.0), 5)
+                fire["curve"] = _curve_keys(comp.get("_flipbookSustainCurve"))
+                fire["bloom_curve"] = _curve_keys(comp.get("_bloomSustainCurve"))
+            # FireEffect.NotifyAlphaWasChanged: the light gets the color with the alpha of the bloom.
+            light = comp["__file"].deref(comp.get("_customLightColorContribution"))
+            if comp.get("_contributeCustomLightColor") and light is not None and comp.get("_lightId", -1) >= 0:
+                c = light.get("_color", {})
+                fire["light"] = {"id": comp["_lightId"], "color": [round(c.get(k, 0.0), 5) for k in ("r", "g", "b")]}
+            # _PrivatePointLightColor or _EmissionTexColor of these renderers: color * alpha.
+            use_emission = bool(comp.get("_useEmissionColor"))
+            ctl = comp["__file"].deref(comp.get("_emissionTextureColorPropertyBlockController" if use_emission else "_privatePointLightPropertyBlockController"))
+            nodes = [scene.node_of_pptr(ctl, ref) for ref in ctl.get("_renderers", [])] if ctl is not None else []
+            lit = [i for i, n in enumerate(renderer_nodes) if any(n is t for t in nodes)]
+            if lit:
+                c = comp.get("_pointLightColor", {})
+                fire["lit"] = {"renderers": lit, "emission": use_emission, "color": [round(c.get(k, 0.0), 5) for k in ("r", "g", "b", "a")]}
+            fires.append(fire)
+    return fires, mats
 
 
 def export_unlit_spectrograms(scene):
@@ -3849,8 +4344,20 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         # ColorArrayLightWithIds on a Custom/CustomParticles mesh (e.g. Panic2's windows,
         # RockMixtape's mountain glows): each part of the mesh glows in the color of its entry,
         # drawn as one emissive renderer per entry. With SPECTROGRAM_COLOR (equalizers) the
-        # spectrogram also scales the color, not supported here.
+        # spectrogram also scales the color, see spectro_entry().
         ca = color_arrays.get((mr["__file"].name, mr["__path_id"]))
+        if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" in material_keywords(mats[0]):
+            spectro = spectro_entry(scene, mats[0], mesh, ca, store)
+            if spectro is not None:
+                entry = {"name": node.name, "mesh": spectro["parts"][0]["mesh"], "pos": to_rs_v(node.pos), "rot": to_rs_q(node.rot), "scale": to_rs_s(node.scale),
+                         "color": [0.02, 0.02, 0.02], "lights": [], "group": group_of(node), "spectro": spectro}
+                anim, rel = anim_of(node)
+                if anim >= 0:
+                    entry.update(rs_trs(rel))
+                    entry["anim"] = anim
+                renderers.append(entry)
+                renderer_nodes.append(node)
+            continue
         if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" not in material_keywords(mats[0]):
             offset, ids = ca
             try:
@@ -3963,7 +4470,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             if mr.get("m_LightmapIndex", 0xFFFF) < 0xFFFE:
                 st = mr.get("m_LightmapTilingOffset", {})
                 entry["lightmap_st"] = [round(st.get(k, d), 6) for k, d in (("x", 1.0), ("y", 1.0), ("z", 0.0), ("w", 0.0))]
-            if emissive is not None:
+            lightning = lightning_entry(scene, node, mats[0], anim_of, group_of) if emissive is not None else None
+            if lightning is not None:
+                lightning["light"] = emissive
+                entry["lightning"] = lightning
+                entry["lights"] = []
+            elif emissive is not None:
                 entry["emissive"] = emissive
                 entry["lights"] = []
             else:
@@ -4032,6 +4544,11 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         with open(vfile) as f:
             version = f.read().strip()
 
+    mesh_particles = export_mesh_particles(scene, store)
+    export_spectro_masks(scene, pack_dir, renderers)
+    lightning_tex = export_lightning_texture(scene, pack_dir, renderers, renderer_nodes)
+    fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
+
     pack = {
         "format": FORMAT,
         "name": scene_name,
@@ -4065,6 +4582,13 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     if colliders:
         pack["colliders"] = colliders
+    if mesh_particles:
+        pack["mesh_particles"] = mesh_particles
+    if lightning_tex is not None:
+        pack["lightning_tex"] = lightning_tex
+    if fires:
+        pack["fires"] = fires
+        pack["fire_mats"] = fire_mats
 
     if env_size is not None:
         pack["size"] = env_size

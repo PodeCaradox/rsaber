@@ -287,7 +287,7 @@ fn value_noise(p: Vector3<f32>, seed: u32) -> f32 {
     l(l(l(c(0, 0, 0), c(1, 0, 0), u), l(c(0, 1, 0), c(1, 1, 0), u), v), l(l(c(0, 0, 1), c(1, 0, 1), u), l(c(0, 1, 1), c(1, 1, 1), u), v), w)
 }
 
-fn noise_vec(p: Vector3<f32>) -> Vector3<f32> {
+pub fn noise_vec(p: Vector3<f32>) -> Vector3<f32> {
     Vector3::new(value_noise(p, 0x1234_5678), value_noise(p, 0x9ABC_DEF0), value_noise(p, 0x0F1E_2D3C))
 }
 

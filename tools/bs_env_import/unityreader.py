@@ -657,6 +657,7 @@ def decode_mesh(mesh, sf):
     colors = read_channel(3)
     uv0 = read_channel(4)
     uv1 = read_channel(5)
+    uv2 = read_channel(6)
 
     ib = mesh["m_IndexBuffer"]
     if isinstance(ib, list):
@@ -689,5 +690,6 @@ def decode_mesh(mesh, sf):
         "colors": colors,
         "uv0": uv0,
         "uv1": uv1,
+        "uv2": uv2,
         "submeshes": submeshes,
     }

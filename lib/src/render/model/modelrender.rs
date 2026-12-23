@@ -16,7 +16,7 @@ use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
-use crate::render::model::{envlit_variant_source, InstArcBuf, InstBurnMarkBuf, InstCustomSaberBuf, InstEnvGlowBuf, InstEnvLitBuf, InstFogRingBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
+use crate::render::model::{envlit_variant_source, InstArcBuf, InstBurnMarkBuf, InstCustomSaberBuf, InstEnvGlowBuf, InstEnvLitBuf, InstEnvFxBuf, InstFogRingBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
 use crate::ui::UIManagerRc;
 use crate::util::{SCENE_CATEGORIES, StatsRc};
 
@@ -213,6 +213,10 @@ pub trait Model {
     }
 
     fn fill_fog_ring(&self, _inst_index: u16) -> InstFogRingBuf {
+        panic!("Method is not implemented");
+    }
+
+    fn fill_env_fx(&self, _inst_index: u16) -> InstEnvFxBuf {
         panic!("Method is not implemented");
     }
 
@@ -791,6 +795,10 @@ impl ModelRenderer {
             (EnvGlow, fill_env_glow),
             (FogRing, fill_fog_ring),
             (MenuSmoke, fill_fog_ring),
+            (Fire, fill_env_fx),
+            (Lightning, fill_env_fx),
+            (SpectroAdd, fill_env_fx),
+            (SpectroMax, fill_env_fx),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),
             (CustomSaberAdd, fill_custom_saber)
