@@ -26,6 +26,7 @@ mod lightning;
 mod lightshow;
 
 mod matlights;
+mod meshparticles;
 pub use lightshow::EnvPalette;
 
 mod pack;

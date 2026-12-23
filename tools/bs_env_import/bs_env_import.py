@@ -2644,6 +2644,11 @@ def export_tex_particles(scene, pack_dir):
         if ps is None or psr is None or not psr.get("m_Enabled", 1) or not ps.get("playOnAwake", True):
             continue
         init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+        if not emission.get("enabled", 1):
+            # E.g. Billie's SplashMesh (sub emitter of the rain ripples): the emission module is
+            # off and no component switches it on, so there are never particles.
+            print("  {}: particle system {} has no emission".format(scene.sf.name, n.name))
+            continue
         kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
         rate, life, speed, size = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
         roll = _minmax(init.get("startRotation"))
@@ -2657,7 +2662,8 @@ def export_tex_particles(scene, pack_dir):
         if emission.get("m_Bursts") or any(ps.get(m, {}).get("enabled") for m in ("NoiseModule", "RotationModule", "ForceModule", "ClampVelocityModule")):
             print("  {}: particle system {} uses unsupported modules".format(scene.sf.name, n.name))
             continue
-        if ps.get("SubModule", {}).get("enabled"):
+        subs = [ps["__file"].deref(e.get("emitter")) for e in ps["SubModule"].get("subEmitters", [])] if ps.get("SubModule", {}).get("enabled") else []
+        if any(s is not None and s.get("EmissionModule", {}).get("enabled", 1) for s in subs):
             print("  {}: sub emitters of particle system {} are not supported (skipped)".format(scene.sf.name, n.name))
         size_keys = None
         size_mod = ps.get("SizeModule", {})
@@ -2918,6 +2924,106 @@ def _fire_texture(env, mat, pack_dir, index):
         for level in levels:
             f.write(level)
     return name, h, g_rows
+
+
+def export_mesh_particles(scene, store):
+    """Mesh particle systems started by events (Beat Saber: ParticleSystemEmitEventEffect with the
+    prefab of ParticleSystemEmitEventEffectInstaller, the balloons of Lizzo), see
+    meshparticles.rs. Their Custom/SimpleLit material is shaded like the other surfaces."""
+    prefab = None
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name == "ParticleSystemEmitEventEffectInstaller" and node.active:
+                prefab = comp["__file"].deref(comp.get("_particleSystemEventControllerPrefab"))
+    ps = prefab["__file"].deref(prefab.get("_particleSystem")) if prefab is not None else None
+    if ps is None:
+        return []
+
+    f = ps["__file"]
+    go = f.deref(ps["m_GameObject"])
+    psr = next((c for c in (f.deref(e["component"]) for e in go["m_Component"]) if c is not None and f.objects[c["__path_id"]].class_id == CLASS_PARTICLESYSTEMRENDERER), None)
+    tr = next((c for c in (f.deref(e["component"]) for e in go["m_Component"]) if c is not None and f.objects[c["__path_id"]].class_id == 4), None)
+    label = "{}: mesh particles {}".format(scene.sf.name, go.get("m_Name"))
+
+    init, shape, emission = ps["InitialModule"], ps["ShapeModule"], ps["EmissionModule"]
+    vel, rotation, noise = ps.get("VelocityModule", {}), ps.get("RotationModule", {}), ps.get("NoiseModule", {})
+    handled = {"InitialModule", "ShapeModule", "EmissionModule", "VelocityModule", "RotationModule", "NoiseModule", "CollisionModule"}
+    problems = [k for k, v in ps.items() if k.endswith("Module") and k not in handled and isinstance(v, dict) and v.get("enabled")]
+    # The collision with planes does nothing without planes (the plane of the prefab isn't set).
+    collision = ps.get("CollisionModule", {})
+    if collision.get("enabled") and (collision.get("type", 0) != 0 or any((p or {}).get("m_PathID") for p in collision.get("m_Planes", []))):
+        problems.append("CollisionModule")
+    bursts = emission.get("m_Bursts", [])
+    if psr is None or psr.get("m_RenderMode") != 4 or psr.get("m_RenderAlignment") != 1 or any(psr.get("m_Pivot", {}).get(k) for k in "xyz"):
+        problems.append("renderer")
+    if len(bursts) != 1 or bursts[0].get("time") or bursts[0].get("cycleCount", 1) != 1 or _minmax(emission.get("rateOverTime")) != (0.0, 0.0):
+        problems.append("emission")
+    if not shape.get("enabled") or shape.get("type") != 4 or shape.get("radiusThickness", 1.0) != 1.0:
+        problems.append("shape")
+    if tr is not None and (vec3(tr["m_LocalPosition"]) != (0, 0, 0) or vec3(tr["m_LocalScale"]) != (1, 1, 1) or abs(tr["m_LocalRotation"]["w"]) != 1.0):
+        problems.append("transform")
+
+    def r2(v, digits=6):
+        mm = _minmax(v)
+        if mm is None:
+            problems.append("curve")
+            return [0.0, 0.0]
+        return [round(mm[0], digits), round(mm[1], digits)]
+
+    def keys(curve, scalar):
+        return [[round(k["time"], 6), round(k["value"] * scalar, 6), round(k["inSlope"] * scalar, 6), round(k["outSlope"] * scalar, 6)] for k in curve.get("m_Curve", [])]
+
+    mod = vel.get("speedModifier", {}) if vel.get("enabled") else {}
+    if mod.get("minMaxState") == 2:
+        speed_mod = [keys(mod["minCurve"], mod["minScalar"]), keys(mod["maxCurve"], mod["scalar"])]
+    else:
+        c = r2(mod) if mod else [1.0, 1.0]
+        speed_mod = [[[0.0, v, 0.0, 0.0]] for v in c]
+    size3d, rot3d = bool(init.get("size3D")), bool(init.get("rotation3D"))
+    rot_on = rotation.get("enabled")
+    zero = [0.0, 0.0]
+    mat = next((m for m in (f.deref(p) for p in (psr or {}).get("m_Materials", [])) if m is not None), None)
+    mesh = f.deref(psr.get("m_Mesh")) if psr is not None else None
+    if mat is None or mesh is None or scene.shader_name(mat) != "Custom/SimpleLit":
+        problems.append("material")
+    entry = {
+        "count": int(_minmax(bursts[0].get("countCurve"))[1]) if bursts else 0,
+        "life": round((_minmax(init["startLifetime"]) or (0.0, 5.0))[1], 5),
+        "speed": r2(init["startSpeed"]),
+        "size": [r2(init["startSize"]), r2(init["startSizeY"]), r2(init["startSizeZ"])] if size3d else [r2(init["startSize"])] * 3,
+        "uniform": not size3d,
+        "start_rot": [r2(init["startRotationX"]) if rot3d else zero, r2(init["startRotationY"]) if rot3d else zero, r2(init["startRotation"])],
+        "rot_speed": ([r2(rotation["x"]), r2(rotation["y"])] if rot_on and rotation.get("separateAxes") else [zero, zero]) + [r2(rotation["curve"]) if rot_on else zero],
+        "velocity": [r2(vel[k]) for k in "xyz"] if vel.get("enabled") else [zero] * 3,
+        "speed_mod": speed_mod,
+        "gravity": r2(init.get("gravityModifier"))[1],
+        "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+        "angle": round(shape.get("angle", 0.0), 5),
+        "shape_rot": [round(v, 6) for v in _euler_q(shape.get("m_Rotation", {}))],
+    }
+    if noise.get("enabled"):
+        if noise.get("separateAxes") or noise.get("remapEnabled") or noise.get("sizeAmount", {}).get("scalar", 0.0):
+            problems.append("noise")
+        entry["noise"] = {"strength": r2(noise["strength"])[1], "frequency": round(noise["frequency"], 6), "scroll": r2(noise["scrollSpeed"])[1],
+                          "octaves": int(noise["octaves"]), "octave_mul": round(noise["octaveMultiplier"], 6), "octave_scale": round(noise["octaveScale"], 6),
+                          "position": r2(noise["positionAmount"])[1], "rotation": r2(noise["rotationAmount"])[1]}
+    if problems:
+        print("  {} not supported: {}".format(label, ", ".join(sorted(set(problems)))))
+        return []
+
+    entry["mesh"] = store.add(mesh)
+    if entry["mesh"] is None:
+        return []
+    entry["mat"] = material_entry(scene, mat)
+    out = []
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name == "ParticleSystemEmitEventEffect" and node.active:
+                parent = scene.node_of_pptr(comp, comp.get("_particleSystemParentTransform")) or node
+                # Unity's space (see meshparticles.rs).
+                out.append(dict(entry, event=int(comp.get("_beatmapEvent", -1)), max=int(comp.get("_particleSystemMaxSpawnedSystems", 4)),
+                                pos=[round(v, 5) for v in parent.pos], rot=[round(v, 6) for v in parent.rot]))
+    return out
 
 
 def spectro_entry(scene, mat, mesh, color_array, store):
@@ -4218,6 +4324,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         with open(vfile) as f:
             version = f.read().strip()
 
+    mesh_particles = export_mesh_particles(scene, store)
     export_spectro_masks(scene, pack_dir, renderers)
     lightning_tex = export_lightning_texture(scene, pack_dir, renderers, renderer_nodes)
     fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
@@ -4255,6 +4362,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     if colliders:
         pack["colliders"] = colliders
+    if mesh_particles:
+        pack["mesh_particles"] = mesh_particles
     if lightning_tex is not None:
         pack["lightning_tex"] = lightning_tex
     if fires:

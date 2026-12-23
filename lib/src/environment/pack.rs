@@ -120,6 +120,8 @@ pub struct Pack {
     pub fire_mats: Vec<PackFireMat>,
     #[serde(default)]
     pub lightning_tex: Option<PackLightningTex>, // Texture of PackRenderer::lightning.
+    #[serde(default)]
+    pub mesh_particles: Vec<PackMeshParticles>, // ParticleSystemEmitEventEffect (see meshparticles.rs).
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -1283,6 +1285,44 @@ pub struct PackLightning {
     pub light: (i32, f32), // (light id, intensity)
 }
 
+// Mesh particles started by an event, Unity's space (see meshparticles.rs).
+#[derive(Deserialize)]
+pub struct PackMeshParticles {
+    pub event: i32,
+    pub max: u32, // Systems
+    pub count: u32,
+    pub mesh: u32,
+    pub mat: PackMat,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub life: f32,
+    pub speed: [f32; 2],
+    pub size: [[f32; 2]; 3],
+    pub uniform: bool,
+    pub start_rot: [[f32; 2]; 3],
+    pub rot_speed: [[f32; 2]; 3],
+    pub velocity: [[f32; 2]; 3],
+    pub speed_mod: [Vec<[f32; 4]>; 2],
+    pub gravity: f32,
+    pub radius: f32,
+    pub angle: f32, // [deg]
+    pub shape_rot: [f32; 4],
+    #[serde(default)]
+    pub noise: Option<PackMeshParticleNoise>,
+}
+
+#[derive(Deserialize)]
+pub struct PackMeshParticleNoise {
+    pub strength: f32,
+    pub frequency: f32,
+    pub scroll: f32,
+    pub octaves: u32,
+    pub octave_mul: f32,
+    pub octave_scale: f32,
+    pub position: f32,
+    pub rotation: f32,
+}
+
 #[derive(Deserialize)]
 pub struct PackLightningTex {
     pub tex: String,
@@ -1858,6 +1898,10 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         }
     }
 
+    if pack.mesh_particles.iter().any(|particles| particles.mesh as usize >= pack.meshes.len() || particles.max > 16 || particles.count > 256 || !(particles.life > 0.0)) {
+        return Err("Environment mesh particles are invalid".to_string());
+    }
+
     let anim_len = pack.anim_nodes.len();
     for (index, node) in pack.anim_nodes.iter().enumerate() {
         if node.parent >= index as i32 || node.copy_pos >= pack.anim_nodes.len() as i32 || node.copy_pos == index as i32 {
@@ -1975,7 +2019,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     // Texture layers of the surfaces must exist.
 
     let layer_count = textures_opt.as_ref().map_or(0, |textures| textures.layer_count);
-    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref())));
+    let mats = pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()).chain(pack.rings.iter().flat_map(|ring_set| ring_set.meshes.iter().filter_map(|mesh| mesh.mat.as_ref()))).chain(pack.mesh_particles.iter().map(|particles| &particles.mat));
     for mat in mats {
         if mat.dirt.is_some_and(|dirt| dirt.tex >= layer_count) || mat.emission.as_ref().is_some_and(|emission| emission.layers().any(|layer| layer >= layer_count)) {
             return Err("Environment refers to unknown texture".to_string());

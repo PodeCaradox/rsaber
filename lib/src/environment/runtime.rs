@@ -15,10 +15,11 @@ use crate::environment::evswitch::EventSwitches;
 use crate::environment::fire::{FireEffect, FireKind, FireState, Flipbook, billboard_up};
 use crate::environment::fogenv::{self, BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
+use crate::environment::meshparticles::{MeshParticleNoise, MeshParticleParam, MeshParticles, Range};
 use crate::environment::lightning::{Lightning, Noise, Transform};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
+use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::PackParticleDriver;
 use crate::environment::matlights::LightMix;
@@ -220,6 +221,70 @@ struct LightningInst {
     target_anim_opt: Option<usize>,
     slot_opt: Option<usize>,
     intensity: f32,
+}
+
+// Mesh particles started by an event (see meshparticles.rs), one model per possible particle.
+struct MeshParticlesInst {
+    event: i32,
+    particles: MeshParticles,
+    models: Box<[Surface]>,
+    visible: std::cell::Cell<usize>, // Models which are visible, the first ones.
+}
+
+impl MeshParticlesInst {
+    fn update(&mut self, dt: f32, states: &[Rgba]) {
+        self.particles.update(dt);
+
+        let mut count = 0;
+        for (model, (scale, rot, pos)) in self.models.iter().zip(self.particles.get_transforms()) {
+            model.update_color(&[0.0; 3], &[], states);
+            model.set_transform(&scale, &rot, &pos);
+            if count >= self.visible.get() {
+                model.set_visible(true);
+            }
+            count += 1;
+        }
+        for model in self.models.iter().take(self.visible.get()).skip(count) {
+            model.set_visible(false);
+        }
+        self.visible.set(count);
+    }
+}
+
+fn create_mesh_particles(pack: &PackMeshParticles) -> MeshParticles {
+    let range = |v: &[f32; 2]| Range(v[0], v[1]);
+    let ranges = |v: &[[f32; 2]; 3]| [range(&v[0]), range(&v[1]), range(&v[2])];
+    let quat = |v: &[f32; 4]| Quaternion::new(v[3], v[0], v[1], v[2]);
+    let keys = |keys: &[[f32; 4]]| -> Box<[Key]> { keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect() };
+
+    MeshParticles::new(MeshParticleParam {
+        max: pack.max,
+        count: pack.count,
+        life: pack.life,
+        speed: range(&pack.speed),
+        size: ranges(&pack.size),
+        uniform: pack.uniform,
+        start_rot: ranges(&pack.start_rot),
+        rot_speed: ranges(&pack.rot_speed),
+        velocity: ranges(&pack.velocity),
+        speed_mod: [keys(&pack.speed_mod[0]), keys(&pack.speed_mod[1])],
+        gravity: pack.gravity,
+        radius: pack.radius,
+        angle: pack.angle.to_radians(),
+        shape_rot: quat(&pack.shape_rot),
+        noise_opt: pack.noise.as_ref().map(|noise| MeshParticleNoise {
+            strength: noise.strength,
+            frequency: noise.frequency,
+            scroll: noise.scroll,
+            octaves: noise.octaves.min(4),
+            octave_mul: noise.octave_mul,
+            octave_scale: noise.octave_scale,
+            position: noise.position,
+            rotation: noise.rotation,
+        }),
+        system_rot: quat(&pack.rot),
+        system_pos: Vector3::from(pack.pos),
+    })
 }
 
 // Equalizer (pn_spectro.wgsl). Its pack renderer has no model (Surface::None).
@@ -1306,6 +1371,7 @@ pub struct EnvRuntime {
     lightnings: Box<[LightningInst]>,
     lightning_timing: Box<[f32]>,
     spectros: Box<[SpectroInst]>,
+    mesh_particles: Box<[MeshParticlesInst]>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
     reflections: Box<[ReflectInst]>,
     reflect_values: Box<[Option<f32>]>, // Start value of the ColliderEventEffect per collider
@@ -1701,6 +1767,7 @@ impl EnvRuntime {
             event_types.extend(ring_set.spin_opt.as_ref().map(|spin| spin.event));
             event_types.extend(ring_set.zoom_opt.as_ref().map(|zoom| zoom.event));
         }
+        event_types.extend(pack.mesh_particles.iter().map(|particles| particles.event));
         event_types.retain(|event_type| *event_type >= 0);
         event_types.sort_unstable();
         event_types.dedup();
@@ -1763,6 +1830,18 @@ impl EnvRuntime {
                     base: [b[0], b[1], b[2], b[3]],
                 })
             })
+        }));
+
+        // Mesh particles started by events (the balloons of Lizzo), shaded like the surfaces.
+        let mesh_particles = Box::from_iter(pack.mesh_particles.iter().filter(|_| fog_env_opt.is_some()).map(|pack_particles| {
+            let mat = Rc::new(SurfaceMat::new(&pack_particles.mat, &get_slot, BakedAvail { lightmaps: false, ..baked }, [1.0, 1.0, 0.0, 0.0]));
+            let particles = create_mesh_particles(pack_particles);
+            let models = Box::from_iter((0..particles.get_max_particles()).map(|_| {
+                let model = create_lit_surface(model_reg, &mesh_data, pack_particles.mesh, &mat);
+                model.set_visible(false);
+                model
+            }));
+            MeshParticlesInst { event: pack_particles.event, particles, models, visible: std::cell::Cell::new(0) }
         }));
 
         // Fires (Pyro, Metallica), started by the color events of their light group element.
@@ -1920,6 +1999,7 @@ impl EnvRuntime {
             lightnings,
             lightning_timing,
             spectros,
+            mesh_particles,
             colliders_opt,
             reflections,
             reflect_values,
@@ -1977,6 +2057,10 @@ impl EnvRuntime {
                 system.set_start_color(event.particle_color);
             }
             system.reset(&mut || rng.value());
+        }
+
+        for mesh_particles in self.mesh_particles.iter_mut() {
+            mesh_particles.particles.reset();
         }
 
         self.event_index = 0;
@@ -2575,6 +2659,10 @@ impl EnvRuntime {
             particle_system.update(dt, &mut || rng.value());
         }
 
+        for mesh_particles in self.mesh_particles.iter_mut() {
+            mesh_particles.update(dt, &self.states);
+        }
+
         // Textured particles: the start color from the light (ParticleSystemLightWithId.ColorWasSet)
         // or from the events (ParticleSystemEventEffect.Update).
         // The states of the light ids after the light groups (v3 lights, e.g. Dragons2).
@@ -2736,6 +2824,12 @@ impl EnvRuntime {
             if system.emit_event() == Some(event.event_type) {
                 system.set_emitting(event.value == 1);
             }
+        }
+
+        // ParticleSystemEmitBehavior.HandleBeatmapEvent.
+        let rng = &mut self.rng;
+        for mesh_particles in self.mesh_particles.iter_mut().filter(|mesh_particles| mesh_particles.event == event.event_type) {
+            mesh_particles.particles.emit(&mut || rng.value());
         }
 
         // ParticleSystemEventEffect.HandleBeatmapEvent.
@@ -2921,6 +3015,9 @@ fn back_face_culling(pack: &Pack) -> Vec<bool> {
         if let Some(mat) = &renderer.mat {
             add(renderer.mesh, mat, &renderer.scale);
         }
+    }
+    for particles in pack.mesh_particles.iter() {
+        add(particles.mesh, &particles.mat, &[1.0; 3]);
     }
     for ring_set in pack.rings.iter() {
         for mesh in ring_set.meshes.iter() {
