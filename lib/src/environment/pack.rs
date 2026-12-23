@@ -59,6 +59,8 @@ pub struct Pack {
     #[serde(default)]
     pub anim_nodes: Vec<PackAnimNode>,
     #[serde(default)]
+    pub anim_clips: Vec<PackAnimClip>, // Legacy Animation clips of animated nodes.
+    #[serde(default)]
     pub rotation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
     pub translation_targets: Vec<PackAnimTarget>,
@@ -104,6 +106,8 @@ pub struct Pack {
     pub event_switches: Vec<PackEventSwitch>, // Objects switched by events (see evswitch.rs).
     #[serde(default)]
     pub colliders: Vec<PackCollider>, // Hit by the lasers with collisions (see collision.rs).
+    #[serde(default)]
+    pub reflections: Vec<PackReflection>, // Lasers reflected by colliders.
     #[serde(default)]
     pub song_audio: Option<PackSongAudio>, // EnvironmentStartEndSongAudioEffect (see songaudio.rs).
 }
@@ -814,6 +818,10 @@ pub enum PackFxKind {
         pair: bool,
         options: Vec<PackFxSwitchOption>,
     },
+    // Value of the ColliderEventEffect of a collider (index in colliders), see PackReflection.
+    Collider {
+        collider: u32,
+    },
     // Local position of an animated node: start + dir * value (Beat Saber: MoveInDirectionEffect).
     Move {
         node: u32,
@@ -873,6 +881,36 @@ pub struct PackAnimNode {
     // LateUpdate; -1: none).
     #[serde(default = "no_group")]
     pub copy_pos: i32,
+}
+
+// Legacy Animation clip of an animated node (Beat Saber: Animation played automatically or by
+// RandomAnimationStartTime), baked at the sample rate: the local position, rotation and scale per
+// frame (missing: the node's own).
+#[derive(Deserialize, Clone)]
+pub struct PackAnimClip {
+    pub node: u32,
+    pub rate: f32, // Frames per second
+    pub length: f32, // [s]
+    #[serde(default)]
+    pub wrap: AnimWrap,
+    #[serde(default)]
+    pub random: bool, // RandomAnimationStartTime: random normalized start time
+    #[serde(default)]
+    pub pos: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub rot: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub scale: Vec<[f32; 3]>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimWrap {
+    #[default]
+    Loop,
+    Once,
+    Pingpong,
+    Clamp,
 }
 
 #[derive(Deserialize)]
@@ -1112,6 +1150,35 @@ pub struct PackCollider {
     pub group: i32,
     #[serde(default = "no_group")]
     pub anim: i32,
+    // Value of the ColliderEventEffect registered for the collider (its start value, changed by
+    // the float FX events, see PackFxKind::Collider); None: no effect (no reflection).
+    #[serde(default)]
+    pub reflect: Option<f32>,
+}
+
+// Laser reflected by colliders (Beat Saber: TubeBloomPrePassLightReflectionEffect): a ray from the
+// effect along its up axis, as long as the main tube. A hit shortens the main tube; if the hit
+// collider has a ColliderEventEffect with a value > 0 the next bounce tube starts at the hit,
+// along the reflected direction, with the rest of the length, and so on.
+#[derive(Deserialize, Clone)]
+pub struct PackReflection {
+    pub tube: u32, // Main tube
+    pub origin: [f32; 3], // Ray from the start of the main tube, in its frame
+    pub dir: [f32; 3],
+    pub mask: u32, // _environmentLayerMask
+    #[serde(default)]
+    pub hit: Option<PackCollisionHit>,
+    #[serde(default)]
+    pub bounces: Vec<PackBounce>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackBounce {
+    pub tube: u32,
+    #[serde(default)]
+    pub center: f32, // _center of the tube: its start is center * length before the transform
+    #[serde(default)]
+    pub hit: Option<PackCollisionHit>,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -1547,6 +1614,9 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
             return Err("Environment animated nodes are invalid".to_string());
         }
     }
+    if pack.anim_clips.iter().any(|clip| clip.node as usize >= anim_len || !(clip.rate > 0.0) || !(clip.length >= 0.0)) {
+        return Err("Environment animation clip is invalid".to_string());
+    }
     if pack.renderers.iter().any(|renderer| renderer.anim >= anim_len as i32) || pack.tubes.iter().any(|tube| tube.anim >= anim_len as i32)
         || pack.sprite_lights.iter().any(|sprite| sprite.anim >= anim_len as i32)
         || pack.rotation_targets.iter().chain(pack.translation_targets.iter()).any(|target| target.node as usize >= anim_len || !(0..3).contains(&target.axis)) {
@@ -1562,6 +1632,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
             PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
             PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
             PackFxKind::GlowWidth { tubes, .. } => tubes.iter().all(|tube| *tube < tube_len),
+            PackFxKind::Collider { collider } => (*collider as usize) < pack.colliders.len(),
             PackFxKind::Unknown => true,
         };
         if !valid {
@@ -1571,6 +1642,10 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
 
     if pack.material_light_mixes.iter().any(|mix| mix.renderers.iter().any(|renderer| *renderer >= renderer_len)) {
         return Err("Environment material light is invalid".to_string());
+    }
+
+    if pack.reflections.iter().any(|reflection| reflection.tube >= tube_len || reflection.bounces.iter().any(|bounce| bounce.tube >= tube_len)) {
+        return Err("Environment laser reflection refers to unknown tube".to_string());
     }
 
     let set_valid = |set: &PackSwitchSet| set.renderers.iter().all(|renderer| *renderer < renderer_len) && set.tubes.iter().all(|tube| *tube < tube_len);
@@ -1614,13 +1689,19 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
-    // Mesh colliders refer to the triangles of colliders.bin (without it they are dropped).
+    // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
+    // they are kept, the float FX targets refer to the colliders by index).
     let collider_tris = if pack.colliders.iter().any(|collider| collider.kind == PackColliderKind::Mesh) {
         load_collider_tris(&dir.join("colliders.bin")).unwrap_or_default()
     } else {
         Vec::new()
     };
-    pack.colliders.retain(|collider| collider.kind != PackColliderKind::Mesh || (collider.tri_start as usize + collider.tri_count as usize) <= collider_tris.len());
+    for collider in pack.colliders.iter_mut() {
+        if collider.kind == PackColliderKind::Mesh && (collider.tri_start as usize + collider.tri_count as usize) > collider_tris.len() {
+            collider.tri_start = 0;
+            collider.tri_count = 0;
+        }
+    }
 
     // Texture layers of the surfaces must exist.
 

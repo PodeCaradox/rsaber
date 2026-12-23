@@ -23,6 +23,7 @@ pub struct RayHit {
     pub dist: f32, // Along the ray (the direction is not normalized: in its units)
     pub point: Vector3<f32>,
     pub normal: Vector3<f32>, // Normalized, world
+    pub collider: usize, // Index in Colliders.colliders
 }
 
 // Triangles of a mesh collider (rsaber space, clockwise front faces like the imported meshes)
@@ -305,19 +306,24 @@ pub struct Colliders {
 impl Colliders {
     // Nearest hit of the colliders of the layer mask along o + t * d, t in (0, 1] (d: the whole ray).
     pub fn raycast(&self, o: Vector3<f32>, d: Vector3<f32>, mask: u32) -> Option<RayHit> {
-        let mut best: Option<(f32, Vector3<f32>)> = None;
-        for collider in self.colliders.iter() {
+        let mut best: Option<(f32, Vector3<f32>, usize)> = None;
+        for (index, collider) in self.colliders.iter().enumerate() {
             if collider.layer_bit & mask == 0 {
                 continue;
             }
-            let max_t = best.map_or(1.0, |(t, _)| t);
+            let max_t = best.map_or(1.0, |(t, _, _)| t);
             if let Some((t, n)) = collider.raycast(o, d, max_t) && t <= max_t {
-                best = Some((t, n));
+                best = Some((t, n, index));
             }
         }
 
-        best.map(|(t, normal)| RayHit { dist: t, point: o + d * t, normal })
+        best.map(|(t, normal, collider)| RayHit { dist: t, point: o + d * t, normal, collider })
     }
+}
+
+// Vector3.Reflect: the direction mirrored at the plane of the (normalized) normal.
+pub fn reflect(d: Vector3<f32>, normal: Vector3<f32>) -> Vector3<f32> {
+    d - normal * (2.0 * d.dot(normal))
 }
 
 // Quaternion.LookRotation(forward, up = Unity y) in rsaber space, for the local frame of a sprite
@@ -439,5 +445,20 @@ mod tests {
         // Normal straight up (no defined right axis).
         let q = look_rotation_rs(v(0.0, 0.0, 1.0));
         assert!((q * Vector3::unit_y() - v(0.0, 0.0, 1.0)).magnitude() < 1e-5);
+    }
+
+    #[test]
+    fn reflect_and_collider_index() {
+        let r = reflect(Vector3::new(1.0, -1.0, 0.0), Vector3::new(0.0, 1.0, 0.0));
+        assert!((r - Vector3::new(1.0, 1.0, 0.0)).magnitude() < 1e-6);
+
+        let xf = ColliderXf { pos: Vector3::new(0.0, 0.0, 0.0), rot: Quaternion::new(1.0, 0.0, 0.0, 0.0), scale: Vector3::new(1.0, 1.0, 1.0) };
+        let near = Collider { shape: ColliderShape::Box { center: Vector3::new(0.0, 0.0, 5.0), half: Vector3::new(1.0, 1.0, 0.5) }, layer_bit: 1, xf };
+        let far = Collider { shape: ColliderShape::Box { center: Vector3::new(0.0, 0.0, 8.0), half: Vector3::new(1.0, 1.0, 0.5) }, layer_bit: 1, xf };
+        let colliders = Colliders { colliders: Box::from([far, near]) };
+        let hit = colliders.raycast(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 10.0), 1).unwrap();
+        assert_eq!(hit.collider, 1);
+        assert!((hit.dist - 0.45).abs() < 1e-5);
+        assert!((hit.normal - Vector3::new(0.0, 0.0, -1.0)).magnitude() < 1e-5);
     }
 }
