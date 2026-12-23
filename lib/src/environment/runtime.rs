@@ -19,6 +19,7 @@ use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem};
 use crate::environment::pack::PackParticleDriver;
+use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
 use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
@@ -867,6 +868,7 @@ pub struct EnvRuntime {
     pairs: Box<[PairParam]>,
     ring_sets: Box<[RingSet]>,
     events: Box<[EnvEvent]>, // Events of the moving effects.
+    light_mixes: Box<[(Box<[usize]>, LightMix)]>, // MaterialLightWithIds: (lit renderer instances, mix)
     group_colors: Box<[(usize, Box<[ColorEvent]>, Option<[f32; 4]>)]>, // (slot, color events of a light group element, WhiteColorOrAlpha default color (linear))
     anim_opt: Option<AnimState>,
     fx_opt: Option<FxState>,
@@ -965,7 +967,8 @@ impl EnvRuntime {
             PackParticleDriver::Light { id, .. } => Some(*id),
             PackParticleDriver::Event { .. } => None,
         });
-        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids).collect();
+        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
+            .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id))).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -1304,6 +1307,27 @@ impl EnvRuntime {
         }
         let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
 
+        let light_mixes = Box::from_iter(pack.material_light_mixes.iter().filter_map(|mix| {
+            let lit = Box::from_iter(mix.renderers.iter().filter_map(|pack_renderer| match fx_renderers.get(*pack_renderer as usize) {
+                Some(FxRenderer::Lit(index)) => Some(*index),
+                _ => None,
+            }));
+            (!lit.is_empty()).then(|| {
+                let b = mix.base;
+                (lit, LightMix {
+                    lights: Box::from_iter(mix.lights.iter().map(|(id, intensity)| (get_slot(*id), *intensity))),
+                    intensity: mix.intensity,
+                    max_intensity: mix.max_intensity,
+                    multiply_color_by_alpha: mix.multiply_color_by_alpha,
+                    add: mix.mix_type == 1,
+                    set_alpha_only: mix.set_alpha_only,
+                    alpha_into_color: mix.alpha_into_color,
+                    set_color_only: mix.set_color_only,
+                    base: [b[0], b[1], b[2], b[3]],
+                })
+            })
+        }));
+
         // Objects switched by events (Beat Saber removes the events without effects).
         let switch_events: Vec<(f32, i32, i32)> = if matches!(effects, EnvEffects::None) {
             Vec::new()
@@ -1385,6 +1409,7 @@ impl EnvRuntime {
             ring_sets,
             events: move_events,
             group_colors,
+            light_mixes,
             anim_opt,
             fx_opt,
             switches_opt,
@@ -1901,6 +1926,16 @@ impl EnvRuntime {
             } else if let Some(group) = renderer.group_opt {
                 let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
                 renderer.model.set_transform(&renderer.scale, &rot, &pos);
+            }
+        }
+
+        // Materials colored by several lights (MaterialLightWithIds).
+        for (lit, mix) in self.light_mixes.iter() {
+            let emission = mix.eval(&self.states);
+            for renderer in lit.iter() {
+                if let Some(renderer) = self.renderers.get(*renderer) {
+                    renderer.model.set_emission(&emission);
+                }
             }
         }
 

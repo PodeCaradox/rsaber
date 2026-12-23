@@ -67,6 +67,8 @@ pub struct Pack {
     #[serde(default)]
     pub fx_targets: Vec<PackFxTarget>,
     #[serde(default)]
+    pub material_light_mixes: Vec<PackLightMix>, // MaterialLightWithIds (emission color)
+    #[serde(default)]
     pub sdf_points: Vec<PackSdfPoint>,
     #[serde(default)]
     pub fog: Option<PackFog>,
@@ -219,6 +221,30 @@ pub struct PackSpriteLight {
     pub anim: i32, // Animated node, pos and rot are relative to it (-1: none).
     #[serde(default)]
     pub scheme_color: Option<PackSchemeColor>, // StaticOverridableSpriteColor (no light)
+}
+
+// MaterialLightWithIds (RuntimeLightWithIds): the emission color of renderers from several
+// lights, see matlights.rs.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PackLightMix {
+    pub renderers: Vec<u32>,
+    pub lights: Vec<(i32, f32)>, // (light id, _intensity of the entry)
+    pub intensity: f32,
+    pub max_intensity: f32,
+    pub multiply_color_by_alpha: bool,
+    pub mix_type: i32, // 0: max, 1: add
+    #[serde(default)]
+    pub set_alpha_only: bool,
+    #[serde(default)]
+    pub alpha_into_color: bool,
+    #[serde(default)]
+    pub set_color_only: bool,
+    #[serde(default = "white")]
+    pub base: [f32; 4], // Color of the property in the material (sRGB)
+}
+
+fn white() -> [f32; 4] {
+    [1.0; 4]
 }
 
 // StaticOverridableSpriteColor: the saber color of the color scheme (ColorForType(_colorType)),
@@ -1517,7 +1543,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
 
     let anim_len = pack.anim_nodes.len();
     for (index, node) in pack.anim_nodes.iter().enumerate() {
-        if node.parent >= index as i32 {
+        if node.parent >= index as i32 || node.copy_pos >= pack.anim_nodes.len() as i32 || node.copy_pos == index as i32 {
             return Err("Environment animated nodes are invalid".to_string());
         }
     }
@@ -1531,7 +1557,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tube_len = pack.tubes.len() as u32;
     for target in &pack.fx_targets {
         let valid = match &target.kind {
-            PackFxKind::Material { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
+            PackFxKind::Material { renderers, .. } | PackFxKind::EmissionAlpha { renderers, .. } => renderers.iter().all(|renderer| *renderer < renderer_len),
             PackFxKind::Scale { node, .. } | PackFxKind::Move { node, .. } => (*node as usize) < anim_len,
             PackFxKind::Switch { options, .. } => options.iter().all(|option| option.renderers.iter().all(|renderer| *renderer < renderer_len) && option.tubes.iter().all(|tube| *tube < tube_len)),
             PackFxKind::Sdf { point, .. } => (*point as usize) < pack.sdf_points.len(),
@@ -1541,6 +1567,10 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         if !valid {
             return Err("Environment float FX target is invalid".to_string());
         }
+    }
+
+    if pack.material_light_mixes.iter().any(|mix| mix.renderers.iter().any(|renderer| *renderer >= renderer_len)) {
+        return Err("Environment material light is invalid".to_string());
     }
 
     let set_valid = |set: &PackSwitchSet| set.renderers.iter().all(|renderer| *renderer < renderer_len) && set.tubes.iter().all(|tube| *tube < tube_len);

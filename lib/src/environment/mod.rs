@@ -22,6 +22,8 @@ mod lightgroups;
 pub use lightgroups::ease; // Also used for the note jump speed events of the maps.
 
 mod lightshow;
+
+mod matlights;
 pub use lightshow::EnvPalette;
 
 mod pack;

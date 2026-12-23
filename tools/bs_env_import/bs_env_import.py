@@ -1046,6 +1046,57 @@ def random_value_targets(scene):
     return out
 
 
+_mixes_unsupported = set()
+
+
+def export_light_mixes(scene, renderer_nodes):
+    """MaterialLightWithIds (a RuntimeLightWithIds) on the emission color of a renderer (e.g.
+    Halloween2's pumpkins and trees): its light ids with intensities and the mix parameters, see
+    matlights.rs. Other color properties (_RimLightColor, _PrivatePointLightColor, _Color) are
+    not supported."""
+    renderer_of = {}
+    for index, rn in enumerate(renderer_nodes):
+        renderer_of.setdefault(id(rn), []).append(index)
+    out = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "MaterialLightWithIds":
+                continue
+            prop = comp.get("_colorProperty", "_Color")
+            if prop not in ("_EmissionTexColor", "_EmissionColor"):
+                _mixes_unsupported.add(prop)
+                continue
+            mr = comp["__file"].deref(comp.get("_meshRenderer"))
+            rn = scene.node_of_pptr(comp, comp.get("_meshRenderer"))
+            if mr is None or rn is None or id(rn) not in renderer_of:
+                continue
+            lights = [[int(e.get("_lightId", -1)), round(e.get("_intensity", 1.0), 5)] for e in comp.get("_lightIntensityData", [])
+                      if isinstance(e, dict) and not e.get("_usesCompositeId", 0) and e.get("_lightId", -1) >= 0]
+            if not lights:
+                continue
+            base = [1.0, 1.0, 1.0, 1.0]
+            mats = [m for m in (mr["__file"].deref(p) for p in mr.get("m_Materials", [])) if m is not None]
+            if mats:
+                c = mat_props(mats[0], "m_Colors").get(prop)
+                if c:
+                    base = [round(c.get(k, 1.0), 5) for k in ("r", "g", "b", "a")]
+            out.append({
+                "renderers": renderer_of[id(rn)],
+                "lights": lights,
+                "intensity": round(comp.get("_intensity", 1.0), 5),
+                "max_intensity": round(comp.get("_maxIntensity", 1.0), 5),
+                "multiply_color_by_alpha": bool(comp.get("_multiplyColorByAlpha", 1)),
+                "mix_type": int(comp.get("_mixType", 0)),
+                "set_alpha_only": bool(comp.get("_setAlphaOnly", 0)),
+                "alpha_into_color": bool(comp.get("_alphaIntoColor", 0)),
+                "set_color_only": bool(comp.get("_setColorOnly", 0)),
+                "base": base,
+            })
+    return out
+
+
 def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
     """Pack entries of the float FX targets: renderers and tubes by index."""
     renderer_of = {}
@@ -3142,6 +3193,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     sdf_points, sdf_index = export_sdf_points(scene)
     fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
+    light_mixes = export_light_mixes(scene, renderer_nodes)
+    if _mixes_unsupported:
+        print("  MaterialLightWithIds properties not supported: {}".format(", ".join(sorted(_mixes_unsupported))))
+        _mixes_unsupported.clear()
     if _fx_unsupported:
         print("  Float FX targets not supported: {}".format(", ".join(sorted(_fx_unsupported))))
         _fx_unsupported.clear()
@@ -3222,6 +3277,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         pack["rect_glows"] = rect_glows
     if sprite_lights:
         pack["sprite_lights"] = sprite_lights
+    if light_mixes:
+        pack["material_light_mixes"] = light_mixes
     if menu:
         flicker = export_logo_flicker(scene, static_tube_ids, logo_sprites)
         if flicker is not None:
