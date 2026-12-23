@@ -9,6 +9,8 @@
 
 use cgmath::Vector3;
 
+use crate::render::model::Color;
+
 use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
 use crate::environment::pack::{Pack, PackFxKind};
 
@@ -59,6 +61,10 @@ enum FxKind {
         scale: f32,
         bounds: [f32; 2],
     },
+    EmissionAlpha {
+        renderers: Box<[usize]>,
+        color: [f32; 3], // linear
+    },
 }
 
 struct FxTarget {
@@ -78,6 +84,7 @@ pub struct FxOutput {
     pub scales: Box<[Option<Vector3<f32>>]>, // Local scale per animated node.
     pub positions: Box<[Option<Vector3<f32>>]>, // Local position per animated node (MoveInDirectionEffect).
     pub glow_width_end: Box<[Option<f32>]>, // End width of the baked glow per tube (Parametric3SliceSpriteWidthEndFloatFxEffectTarget).
+    pub emission: Box<[Option<[f32; 4]>]>, // Emission color per lit renderer instance (linear, alpha), AlphaFloatFxGroupEffectTarget.
     pub sdf_points: [[f32; 4]; 3],
 }
 
@@ -95,6 +102,11 @@ pub fn material_value(value: f32, mul: f32, bounds: [f32; 2], step_opt: Option<[
         Some([factor, size]) => (value / factor).floor() * size,
         None => (value * mul).clamp(bounds[0], bounds[1].max(bounds[0])),
     }
+}
+
+// AlphaFloatFxGroupEffectTarget.SetValue: _staticColor.ColorWithAlpha(value), not clamped.
+pub fn emission_alpha(color: &[f32; 3], value: f32) -> [f32; 4] {
+    [color[0], color[1], color[2], value]
 }
 
 impl FxState {
@@ -177,6 +189,13 @@ impl FxState {
                     scale: *scale,
                     bounds: *bounds,
                 },
+                PackFxKind::EmissionAlpha { renderers: pack_renderers, color } => FxKind::EmissionAlpha {
+                    renderers: Box::from_iter(pack_renderers.iter().filter_map(|pack_renderer| match renderers.get(*pack_renderer as usize) {
+                        Some(FxRenderer::Lit(index)) => Some(*index),
+                        _ => None,
+                    })),
+                    color: Color::from_srgb_float(color[0], color[1], color[2]).0,
+                },
                 PackFxKind::Unknown => continue,
             };
 
@@ -207,6 +226,7 @@ impl FxState {
                 scales: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 positions: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 glow_width_end: vec![None; pack.tubes.len()].into_boxed_slice(),
+                emission: vec![None; renderer_count].into_boxed_slice(),
                 sdf_points: sdf_base,
             },
         })
@@ -289,6 +309,15 @@ impl FxState {
                         *position = value_opt.map(|value| *start + *dir * value);
                     }
                 },
+                FxKind::EmissionAlpha { renderers, color } => {
+                    // Before the first event of a trigger group the emission of the scene stays.
+                    let emission_opt = value_opt.map(|value| emission_alpha(color, value));
+                    for renderer in renderers.iter() {
+                        if let Some(emission) = output.emission.get_mut(*renderer) {
+                            *emission = emission_opt;
+                        }
+                    }
+                },
                 FxKind::Sdf { point, scale, bounds } => {
                     if let (Some(value), Some(sdf_point)) = (value_opt, output.sdf_points.get_mut(*point)) {
                         // Beat Saber: FloatSDFPointScaleEffect sets SDFPoint.sqrtRadius.
@@ -302,7 +331,14 @@ impl FxState {
 
 #[cfg(test)]
 mod tests {
-    use super::material_value;
+    use super::{emission_alpha, material_value};
+
+    #[test]
+    fn emission_alpha_value() {
+        // The lips of The Rolling Stones: _staticColor red, the value is the alpha.
+        assert_eq!(emission_alpha(&[1.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.0, 0.25]);
+        assert_eq!(emission_alpha(&[1.0, 0.0, 0.0], 0.0)[3], 0.0);
+    }
 
     #[test]
     fn step_material_value() {

@@ -606,6 +606,14 @@ def export_light_groups(scene):
                 g = group_of_ptr(comp, comp.get("_lightGroup"))
                 if g is not None:
                     g["color"] = True
+            elif name == "WhiteColorOrAlphaGroupEffectManager":
+                # Color events with the manager's color, white stays white (Lizzo's rainbow).
+                c = comp.get("_color") or {}
+                for ptr in comp.get("_lightGroup", []):
+                    g = group_of_ptr(comp, ptr)
+                    if g is not None:
+                        g["color"] = True
+                        g["default_color"] = [round(c.get(k, 1.0), 5) for k in ("r", "g", "b", "a")]
             elif name == "LightRotationGroup":
                 g = group_of_ptr(comp, comp.get("_lightGroup"))
                 if g is None:
@@ -703,6 +711,24 @@ def export_light_groups(scene):
                         add_anim(entry["_node"])
                     fx_targets.append(entry)
 
+    # CopyPosition (CopyPositionUpdater, LateUpdate): a node following the world position of a
+    # source that moves (under an animated node, e.g. Lattice's cubes) becomes an animated node.
+    copy_pairs = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "CopyPosition":
+                continue
+            src = scene.node_of_pptr(comp, comp.get("source"))
+            a = src
+            while a is not None and id(a) not in anim_index:
+                a = a.parent
+            if src is not None and a is not None:
+                add_anim(src)
+                add_anim(node)
+                copy_pairs.append((node, src))
+
     # Animated nodes, parents first (scene.nodes is in depth first order).
     order = {id(n): i for i, n in enumerate(scene.nodes)}
     anim_order.sort(key=lambda n: order[id(n)])
@@ -720,6 +746,9 @@ def export_light_groups(scene):
         entry.update({"pre_" + k: v for k, v in rs_trs(pre).items()})
         entry.update(rs_trs(local_of(node)))
         anim_nodes.append(entry)
+
+    for node, src in copy_pairs:
+        anim_nodes[anim_index[id(node)]]["copy_pos"] = anim_index[id(src)]
 
     for t in rotation_targets + translation_targets + spectro_targets:
         t["node"] = anim_index[id(t.pop("_node"))]
@@ -833,6 +862,21 @@ def fx_target_entries(scene, tc, depth=0):
     if cls == "SwitchGameObjectEffectTarget":
         options = [(0.0, scene.node_of_pptr(tc, tc.get("_gameObject01"))), (0.0, scene.node_of_pptr(tc, tc.get("_gameObject02")))]
         return [{"kind": "switch", "pair": True, "_options": options}]
+    if cls == "AlphaFloatFxGroupEffectTarget":
+        # SetColor(_staticColor.ColorWithAlpha(value)) on the property of the controllers'
+        # renderers (The Rolling Stones' lips: _EmissionTexColor).
+        if tc.get("_property") not in ("_EmissionTexColor", "_EmissionColor"):
+            _fx_unsupported.add("{} {}".format(cls, tc.get("_property")))
+            return []
+        nodes = []
+        for ptr in tc.get("_materialPropertyBlockControllers", []):
+            ctrl = tc["__file"].deref(ptr)
+            if ctrl is None:
+                continue
+            nodes.extend(rn for rn in (scene.node_of_pptr(ctrl, rp) for rp in ctrl.get("_renderers", [])) if rn is not None)
+        if not nodes:
+            return []
+        return [{"kind": "emission_alpha", "_nodes": nodes, "color": rgb(tc.get("_staticColor") or {"r": 1.0, "g": 1.0, "b": 1.0})}]
     if cls == "FloatSDFPointScaleEffect":
         point = tc["__file"].deref(tc.get("_colorPoints"))
         if point is None:
@@ -1019,7 +1063,7 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
     for t in fx_targets:
         t = dict(t)
         kind = t["kind"]
-        if kind == "material":
+        if kind in ("material", "emission_alpha"):
             t["renderers"] = sorted({i for n in t.pop("_nodes") for i in renderer_of.get(id(n), [])})
             if not t["renderers"]:
                 continue
@@ -3585,6 +3629,22 @@ def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
             entry["light"] = _sprite_light_params(light)
             _sprite_anim(entry, node, anim_of)
             sprite_lights.append(entry)
+
+        # StaticOverridableSpriteColor (RockMixtape's feet): the saber color of the scheme.
+        soc = comps.get("StaticOverridableSpriteColor")
+        if soc is not None and light is None and not plain:
+            sr = soc["__file"].deref(soc.get("_spriteRenderer"))
+            sn = scene.node_of_pptr(soc, soc.get("_spriteRenderer")) if sr is not None else None
+            if sr is not None and sn is not None:
+                entry = _sprite_entry(scene, sn, sr, pack_dir, textures)
+                if entry is not None:
+                    entry["scheme_color"] = {
+                        "color_type": int(soc.get("_colorType", 0)),
+                        "intensity": round(soc.get("_intensity", 1.0), 5),
+                        "min_alpha": round(soc.get("_minAlpha", 0.0), 5),
+                    }
+                    _sprite_anim(entry, sn, anim_of)
+                    sprite_lights.append(entry)
 
         # SpriteArrayLightWithId (Halloween2026, TheWeeknd): the same light for several sprite
         # renderers. Approximation: with _setColorOnly each sprite keeps its own alpha (Beat Saber

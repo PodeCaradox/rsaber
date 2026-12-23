@@ -571,7 +571,24 @@ fn progress(elapsed: f32, duration: f32) -> f32 {
 
 // Color of a light element (LightColorEventHandler), None before the first event.
 // get_color: color type (0, 1, 2) -> linear rgb, depending on the color boost.
+// Color of a color event of a group with WhiteColorOrAlphaGroupEffect (Lizzo's rainbow):
+// GetColor returns the default color of the manager, for white (color type 2) the white color of
+// the scheme (without boost); its alpha is multiplied with the brightness of the event.
+// default_color: linear rgb and alpha, white: the scheme's white (linear).
+pub fn white_color_or_alpha(color_type: i32, default_color: &[f32; 4], white: &[f32; 3]) -> ([f32; 3], f32) {
+    if color_type == 2 {
+        (*white, 1.0)
+    } else {
+        ([default_color[0], default_color[1], default_color[2]], default_color[3])
+    }
+}
+
 pub fn eval_color(events: &[ColorEvent], ts: f32, get_color: &dyn Fn(i32) -> [f32; 3]) -> Option<Rgba> {
+    eval_color_alpha(events, ts, &|color_type| (get_color(color_type), 1.0))
+}
+
+// Like eval_color(), the color of an event with its alpha factor (the brightness is multiplied by it).
+pub fn eval_color_alpha(events: &[ColorEvent], ts: f32, get_color: &dyn Fn(i32) -> ([f32; 3], f32)) -> Option<Rgba> {
     let index = events.partition_point(|event| event.time <= ts);
     if index == 0 {
         return None;
@@ -581,8 +598,8 @@ pub fn eval_color(events: &[ColorEvent], ts: f32, get_color: &dyn Fn(i32) -> [f3
     let next_opt = events.get(index);
 
     let rgba = |event: &ColorEvent| {
-        let color = get_color(event.color_type);
-        [color[0], color[1], color[2], event.brightness]
+        let (color, alpha) = get_color(event.color_type);
+        [color[0], color[1], color[2], event.brightness * alpha]
     };
 
     let from = rgba(event);
@@ -738,6 +755,17 @@ fn delta_angle(current: f32, target: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_color_or_alpha_like_beat_saber() {
+        // Lizzo's rainbow: color 0 and 1 use the manager's color, white the scheme's white; the
+        // alpha of the color multiplies the brightness.
+        let default = [1.0, 0.5, 0.0, 0.5];
+        let white = [0.9, 0.9, 0.9];
+        assert_eq!(white_color_or_alpha(0, &default, &white), ([1.0, 0.5, 0.0], 0.5));
+        assert_eq!(white_color_or_alpha(1, &default, &white), ([1.0, 0.5, 0.0], 0.5));
+        assert_eq!(white_color_or_alpha(2, &default, &white), ([0.9, 0.9, 0.9], 1.0));
+    }
 
     #[test]
     fn net_random_matches_dotnet() {

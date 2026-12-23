@@ -217,6 +217,17 @@ pub struct PackSpriteLight {
     pub hit: bool, // Hit point of a laser (placed and colored by its collision, see PackCollisionHit)
     #[serde(default = "no_group")]
     pub anim: i32, // Animated node, pos and rot are relative to it (-1: none).
+    #[serde(default)]
+    pub scheme_color: Option<PackSchemeColor>, // StaticOverridableSpriteColor (no light)
+}
+
+// StaticOverridableSpriteColor: the saber color of the color scheme (ColorForType(_colorType)),
+// alpha max(a, min_alpha), all times intensity.
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct PackSchemeColor {
+    pub color_type: i32,
+    pub intensity: f32,
+    pub min_alpha: f32,
 }
 
 // SpriteLightWithId fields.
@@ -695,6 +706,10 @@ pub struct PackLightGroup {
     pub color: bool,
     #[serde(default)]
     pub fx_count: i32, // Elements of float FX events (0: count)
+    // WhiteColorOrAlphaGroupEffectManager._color (sRGB, alpha): the color events of the group use
+    // this color, except white (color type 2), see lightgroups::white_color_or_alpha().
+    #[serde(default)]
+    pub default_color: Option<[f32; 4]>,
 }
 
 // Float FX target of a light group element (Beat Saber: FloatFxGroup, FloatFxGroupEffectTarget).
@@ -779,6 +794,13 @@ pub enum PackFxKind {
         start: [f32; 3],
         dir: [f32; 3],
     },
+    // Emission color of renderers: the static color with the value as alpha (Beat Saber:
+    // AlphaFloatFxGroupEffectTarget sets _EmissionTexColor to _staticColor.ColorWithAlpha(value)).
+    // color: sRGB.
+    EmissionAlpha {
+        renderers: Vec<u32>,
+        color: [f32; 3],
+    },
     // SDF point radius (sqrt): scale * clamp(value, bounds).
     Sdf {
         point: u32,
@@ -821,6 +843,10 @@ pub struct PackAnimNode {
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub scale: [f32; 3],
+    // CopyPosition: the world position is the one of this animated node (CopyPositionUpdater,
+    // LateUpdate; -1: none).
+    #[serde(default = "no_group")]
+    pub copy_pos: i32,
 }
 
 #[derive(Deserialize)]

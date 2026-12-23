@@ -16,7 +16,7 @@ use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
+use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem};
 use crate::environment::pack::PackParticleDriver;
 use crate::lightbox::EventBoxGroup;
@@ -60,6 +60,13 @@ impl Surface {
         match self {
             Surface::Phong(model) => model.set_visible(visible),
             Surface::Lit(model, _) => model.set_visible(visible),
+        }
+    }
+
+    // Emission color set by float FX events (only lit surfaces, AlphaFloatFxGroupEffectTarget).
+    fn set_emission(&self, emission: &[f32; 4]) {
+        if let Surface::Lit(model, _) = self {
+            model.set_emission(emission);
         }
     }
 
@@ -268,6 +275,7 @@ struct AnimNodeInst {
     rotations: Vec<(usize, Vector3<f32>, bool)>, // (timeline, rsaber axis, mirror)
     translations: Vec<(usize, usize, [f32; 2], [f32; 2], bool)>, // (timeline, Unity axis, limits, distribution limits, mirror)
     spectro_opt: Option<SpectroMove>,
+    copy_pos_opt: Option<usize>, // CopyPosition: world position of this node
 }
 
 // TransformSpectrogram: the local position follows a sample of the spectrogram.
@@ -295,6 +303,24 @@ struct AnimState {
     rotation_timelines: Vec<Box<[RotationEvent]>>,
     translation_timelines: Vec<Box<[TranslationEvent]>>,
     world: Vec<Trs>,
+    locals: Vec<Trs>, // Local transforms of the last update (for the CopyPosition pass).
+    has_copies: bool,
+}
+
+// CopyPositionUpdater.LateUpdate: after all transforms, the world position of a CopyPosition node
+// is the one of its source (rotation and scale stay); its animated descendants follow.
+fn copy_positions(nodes: &[AnimNodeInst], locals: &[Trs], world: &mut [Trs]) {
+    let mut moved = vec![false; nodes.len()];
+    for index in 0..nodes.len() {
+        let node = &nodes[index];
+        if let Some(source) = node.copy_pos_opt {
+            world[index].pos = world[source].pos;
+            moved[index] = true;
+        } else if let Some(parent) = node.parent_opt && moved[parent] {
+            world[index] = world[parent].then(&node.pre).then(&locals[index]);
+            moved[index] = true;
+        }
+    }
 }
 
 impl AnimState {
@@ -306,6 +332,7 @@ impl AnimState {
             rotations: Vec::new(),
             translations: Vec::new(),
             spectro_opt: None,
+            copy_pos_opt: usize::try_from(node.copy_pos).ok().filter(|source| *source < pack_nodes.len()),
         }).collect();
 
         for target in pack.spectrogram_targets.iter() {
@@ -336,12 +363,15 @@ impl AnimState {
         }
 
         let len = nodes.len();
+        let has_copies = nodes.iter().any(|node| node.copy_pos_opt.is_some());
 
         Self {
             nodes: nodes.into_boxed_slice(),
             rotation_timelines,
             translation_timelines,
             world: vec![Trs::identity(); len],
+            locals: vec![Trs::identity(); len],
+            has_copies,
         }
     }
 
@@ -387,6 +417,11 @@ impl AnimState {
 
             let parent = node.parent_opt.map_or(Trs::identity(), |parent| self.world[parent]);
             self.world[index] = parent.then(&node.pre).then(&local);
+            self.locals[index] = local;
+        }
+
+        if self.has_copies {
+            copy_positions(&self.nodes, &self.locals, &mut self.world);
         }
     }
 
@@ -756,6 +791,14 @@ impl RingSet {
 }
 
 // Sprite of the player platform with a light (Beat Saber: SpriteLightWithId).
+// StaticOverridableSpriteColor.SetColor: alpha = max(a, _minAlpha) (the scheme colors are
+// opaque), then Color * _intensity (all four channels).
+fn scheme_sprite_color(color: &[f32; 3], scheme: &PackSchemeColor) -> [f32; 4] {
+    let alpha = 1.0f32.max(scheme.min_alpha);
+    let i = scheme.intensity;
+    [color[0] * i, color[1] * i, color[2] * i, alpha * i]
+}
+
 struct SpriteLightInst {
     model: Rc<SpriteLight>,
     hit: bool, // Hit point of a laser (see TubeCollision)
@@ -824,7 +867,7 @@ pub struct EnvRuntime {
     pairs: Box<[PairParam]>,
     ring_sets: Box<[RingSet]>,
     events: Box<[EnvEvent]>, // Events of the moving effects.
-    group_colors: Box<[(usize, Box<[ColorEvent]>)]>, // (slot, color events of a light group element)
+    group_colors: Box<[(usize, Box<[ColorEvent]>, Option<[f32; 4]>)]>, // (slot, color events of a light group element, WhiteColorOrAlpha default color (linear))
     anim_opt: Option<AnimState>,
     fx_opt: Option<FxState>,
     switches_opt: Option<EventSwitches>,
@@ -904,11 +947,15 @@ impl EnvRuntime {
             lightgroups::LightGroupEvents::default()
         };
 
-        let mut group_color_events: Vec<(i32, Box<[ColorEvent]>)> = Vec::new();
+        let mut group_color_events: Vec<(i32, Box<[ColorEvent]>, Option<[f32; 4]>)> = Vec::new();
         for light_group in pack.light_groups.iter().filter(|light_group| light_group.color) {
+            let default_opt = light_group.default_color.map(|c| {
+                let linear = Color::from_srgb_float(c[0], c[1], c[2]).0;
+                [linear[0], linear[1], linear[2], c[3]]
+            });
             for element in 0..light_group.count.clamp(0, 1024) {
                 if let Some(events) = group_events.colors.remove(&(light_group.id, element)) {
-                    group_color_events.push((light_group.start_light_id + element, events));
+                    group_color_events.push((light_group.start_light_id + element, events, default_opt));
                 }
             }
         }
@@ -918,7 +965,7 @@ impl EnvRuntime {
             PackParticleDriver::Light { id, .. } => Some(*id),
             PackParticleDriver::Event { .. } => None,
         });
-        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _)| *light_id)).chain(particle_light_ids).collect();
+        let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids).collect();
         slots.sort_unstable();
         slots.dedup();
 
@@ -1236,7 +1283,7 @@ impl EnvRuntime {
             }))
         };
 
-        let group_colors = Box::from_iter(group_color_events.into_iter().filter_map(|(light_id, events)| get_slot(light_id).map(|slot| (slot, events))));
+        let group_colors = Box::from_iter(group_color_events.into_iter().filter_map(|(light_id, events, default_opt)| get_slot(light_id).map(|slot| (slot, events, default_opt))));
 
         let anim_opt = (!pack.anim_nodes.is_empty()).then(|| AnimState::new(&pack.anim_nodes, &pack, &mut group_events));
 
@@ -1287,7 +1334,10 @@ impl EnvRuntime {
             let model = model_reg.create(SpriteLightParam::new(tex, sprite.size, sprite.pivot));
             model.set_transform(&to_quat(&sprite.rot), &to_vec(&sprite.pos));
             let c = sprite.color;
-            let base = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
+            let base = match &sprite.scheme_color {
+                Some(scheme) => scheme_sprite_color(&palette.get_saber_color(scheme.color_type), scheme),
+                None => [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]],
+            };
             model.set_color(base);
             let additive = sprite.blend == SpriteBlend::Add;
             model.set_blend(additive, sprite.boost.unwrap_or([0.0, 0.0]));
@@ -1522,9 +1572,15 @@ impl EnvRuntime {
             let boost = self.show.is_boost();
             let palette = &self.palette;
             let get_color = |color_type: i32| palette.get_type_color(color_type, boost);
+            let white = palette.get_type_color(2, false);
 
-            for (slot, events) in self.group_colors.iter() {
-                if let Some(state) = lightgroups::eval_color(events, ts, &get_color) {
+            for (slot, events, default_opt) in self.group_colors.iter() {
+                let state_opt = match default_opt {
+                    // WhiteColorOrAlphaGroupEffect.GetColor.
+                    Some(default) => lightgroups::eval_color_alpha(events, ts, &|color_type| lightgroups::white_color_or_alpha(color_type, default, &white)),
+                    None => lightgroups::eval_color(events, ts, &get_color),
+                };
+                if let Some(state) = state_opt {
                     self.states[*slot] = state;
                 }
             }
@@ -1551,7 +1607,7 @@ impl EnvRuntime {
             // The state of the light, with the color of its light group element (v3 maps).
             let state = if self.fail_ts_opt.is_some() {
                 [0.0; 4]
-            } else if let Some(slot) = sprite.slot_opt && self.group_colors.iter().any(|(group_slot, _)| *group_slot == slot) {
+            } else if let Some(slot) = sprite.slot_opt && self.group_colors.iter().any(|(group_slot, _, _)| *group_slot == slot) {
                 self.states[slot]
             } else {
                 self.show.get_state(light.id, ts)
@@ -1832,6 +1888,9 @@ impl EnvRuntime {
             if let Some(fx) = &self.fx_opt {
                 renderer.model.set_visible(!fx.output.renderer_off[renderer_index] && !switched_off);
                 renderer.model.set_fx(&fx.output.renderer_props[renderer_index], &fx.output.renderer_values[renderer_index]);
+                if let Some(emission) = fx.output.emission[renderer_index] {
+                    renderer.model.set_emission(&emission);
+                }
             } else if self.switches_opt.is_some() {
                 renderer.model.set_visible(!switched_off);
             }
@@ -2401,6 +2460,50 @@ mod sprite_light_tests {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    fn anim_node(parent_opt: Option<usize>, pos: Vector3<f32>, copy_pos_opt: Option<usize>) -> AnimNodeInst {
+        AnimNodeInst {
+            parent_opt,
+            pre: Trs::identity(),
+            local: Trs { pos, rot: Quaternion::one(), scale: Vector3::new(1.0, 1.0, 1.0) },
+            rotations: Vec::new(),
+            translations: Vec::new(),
+            spectro_opt: None,
+            copy_pos_opt,
+        }
+    }
+
+    #[test]
+    fn copy_position_follows_source() {
+        // 0: moved source at (1, 2, 3); 1: parent at (10, 0, 0) with the copying child 2 and its
+        // child 3 (offset 0.5 in x). CopyPosition sets the world position of 2 to the source's,
+        // the child follows; rotation and scale of 2 stay.
+        let nodes = [
+            anim_node(None, Vector3::new(1.0, 2.0, 3.0), None),
+            anim_node(None, Vector3::new(10.0, 0.0, 0.0), None),
+            anim_node(Some(1), Vector3::new(0.0, 0.0, 0.0), Some(0)),
+            anim_node(Some(2), Vector3::new(0.5, 0.0, 0.0), None),
+        ];
+        let locals: Vec<Trs> = nodes.iter().map(|node| node.local).collect();
+        let mut world: Vec<Trs> = Vec::new();
+        for (index, node) in nodes.iter().enumerate() {
+            let parent = node.parent_opt.map_or(Trs::identity(), |parent| world[parent]);
+            world.push(parent.then(&node.pre).then(&locals[index]));
+        }
+        assert_eq!(world[2].pos, Vector3::new(10.0, 0.0, 0.0));
+
+        copy_positions(&nodes, &locals, &mut world);
+        assert_eq!(world[2].pos, Vector3::new(1.0, 2.0, 3.0));
+        assert_eq!(world[3].pos, Vector3::new(1.5, 2.0, 3.0));
+        assert_eq!(world[1].pos, Vector3::new(10.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn scheme_sprite_color_like_beat_saber() {
+        // RockMixtape's feet: _intensity 0.5, _minAlpha 0.5, saber A color.
+        let scheme = PackSchemeColor { color_type: 0, intensity: 0.5, min_alpha: 0.5 };
+        assert_eq!(scheme_sprite_color(&[0.8, 0.2, 0.4], &scheme), [0.4, 0.1, 0.2, 0.5]);
+    }
 
     #[test]
     fn transform_spectrogram() {

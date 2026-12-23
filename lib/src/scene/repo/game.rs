@@ -1332,7 +1332,7 @@ impl Game {
         });
 
         let env_opt = pack_data_opt.map(|pack_data| {
-            let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors());
+            let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors()).with_saber_colors(color_l.0, color_r.0);
 
             let events: Vec<_> = beatmap.get_events().iter().filter_map(|event| {
                 bpm_info.get_ts(event.bpm_pos).map(|ts| (ts, event.event_type, event.value, event.float_value))

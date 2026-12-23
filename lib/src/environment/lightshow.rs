@@ -25,6 +25,7 @@ pub struct EnvPalette {
     env1_boost: [f32; 3],
     envw_boost: [f32; 3],
     supports_boost: bool,
+    saber: [[f32; 3]; 2], // Saber colors of the color scheme (linear), see with_saber_colors().
 }
 
 impl EnvPalette {
@@ -49,6 +50,23 @@ impl EnvPalette {
             env1_boost: map_colors.env1_boost_opt.map(|color| color.0).unwrap_or(if has_map_colors { env1 } else { Color::from_srgb_float(pack_colors.env1_boost[0], pack_colors.env1_boost[1], pack_colors.env1_boost[2]).0 }),
             envw_boost: Color::from_srgb_float(pack_colors.envw_boost[0], pack_colors.envw_boost[1], pack_colors.envw_boost[2]).0,
             supports_boost: pack_colors.supports_boost || map_colors.env0_boost_opt.is_some(),
+            // Beat Saber's default saber colors, until with_saber_colors() sets the scheme's.
+            saber: [Color::from_srgb_float(0.784, 0.078, 0.078).0, Color::from_srgb_float(0.157, 0.557, 0.824).0],
+        }
+    }
+
+    // Saber colors of the color scheme (linear), e.g. for StaticOverridableSpriteColor.
+    pub fn with_saber_colors(mut self, left: [f32; 3], right: [f32; 3]) -> Self {
+        self.saber = [left, right];
+        self
+    }
+
+    // ColorManager.ColorForType(ColorType): 0 saber A, 1 saber B, otherwise black.
+    pub fn get_saber_color(&self, color_type: i32) -> [f32; 3] {
+        match color_type {
+            0 => self.saber[0],
+            1 => self.saber[1],
+            _ => [0.0; 3],
         }
     }
 
