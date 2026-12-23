@@ -44,6 +44,9 @@ pub use fogring::*;
 mod envfx;
 pub use envfx::*;
 
+mod texmesh;
+pub use texmesh::*;
+
 mod menusmoke;
 pub use menusmoke::*;
 

@@ -8,7 +8,7 @@ use std::cell::Cell;
 use cgmath::Vector3;
 
 use crate::environment::lightshow::{EnvPalette, Rgba};
-use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
+use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightColor, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
 use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
@@ -210,7 +210,7 @@ pub struct SurfaceMat {
 
 // Emission color set by a light (Beat Saber: ColorWasSet of InstancedMaterialLightWithId or
 // MaterialLightWithId, then SetColor of MaterialPropertyBlockColorSetter).
-struct EmissionLight {
+pub struct EmissionLight {
     slot: usize,
     alpha_mul: f32,
     min_alpha: f32,
@@ -237,8 +237,23 @@ impl SecondLight {
 }
 
 impl EmissionLight {
+    // light: see PackEmission. None if the light is unknown.
+    pub fn new(light: PackLightColor, get_slot: &dyn Fn(i32) -> Option<usize>) -> Option<Self> {
+        let (light_id, alpha_mul, min_alpha, rgb_mode, rgb_mul, saturate, setter_mul_alpha) = light;
+
+        get_slot(light_id).map(|slot| Self {
+            slot,
+            alpha_mul,
+            min_alpha,
+            rgb_mode,
+            rgb_mul,
+            saturate,
+            setter_mul_alpha,
+        })
+    }
+
     // Linear color, alpha.
-    fn eval(&self, states: &[Rgba]) -> [f32; 4] {
+    pub fn eval(&self, states: &[Rgba]) -> [f32; 4] {
         let c = state_to_gamma(&states[self.slot]);
 
         let mut a = c[3].max(self.min_alpha) * self.alpha_mul;
@@ -361,16 +376,6 @@ impl SurfaceMat {
 
         // Emission.
 
-        let create_light = |(light_id, alpha_mul, min_alpha, rgb_mode, rgb_mul, saturate, setter_mul_alpha)| get_slot(light_id).map(|slot| EmissionLight {
-            slot,
-            alpha_mul,
-            min_alpha,
-            rgb_mode,
-            rgb_mul,
-            saturate,
-            setter_mul_alpha,
-        });
-
         let mut emission = [0.0; 4];
         let mut emission_light_opt = None;
 
@@ -422,7 +427,7 @@ impl SurfaceMat {
             // Unity: material colors are converted to linear.
             emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
 
-            emission_light_opt = e.light.and_then(create_light);
+            emission_light_opt = e.light.and_then(|light| EmissionLight::new(light, get_slot));
         }
 
         Self {
@@ -436,7 +441,7 @@ impl SurfaceMat {
                 rim: light2.kind == ENVLIT_LIGHT2_RIM,
                 intensity: light2.intensity,
                 color: light2.color,
-                light_opt: light2.light.and_then(create_light),
+                light_opt: light2.light.and_then(|light| EmissionLight::new(light, get_slot)),
             }),
             surface_opt: Cell::new(None),
         }

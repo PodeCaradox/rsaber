@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData, TexMeshTexture};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -120,6 +120,8 @@ pub struct Pack {
     pub fire_mats: Vec<PackFireMat>,
     #[serde(default)]
     pub lightning_tex: Option<PackLightningTex>, // Texture of PackRenderer::lightning.
+    #[serde(default)]
+    pub texmesh_tex: Option<String>, // Texture array of PackRenderer::texmesh ("RTX6", see the importer).
     #[serde(default)]
     pub mesh_particles: Vec<PackMeshParticles>, // ParticleSystemEmitEventEffect (see meshparticles.rs).
 }
@@ -440,7 +442,7 @@ pub struct PackSecondLight {
     pub color: [f32; 4], // Linear, alpha (only used by the rim light)
     // Color set by a light, see PackEmission.
     #[serde(default)]
-    pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
+    pub light: Option<PackLightColor>,
 }
 
 impl PackMat {
@@ -465,6 +467,8 @@ impl PackMat {
 // Emission of a surface (Beat Saber: Custom/SimpleLit with _EMISSIONTEXTURE_SIMPLE or
 // _VERTEXMODE_EMISSION): the emission (2 channels) of the source, distorted, masked and times the
 // brightness gives the color (or the coordinate in a gradient texture).
+pub type PackLightColor = (i32, f32, f32, i32, f32, bool, bool);
+
 #[derive(Deserialize, Clone)]
 pub struct PackEmission {
     pub mode: u32, // Source, 1: emission texture, 2: vertex color, 3: 3D noise (SDF)
@@ -522,7 +526,7 @@ pub struct PackEmission {
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
     #[serde(default)]
-    pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
+    pub light: Option<PackLightColor>,
 }
 
 // Distortion of the emission texture coordinates: uv + 2 * strength / 10 * axes * texture - 1.
@@ -1346,6 +1350,91 @@ pub struct PackRenderer {
     pub lightning: Option<PackLightning>,
     #[serde(default)]
     pub spectro: Option<PackSpectro>,
+    #[serde(default)]
+    pub texmesh: Option<PackTexMesh>,
+}
+
+// Textured mesh (Custom/CustomParticles or Custom/Rain), see texmesh.rs. The textures are layers of
+// the texture array Pack::texmesh_tex.
+#[derive(Deserialize, Clone)]
+pub struct PackTexMesh {
+    pub kind: u32, // TEXMESH_KIND_*
+    pub tex: u32,
+    pub st: [f32; 4], // Scale and offset of the texture coordinates
+    #[serde(default)]
+    pub pan: [f32; 2], // Texture coordinates (before the scale) per second
+    #[serde(default)]
+    pub freeze: bool, // _CUSTOM_TIME_FREEZE: only the offset
+    #[serde(default)]
+    pub time_offset: f32,
+    #[serde(default)]
+    pub square: bool, // SQUARE_ALPHA
+    #[serde(default)]
+    pub fog: [f32; 4], // Start offset, scale, height scale, height offset
+    #[serde(default)]
+    pub height_fog: bool,
+    #[serde(default = "one")]
+    pub alpha_mul: f32,
+    #[serde(default)]
+    pub cutout: f32,
+    #[serde(default)]
+    pub white_boost: f32,
+    #[serde(default)]
+    pub remap: f32, // REMAP_WHITEBOOST_START
+    #[serde(default)]
+    pub mip_bias: f32,
+    #[serde(default)]
+    pub flipbook: Option<[f32; 4]>, // Columns, rows, cells per second, cells shown only once
+    #[serde(default)]
+    pub mask: Option<PackTexMeshMask>,
+    #[serde(default)]
+    pub mask2: Option<PackTexMeshMask>,
+    #[serde(default, rename = "switch")]
+    pub tex_switch: Option<PackTexSwitch>,
+    pub color: [f32; 4], // Gamma, alpha
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub light: Option<PackLightColor>, // Color set by a light
+    // Rain: _Speed, _Height, _AlphaFromFog, _AlphaMultiplier and _BottomFadeScale, _BottomEnd,
+    // _TopEnd, _TopFadeScale.
+    #[serde(default)]
+    pub params: [f32; 4],
+    #[serde(default)]
+    pub params2: [f32; 4],
+}
+
+// The alpha is multiplied by 1 + strength * (mask - 1).
+#[derive(Deserialize, Clone)]
+pub struct PackTexMeshMask {
+    pub tex: u32,
+    pub st: [f32; 4],
+    #[serde(default)]
+    pub pan: [f32; 2],
+    #[serde(default = "one")]
+    pub strength: f32,
+}
+
+// Texture selected by the value of an event (TextureIntSwitchEventEffect).
+#[derive(Deserialize, Clone)]
+pub struct PackTexSwitch {
+    pub event: i32,
+    pub default: i32,
+    pub values: Vec<(i32, u32)>, // (value, layer)
+}
+
+impl PackTexMesh {
+    // Number of used layers.
+    fn get_layer_len(&self) -> u32 {
+        let tex = self.tex.saturating_add(if self.flipbook.is_some() { 4 } else { 1 });
+        let masks = self.mask.iter().chain(self.mask2.iter()).map(|mask| mask.tex.saturating_add(1));
+        let switched = self.tex_switch.iter().flat_map(|switch| switch.values.iter().map(|(_, layer)| layer.saturating_add(1)));
+        masks.chain(switched).fold(tex, u32::max)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.flipbook.is_none_or(|f| f[0] >= 1.0 && f[1] >= 1.0 && f[3] >= 0.0 && f[0] * f[1] - f[3] >= 1.0)
+    }
 }
 
 // Equalizer (Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR), see pn_spectro.wgsl.
@@ -1884,6 +1973,7 @@ pub struct PackData {
     pub fire_textures: Vec<Option<RgbaTexture>>, // [fire material index]
     pub lightning_texture: Option<RgbaTexture>,
     pub spectro_masks: Vec<Option<RgbaTexture>>, // [renderer index], None: no mask
+    pub texmesh_texture: Option<TexMeshTexture>, // Has all layers of the textured meshes.
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -2007,7 +2097,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     }
 
     for renderer in &pack.renderers {
-        if renderer.mesh as usize >= pack.meshes.len() || renderer.spectro.as_ref().is_some_and(|spectro| spectro.parts.iter().any(|part| part.mesh as usize >= pack.meshes.len() || part.lights.len() > 4)) {
+        if renderer.mesh as usize >= pack.meshes.len() || renderer.spectro.as_ref().is_some_and(|spectro| spectro.parts.iter().any(|part| part.mesh as usize >= pack.meshes.len() || part.lights.len() > 4)) || renderer.texmesh.as_ref().is_some_and(|texmesh| !texmesh.is_valid()) {
             return Err("Environment renderer refers to unknown mesh".to_string());
         }
     }
@@ -2115,6 +2205,9 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let load_rgba = |file: &String| Some(file).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)));
     let fire_textures = pack.fire_mats.iter().map(|mat| load_rgba(&mat.tex)).collect();
     let spectro_masks = pack.renderers.iter().map(|renderer| renderer.spectro.as_ref().and_then(|spectro| spectro.mask.as_ref()).and_then(&load_rgba)).collect();
+    let texmesh_len = pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref()).map(PackTexMesh::get_layer_len).max().unwrap_or(0);
+    let texmesh_texture = pack.texmesh_tex.as_ref().filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains(".."))
+        .and_then(|file| load_texmesh_texture(&dir.join(file))).filter(|texture| texture.layer_count >= texmesh_len);
     let lightning_texture = pack.lightning_tex.as_ref().and_then(|tex| load_rgba(&tex.tex));
 
     // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
@@ -2166,6 +2259,32 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         fire_textures,
         lightning_texture,
         spectro_masks,
+        texmesh_texture,
+    })
+}
+
+// Texture array of the textured meshes ("RTX6", see the importer): width, height, mip count, layer
+// count, linear R8 data layer by layer, each with all mip levels.
+fn load_texmesh_texture(path: &Path) -> Option<TexMeshTexture> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 20 || &bin[0..4] != b"RTX6" {
+        return None;
+    }
+
+    let u = |offset: usize| Some(u32::from_le_bytes(bin[offset..offset + 4].try_into().ok()?));
+    let (width, height, mip_count, layer_count) = (u(4)?, u(8)?, u(12)?, u(16)?);
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() || !(1..=256).contains(&layer_count) {
+        return None;
+    }
+
+    let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize).sum::<usize>() * layer_count as usize;
+    let data = bin[20..].to_vec();
+    (data.len() == len).then_some(TexMeshTexture {
+        width,
+        height,
+        mip_count,
+        layer_count,
+        data,
     })
 }
 

@@ -15,7 +15,7 @@ use crate::animcurve::{self, Key};
 use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs, reflect};
 use crate::environment::evswitch::EventSwitches;
 use crate::environment::fire::{FireEffect, FireKind, FireState, Flipbook, billboard_up};
-use crate::environment::fogenv::{self, BakedAvail, FogEnv, Prepass, SurfaceMat};
+use crate::environment::fogenv::{self, BakedAvail, EmissionLight, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::meshparticles::{MeshParticleNoise, MeshParticleParam, MeshParticles, Range};
 use crate::environment::lightning::{Lightning, Noise, Transform};
@@ -23,11 +23,12 @@ use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, Translati
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
-use crate::environment::pack::PackParticleDriver;
+use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackTexMesh};
+use crate::environment::texmesh::{self, TexSwitch};
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -375,6 +376,92 @@ impl EnvFxParts {
         model.set_visible(false);
         model
     }
+}
+
+fn create_light_mix(mix: &PackMaterialLightMix, get_slot: &dyn Fn(i32) -> Option<usize>) -> LightMix {
+    LightMix {
+        lights: Box::from_iter(mix.lights.iter().map(|(id, intensity)| (get_slot(*id), *intensity))),
+        intensity: mix.intensity,
+        max_intensity: mix.max_intensity,
+        multiply_color_by_alpha: mix.multiply_color_by_alpha,
+        add: mix.mix_type == 1,
+        set_alpha_only: mix.set_alpha_only,
+        alpha_into_color: mix.alpha_into_color,
+        set_color_only: mix.set_color_only,
+        base: mix.base,
+        multiplier: mix.multiplier,
+        multiply_with_alpha: mix.multiply_with_alpha,
+    }
+}
+
+// Textured mesh, see texmesh.rs. Its pack renderer has no model (Surface::None).
+struct TexMeshInst {
+    model: Rc<TexMesh>,
+    renderer: usize, // Transform, float FX, event switches
+    pack: PackTexMesh,
+    color: [f32; 4], // Linear, alpha (if not set by lights)
+    light_opt: Option<EmissionLight>,
+    mix_opt: Option<LightMix>, // MaterialLightWithIds on _Color
+    switch_opt: Option<TexSwitch>,
+}
+
+// The parts (mesh, shader) of the textured meshes.
+struct TexMeshParts {
+    data: Rc<TexMeshData>,
+    parts: Vec<(u32, u32)>, // (mesh, kind)
+}
+
+impl TexMeshParts {
+    // None without textured meshes.
+    fn new(pack: &Pack, vertex_data: &[u8], index_data: &[u8], texture: TexMeshTexture) -> Option<Self> {
+        const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
+
+        let mut parts: Vec<(u32, u32)> = pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref().map(|texmesh| (renderer.mesh, texmesh.kind))).collect();
+        parts.sort_unstable();
+        parts.dedup();
+
+        let mesh_parts: Vec<TexMeshPart> = parts.iter().map(|(mesh, kind)| {
+            let mesh = &pack.meshes[*mesh as usize];
+            let (vertex_start, index_start) = (mesh.vertex_start as usize, mesh.index_start as usize);
+            TexMeshPart {
+                vertex_data: vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec(),
+                index_data: index_data[index_start * 2..(index_start + mesh.index_count as usize) * 2].to_vec(),
+                shader: texmesh::shader_of(*kind),
+            }
+        }).collect();
+
+        (!parts.is_empty()).then(|| Self {
+            data: Rc::new(TexMeshData::new(&mesh_parts, texture)),
+            parts,
+        })
+    }
+}
+
+fn create_texmeshes(model_reg: &mut ModelRegistry, pack: &Pack, parts: &TexMeshParts, get_slot: &dyn Fn(i32) -> Option<usize>, fx_renderers: &[FxRenderer], events: &[(f32, i32, i32)]) -> Box<[TexMeshInst]> {
+    // Back to front from the player, the edges of the crowd are blended.
+    let mut order: Vec<(usize, f32)> = pack.renderers.iter().enumerate().filter(|(_, renderer)| renderer.texmesh.is_some()).map(|(index, renderer)| (index, to_vec(&renderer.pos).magnitude2())).collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    order.into_iter().filter_map(|(pack_index, _)| {
+        let pack_renderer = &pack.renderers[pack_index];
+        let pack_texmesh = pack_renderer.texmesh.as_ref()?;
+        let Some(FxRenderer::Lit(renderer)) = fx_renderers.get(pack_index) else {
+            return None;
+        };
+        let part = parts.parts.binary_search(&(pack_renderer.mesh, pack_texmesh.kind)).ok()?;
+        let model = model_reg.create(TexMeshParam::new(Rc::clone(&parts.data), part as u16));
+        model.set_visible(false);
+
+        Some(TexMeshInst {
+            model,
+            renderer: *renderer,
+            pack: pack_texmesh.clone(),
+            color: texmesh::base_color(pack_texmesh),
+            light_opt: pack_texmesh.light.and_then(|light| EmissionLight::new(light, get_slot)),
+            mix_opt: pack.material_light_mixes.iter().find(|mix| mix.renderers.contains(&(pack_index as u32))).map(|mix| create_light_mix(mix, get_slot)),
+            switch_opt: pack_texmesh.tex_switch.as_ref().map(|switch| TexSwitch::new(switch, events)),
+        })
+    }).collect()
 }
 
 fn create_lightning(model_reg: &mut ModelRegistry, pack: &Pack, parts: &EnvFxParts, get_slot: &dyn Fn(i32) -> Option<usize>, get_group: &dyn Fn(i32) -> Option<usize>, fx_renderers: &[FxRenderer], pack_index: usize) -> Option<LightningInst> {
@@ -1363,6 +1450,7 @@ pub struct EnvRuntime {
     lightnings: Box<[LightningInst]>,
     lightning_timing: Box<[f32]>,
     spectros: Box<[SpectroInst]>,
+    texmeshes: Box<[TexMeshInst]>,
     mesh_particles: Box<[MeshParticlesInst]>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
     reflections: Box<[ReflectInst]>,
@@ -1453,6 +1541,8 @@ impl EnvRuntime {
         });
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
             .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id)))
+            .chain(pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()?.light2.as_ref()?.light.map(|light| light.0)))
+            .chain(pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref()?.light.map(|light| light.0)))
             .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id)))
             .chain(pack.renderers.iter().filter_map(|renderer| renderer.lightning.as_ref().map(|lightning| lightning.light.0)))
             .chain(pack.renderers.iter().flat_map(|renderer| renderer.spectro.iter().flat_map(|spectro| spectro.parts.iter().flat_map(|part| part.lights.iter().copied())))).collect();
@@ -1463,7 +1553,8 @@ impl EnvRuntime {
         let get_group = |group: i32| usize::try_from(group).ok().filter(|group| *group < pack.groups.len());
         let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
 
-        // Fires and lightnings have their own copy of the vertexes of their meshes.
+        // Fires, lightnings and textured meshes have their own copy of the vertexes of their meshes.
+        let texmesh_parts_opt = pack_data.texmesh_texture.and_then(|texture| TexMeshParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, texture));
         let fx_parts_opt = EnvFxParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures, pack_data.lightning_texture, pack_data.spectro_masks);
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
@@ -1529,7 +1620,7 @@ impl EnvRuntime {
                     },
                     _ => renderer.mat.clone(),
                 };
-                let model = if renderer.lightning.is_some() || renderer.spectro.is_some() {
+                let model = if renderer.lightning.is_some() || renderer.spectro.is_some() || renderer.texmesh.is_some() {
                     Surface::None
                 } else {
                     create_surface(model_reg, &mesh_data, renderer.mesh, mat_opt.as_ref(), &get_slot, baked, renderer.lightmap_st)
@@ -1811,7 +1902,7 @@ impl EnvRuntime {
                 fx_renderers.push(FxRenderer::Glow(glow_index));
                 glow_index += 1;
             } else {
-                fx_renderers.push(if renderer.mat.is_some() || renderer.lightning.is_some() { FxRenderer::Lit(renderer_index) } else { FxRenderer::Other(renderer_index) });
+                fx_renderers.push(if renderer.mat.is_some() || renderer.lightning.is_some() || renderer.texmesh.is_some() { FxRenderer::Lit(renderer_index) } else { FxRenderer::Other(renderer_index) });
                 renderer_index += 1;
             }
         }
@@ -1822,22 +1913,7 @@ impl EnvRuntime {
                 Some(FxRenderer::Lit(index)) => Some(*index),
                 _ => None,
             }));
-            (!lit.is_empty()).then(|| {
-                let b = mix.base;
-                (lit, mix.second, LightMix {
-                    lights: Box::from_iter(mix.lights.iter().map(|(id, intensity)| (get_slot(*id), *intensity))),
-                    intensity: mix.intensity,
-                    max_intensity: mix.max_intensity,
-                    multiply_color_by_alpha: mix.multiply_color_by_alpha,
-                    add: mix.mix_type == 1,
-                    set_alpha_only: mix.set_alpha_only,
-                    alpha_into_color: mix.alpha_into_color,
-                    set_color_only: mix.set_color_only,
-                    base: [b[0], b[1], b[2], b[3]],
-                    multiplier: mix.multiplier,
-                    multiply_with_alpha: mix.multiply_with_alpha,
-                })
-            })
+            (!lit.is_empty()).then(|| (lit, mix.second, create_light_mix(mix, &get_slot)))
         }));
 
         // Mesh particles started by events (the balloons of Lizzo), shaded like the surfaces.
@@ -1882,6 +1958,9 @@ impl EnvRuntime {
         };
         let switch_boosts: &[(f32, bool)] = if matches!(effects, EnvEffects::None) { &[] } else { &switch_boost_events };
         let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts, keywords);
+
+        // Textured meshes (crowds, Britney's tube, visor texts of DaftPunk, Billie's rain).
+        let texmeshes = texmesh_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| create_texmeshes(model_reg, &pack, parts, &get_slot, &fx_renderers, &switch_events));
 
         // Glowing rectangles of the player platform (RectangleFakeGlow).
         let unlit_spectros: Box<[UnlitSpectroInst]> = if fog_env_opt.is_some() {
@@ -2007,6 +2086,7 @@ impl EnvRuntime {
             lightnings,
             lightning_timing,
             spectros,
+            texmeshes,
             mesh_particles,
             colliders_opt,
             reflections,
@@ -2650,6 +2730,7 @@ impl EnvRuntime {
         self.update_fires(&fire_states, ts);
         self.update_lightnings(ts);
         self.update_spectros();
+        self.update_texmeshes(ts);
 
         // Rings (interpolated between the fixed steps).
 
@@ -2747,6 +2828,34 @@ impl EnvRuntime {
         }
     }
 
+    // Value of a material property set by float FX events.
+    fn get_fx_value(&self, renderer: usize, prop: u32) -> Option<f32> {
+        let fx = self.fx_opt.as_ref()?;
+        let index = fx.output.renderer_props[renderer].iter().position(|p| *p == prop)?;
+        fx.output.renderer_values[renderer][index]
+    }
+
+    fn update_texmeshes(&self, ts: f32) {
+        for texmesh in self.texmeshes.iter() {
+            let index = texmesh.renderer;
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[index]) || self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[index]);
+            let color = match (&texmesh.mix_opt, &texmesh.light_opt) {
+                (Some(mix), _) => mix.eval(&self.states),
+                (None, Some(light)) => light.eval(&self.states),
+                (None, None) => texmesh.color,
+            };
+
+            let visible = !off && color[3] > 0.0;
+            if visible {
+                let renderer = &self.renderers[index];
+                let xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+                let layer_opt = texmesh.switch_opt.as_ref().and_then(|switch| switch.eval(ts, self.fail_ts_opt.is_some()));
+                texmesh.model.set(&texmesh::get_look(&texmesh.pack, layer_opt, ts, self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET), &color), &xf.scale, &xf.rot, &xf.pos);
+            }
+            texmesh.model.set_visible(visible);
+        }
+    }
+
     fn update_lightnings(&self, ts: f32) {
         for lightning in self.lightnings.iter() {
             let index = lightning.renderer;
@@ -2764,10 +2873,7 @@ impl EnvRuntime {
             let target = self.get_transform(&Vector3::new(1.0, 1.0, 1.0), &Quaternion::one(), &lightning.target, lightning.target_group_opt, lightning.target_anim_opt).pos;
 
             // FloatMaterialPropertyEffectTarget: _TimeOffset.
-            let time_offset_opt = self.fx_opt.as_ref().and_then(|fx| {
-                let prop = fx.output.renderer_props[index].iter().position(|prop| *prop == ENVLIT_FX_TIME_OFFSET)?;
-                fx.output.renderer_values[index][prop]
-            });
+            let time_offset_opt = self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET);
 
             let look = lightning.lightning.get_look(&xf, &target, time_offset_opt, ts, &self.lightning_timing, color);
             let (center, radius) = lightning.lightning.get_bounds(&xf, &target);

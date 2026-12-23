@@ -543,14 +543,14 @@ impl OutputDevice {
         texture.create_view(&TextureViewDescriptor::default())
     }
 
-    // 2D texture array (square layers) with mip levels, data: layer by layer, each layer with all
+    // 2D texture array with mip levels, data: layer by layer, each layer with all
     // mip levels.
-    pub fn create_texture_2d_array(&self, size: u32, mip_count: u32, layer_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
+    pub fn create_texture_2d_array(&self, width: u32, height: u32, mip_count: u32, layer_count: u32, format: TextureFormat, bytes_per_texel: u32, data: &[u8]) -> TextureView {
         let texture = self.device.create_texture(&TextureDescriptor {
             label: None,
             size: Extent3d {
-                width: size,
-                height: size,
+                width,
+                height,
                 depth_or_array_layers: layer_count,
             },
             mip_level_count: mip_count,
@@ -565,8 +565,9 @@ impl OutputDevice {
 
         for layer in 0..layer_count {
             for mip in 0..mip_count {
-                let mip_size = (size >> mip).max(1);
-                let len = (mip_size * mip_size * bytes_per_texel) as usize;
+                let mip_width = (width >> mip).max(1);
+                let mip_height = (height >> mip).max(1);
+                let len = (mip_width * mip_height * bytes_per_texel) as usize;
 
                 self.queue.write_texture(
                     TexelCopyTextureInfo {
@@ -582,12 +583,12 @@ impl OutputDevice {
                     &data[offset..offset + len],
                     TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(mip_size * bytes_per_texel),
-                        rows_per_image: Some(mip_size),
+                        bytes_per_row: Some(mip_width * bytes_per_texel),
+                        rows_per_image: Some(mip_height),
                     },
                     Extent3d {
-                        width: mip_size,
-                        height: mip_size,
+                        width: mip_width,
+                        height: mip_height,
                         depth_or_array_layers: 1,
                     },
                 );

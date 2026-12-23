@@ -1370,11 +1370,11 @@ def random_value_targets(scene):
 _mixes_unsupported = set()
 
 
-def export_light_mixes(scene, renderer_nodes):
+def export_light_mixes(scene, renderer_nodes, renderers):
     """MaterialLightWithIds (a RuntimeLightWithIds) on the emission color of a renderer (e.g.
     Halloween2's pumpkins and trees), its rim light or private point light (Halloween2's skeleton
     hands, DaftPunk's wall): its light ids with intensities and the mix parameters, see
-    matlights.rs. _Color (Billie's rain): see export_rain. Also
+    matlights.rs. _Color only of a textured mesh (Billie's rain, see texmesh_entry). Also
     MixedLightsColorSetterRuntimeLightWithIds: the mixed color * _lightMultiplier is set by a
     MaterialPropertyBlockColorSetter (DaftPunk's side lasers, Lattice's cubes)."""
     renderer_of = {}
@@ -1400,10 +1400,11 @@ def export_light_mixes(scene, renderer_nodes):
                 prop = setter.get("_property", "")
                 rns = [scene.node_of_pptr(ctrl, p) for p in ctrl["_renderers"]]
                 mr = ctrl["__file"].deref(ctrl["_renderers"][0])
-            if prop not in ("_EmissionTexColor", "_EmissionColor", "_RimLightColor", "_PrivatePointLightColor"):
+            targets = [i for rn in rns if rn is not None for i in renderer_of.get(id(rn), [])]
+            texmesh = prop == "_Color" and bool(targets) and all("texmesh" in renderers[i] for i in targets)  # Billie's rain
+            if prop not in ("_EmissionTexColor", "_EmissionColor", "_RimLightColor", "_PrivatePointLightColor") and not texmesh:
                 _mixes_unsupported.add(prop)
                 continue
-            targets = [i for rn in rns if rn is not None for i in renderer_of.get(id(rn), [])]
             if mr is None or not targets:
                 continue
             lights = [[int(e.get("_lightId", -1)), round(e.get("_intensity", 1.0), 5)] for e in comp.get("_lightIntensityData", [])
@@ -3243,6 +3244,173 @@ def export_mesh_particles(scene, store):
     return out
 
 
+# Keywords of the Custom/CustomParticles materials drawn as a textured mesh (texmesh_entry), the
+# others of the shader stay with the other paths.
+TEXMESH_KEYWORDS = {"FLIPBOOK_BLENDING_OFF", "HEIGHT_FOG", "MAIN_TEXTURE", "NOISE_DITHERING", "SQUARE_ALPHA", "TEXTURE_FLIPBOOK",
+                    "_CUSTOM_TIME_SONG_TIME", "_CUSTOM_TIME_FREEZE", "_CUTOUTTYPE_ALPHA_CLIP", "_FOGTYPE_LERP", "_FOGTYPE_ALPHA", "_MASK2BLEND_ADD",
+                    "MASK", "MASK2", "MASK_RED_IS_ALPHA", "MASK2_RED_IS_ALPHA", "_WHITEBOOSTTYPE_MAINEFFECT", "REMAP_WHITEBOOST_START",
+                    "_ALPHACHANNEL_RED", "CUSTOM_WRAPPING", "MIPMAP_BIAS",
+                    "DISTORTION_TARGET_MASK"}  # Without DISTORTION_* no effect.
+
+
+def texture_switches(scene):
+    """TextureIntSwitchEventEffect (Britney's tube, the visor texts of DaftPunk): the last event of
+    _beatmapEventType selects the texture of _texturePropertyName by its value, the texture of
+    _defaultIndex without an event and for unknown values. {(file, path id of the renderer):
+    (event type, default value, {value: texture}, component)}."""
+    out = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "TextureIntSwitchEventEffect" or comp.get("_texturePropertyName") != "_MainTex" or not comp.get("m_Enabled", 1):
+                continue
+            ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController"))
+            values = {int(e["value"]): e["texture"] for e in comp.get("_textureValueTuples", [])}
+            for rp in (ctrl or {}).get("_renderers", []):
+                r = ctrl["__file"].deref(rp)
+                if r is not None:
+                    out[(r["__file"].name, r["__path_id"])] = (comp["_beatmapEventType"], comp.get("_defaultIndex", 0), values, comp)
+    return out
+
+
+class TexMeshTextures:
+    """Texture channels of the textured meshes (texmesh_entry) of an environment: a R8 texture
+    array, each layer is one linear channel (sRGB colors converted), resized to the largest texture
+    (at most 1024, TEXMESH_COMMON for larger outliers of a switch)."""
+
+    def __init__(self, env):
+        self.env = env
+        self.index = {}  # (file, path id, channel) -> layer
+        self.layers = []  # (PIL L image, counts for the size)
+
+    def add_texture(self, tex, channel, size_counts=True):
+        if tex is None or tex.get("__class_id") != 28:
+            return None
+        key = (tex["__file"].name, tex["__path_id"], channel)
+        if key not in self.index:
+            img = _texture_rgba_image(self.env, tex)
+            if img is None:
+                return None
+            layer = img.getchannel("RGBA"[channel])
+            if channel < 3 and tex.get("m_ColorSpace", 1) == 1:
+                layer = layer.point([round(255 * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)) for c in (i / 255 for i in range(256))])
+            self.index[key] = len(self.layers)
+            self.layers.append((layer, size_counts))
+        return self.index[key]
+
+    def add(self, mat, prop, channel):
+        entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
+        return self.add_texture(mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None, channel)
+
+    def write(self, pack_dir):
+        """File texmesh.tex: "RTX6", width, height, mip count, layer count, then R8 layer by layer,
+        each with all mip levels. None without layers."""
+        if not self.layers:
+            return None
+        from PIL import Image
+        sizes = [img.size for img, counts in self.layers if counts] or [(256, 256)]
+        w, h = (min(1024, max(s[axis] for s in sizes)) for axis in (0, 1))
+        mips = max(w, h).bit_length()
+        out = bytearray(b"RTX6" + struct.pack("<IIII", w, h, mips, len(self.layers)))
+        for img, _ in self.layers:
+            for axis, size in ((0, w), (1, h)):
+                # Enlarged like the GPU samples the texture (bilinear), reduced with Lanczos.
+                if img.size[axis] != size:
+                    img = img.resize((size, img.size[1]) if axis == 0 else (img.size[0], size), Image.BILINEAR if img.size[axis] < size else Image.LANCZOS)
+            for m in range(mips):
+                s = (max(1, w >> m), max(1, h >> m))
+                if img.size != s:
+                    img = img.resize(s, Image.BOX)
+                out += img.tobytes()
+        with open(os.path.join(pack_dir, "texmesh.tex"), "wb") as f:
+            f.write(out)
+        return "texmesh.tex"
+
+
+def texmesh_entry(scene, mr, mat, light_entries, switches):
+    """Textured mesh with Custom/CustomParticles or Custom/Rain (derived from the disassembled
+    shaders, see pn_texmesh.wgsl, pn_rain.wgsl): Pyro's and Prodigy's crowd, Britney's tube,
+    DaftPunk's visor texts, Billie's rain. None if not supported."""
+    shader = scene.shader_name(mat)
+    if shader not in ("Custom/CustomParticles", "Custom/Rain"):
+        return None
+    kws, fl, col = set(material_keywords(mat)), mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+    f = lambda name, default=0.0: round(fl.get(name, default), 6)
+    key = (mr["__file"].name, mr["__path_id"])
+    textures = scene.texmesh_textures
+
+    if shader == "Custom/Rain":
+        if not {"VERTEX_COLOR", "TEXTURE_COLOR", "_FOGTYPE_COLOR", "VERTEX_SQUARE_ALPHA", "_ALPHACHANNEL_RED"} <= kws or fl.get("_BlendDstFactor") != 1.0 or any(_uv2(col.get("_UvPanning"), [0.0, 0.0])):
+            return None
+        layer = textures.add(mat, "_MainTex", 0)  # Gray
+        if layer is None:
+            return None
+        out = {
+            "kind": 3, "tex": layer, "st": TextureStore.st(mat, "_MainTex"),
+            "params": [f("_Speed"), f("_Height", 1.0), f("_AlphaFromFog"), f("_AlphaMultiplier", 1.0)],
+            "params2": [f("_BottomFadeScale", 1.0), f("_BottomEnd"), f("_TopEnd"), f("_TopFadeScale", 1.0)],
+        }
+    else:
+        clip = "_CUTOUTTYPE_ALPHA_CLIP" in kws
+        flipbook = "TEXTURE_FLIPBOOK" in kws
+        blend = (fl.get("_BlendSrcFactor"), fl.get("_BlendDstFactor"), fl.get("_BlendOp", 0.0))
+        kind = {(1.0, 1.0, 0.0): 0, (1.0, 1.0, 4.0): 1, (1.0, 10.0, 0.0): 2}.get(blend)
+        if kws - TEXMESH_KEYWORDS or "MAIN_TEXTURE" not in kws or kind is None or clip != (kind == 2) or clip != ("_FOGTYPE_LERP" in kws) or flipbook != ("FLIPBOOK_BLENDING_OFF" in kws):
+            return None
+        if not flipbook and key not in switches:
+            return None  # Simple glows are drawn by other paths.
+        if "CUSTOM_WRAPPING" in kws and any(_uv2(col.get("_CustomPadding"), [0.0, 0.0])):
+            return None
+        channel = 0 if "_ALPHACHANNEL_RED" in kws else 3
+        if flipbook:
+            # Four frames per cell, one per channel.
+            layers = [textures.add(mat, "_MainTex", c) for c in range(4)]
+            layer = layers[0]
+            if None in layers or layers != list(range(layer, layer + 4)):
+                return None
+        else:
+            layer = textures.add(mat, "_MainTex", channel)
+            if layer is None:
+                return None
+        fog = [f("_FogStartOffset"), f("_FogScale", 1.0), f("_FogHeightScale", 1.0), f("_FogHeightOffset")]
+        out = {
+            "kind": kind, "tex": layer, "st": TextureStore.st(mat, "_MainTex"),
+            "pan": _uv2(col.get("_UvPanning"), [0.0, 0.0]),
+            "freeze": "_CUSTOM_TIME_FREEZE" in kws, "time_offset": f("_TimeOffset"),
+            "square": "SQUARE_ALPHA" in kws, "fog": fog, "height_fog": "HEIGHT_FOG" in kws,
+            "alpha_mul": f("_AlphaMultiplier", 1.0), "cutout": f("_Cutout") if clip else 0.0,
+            "white_boost": f("_QuestWhiteboostMultiplier", 1.0) if "_WHITEBOOSTTYPE_MAINEFFECT" in kws else 0.0,
+            "remap": f("_WhiteboostRemapStart") if "REMAP_WHITEBOOST_START" in kws else 0.0,
+            "mip_bias": f("_MipmapBias") if "MIPMAP_BIAS" in kws else 0.0,
+        }
+        if flipbook:
+            out["flipbook"] = [f("_FlipbookColumns", 1.0), f("_FlipbookRows", 1.0), f("_FlipbookSpeed", 1.0), f("_FlipbookNonloopableFrames")]
+        for name, kw, prop in (("mask", "MASK", "_Mask"), ("mask2", "MASK2", "_Mask2")):
+            if kw in kws:
+                mask = textures.add(mat, prop + "Tex", 0 if kw + "_RED_IS_ALPHA" in kws else 3)
+                if mask is None:
+                    return None
+                out[name] = {"tex": mask, "st": TextureStore.st(mat, prop + "Tex"), "pan": _uv2(col.get(prop + "Panning"), [0.0, 0.0]), "strength": f(prop + "Strength", 1.0)}
+        if key in switches:
+            event, default, values, comp = switches[key]
+            table = []
+            for value, ptr in sorted(values.items()):
+                tex = comp["__file"].deref(ptr)
+                # Britney: one 1024 texture, the others have 64.
+                big = tex is not None and tex.get("m_Width", 0) > 256
+                index = textures.add_texture(tex, channel, not big)
+                if index is not None:
+                    table.append([value, index])
+            out["switch"] = {"event": event, "default": default, "values": table}
+
+    c = col.get("_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+    out["color"] = [round(c[k], 5) for k in ("r", "g", "b", "a")]
+    out["intensity"] = f("_Intensity", 1.0)
+    light = next((e for e in light_entries if e[2] == "_Color"), None)
+    if light is not None:
+        out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    return out
+
+
 def spectro_entry(scene, mat, mesh, color_array, store):
     """Equalizer (Beat Saber: Custom/CustomParticles with COLOR_ARRAY and SPECTROGRAM_COLOR, e.g.
     the visors of DaftPunk, RockMixtape's runway): the spectrogram switches and scales the cells
@@ -4312,6 +4480,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     color_arrays = color_array_renderers(scene)
     packing_ids = mesh_packing_ids(scene)
     uv_randoms = uv_random_groups(scene)
+    scene.texmesh_textures = TexMeshTextures(env)
+    tex_switches = texture_switches(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
@@ -4335,7 +4505,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         # Built-in quads only for the keyword switched objects (e.g. HipHop's boombox decals);
         # elsewhere they are glows and laser sources drawn by other paths.
         builtin_quad = (mesh is None and builtin_mesh_id(mf, mf.get("m_Mesh")) == 10210
-                        and is_under(node, lambda n: id(n) in keyword_switch_nodes))
+                        and ("TEXTURE_FLIPBOOK" in material_keywords(mats[0]) or is_under(node, lambda n: id(n) in keyword_switch_nodes)))
         if builtin_quad:
             mesh = BUILTIN_QUAD
         if mesh is None:
@@ -4357,6 +4527,26 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     entry["anim"] = anim
                 renderers.append(entry)
                 renderer_nodes.append(node)
+            continue
+        # Textured meshes (crowd, texture switches, rain), see texmesh_entry().
+        texmesh = texmesh_entry(scene, mr, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0], tex_switches) if ca is None else None
+        if texmesh is not None:
+            try:
+                mesh_index = store.add_builtin_quad() if mesh is BUILTIN_QUAD else store.add(mesh)
+            except Exception as e:
+                print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                mesh_index = None
+            if mesh_index is not None:
+                entry = {"name": node.name, "mesh": mesh_index, "pos": to_rs_v(node.pos), "rot": to_rs_q(node.rot), "scale": to_rs_s(node.scale),
+                         "color": [0.02, 0.02, 0.02], "lights": [], "group": group_of(node), "texmesh": texmesh}
+                anim, rel = anim_of(node)
+                if anim >= 0:
+                    entry.update(rs_trs(rel))
+                    entry["anim"] = anim
+                renderers.append(entry)
+                renderer_nodes.append(node)
+            continue
+        if builtin_quad and not is_under(node, lambda n: id(n) in keyword_switch_nodes):
             continue
         if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" not in material_keywords(mats[0]):
             offset, ids = ca
@@ -4505,7 +4695,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     spectro_animators, animator_index = export_spectro_animators(scene, renderer_nodes)
     fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index, animator_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
-    light_mixes = export_light_mixes(scene, renderer_nodes)
+    light_mixes = export_light_mixes(scene, renderer_nodes, renderers)
     if _mixes_unsupported:
         print("  MaterialLightWithIds properties not supported: {}".format(", ".join(sorted(_mixes_unsupported))))
         _mixes_unsupported.clear()
@@ -4602,6 +4792,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     noise_file = scene.noise3d.write(pack_dir)
     if noise_file is not None:
         pack["noise3d"] = noise_file
+    texmesh_file = scene.texmesh_textures.write(pack_dir)
+    if texmesh_file:
+        pack["texmesh_tex"] = texmesh_file
     logo_sprites = {} if menu else None
     rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites, anim_of)
     # Hit points of the lasers with collisions (sprites placed by the runtime, see

@@ -32,6 +32,7 @@ pub use lightshow::EnvPalette;
 mod pack;
 
 mod particles;
+mod texmesh;
 pub use pack::{PackColors, PackData, PackFlicker, PackSparks, load_pack};
 
 mod runtime;

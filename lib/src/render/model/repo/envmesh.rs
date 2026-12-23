@@ -183,8 +183,8 @@ impl EnvLitSource for EnvMeshData {
             });
 
             let textures = match array_opt {
-                Some(array) => output_device.create_texture_2d_array(array.size, array.mip_count, array.layer_count, format, 4, &array.data),
-                None => output_device.create_texture_2d_array(1, 1, 1, format, 4, &[255, 255, 255, 255]),
+                Some(array) => output_device.create_texture_2d_array(array.size, array.size, array.mip_count, array.layer_count, format, 4, &array.data),
+                None => output_device.create_texture_2d_array(1, 1, 1, 1, format, 4, &[255, 255, 255, 255]),
             };
 
             let noise = match noise_opt {
