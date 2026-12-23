@@ -946,6 +946,7 @@ mod tests {
         let mut p = param("sphere");
         p.prewarm = false;
         p.rate = 4.0;
+        p.velocity = None;
         p.matrix = [0.1, 0.0, 0.0, 100.0, 0.0, 0.1, 0.0, 100.0, 0.0, 0.0, 0.1, 100.0];
         p.emitter = Some(PackEmitter {
             shape: "sphere".to_string(),
@@ -958,7 +959,7 @@ mod tests {
             prewarm: false,
             life: [50.0, 50.0],
             speed: [0.0, 0.0],
-            noise: Some([1.0, 1.0, 0.1, 0.0]),
+            noise: None,
         });
         let mut s = system(p);
         s.models = (0..200).map(|_| Rc::new(NullModel) as Rc<dyn TexParticleDyn>).collect();
@@ -969,10 +970,24 @@ mod tests {
         // At most 2 emitters (max), each emits 4 per second.
         assert_eq!(s.emitters.len(), 2);
         assert!(s.particles.len() >= 50 && s.particles.len() <= 72, "{}", s.particles.len());
-        // Around the emitters (radius 0.1), not at the system's position (100, 100, 100).
+        // Around the emitters (the shape is scaled to a radius of 0.2), not at the system's
+        // position (100, 100, 100).
         for particle in s.particles.iter() {
-            let near = s.emitters.iter().any(|e| (particle.pos - e.pos).magnitude() < 3.0);
+            let near = s.emitters.iter().any(|e| (particle.pos - e.pos).magnitude() < 0.25);
             assert!(near && particle.pos.x < 50.0);
         }
+
+        // With noise the emitters move.
+        let before: Vec<Vector3<f32>> = s.emitters.iter().map(|e| e.pos).collect();
+        if let Some(e) = s.param.emitter.as_mut() {
+            e.noise = Some([1.0, 1.0, 0.1, 0.0]);
+        }
+        for emitter in s.emitters.iter_mut() {
+            emitter.noise = 1.0;
+        }
+        for _ in 0..30 {
+            s.simulate(1.0 / 30.0, &mut r);
+        }
+        assert!(s.emitters.iter().zip(before.iter()).any(|(e, b)| (e.pos - *b).magnitude() > 1e-3));
     }
 }
