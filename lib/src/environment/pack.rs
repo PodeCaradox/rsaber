@@ -81,6 +81,8 @@ pub struct Pack {
     #[serde(default)]
     pub tex_particles: Vec<PackTexParticles>,
     #[serde(default)]
+    pub unlit_spectrograms: Vec<PackUnlitSpectrogram>,
+    #[serde(default)]
     pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
     #[serde(default)]
     pub baked: Option<PackBaked>,
@@ -528,6 +530,16 @@ pub struct PackTexParticles {
     pub dissolve: Option<[f32; 6]>, // DISSOLVE: axis (world), _DissolveOffset, _DissolveGradientWidth, sign
     #[serde(default)]
     pub height_fog: Option<[f32; 4]>, // HEIGHT_FOG (_FOGTYPE_ALPHA): _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+}
+
+// Spectrogram with Custom/UnlitSpectrogram (Interscope, LinkinPark): an alpha blended bar mask.
+// Each quad: [inner edge center (3), along the inner edge (3), inner to outer edge (3), uv.y of
+// the outer edge, data index]. A bar covers uv.y <= (value + 0.05) * scale (world, rsaber axes).
+#[derive(Deserialize, Clone)]
+pub struct PackUnlitSpectrogram {
+    pub color: [f32; 4], // _Color: rgb (linear), alpha
+    pub scale: f32, // _SpectrogramScale
+    pub quads: Vec<[f32; 11]>,
 }
 
 #[derive(Deserialize, Clone)]

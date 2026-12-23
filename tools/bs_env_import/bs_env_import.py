@@ -2358,6 +2358,72 @@ def export_tex_particles(scene, pack_dir):
     return out
 
 
+def export_unlit_spectrograms(scene):
+    """Spectrograms with Custom/UnlitSpectrogram (Interscope, LinkinPark): a transparent bar mask
+    (disassembled: a = _Color.a where 1 - uv.y >= 1 - (_SpectrogramData[uv.x * 63] + 0.05) *
+    _SpectrogramScale, rgb = _Color, both faded to the fog color and alpha 0 by the bloom fog;
+    blended with the material's _BlendSrcFactor/_BlendDstFactor). The meshes are strips of quads
+    with a constant uv.x and uv.y from 0 (inner edge) to 1 (outer edge), so each quad is exported
+    as its inner edge (center, along) and the vector to the outer edge (world, rsaber axes); the
+    visible part grows from the inner edge."""
+    specs = spectrogram_renderers(scene)
+    out = []
+    for n in scene.nodes:
+        if not n.active:
+            continue
+        mr = next((c for x, c in n.comps if x == 23), None)
+        mf = next((c for x, c in n.comps if x == 33), None)
+        if mr is None or mf is None or not mr.get("m_Enabled", 1) or specs.get((mr["__file"].name, mr["__path_id"])) != -1:
+            continue
+        mat = mr["__file"].deref(mr["m_Materials"][0]) if mr.get("m_Materials") else None
+        if mat is None or scene.shader_name(mat) != "Custom/UnlitSpectrogram":
+            continue
+        mesh = mf["__file"].deref(mf["m_Mesh"])
+        try:
+            m = decode_mesh(mesh, mesh["__file"])
+        except ValueError as e:
+            print("  {}: spectrogram {}: {}".format(scene.sf.name, n.name, e))
+            continue
+        pos, uv = m["positions"], m["uv0"]
+        if not uv:
+            continue
+        fl = {e["first"]: e["second"] for e in mat["m_SavedProperties"]["m_Floats"]}
+        col = next((e["second"] for e in mat["m_SavedProperties"]["m_Colors"] if e["first"] == "_Color"), {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0})
+        if (fl.get("_BlendSrcFactor"), fl.get("_BlendDstFactor")) != (5.0, 10.0):
+            print("  {}: blending of spectrogram {} not supported".format(scene.sf.name, n.name))
+            continue
+
+        def world(v):
+            return to_rs_v(vadd(n.pos, qrot(n.rot, vmul(n.scale, v))))
+
+        quads = []
+        for tri_list in m["submeshes"]:
+            # Group the vertices of each quad: two triangles sharing two vertices.
+            for i in range(0, len(tri_list) - 5, 6):
+                ids = sorted(set(tri_list[i:i + 6]))
+                if len(ids) != 4:
+                    continue
+                inner = [j for j in ids if uv[j][1] < 0.5]
+                outer = [j for j in ids if uv[j][1] >= 0.5]
+                if len(inner) != 2 or len(outer) != 2:
+                    continue
+                a0, a1 = world(pos[inner[0]]), world(pos[inner[1]])
+                center = [(a0[c] + a1[c]) / 2.0 for c in range(3)]
+                outer_c = [(world(pos[outer[0]])[c] + world(pos[outer[1]])[c]) / 2.0 for c in range(3)]
+                along = [a1[c] - a0[c] for c in range(3)]
+                out_v = [outer_c[c] - center[c] for c in range(3)]
+                uv_out = (uv[outer[0]][1] + uv[outer[1]][1]) / 2.0
+                index = max(0, min(63, int(uv[inner[0]][0] * 63.0)))  # ftou(uv.x * 63)
+                quads.append([round(x, 5) for x in center + along + out_v] + [round(uv_out, 5), index])
+        if quads:
+            out.append({
+                "color": [round(_srgb_to_linear(col[k]), 5) for k in "rgb"] + [round(col["a"], 5)],
+                "scale": round(fl.get("_SpectrogramScale", 1.0), 5),
+                "quads": quads,
+            })
+    return out
+
+
 def _texture_rgba(env, tex):
     """RGBA of a texture (mip 0, rows as stored by Unity), (width, height, bytes) or None."""
     w, h, fmt = tex["m_Width"], tex["m_Height"], tex["m_TextureFormat"]
@@ -3222,6 +3288,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "dir_lights": export_dir_lights(scene),
         "particles": export_particles(scene),
         "tex_particles": export_tex_particles(scene, pack_dir),
+        "unlit_spectrograms": export_unlit_spectrograms(scene),
         "vertex_ext": True,
     }
 

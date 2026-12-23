@@ -21,7 +21,7 @@ use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light
 use crate::environment::pack::PackParticleDriver;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -803,6 +803,34 @@ struct FlickerInst {
     off: std::cell::Cell<bool>,
 }
 
+// Spectrogram with Custom/UnlitSpectrogram: one alpha blended bar per quad of its mesh.
+struct UnlitSpectroInst {
+    color: [f32; 4],
+    scale: f32,
+    quads: Box<[[f32; 11]]>,
+    bars: Box<[Rc<SpectroBar>]>,
+}
+
+// Visible part of a quad of an unlit spectrogram (Beat Saber: Custom/UnlitSpectrogram, a pixel shows
+// where uv.y <= (value + 0.05) * _SpectrogramScale): (size [along, height], rotation, center of the
+// inner edge), None if nothing shows.
+fn unlit_spectro_bar(quad: &[f32; 11], values: &[f32; 64], scale: f32) -> Option<([f32; 2], Quaternion<f32>, Vector3<f32>)> {
+    let value = values[(quad[10] as usize).min(63)];
+    let uv_out = quad[9].max(1e-6);
+    let h = ((value + 0.05) * scale / uv_out).clamp(0.0, 1.0);
+    let along = Vector3::new(quad[3], quad[4], quad[5]);
+    let out = Vector3::new(quad[6], quad[7], quad[8]);
+    let (len, height) = (along.magnitude(), out.magnitude());
+    if h <= 0.0 || len < 1e-6 || height < 1e-6 {
+        return None;
+    }
+    let x = along / len;
+    let z = out / height;
+    let y = z.cross(x);
+    let rot = Quaternion::from(cgmath::Matrix3::from_cols(x, y, z));
+    Some(([len, height * h], rot, Vector3::new(quad[0], quad[1], quad[2])))
+}
+
 struct RectGlowInst {
     model: Rc<RectGlow>,
     light_opt: Option<(i32, f32, f32)>,
@@ -838,6 +866,7 @@ pub struct EnvRuntime {
     eye: Vector3<f32>, // Position of the head (billboard particles face it).
     eye_rot_opt: Option<Quaternion<f32>>, // Rotation of the head (view plane of billboard particles).
     rect_glows: Box<[RectGlowInst]>,
+    unlit_spectros: Box<[UnlitSpectroInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
@@ -883,7 +912,7 @@ impl EnvRuntime {
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
-        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some()));
+        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
         let has_transform_spectrograms = !pack.spectrogram_targets.is_empty();
 
         let glow_ctx = BakedGlowCtx {
@@ -1270,6 +1299,19 @@ impl EnvRuntime {
         let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts);
 
         // Glowing rectangles of the player platform (RectangleFakeGlow).
+        let unlit_spectros: Box<[UnlitSpectroInst]> = if fog_env_opt.is_some() {
+            pack.unlit_spectrograms.iter().map(|spectro| {
+                let bars = spectro.quads.iter().map(|_| {
+                    let bar = model_reg.create(SpectroBarParam);
+                    bar.set_visible(false);
+                    bar
+                }).collect();
+                UnlitSpectroInst { color: spectro.color, scale: spectro.scale, quads: spectro.quads.clone().into_boxed_slice(), bars }
+            }).collect()
+        } else {
+            Box::from([])
+        };
+
         let rect_glows: Box<[RectGlowInst]> = pack.rect_glows.iter().map(|glow| {
             let model = model_reg.create(RectGlowParam::new(None));
             model.set_transform(glow.half_size, glow.half_edge, &to_quat(&glow.rot), &to_vec(&glow.pos));
@@ -1351,6 +1393,7 @@ impl EnvRuntime {
             eye: Vector3::new(0.0, 0.0, 1.7),
             eye_rot_opt: None,
             rect_glows,
+            unlit_spectros,
             sprite_lights,
             flicker_opt,
             colliders_opt,
@@ -1500,6 +1543,20 @@ impl EnvRuntime {
 
         for (state, light_id) in self.states.iter_mut().zip(self.slots.iter()) {
             *state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(*light_id, ts) };
+        }
+
+        // Unlit spectrograms: the bars of the current spectrum.
+        let values = self.spectrogram.get();
+        for spectro in self.unlit_spectros.iter() {
+            for (quad, bar) in spectro.quads.iter().zip(spectro.bars.iter()) {
+                match unlit_spectro_bar(quad, &values, spectro.scale) {
+                    Some((size, rot, pos)) => {
+                        bar.set(spectro.color, size, &rot, &pos);
+                        bar.set_visible(true);
+                    }
+                    None => bar.set_visible(false),
+                }
+            }
         }
 
         // Glowing rectangles: RectangleFakeGlowLightWithId.ColorWasSet, the alpha times _alphaMul,
@@ -2422,6 +2479,26 @@ mod sprite_light_tests {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn unlit_spectrogram_bars() {
+        // Inner edge at (1, 2, 0) along y (0.6 m), outer edge 0.7 m along x, outer uv.y 1.
+        let quad = [1.0, 2.0, 0.0, 0.0, 0.6, 0.0, 0.7, 0.0, 0.0, 1.0, 3.0];
+        let mut values = [0.0; 64];
+        values[3] = 0.25;
+        let (size, rot, pos) = unlit_spectro_bar(&quad, &values, 1.5).unwrap();
+        // (0.25 + 0.05) * 1.5 = 0.45 of the height.
+        assert!((size[0] - 0.6).abs() < 1e-5 && (size[1] - 0.7 * 0.45).abs() < 1e-5);
+        assert!((pos - Vector3::new(1.0, 2.0, 0.0)).magnitude() < 1e-6);
+        let x = rot * Vector3::new(1.0, 0.0, 0.0);
+        let z = rot * Vector3::new(0.0, 0.0, 1.0);
+        assert!((x - Vector3::new(0.0, 1.0, 0.0)).magnitude() < 1e-5 && (z - Vector3::new(1.0, 0.0, 0.0)).magnitude() < 1e-5);
+        // Full bar at most, the 0.05 offset shows a little even without sound.
+        values[3] = 5.0;
+        assert!((unlit_spectro_bar(&quad, &values, 1.5).unwrap().0[1] - 0.7).abs() < 1e-5);
+        values[3] = 0.0;
+        assert!((unlit_spectro_bar(&quad, &values, 1.5).unwrap().0[1] - 0.7 * 0.075).abs() < 1e-5);
+    }
 
     #[test]
     fn transform_spectrogram() {

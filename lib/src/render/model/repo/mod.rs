@@ -59,10 +59,14 @@ pub use saber::*;
 mod saberglow;
 pub use saberglow::*;
 
+mod spectrobar;
+pub use spectrobar::*;
+
 mod spritelight;
+pub use spritelight::*;
+
 mod texparticle;
 pub use texparticle::*;
-pub use spritelight::*;
 
 mod trail;
 pub use trail::*;
