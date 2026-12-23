@@ -73,6 +73,13 @@ impl Surface {
         }
     }
 
+    // Color of the private point light or rim light (linear, alpha).
+    fn set_second_color(&self, color: &[f32; 4]) {
+        if let Surface::Lit(model, mat) = self && let Some(color) = mat.second_color(color) {
+            model.set_reflection(&color);
+        }
+    }
+
     // Material properties set by float FX events (only lit surfaces, see FxState).
     fn set_fx(&self, props: &[u32; ENVLIT_FX_SLOTS], values: &[Option<f32>; ENVLIT_FX_SLOTS]) {
         if let Surface::Lit(model, _) = self {
@@ -997,7 +1004,7 @@ pub struct EnvRuntime {
     pairs: Box<[PairParam]>,
     ring_sets: Box<[RingSet]>,
     events: Box<[EnvEvent]>, // Events of the moving effects.
-    light_mixes: Box<[(Box<[usize]>, LightMix)]>, // MaterialLightWithIds: (lit renderer instances, mix)
+    light_mixes: Box<[(Box<[usize]>, bool, LightMix)]>, // MaterialLightWithIds: (lit renderer instances, second color instead of the emission, mix)
     group_colors: Box<[(usize, Box<[ColorEvent]>, Option<[f32; 4]>)]>, // (slot, color events of a light group element, WhiteColorOrAlpha default color (linear))
     anim_opt: Option<AnimState>,
     fx_opt: Option<FxState>,
@@ -1464,7 +1471,7 @@ impl EnvRuntime {
             }));
             (!lit.is_empty()).then(|| {
                 let b = mix.base;
-                (lit, LightMix {
+                (lit, mix.second, LightMix {
                     lights: Box::from_iter(mix.lights.iter().map(|(id, intensity)| (get_slot(*id), *intensity))),
                     intensity: mix.intensity,
                     max_intensity: mix.max_intensity,
@@ -1474,6 +1481,8 @@ impl EnvRuntime {
                     alpha_into_color: mix.alpha_into_color,
                     set_color_only: mix.set_color_only,
                     base: [b[0], b[1], b[2], b[3]],
+                    multiplier: mix.multiplier,
+                    multiply_with_alpha: mix.multiply_with_alpha,
                 })
             })
         }));
@@ -2221,11 +2230,15 @@ impl EnvRuntime {
         }
 
         // Materials colored by several lights (MaterialLightWithIds).
-        for (lit, mix) in self.light_mixes.iter() {
-            let emission = mix.eval(&self.states);
+        for (lit, second, mix) in self.light_mixes.iter() {
+            let color = mix.eval(&self.states);
             for renderer in lit.iter() {
                 if let Some(renderer) = self.renderers.get(*renderer) {
-                    renderer.model.set_emission(&emission);
+                    if *second {
+                        renderer.model.set_second_color(&color);
+                    } else {
+                        renderer.model.set_emission(&color);
+                    }
                 }
             }
         }

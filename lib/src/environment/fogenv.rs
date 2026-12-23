@@ -10,7 +10,7 @@ use cgmath::Vector3;
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -204,6 +204,7 @@ pub struct SurfaceMat {
     reflection: [f32; 3], // Factor of the reflected light colors
     emission: [f32; 4], // Linear, alpha (if not set by a light)
     emission_light_opt: Option<EmissionLight>,
+    light2_opt: Option<SecondLight>,
     surface_opt: Cell<Option<u32>>, // Index of the static parameters (see EnvMeshData->add_surface())
 }
 
@@ -217,6 +218,22 @@ struct EmissionLight {
     rgb_mul: f32,
     saturate: bool,
     setter_mul_alpha: bool,
+}
+
+// Second color (Beat Saber: _PrivatePointLightColor, _RimLightColor), see PackSecondLight.
+struct SecondLight {
+    rim: bool,
+    intensity: f32,
+    color: [f32; 4], // Linear, alpha (if not set by a light)
+    light_opt: Option<EmissionLight>,
+}
+
+impl SecondLight {
+    // Color for the shader: the rim light is also multiplied by its alpha.
+    fn scale(&self, color: &[f32; 4]) -> [f32; 3] {
+        let f = self.intensity * if self.rim { color[3] } else { 1.0 };
+        [color[0] * f, color[1] * f, color[2] * f]
+    }
 }
 
 impl EmissionLight {
@@ -313,8 +330,9 @@ impl SurfaceMat {
             probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
             dirt,
             dirt_st,
-            detail,
+            detail: [detail[0], detail[1], detail[2], mat.light2.as_ref().map_or(0, |light| light.kind) as f32],
             detail_st,
+            light2: mat.light2.as_ref().map_or([0.0; 4], |light| [light.pos[0], light.pos[1], light.pos[2], light.edge]),
             emission_st: [1.0, 1.0, 0.0, 0.0],
             antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
             distortion: [-1.0, 0.0, 0.0, 0.0],
@@ -340,7 +358,18 @@ impl SurfaceMat {
                 lit.disp_mask_speed = [mask.speed[0], mask.speed[1], mask.speed[2], 0.0];
             }
         }
+
         // Emission.
+
+        let create_light = |(light_id, alpha_mul, min_alpha, rgb_mode, rgb_mul, saturate, setter_mul_alpha)| get_slot(light_id).map(|slot| EmissionLight {
+            slot,
+            alpha_mul,
+            min_alpha,
+            rgb_mode,
+            rgb_mul,
+            saturate,
+            setter_mul_alpha,
+        });
 
         let mut emission = [0.0; 4];
         let mut emission_light_opt = None;
@@ -393,15 +422,7 @@ impl SurfaceMat {
             // Unity: material colors are converted to linear.
             emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
 
-            emission_light_opt = e.light.and_then(|(light_id, alpha_mul, min_alpha, rgb_mode, rgb_mul, saturate, setter_mul_alpha)| get_slot(light_id).map(|slot| EmissionLight {
-                slot,
-                alpha_mul,
-                min_alpha,
-                rgb_mode,
-                rgb_mul,
-                saturate,
-                setter_mul_alpha,
-            }));
+            emission_light_opt = e.light.and_then(create_light);
         }
 
         Self {
@@ -411,6 +432,12 @@ impl SurfaceMat {
             reflection,
             emission,
             emission_light_opt,
+            light2_opt: mat.light2.as_ref().map(|light2| SecondLight {
+                rim: light2.kind == ENVLIT_LIGHT2_RIM,
+                intensity: light2.intensity,
+                color: light2.color,
+                light_opt: light2.light.and_then(create_light),
+            }),
             surface_opt: Cell::new(None),
         }
     }
@@ -451,8 +478,19 @@ impl SurfaceMat {
         }
     }
 
-    // Reflected light: the lights near the surface, weighted.
+    // Second color for the shader from a color set at runtime (linear, alpha), None if the
+    // material has none.
+    pub fn second_color(&self, color: &[f32; 4]) -> Option<[f32; 3]> {
+        self.light2_opt.as_ref().map(|light2| light2.scale(color))
+    }
+
+    // Reflected light: the lights near the surface, weighted. Surfaces with a second color use
+    // the same instance attribute for it (they have no approximated reflection).
     pub fn reflection(&self, lights: &[(usize, f32)], states: &[Rgba]) -> [f32; 3] {
+        if let Some(light2) = &self.light2_opt {
+            return light2.scale(&light2.light_opt.as_ref().map_or(light2.color, |light| light.eval(states)));
+        }
+
         if self.reflection == [0.0; 3] || lights.is_empty() {
             return [0.0; 3];
         }
@@ -776,6 +814,18 @@ mod tests {
     fn surface(json: &str) -> SurfaceMat {
         let mat: PackMat = serde_json::from_str(json).expect("material");
         SurfaceMat::new(&mat, &|_| None, BakedAvail::default(), [1.0, 1.0, 0.0, 0.0])
+    }
+
+    #[test]
+    fn second_light() {
+        let point = surface(r#"{"color": [1, 1, 1], "light2": {"kind": 2, "pos": [1, 2, 3], "intensity": 3, "color": [0.5, 0, 1, 0]}}"#);
+        assert_eq!(point.lit.light2, [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(point.reflection(&[], &[]), [1.5, 0.0, 3.0]);
+        assert_eq!(point.lit.get_variant() & 7 << 20, 1 << 20 | 1 << 21);
+
+        let rim = surface(r#"{"color": [1, 1, 1], "light2": {"kind": 3, "edge": 0.4, "intensity": 0.5, "color": [1, 1, 1, 1]}}"#);
+        assert_eq!(rim.second_color(&[1.0, 0.5, 0.0, 0.5]), Some([0.25, 0.125, 0.0]));
+        assert_eq!(rim.lit.get_variant() & 7 << 20, 1 << 22);
     }
 
     #[test]

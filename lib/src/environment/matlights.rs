@@ -1,7 +1,8 @@
 // Materials colored by several lights (Beat Saber: MaterialLightWithIds, a RuntimeLightWithIds):
 // the colors of the lights are mixed (max or add), scaled and limited, then set as a color
 // property of the renderer. rsaber supports the emission color (_EmissionTexColor,
-// _EmissionColor) of lit surfaces, e.g. the pumpkins and trees of Halloween2.
+// _EmissionColor) of lit surfaces, e.g. the pumpkins and trees of Halloween2, and their second
+// color (_RimLightColor, _PrivatePointLightColor, see SurfaceMat::second_color()).
 //
 // Beat Saber computes with the colors as set by the light manager (gamma space); the material
 // gets them converted to linear. rsaber's light states are linear, so they are converted back
@@ -20,6 +21,8 @@ pub struct LightMix {
     pub alpha_into_color: bool,
     pub set_color_only: bool,
     pub base: [f32; 4], // Color of the material property (gamma), for set_alpha_only / set_color_only.
+    pub multiplier: f32, // MixedLightsColorSetterRuntimeLightWithIds: factor of the color.
+    pub multiply_with_alpha: bool, // Its MaterialPropertyBlockColorSetter: rgb * alpha.
 }
 
 impl LightMix {
@@ -80,6 +83,16 @@ impl LightMix {
         if self.set_color_only {
             out[3] = self.base[3];
         }
+
+        // MixedLightsColorSetterRuntimeLightWithIds.ColorWasSet.
+        for value in out.iter_mut() {
+            *value *= self.multiplier;
+        }
+        if self.multiply_with_alpha {
+            for i in 0..3 {
+                out[i] *= out[3];
+            }
+        }
         out
     }
 
@@ -113,6 +126,8 @@ mod tests {
             alpha_into_color: false,
             set_color_only: false,
             base: [1.0, 1.0, 1.0, 1.0],
+            multiplier: 1.0,
+            multiply_with_alpha: false,
         }
     }
 

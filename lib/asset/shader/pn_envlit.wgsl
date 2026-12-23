@@ -60,6 +60,9 @@ const VARIANT_SPECTRO: u32 = 0x10000u;
 const VARIANT_DISPLACEMENT_MASK: u32 = 0x20000u;
 const VARIANT_FLIPBOOK: u32 = 0x40000u;
 const VARIANT_DETAIL: u32 = 0x80000u;
+const VARIANT_POINT_LIGHT: u32 = 0x100000u;
+const VARIANT_POINT_LIGHT_LOCAL: u32 = 0x200000u;
+const VARIANT_RIM_LIGHT: u32 = 0x400000u;
 
 // Input
 
@@ -75,7 +78,7 @@ struct VertexIn {
     @location(4) vertex_color: vec4<f32>,
     // Per-instance
     @location(8) color: vec3<f32>,
-    @location(9) reflection: vec3<f32>,
+    @location(9) reflection: vec3<f32>, // Or the color of the private point light or rim light
     @location(10) emission: vec4<f32>, // Linear color, alpha
     @location(11) surface: u32,
     @location(12) fx: vec4<f32>, // Values of material properties (float FX events)
@@ -118,8 +121,9 @@ struct Surface {
     disp_mask: vec4<f32>, // displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
     disp_mask_st: vec4<f32>, // uv1; 3D noise: offset, scale
     disp_mask_speed: vec4<f32>, // uv per 20 s; 3D noise: panning per 10 s
-    detail: vec4<f32>, // occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, unused
+    detail: vec4<f32>, // occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, second light: 0 = none, 1 = private point light, 2 = with a local position, 3 = rim light
     detail_st: vec4<f32>,
+    light2: vec4<f32>, // private point light: position, rim light: w = edge start
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -174,7 +178,7 @@ struct VertexOut {
     @location(10) @interpolate(flat) fx: vec4<f32>,
     @location(11) @interpolate(flat) fx_slots: u32,
     @location(12) @interpolate(flat) fx_extra: vec2<f32>, // 5th value, its FX_*
-    @location(13) @interpolate(flat) detail_intensity: f32,
+    @location(13) @interpolate(flat) extra: vec4<f32>, // world position of the private point light, intensity of the detail
 }
 
 // Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
@@ -270,9 +274,14 @@ fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, 
     out.fx = in.fx;
     out.fx_slots = in.fx_slots;
     out.fx_extra = vec2<f32>(in.fx2.x, f32(in.fx_slots2 & 0xffu));
-    out.detail_intensity = 0.0;
+    out.extra = vec4<f32>(0.0);
+    if variant_has(VARIANT_POINT_LIGHT_LOCAL, surfaces[in.surface].detail.w == 2.0) {
+        out.extra = vec4<f32>(apply_all(surfaces[in.surface].light2.xyz, in.model_scale, in.model_rot, in.model_pos), 0.0);
+    } else if variant_has(VARIANT_POINT_LIGHT, surfaces[in.surface].detail.w == 1.0) {
+        out.extra = vec4<f32>(surfaces[in.surface].light2.xyz, 0.0);
+    }
     if variant_has(VARIANT_DETAIL, surfaces[in.surface].detail.x >= 0.0) {
-        out.detail_intensity = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DETAIL_INTENSITY, surfaces[in.surface].detail.y);
+        out.extra.w = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DETAIL_INTENSITY, surfaces[in.surface].detail.y);
     }
 
     return out;
@@ -491,8 +500,20 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     specular *= k;
     }
 
+    // Private point light (PRIVATE_POINT_LIGHT).
+    let point_light = variant_has(VARIANT_POINT_LIGHT, (*surf).detail.w == 1.0 || (*surf).detail.w == 2.0);
+    let rim_light = variant_has(VARIANT_RIM_LIGHT, (*surf).detail.w == 3.0);
+    if point_light {
+        let l = in.extra.xyz - in.world_pos;
+        let d2 = max(dot(l, l), 1e-5);
+        diffuse += max(dot(n, l * inverseSqrt(d2)), 0.0) / d2 * in.reflection;
+    }
+
     let lit = diffuse * in.color;
-    var color = in.color * (*surf).ambient.rgb + in.reflection;
+    var color = in.color * (*surf).ambient.rgb;
+    if !point_light && !rim_light {
+        color += in.reflection;
+    }
 
     if (flags & LIGHTMAP) != 0u {
         let uv = in.uv1 * (*surf).lightmap_st.xy + (*surf).lightmap_st.zw;
@@ -521,7 +542,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     if variant_has(VARIANT_DETAIL, (*surf).detail.x >= 0.0) {
         let uv = in.uv0 * (*surf).detail_st.xy + (*surf).detail_st.zw;
         let detail = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).detail.x + 0.5), uv0_dx * (*surf).detail_st.xy, uv0_dy * (*surf).detail_st.xy).r;
-        let factor = 1.0 + in.detail_intensity * (detail - 1.0);
+        let factor = 1.0 + in.extra.w * (detail - 1.0);
         if (*surf).detail.z > 0.5 {
             color *= factor;
         } else {
@@ -614,6 +635,14 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         let e = x * x * (3.0 - 2.0 * x) * (*surf).emission2.w;
         color += e * in.emission.rgb * in.emission.a;
         fog_suppression = e * (*surf).emission.w * in.emission.a * in.emission.a;
+    }
+
+    // Rim light (_RIMLIGHT_LERP).
+
+    if rim_light {
+        let edge = (*surf).light2.w;
+        let x = clamp((1.0 - abs(dot(n, v)) - edge) / max(1.0 - edge, 0.0001), 0.0, 1.0);
+        color = mix(color, in.reflection, x * x * (3.0 - 2.0 * x));
     }
 
     // Dirt texture.

@@ -1335,9 +1335,11 @@ _mixes_unsupported = set()
 
 def export_light_mixes(scene, renderer_nodes):
     """MaterialLightWithIds (a RuntimeLightWithIds) on the emission color of a renderer (e.g.
-    Halloween2's pumpkins and trees): its light ids with intensities and the mix parameters, see
-    matlights.rs. Other color properties (_RimLightColor, _PrivatePointLightColor, _Color) are
-    not supported."""
+    Halloween2's pumpkins and trees), its rim light or private point light (Halloween2's skeleton
+    hands, DaftPunk's wall): its light ids with intensities and the mix parameters, see
+    matlights.rs. _Color (Billie's rain): see export_rain. Also
+    MixedLightsColorSetterRuntimeLightWithIds: the mixed color * _lightMultiplier is set by a
+    MaterialPropertyBlockColorSetter (DaftPunk's side lasers, Lattice's cubes)."""
     renderer_of = {}
     for index, rn in enumerate(renderer_nodes):
         renderer_of.setdefault(id(rn), []).append(index)
@@ -1346,15 +1348,26 @@ def export_light_mixes(scene, renderer_nodes):
         if not node.active:
             continue
         for name, comp in node.comps:
-            if name != "MaterialLightWithIds":
+            if name not in ("MaterialLightWithIds", "MixedLightsColorSetterRuntimeLightWithIds"):
                 continue
-            prop = comp.get("_colorProperty", "_Color")
-            if prop not in ("_EmissionTexColor", "_EmissionColor"):
+            setter = None
+            if name == "MaterialLightWithIds":
+                prop = comp.get("_colorProperty", "_Color")
+                rns = [scene.node_of_pptr(comp, comp.get("_meshRenderer"))]
+                mr = comp["__file"].deref(comp.get("_meshRenderer"))
+            else:
+                setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
+                ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
+                if ctrl is None or setter.get("_inverseAlpha", 0) or not ctrl.get("_renderers"):
+                    continue
+                prop = setter.get("_property", "")
+                rns = [scene.node_of_pptr(ctrl, p) for p in ctrl["_renderers"]]
+                mr = ctrl["__file"].deref(ctrl["_renderers"][0])
+            if prop not in ("_EmissionTexColor", "_EmissionColor", "_RimLightColor", "_PrivatePointLightColor"):
                 _mixes_unsupported.add(prop)
                 continue
-            mr = comp["__file"].deref(comp.get("_meshRenderer"))
-            rn = scene.node_of_pptr(comp, comp.get("_meshRenderer"))
-            if mr is None or rn is None or id(rn) not in renderer_of:
+            targets = [i for rn in rns if rn is not None for i in renderer_of.get(id(rn), [])]
+            if mr is None or not targets:
                 continue
             lights = [[int(e.get("_lightId", -1)), round(e.get("_intensity", 1.0), 5)] for e in comp.get("_lightIntensityData", [])
                       if isinstance(e, dict) and not e.get("_usesCompositeId", 0) and e.get("_lightId", -1) >= 0]
@@ -1367,7 +1380,10 @@ def export_light_mixes(scene, renderer_nodes):
                 if c:
                     base = [round(c.get(k, 1.0), 5) for k in ("r", "g", "b", "a")]
             out.append({
-                "renderers": renderer_of[id(rn)],
+                "renderers": targets,
+                "second": prop in ("_RimLightColor", "_PrivatePointLightColor"),  # light2 of the material
+                "multiplier": round(comp.get("_lightMultiplier", 1.0), 5) if setter is not None else 1.0,
+                "multiply_with_alpha": bool(setter.get("_multiplyWithAlpha", 0)) if setter is not None else False,
                 "lights": lights,
                 "intensity": round(comp.get("_intensity", 1.0), 5),
                 "max_intensity": round(comp.get("_maxIntensity", 1.0), 5),
@@ -2322,6 +2338,40 @@ def uv_random_groups(scene):
     return out
 
 
+def material_second_light(kws, fl, col, light_entries):
+    """Second color of a surface besides the emission, None if none (disassembled SimpleLit):
+    - PRIVATE_POINT_LIGHT: diffuse light max(dot(n, l), 0) / distance^2 *
+      _PrivatePointLightIntensity * _PrivatePointLightColor of a point (POINT_LIGHT_IS_LOCAL: in
+      object space).
+    - _RIMLIGHT_LERP: the color is mixed with _RimLightColor * its alpha * _RimLightIntensity by
+      smoothstep((1 - |dot(n, view)| - _RimLightEdgeStart) / (1 - _RimLightEdgeStart)).
+    The color (linear) of the material or a light."""
+    if "PRIVATE_POINT_LIGHT" in kws and "DIFFUSE" in kws:
+        prop = "_PrivatePointLightColor"
+        out = {
+            "kind": 2 if "POINT_LIGHT_IS_LOCAL" in kws else 1,
+            "pos": to_rs_v(vec4_xyz(col.get("_PrivatePointLightPosition"))),
+            "intensity": round(fl.get("_PrivatePointLightIntensity", 1.0), 5),
+        }
+        color = srgb4(col.get(prop), [0.0, 0.0, 0.0, 0.0])  # HDR property: already linear.
+    elif "_RIMLIGHT_LERP" in kws and "DIRECTIONAL_RIM" not in kws and "RIMLIGHT_INVERT" not in kws:
+        prop = "_RimLightColor"
+        out = {
+            "kind": 3,
+            "edge": round(fl.get("_RimLightEdgeStart", 0.0), 5),
+            "intensity": round(fl.get("_RimLightIntensity", 1.0), 5),
+        }
+        color = srgb4(col.get(prop), [0.0, 0.0, 0.0, 0.0])
+        color = [round(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4, 6) for c in color[:3]] + color[3:]
+    else:
+        return None
+    out["color"] = color
+    light = next((e for e in light_entries if e[2] == prop), None)
+    if light is not None:
+        out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    return out
+
+
 def material_entry(scene, mat, light_entries=(), uv_random=False):
     """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
     ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog.
@@ -2378,6 +2428,9 @@ def material_entry(scene, mat, light_entries=(), uv_random=False):
         # Secondary texture coordinates (_SECONDARY_UVS_ADDITIVE_OFFSET, disassembled): uv0 *
         # _InputUvMultiplier + _AdditiveUVOffset, for the textures with their SECONDARY_UVS_*
         # keyword. The offset of the material, or random (see uv_random_groups).
+        second = material_second_light(kws, fl, col, light_entries)
+        if second is not None:
+            entry["light2"] = second
         additive = "_SECONDARY_UVS_ADDITIVE_OFFSET" in kws
         offset = [0.0, 0.0] if uv_random else _uv2(col.get("_AdditiveUVOffset"), [0.0, 0.0])
 

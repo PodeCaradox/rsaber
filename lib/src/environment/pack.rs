@@ -246,11 +246,19 @@ pub struct PackSpriteLight {
     pub scheme_color: Option<PackSchemeColor>, // StaticOverridableSpriteColor (no light)
 }
 
-// MaterialLightWithIds (RuntimeLightWithIds): the emission color of renderers from several
+// MaterialLightWithIds (RuntimeLightWithIds): a color of the material of renderers from several
 // lights, see matlights.rs.
 #[derive(Deserialize, Clone, Debug)]
 pub struct PackMaterialLightMix {
     pub renderers: Vec<u32>,
+    #[serde(default)]
+    pub second: bool, // Second color of the material (PackSecondLight) instead of the emission
+    // MixedLightsColorSetterRuntimeLightWithIds: factor of the mixed color, then the
+    // MaterialPropertyBlockColorSetter can multiply rgb with the alpha.
+    #[serde(default = "one")]
+    pub multiplier: f32,
+    #[serde(default)]
+    pub multiply_with_alpha: bool,
     pub lights: Vec<(i32, f32)>, // (light id, _intensity of the entry)
     pub intensity: f32,
     pub max_intensity: f32,
@@ -326,6 +334,23 @@ pub struct PackDetail {
     pub before_emission: bool, // OCCLUSION_BEFORE_EMISSION: the emission is not multiplied.
     #[serde(default)]
     pub additive: bool, // The texture coordinates have the additive offset of the renderer.
+}
+
+// Second color of a surface besides the emission (Beat Saber: PRIVATE_POINT_LIGHT or
+// _RIMLIGHT_LERP), see pn_envlit.wgsl.
+#[derive(Deserialize, Clone)]
+pub struct PackSecondLight {
+    pub kind: u32, // ENVLIT_LIGHT2_*
+    #[serde(default)]
+    pub pos: [f32; 3], // Point light: world or object space
+    #[serde(default)]
+    pub edge: f32, // Rim light: _RimLightEdgeStart
+    #[serde(default = "one")]
+    pub intensity: f32,
+    pub color: [f32; 4], // Linear, alpha (only used by the rim light)
+    // Color set by a light, see PackEmission.
+    #[serde(default)]
+    pub light: Option<(i32, f32, f32, i32, f32, bool, bool)>,
 }
 
 impl PackMat {
@@ -807,6 +832,8 @@ pub struct PackMat {
     pub dirt: Option<PackDirt>,
     #[serde(default)]
     pub detail: Option<PackDetail>,
+    #[serde(default)]
+    pub light2: Option<PackSecondLight>,
     #[serde(default)]
     pub emission: Option<PackEmission>,
     // Smoothness reduced where the normal changes fast (Beat Saber: SPECULAR_ANTIFLICKER):

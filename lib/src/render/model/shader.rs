@@ -612,6 +612,12 @@ pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
 pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
 pub const ENVLIT_EMISSION_FLIPBOOK: u32 = 8; // Emission texture is a flipbook (_EMISSIONTEXTURE_FLIPBOOK).
 
+// Second light of a surface (EnvLitParam.detail.w), its color is the reflection attribute of the
+// instance.
+pub const ENVLIT_LIGHT2_POINT: u32 = 1; // PRIVATE_POINT_LIGHT, position in world space
+pub const ENVLIT_LIGHT2_POINT_LOCAL: u32 = 2; // ... with POINT_LIGHT_IS_LOCAL: object space
+pub const ENVLIT_LIGHT2_RIM: u32 = 3; // _RIMLIGHT_LERP
+
 // GPU resources of the environment surfaces (see EnvMeshData): sampler of the baked lighting,
 // lightmap 1, 2 (2D), reflection probe 1, 2 (cube), repeating sampler, textures of the surfaces
 // (2D array), surfaces (storage buffer of EnvLitParam), 3D noise texture.
@@ -745,8 +751,9 @@ pub struct EnvLitParam {
     pub disp_mask: [f32; 4], // Displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
     pub disp_mask_st: [f32; 4], // 3D noise: offset, scale
     pub disp_mask_speed: [f32; 4], // uv per 20 s; 3D noise: panning per 10 s
-    pub detail: [f32; 4], // Occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, unused
+    pub detail: [f32; 4], // Occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, second light (ENVLIT_LIGHT2_*, 0: none)
     pub detail_st: [f32; 4],
+    pub light2: [f32; 4], // Private point light: position, rim light: w = edge start
 }
 
 impl EnvLitParam {
@@ -776,11 +783,14 @@ impl EnvLitParam {
     // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
     // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
-    // 18: emission flipbook, 19: occlusion detail, 31: specialized.
+    // 18: emission flipbook, 19: occlusion detail,
+    // 20: private point light, 21: its position is local, 22: rim light, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
         let emission_mode = if emission_mode <= 3 { emission_mode } else { 0 };
+
+        let light2 = (self.detail[3] + 0.5) as u32;
 
         let mut variant = ENVLIT_VARIANT_SPECIALIZED | flags | (emission_mode << 8);
         for (bit, used) in [
@@ -794,6 +804,9 @@ impl EnvLitParam {
             (17, self.spectro2[3] > 0.5 && (self.disp_mask[0] >= 0.0 || self.disp_mask[0] < -1.5)),
             (18, emission_mode == ENVLIT_EMISSION_TEXTURE && (self.distortion2[2] as u32) & ENVLIT_EMISSION_FLIPBOOK != 0),
             (19, self.detail[0] >= 0.0),
+            (20, light2 == ENVLIT_LIGHT2_POINT || light2 == ENVLIT_LIGHT2_POINT_LOCAL),
+            (21, light2 == ENVLIT_LIGHT2_POINT_LOCAL),
+            (22, light2 == ENVLIT_LIGHT2_RIM),
         ] {
             if used {
                 variant |= 1 << bit;
