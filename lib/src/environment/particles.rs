@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
-use cgmath::{InnerSpace, Matrix3, Quaternion, Vector3};
+use cgmath::{InnerSpace, Matrix3, Quaternion, Rad, Rotation3, Vector3};
 
-use crate::environment::pack::{PackParticleDriver, PackParticles, PackTexParticles};
+use crate::animcurve::{self, Key};
+use crate::environment::pack::{PackFog, PackParticleDriver, PackParticles, PackTexParticles};
 use crate::render::model::{Billboard, BillboardParam, ModelRegistry, TexData, TexParticleDyn, create_tex_particle};
 
 const MAX_PARTICLES: u32 = 2000;
@@ -85,6 +86,10 @@ impl ParticleSystem {
 
         // Emission: like Unity, particles beyond the maximum are not emitted.
 
+        if !self.emitting {
+            self.emit_acc = 0.0;
+            return;
+        }
         self.emit_acc += self.param.rate.max(0.0) * dt;
         while self.emit_acc >= 1.0 {
             self.emit_acc -= 1.0;
@@ -215,6 +220,9 @@ fn eval_keys<const N: usize>(keys: &[[f32; N]], t: f32, value: impl Fn(&[f32; N]
 // Unity modules: shape (sphere, hemisphere, box, rectangle), emission rate, start lifetime, speed,
 // size and rotation (random between two constants), color over the lifetime, velocity over the
 // lifetime (random constant per particle), texture sheet (random constant frame), prewarm.
+// Also: size over the lifetime (curve), horizontal billboards, the renderer's maximum particle size,
+// the material's DISSOLVE (faded along a world axis) and HEIGHT_FOG with _FOGTYPE_ALPHA, playing and
+// stopping the emission by an event (ParticleSystemContinuousEventEffect).
 pub struct TexParticleSystem {
     param: PackTexParticles,
     models: Box<[Rc<dyn TexParticleDyn>]>,
@@ -223,6 +231,89 @@ pub struct TexParticleSystem {
     emit_acc: f32,
     start_color: [f32; 4], // Current start color of all particles (linear rgb, alpha).
     rot: Quaternion<f32>,
+    size_x: Box<[Key]>, // Size over the lifetime (empty: 1).
+    size_y: Box<[Key]>,
+    emitting: bool,
+    fog: Option<PackFog>, // Bloom fog of the environment (for HEIGHT_FOG).
+}
+
+// Tangent of half the vertical field of view, for the maximum particle size (a part of the view
+// height). Approximation of the Steam Frame's view (about 100 degrees).
+const VIEW_TAN_HALF: f32 = 1.19;
+
+fn curve_keys(keys: &Option<Vec<[f32; 4]>>) -> Box<[Key]> {
+    keys.as_ref().map_or_else(|| Box::from([]), |keys| keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect())
+}
+
+fn eval_size(keys: &[Key], t: f32) -> f32 {
+    if keys.is_empty() { 1.0 } else { animcurve::eval(keys, t) }
+}
+
+// Beat Saber's RuntimeLightWithIds.ProcessNewColorData (ParticleSystemLightWithIds): the colors of
+// the lights with their intensities are mixed. colors: (color of the light (rgb, alpha), intensity).
+pub fn mix_light_colors(colors: &[([f32; 4], f32)], mix: i32, mul_alpha: bool, intensity: f32, max_intensity: f32) -> [f32; 4] {
+    let mut acc = [0.0f32; 4];
+    for (color, weight) in colors {
+        // ProcessColor
+        let mut c = *color;
+        c[3] *= weight;
+        if mix == 0 {
+            c[3] = c[3].max(0.0).sqrt();
+        }
+        if mul_alpha {
+            c[0] *= c[3];
+            c[1] *= c[3];
+            c[2] *= c[3];
+        }
+        match mix {
+            0 => {
+                for i in 0..4 {
+                    acc[i] = acc[i].max(c[i]);
+                }
+            }
+            1 => {
+                for i in 0..3 {
+                    acc[i] += c[i];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if mul_alpha {
+        for value in acc.iter_mut() {
+            *value *= intensity;
+        }
+        // Color.grayscale
+        let gray = 0.299 * acc[0] + 0.587 * acc[1] + 0.114 * acc[2];
+        if gray > max_intensity && gray > 0.0 {
+            let d = gray / max_intensity;
+            for value in acc.iter_mut() {
+                *value /= d;
+            }
+        }
+    } else {
+        acc[3] = (acc[3] * intensity).min(max_intensity);
+    }
+    acc
+}
+
+// DISSOLVE of Custom/CustomParticles: d = [axis x, y, z, _DissolveOffset, _DissolveGradientWidth, sign].
+fn dissolve_alpha(d: &[f32; 6], pos: &Vector3<f32>) -> f32 {
+    let along = d[0] * pos.x + d[1] * pos.y + d[2] * pos.z;
+    ((along - d[3]) * d[5] * d[4] + 0.5).clamp(0.0, 1.0)
+}
+
+// HEIGHT_FOG with _FOGTYPE_ALPHA of Custom/CustomParticles (disassembled): the alpha is multiplied by
+// smoothstep of the height above the height fog and by the bloom fog of the squared distance.
+// h = [_FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset]; heights are world z.
+fn height_fog_alpha(h: &[f32; 4], fog: &PackFog, pos: &Vector3<f32>, eye: &Vector3<f32>) -> f32 {
+    let y = pos.z * h[2] + h[3] - (fog.height_height + fog.height_start);
+    let t = if fog.height_height > 0.0 { (y / fog.height_height).clamp(0.0, 1.0) } else if y >= 0.0 { 1.0 } else { 0.0 };
+    let s = t * t * (3.0 - 2.0 * t);
+    let d2 = (*pos - *eye).magnitude2();
+    let f = (((d2 - h[0]).max(0.0)) * h[1] - fog.offset).max(0.0);
+    s / (f * fog.attenuation + 1.0)
 }
 
 struct TexParticle {
@@ -252,7 +343,25 @@ impl TexParticleSystem {
             emit_acc: 0.0,
             start_color: param.color,
             rot: Quaternion::new(r[3], r[0], r[1], r[2]),
+            size_x: curve_keys(&param.size_curve),
+            size_y: curve_keys(if param.size_curve_y.is_some() { &param.size_curve_y } else { &param.size_curve }),
+            emitting: true,
+            fog: None,
         })
+    }
+
+    pub fn set_fog(&mut self, fog: Option<PackFog>) {
+        self.fog = fog;
+    }
+
+    pub fn emit_event(&self) -> Option<i32> {
+        self.param.emit_event
+    }
+
+    // ParticleSystemContinuousEventEffect.ToggleEmitting: Play or Stop (StopEmitting, the living
+    // particles stay).
+    pub fn set_emitting(&mut self, emitting: bool) {
+        self.emitting = emitting;
     }
 
     pub fn driver(&self) -> &PackParticleDriver {
@@ -273,6 +382,7 @@ impl TexParticleSystem {
     pub fn reset(&mut self, random: &mut dyn FnMut() -> f32) {
         self.particles.clear();
         self.emit_acc = 0.0;
+        self.emitting = true; // playOnAwake
 
         if self.param.prewarm {
             let steps = (self.param.duration / PREWARM_STEP).ceil() as u32;
@@ -282,8 +392,9 @@ impl TexParticleSystem {
         }
     }
 
-    // random: [0, 1); eye: position of the eye (billboards face it).
-    pub fn update(&mut self, dt: f32, random: &mut dyn FnMut() -> f32, eye: &Vector3<f32>) {
+    // random: [0, 1); eye: position of the eye; eye_rot_opt: rotation of the head (billboards are
+    // aligned to its view plane like Unity's camera facing billboards, without it they face the eye).
+    pub fn update(&mut self, dt: f32, random: &mut dyn FnMut() -> f32, eye: &Vector3<f32>, eye_rot_opt: Option<&Quaternion<f32>>) {
         self.simulate(dt, random);
 
         let p = &self.param;
@@ -298,17 +409,37 @@ impl TexParticleSystem {
                 eval_keys(p.color_keys.as_slice(), t, |key| key[2], 1.0),
                 eval_keys(p.color_keys.as_slice(), t, |key| key[3], 1.0),
             ];
+            let mut a = alpha;
+            if let Some(d) = &p.dissolve {
+                a *= dissolve_alpha(d, &particle.pos);
+            }
+            if let Some(h) = &p.height_fog && let Some(fog) = &self.fog {
+                a *= height_fog_alpha(h, fog, &particle.pos, eye);
+            }
             let c = self.start_color;
             let color = [
                 c[0] * rgb[0] * p.tint[0],
                 c[1] * rgb[1] * p.tint[1],
                 c[2] * rgb[2] * p.tint[2],
-                c[3] * alpha * p.tint[3] * p.alpha_mul,
+                c[3] * a * p.tint[3] * p.alpha_mul,
             ];
 
             let st = frame_st(particle.frame, tiles, frame_scale);
-            let rot = if p.align == "view" { billboard_rot(&particle.pos, eye, particle.roll) } else { self.rot };
-            let size = [p.quad[0] * particle.size, p.quad[1] * particle.size];
+            let rot = match p.align.as_str() {
+                "view" => eye_rot_opt.map_or_else(|| billboard_rot(&particle.pos, eye, particle.roll), |eye_rot| view_plane_rot(eye_rot, particle.roll)),
+                "horizontal" => horizontal_rot(particle.roll),
+                _ => self.rot,
+            };
+            let mut size = [p.quad[0] * particle.size * eval_size(&self.size_x, t), p.quad[1] * particle.size * eval_size(&self.size_y, t)];
+            if p.max_size > 0.0 {
+                // ParticleSystemRenderer.maxParticleSize: at most this part of the view height.
+                let max = p.max_size * 2.0 * VIEW_TAN_HALF * (particle.pos - *eye).magnitude();
+                let largest = size[0].max(size[1]);
+                if largest > max && largest > 0.0 {
+                    let k = max / largest;
+                    size = [size[0] * k, size[1] * k];
+                }
+            }
 
             model.set(color, p.boost, st, size, &rot, &particle.pos);
         }
@@ -415,6 +546,18 @@ fn frame_st(frame: u32, tiles: [u32; 2], scale: [f32; 2]) -> [f32; 4] {
     [scale[0], scale[1], col as f32 * scale[0], (ty - 1 - row) as f32 * scale[1]]
 }
 
+// Billboard in the view plane of the head (Unity: render mode Billboard, alignment View): the quad's
+// local x and z are the view's right and up (rsaber: forward +y, up +z), turned by roll.
+fn view_plane_rot(eye_rot: &Quaternion<f32>, roll: f32) -> Quaternion<f32> {
+    eye_rot * Quaternion::from_angle_y(Rad(-roll))
+}
+
+// Horizontal billboard (Unity: lying in the world xz plane, turned by the start rotation around up):
+// the quad's local z is the world y (forward), turned by roll around the world z (up).
+fn horizontal_rot(roll: f32) -> Quaternion<f32> {
+    Quaternion::from_angle_z(Rad(roll)) * Quaternion::from_angle_x(Rad(-std::f32::consts::FRAC_PI_2))
+}
+
 // Rotation of a billboard quad (local xz plane) facing the eye, turned by roll around its normal.
 fn billboard_rot(pos: &Vector3<f32>, eye: &Vector3<f32>, roll: f32) -> Quaternion<f32> {
     let to_eye = *eye - *pos;
@@ -471,6 +614,12 @@ mod tests {
             tiles: Some([1, 4]),
             frame: [0.0, 0.9999],
             driver: PackParticleDriver::Light { id: 1, intensity: 1.0, min_alpha: 0.0, set_color_only: false },
+            max_size: 0.0,
+            size_curve: None,
+            size_curve_y: None,
+            emit_event: None,
+            dissolve: None,
+            height_fog: None,
         }
     }
 
@@ -495,6 +644,10 @@ mod tests {
             emit_acc: 0.0,
             start_color: [1.0; 4],
             rot: Quaternion::new(rot[3], rot[0], rot[1], rot[2]),
+            size_x: Box::from([]),
+            size_y: Box::from([]),
+            emitting: true,
+            fog: None,
         }
     }
 
@@ -582,5 +735,88 @@ mod tests {
     impl TexParticleDyn for NullModel {
         fn set_visible(&self, _visible: bool) {}
         fn set(&self, _color: [f32; 4], _boost: [f32; 2], _st: [f32; 4], _size: [f32; 2], _rot: &Quaternion<f32>, _pos: &Vector3<f32>) {}
+    }
+
+    // RuntimeLightWithIds.ProcessNewColorData, mix 0 (max): alpha sqrt(a * intensity), rgb times it,
+    // the result scaled down to the max intensity by its grayscale.
+    #[test]
+    fn mixed_light_colors() {
+        let red = ([1.0, 0.0, 0.0, 0.25], 1.0);
+        let blue = ([0.0, 0.0, 1.0, 1.0], 0.64);
+        let c = mix_light_colors(&[red, blue], 0, true, 1.0, 1.0);
+        assert!((c[0] - 0.5).abs() < 1e-5 && c[1].abs() < 1e-6 && (c[2] - 0.8).abs() < 1e-5 && (c[3] - 0.8).abs() < 1e-5);
+
+        // Add: rgb summed, alpha stays 0; scaled down when brighter than the max intensity.
+        let white = ([1.0, 1.0, 1.0, 1.0], 1.0);
+        let c = mix_light_colors(&[white, white], 1, true, 1.0, 1.0);
+        let gray = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        assert!((gray - 1.0).abs() < 1e-5 && c[3] == 0.0);
+
+        // Without multiplyColorByAlpha: alpha times the intensity, at most the max intensity.
+        let c = mix_light_colors(&[([0.2, 0.4, 0.6, 0.9], 1.0)], 1, false, 2.0, 1.0);
+        assert!((c[0] - 0.2).abs() < 1e-6 && c[3] == 0.0);
+        let c = mix_light_colors(&[([0.2, 0.4, 0.6, 0.81], 1.0)], 0, false, 2.0, 1.0);
+        assert!((c[3] - 1.0).abs() < 1e-6 && (c[2] - 0.6).abs() < 1e-6);
+    }
+
+    // DISSOLVE: Billie's rain (axis world y, offset 9.15, width 0.4) fades out near the player.
+    #[test]
+    fn dissolve_along_axis() {
+        let d = [0.0, 1.0, 0.0, 9.15, 0.4, 1.0];
+        assert_eq!(dissolve_alpha(&d, &Vector3::new(0.0, 5.0, 0.0)), 0.0);
+        assert!((dissolve_alpha(&d, &Vector3::new(3.0, 9.15, 1.0)) - 0.5).abs() < 1e-6);
+        assert_eq!(dissolve_alpha(&d, &Vector3::new(0.0, 20.0, 0.0)), 1.0);
+        let inv = [0.0, 1.0, 0.0, 9.15, 0.4, -1.0];
+        assert_eq!(dissolve_alpha(&inv, &Vector3::new(0.0, 20.0, 0.0)), 0.0);
+    }
+
+    // HEIGHT_FOG (_FOGTYPE_ALPHA): invisible below the height fog, faded by the squared distance.
+    #[test]
+    fn height_fog() {
+        let fog = PackFog { attenuation: 0.01, offset: 0.0, height_start: 0.0, height_height: 2.0 };
+        let h = [0.0, 1.0, 1.0, 0.0];
+        let eye = Vector3::new(0.0, 0.0, 0.0);
+        assert_eq!(height_fog_alpha(&h, &fog, &Vector3::new(0.0, 0.0, 1.0), &eye), 0.0);
+        let near = height_fog_alpha(&h, &fog, &Vector3::new(0.0, 0.0, 10.0), &eye);
+        let far = height_fog_alpha(&h, &fog, &Vector3::new(0.0, 100.0, 10.0), &eye);
+        assert!((near - 1.0 / (100.0 * 0.01 + 1.0)).abs() < 1e-5);
+        assert!(far < near && far > 0.0);
+    }
+
+    // Horizontal billboards lie flat (normal up), view plane billboards use the head's rotation.
+    #[test]
+    fn billboard_alignments() {
+        let r = horizontal_rot(0.0);
+        let normal = r * Vector3::new(0.0, -1.0, 0.0);
+        assert!(normal.x.abs() < 1e-5 && normal.y.abs() < 1e-5 && (normal.z.abs() - 1.0).abs() < 1e-5);
+        let z = r * Vector3::new(0.0, 0.0, 1.0);
+        assert!((z.y - 1.0).abs() < 1e-5);
+
+        let head = Quaternion::from_angle_z(Rad(0.5));
+        let v = view_plane_rot(&head, 0.0);
+        let n = v * Vector3::new(0.0, -1.0, 0.0);
+        let back = head * Vector3::new(0.0, -1.0, 0.0);
+        assert!((n - back).magnitude() < 1e-5);
+    }
+
+    // Size over the lifetime and the continuous emission event.
+    #[test]
+    fn size_curve_and_emitting() {
+        let keys = curve_keys(&Some(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0]]));
+        assert_eq!(eval_size(&keys, 0.0), 0.0);
+        assert_eq!(eval_size(&keys, 1.0), 1.0);
+        assert_eq!(eval_size(&[], 0.3), 1.0);
+
+        let mut p = param("box");
+        p.prewarm = false;
+        let mut s = system(p);
+        s.models = (0..70).map(|_| Rc::new(NullModel) as Rc<dyn TexParticleDyn>).collect();
+        let mut r = rng(3);
+        s.set_emitting(false);
+        s.simulate(1.0, &mut r);
+        assert!(s.particles.is_empty());
+        s.set_emitting(true);
+        s.simulate(1.0, &mut r);
+        assert_eq!(s.particles.len(), 7);
     }
 }

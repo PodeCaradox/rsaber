@@ -17,7 +17,7 @@ use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackTube, SpriteBlend};
-use crate::environment::particles::{ParticleSystem, TexParticleSystem};
+use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::PackParticleDriver;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
@@ -836,6 +836,7 @@ pub struct EnvRuntime {
     particle_systems: Box<[ParticleSystem]>,
     tex_particles: Box<[(TexParticleSystem, Option<ParticleEventState>)]>,
     eye: Vector3<f32>, // Position of the head (billboard particles face it).
+    eye_rot_opt: Option<Quaternion<f32>>, // Rotation of the head (view plane of billboard particles).
     rect_glows: Box<[RectGlowInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
@@ -914,9 +915,10 @@ impl EnvRuntime {
         }
 
         // The particle systems with a light (ParticleSystemLightWithId) need the state of their id.
-        let particle_light_ids = pack.tex_particles.iter().filter_map(|param| match &param.driver {
-            PackParticleDriver::Light { id, .. } => Some(*id),
-            PackParticleDriver::Event { .. } => None,
+        let particle_light_ids = pack.tex_particles.iter().flat_map(|param| match &param.driver {
+            PackParticleDriver::Light { id, .. } => vec![*id],
+            PackParticleDriver::Lights { ids, .. } => ids.iter().map(|(id, _)| *id).collect(),
+            PackParticleDriver::Event { .. } => Vec::new(),
         });
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _)| *light_id)).chain(particle_light_ids).collect();
         slots.sort_unstable();
@@ -1190,8 +1192,9 @@ impl EnvRuntime {
                         system.set_start_color(state.particle_color);
                         Some(state)
                     }
-                    PackParticleDriver::Light { .. } => None,
+                    PackParticleDriver::Light { .. } | PackParticleDriver::Lights { .. } => None,
                 };
+                system.set_fog(pack.fog);
                 out.push((system, event_opt));
             }
             out.into_boxed_slice()
@@ -1346,6 +1349,7 @@ impl EnvRuntime {
             particle_systems,
             tex_particles,
             eye: Vector3::new(0.0, 0.0, 1.7),
+            eye_rot_opt: None,
             rect_glows,
             sprite_lights,
             flicker_opt,
@@ -1425,6 +1429,7 @@ impl EnvRuntime {
     // with the head (its shape), its position offset is not turned.
     pub fn set_camera_pose(&mut self, head_pos: Vector3<f32>, head_rot_opt: Option<Quaternion<f32>>) {
         self.eye = head_pos;
+        self.eye_rot_opt = head_rot_opt;
         for particle_system in self.particle_systems.iter_mut().filter(|particle_system| particle_system.follows_camera()) {
             particle_system.set_origin(head_pos);
             particle_system.set_rotation(head_rot_opt.unwrap_or(Quaternion::one()));
@@ -1870,12 +1875,21 @@ impl EnvRuntime {
         // The states of the light ids after the light groups (v3 lights, e.g. Dragons2).
         let light_states: Vec<Option<Rgba>> = self.tex_particles.iter().map(|(system, _)| match system.driver() {
             PackParticleDriver::Light { id, .. } => Some(self.light_state(*id)),
+            // ParticleSystemLightWithIds: the mixed color (RuntimeLightWithIds.ProcessNewColorData),
+            // then ColorWasSet like ParticleSystemLightWithId (start color as Color32, clamped).
+            PackParticleDriver::Lights { ids, mix, mul_alpha, intensity, max_intensity, .. } => {
+                let colors: Vec<(Rgba, f32)> = ids.iter().map(|(id, weight)| (self.light_state(*id), *weight)).collect();
+                let c = mix_light_colors(&colors, *mix, *mul_alpha, *intensity, *max_intensity);
+                Some(c.map(|v| v.clamp(0.0, 1.0)))
+            }
             PackParticleDriver::Event { .. } => None,
         }).collect();
         let rng = &mut self.rng;
+        let eye_rot_opt = self.eye_rot_opt;
         for ((system, event_opt), state_opt) in self.tex_particles.iter_mut().zip(light_states) {
             let light_opt = match system.driver() {
                 PackParticleDriver::Light { intensity, min_alpha, set_color_only, .. } => Some((*intensity, *min_alpha, *set_color_only)),
+                PackParticleDriver::Lights { min_alpha, set_color_only, .. } => Some((1.0, *min_alpha, *set_color_only)),
                 PackParticleDriver::Event { .. } => None,
             };
             if let Some((intensity, min_alpha, set_color_only)) = light_opt && let Some(state) = state_opt {
@@ -1884,7 +1898,7 @@ impl EnvRuntime {
             } else if let Some(event) = event_opt && event.update(dt) {
                 system.set_start_color(event.particle_color);
             }
-            system.update(dt, &mut || rng.value(), &self.eye);
+            system.update(dt, &mut || rng.value(), &self.eye, eye_rot_opt.as_ref());
         }
     }
 
@@ -1904,6 +1918,13 @@ impl EnvRuntime {
     }
 
     fn handle_event(&mut self, event: &EnvEvent) {
+        // ParticleSystemContinuousEventEffect.HandleBeatmapEvent: value 1 plays, others stop emitting.
+        for (system, _) in self.tex_particles.iter_mut() {
+            if system.emit_event() == Some(event.event_type) {
+                system.set_emitting(event.value == 1);
+            }
+        }
+
         // ParticleSystemEventEffect.HandleBeatmapEvent.
         for (system, event_opt) in self.tex_particles.iter_mut() {
             let matches = matches!(system.driver(), PackParticleDriver::Event { event: event_type, .. } if *event_type == event.event_type);

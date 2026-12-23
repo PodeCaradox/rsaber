@@ -516,6 +516,18 @@ pub struct PackTexParticles {
     #[serde(default)]
     pub frame: [f32; 2], // Random constant frame (0..1 over the whole sheet)
     pub driver: PackParticleDriver,
+    #[serde(default)]
+    pub max_size: f32, // ParticleSystemRenderer.maxParticleSize (part of the view height, 0: none)
+    #[serde(default)]
+    pub size_curve: Option<Vec<[f32; 4]>>, // Size over the lifetime (keys: time, value, in, out slope), quad x
+    #[serde(default)]
+    pub size_curve_y: Option<Vec<[f32; 4]>>, // Size over the lifetime, quad y (z of the quad's local space)
+    #[serde(default)]
+    pub emit_event: Option<i32>, // ParticleSystemContinuousEventEffect: event type that plays (1) or stops emitting
+    #[serde(default)]
+    pub dissolve: Option<[f32; 6]>, // DISSOLVE: axis (world), _DissolveOffset, _DissolveGradientWidth, sign
+    #[serde(default)]
+    pub height_fog: Option<[f32; 4]>, // HEIGHT_FOG (_FOGTYPE_ALPHA): _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
 }
 
 #[derive(Deserialize, Clone)]
@@ -523,6 +535,17 @@ pub struct PackTexParticles {
 pub enum PackParticleDriver {
     // ParticleSystemLightWithId.ColorWasSet: the start color of all particles is the color of the light.
     Light { id: i32, intensity: f32, min_alpha: f32, set_color_only: bool },
+    // ParticleSystemLightWithIds (RuntimeLightWithIds.ProcessNewColorData): the colors of several
+    // lights, each with its intensity, mixed by max (mix 0) or add (mix 1).
+    Lights {
+        ids: Vec<(i32, f32)>,
+        mix: i32,
+        mul_alpha: bool,
+        intensity: f32,
+        max_intensity: f32,
+        min_alpha: f32,
+        set_color_only: bool,
+    },
     // ParticleSystemEventEffect: colors by the events of a classic light event type.
     Event {
         event: i32,
