@@ -745,6 +745,8 @@ pub struct EnvLitParam {
     pub disp_mask: [f32; 4], // Displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
     pub disp_mask_st: [f32; 4], // 3D noise: offset, scale
     pub disp_mask_speed: [f32; 4], // uv per 20 s; 3D noise: panning per 10 s
+    pub detail: [f32; 4], // Occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, unused
+    pub detail_st: [f32; 4],
 }
 
 impl EnvLitParam {
@@ -774,7 +776,7 @@ impl EnvLitParam {
     // the GPU runs a small shader without the unused paths (see pn_envlit.wgsl->VARIANT).
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
     // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
-    // 18: emission flipbook, 31: specialized.
+    // 18: emission flipbook, 19: occlusion detail, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -791,6 +793,7 @@ impl EnvLitParam {
             (16, self.spectro2[0] > 0.5),
             (17, self.spectro2[3] > 0.5 && (self.disp_mask[0] >= 0.0 || self.disp_mask[0] < -1.5)),
             (18, emission_mode == ENVLIT_EMISSION_TEXTURE && (self.distortion2[2] as u32) & ENVLIT_EMISSION_FLIPBOOK != 0),
+            (19, self.detail[0] >= 0.0),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -839,6 +842,7 @@ pub const ENVLIT_FX_DISPLACEMENT_STRENGTH: u32 = 11; // _DisplacementStrength (S
 pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (SpectrogramRowPropertyAnimator)
 // _DisplacementAxisMultiplier x, y, z in rsaber's axes (VertexDisplacementFloatFxGroupEffectTarget).
 pub const ENVLIT_FX_DISPLACEMENT_AXIS: [u32; 3] = [13, 14, 15];
+pub const ENVLIT_FX_DETAIL_INTENSITY: u32 = 16; // _OcclusionDetailIntensity
 
 // Properties which can be set per instance: the fragment shader reads the first 5.
 pub const ENVLIT_FX_SLOTS: usize = 8;
@@ -846,7 +850,7 @@ pub const ENVLIT_FX_FRAGMENT_SLOTS: usize = 5;
 
 // Properties only read by the vertex shader.
 pub fn envlit_fx_vertex_only(prop: u32) -> bool {
-    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
+    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || prop == ENVLIT_FX_DETAIL_INTENSITY || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
 }
 
 impl InstEnvLitBuf {

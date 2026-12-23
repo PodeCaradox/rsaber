@@ -314,6 +314,39 @@ pub struct PackDirt {
     pub intensity: f32,
 }
 
+// Detail texture of the occlusion (Beat Saber: OCCLUSION_DETAIL): the color is multiplied by
+// 1 + intensity * (detail - 1).
+#[derive(Deserialize, Clone)]
+pub struct PackDetail {
+    pub tex: u32, // Layer of the texture array
+    pub st: [f32; 4], // Scale, offset of the texture coordinates (uv0)
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub before_emission: bool, // OCCLUSION_BEFORE_EMISSION: the emission is not multiplied.
+    #[serde(default)]
+    pub additive: bool, // The texture coordinates have the additive offset of the renderer.
+}
+
+impl PackMat {
+    // Offset of the secondary texture coordinates (Beat Saber: _AdditiveUVOffset with
+    // _SECONDARY_UVS_ADDITIVE_OFFSET), added to uv0 before the scale of the texture. The textures
+    // repeat, so only the fraction is kept (more precise with large offsets).
+    pub fn add_uv_offset(&mut self, offset: [f32; 2]) {
+        let add = |st: &mut [f32; 4]| {
+            st[2] = (st[2] + offset[0] * st[0]).rem_euclid(1.0);
+            st[3] = (st[3] + offset[1] * st[1]).rem_euclid(1.0);
+        };
+
+        if let Some(detail) = &mut self.detail && detail.additive {
+            add(&mut detail.st);
+        }
+        if let Some(emission) = &mut self.emission && emission.additive {
+            add(&mut emission.st);
+        }
+    }
+}
+
 // Emission of a surface (Beat Saber: Custom/SimpleLit with _EMISSIONTEXTURE_SIMPLE or
 // _VERTEXMODE_EMISSION): the emission (2 channels) of the source, distorted, masked and times the
 // brightness gives the color (or the coordinate in a gradient texture).
@@ -369,6 +402,8 @@ pub struct PackEmission {
     // Flipbook: also emission of the vertex color (threshold, strength, alpha / alpha of color).
     #[serde(default)]
     pub vertex: Option<[f32; 3]>,
+    #[serde(default)]
+    pub additive: bool, // Emission texture: the coordinates have the additive offset of the renderer.
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
     #[serde(default)]
@@ -770,6 +805,8 @@ pub struct PackMat {
     pub cull: u8,
     #[serde(default)]
     pub dirt: Option<PackDirt>,
+    #[serde(default)]
+    pub detail: Option<PackDetail>,
     #[serde(default)]
     pub emission: Option<PackEmission>,
     // Smoothness reduced where the normal changes fast (Beat Saber: SPECULAR_ANTIFLICKER):
@@ -1186,6 +1223,18 @@ pub struct PackRenderer {
     pub mat: Option<PackMat>,
     #[serde(default = "lightmap_st")]
     pub lightmap_st: [f32; 4], // Scale and offset of the lightmap texture coordinates.
+    #[serde(default)]
+    pub uv_random: Option<PackUvRandom>,
+}
+
+// Additive offset of texture coordinates (see PackMat::add_uv_offset()), random when the
+// environment is loaded and the same for all renderers of a group (Beat Saber:
+// MaterialPropertyBlockControllerArrayRandomValueSetter).
+#[derive(Deserialize, Clone, Copy)]
+pub struct PackUvRandom {
+    pub group: u32,
+    pub min: [f32; 2],
+    pub max: [f32; 2],
 }
 
 fn lightmap_st() -> [f32; 4] {

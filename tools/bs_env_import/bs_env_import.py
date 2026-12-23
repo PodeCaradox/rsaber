@@ -1036,6 +1036,7 @@ FX_PROPS = {
     "_SDFPointIntensity": 9,
     "_SDFNegativeIntensity": 10,
     "_DisplacementStrength": 11,
+    "_OcclusionDetailIntensity": 16,
 }
 
 _fx_unsupported = set()
@@ -2300,10 +2301,32 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
     return out
 
 
-def material_entry(scene, mat, light_entries=()):
+def uv_random_groups(scene):
+    """Random _AdditiveUVOffset of the renderers (Metallica's pillars): a
+    MaterialPropertyBlockControllerArrayRandomValueSetter sets one random vector between min and
+    max when it starts on all its controllers. {(file, path id of the renderer): {group, min, max}}."""
+    out, group = {}, 0
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "MaterialPropertyBlockControllerArrayRandomValueSetter" or comp.get("_propertyName") != "_AdditiveUVOffset" or not node.active:
+                continue
+            mn, mx = comp["_min"], comp["_max"]
+            entry = {"group": group, "min": [round(mn["x"], 5), round(mn["y"], 5)], "max": [round(mx["x"], 5), round(mx["y"], 5)]}
+            group += 1
+            for cp in comp.get("_materialPropertyBlockControllers", []):
+                ctrl = comp["__file"].deref(cp)
+                for rp in (ctrl or {}).get("_renderers", []):
+                    r = ctrl["__file"].deref(rp)
+                    if r is not None:
+                        out[(r["__file"].name, r["__path_id"])] = entry
+    return out
+
+
+def material_entry(scene, mat, light_entries=(), uv_random=False):
     """Shading of a surface like Beat Saber's environment shader (Custom/SimpleLit):
     ambient + 5 directional lights (diffuse, specular) + reflections + bloom fog.
-    light_entries: lights of the renderer, see material_emission."""
+    light_entries: lights of the renderer, see material_emission. uv_random: the renderer has a
+    random _AdditiveUVOffset (see uv_random_groups)."""
     shader = scene.shader_name(mat)
     kws = material_keywords(mat)
     fl = mat_props(mat, "m_Floats")
@@ -2352,7 +2375,38 @@ def material_entry(scene, mat, light_entries=()):
                     "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
                     "intensity": round(fl.get("_OcclusionIntensity", 1.0), 5),
                 }
+        # Secondary texture coordinates (_SECONDARY_UVS_ADDITIVE_OFFSET, disassembled): uv0 *
+        # _InputUvMultiplier + _AdditiveUVOffset, for the textures with their SECONDARY_UVS_*
+        # keyword. The offset of the material, or random (see uv_random_groups).
+        additive = "_SECONDARY_UVS_ADDITIVE_OFFSET" in kws
+        offset = [0.0, 0.0] if uv_random else _uv2(col.get("_AdditiveUVOffset"), [0.0, 0.0])
+
+        def add_offset(st):
+            return [st[0], st[1], round((st[2] + offset[0] * st[0]) % 1.0, 6), round((st[3] + offset[1] * st[1]) % 1.0, 6)]
+
+        # Detail texture (OCCLUSION_DETAIL): the color is multiplied by 1 + intensity * (detail - 1),
+        # with OCCLUSION_BEFORE_EMISSION without the emission.
+        if "OCCLUSION_DETAIL" in kws and textures is not None and (additive or "SECONDARY_UVS_OCCLUSION_DETAIL" not in kws) \
+                and (fl.get("_OcclusionDetailIntensity", 1.0) != 0.0 or uv_random):  # Metallica's pillars: 0, set by float FX events.
+            layer = textures.add(mat, "_DirtDetailTex")
+            if layer is not None:
+                secondary = "SECONDARY_UVS_OCCLUSION_DETAIL" in kws
+                st = TextureStore.st(mat, "_DirtDetailTex")
+                if secondary:
+                    st = add_offset(st)
+                uvm = _uv2(col.get("_InputUvMultiplier"), [1.0, 1.0])
+                if uvm == [1.0, 1.0] or not (secondary and uv_random):
+                    entry["detail"] = {
+                        "tex": layer,
+                        "st": [round(st[0] * uvm[0], 6), round(st[1] * uvm[1], 6), st[2], st[3]],
+                        "intensity": round(fl.get("_OcclusionDetailIntensity", 1.0), 5),
+                        "before_emission": "OCCLUSION_BEFORE_EMISSION" in kws,
+                        "additive": secondary and uv_random,
+                    }
         emission = material_emission(scene, mat, kws, fl, col, light_entries)
+        if emission is not None and emission["mode"] == 1 and additive and "SECONDARY_UVS_EMISSION" in kws:
+            emission["st"] = add_offset(emission["st"])
+            emission["additive"] = uv_random
         if emission is not None:
             entry["emission"] = emission
         # Smoothness reduced where the normal changes fast (less flickering reflections).
@@ -3709,6 +3763,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     spectro_renderers = spectrogram_renderers(scene)
     color_arrays = color_array_renderers(scene)
     packing_ids = mesh_packing_ids(scene)
+    uv_randoms = uv_random_groups(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
@@ -3859,7 +3914,10 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                 entry["emissive"] = emissive
                 entry["lights"] = []
             else:
-                mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights])
+                mat = material_entry(scene, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in node_lights],
+                                     uv_random=(mr["__file"].name, mr["__path_id"]) in uv_randoms)
+                if any((mat.get(k) or {}).get("additive") for k in ("detail", "emission")):
+                    entry["uv_random"] = uv_randoms[(mr["__file"].name, mr["__path_id"])]
                 if "spectrogram" in mat:
                     # Data index: -1 the array (Spectrogram), >= 0 one value (SpectrogramRow), -2 not
                     # driven by a spectrogram (the values stay 0).

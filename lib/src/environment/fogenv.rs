@@ -297,6 +297,11 @@ impl SurfaceMat {
             None => ([-1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]),
         };
 
+        let (detail, detail_st) = match &mat.detail {
+            Some(detail) => ([detail.tex as f32, detail.intensity, if detail.before_emission { 1.0 } else { 0.0 }, 0.0], detail.st),
+            None => ([-1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]),
+        };
+
         // Static parameters, the emission is added below.
 
         let mut lit = EnvLitParam {
@@ -308,6 +313,8 @@ impl SurfaceMat {
             probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
             dirt,
             dirt_st,
+            detail,
+            detail_st,
             emission_st: [1.0, 1.0, 0.0, 0.0],
             antiflicker: mat.antiflicker.map_or([0.0; 4], |a| [a[0], a[1], a[2], 0.0]),
             distortion: [-1.0, 0.0, 0.0, 0.0],
@@ -769,6 +776,22 @@ mod tests {
     fn surface(json: &str) -> SurfaceMat {
         let mat: PackMat = serde_json::from_str(json).expect("material");
         SurfaceMat::new(&mat, &|_| None, BakedAvail::default(), [1.0, 1.0, 0.0, 0.0])
+    }
+
+    #[test]
+    fn additive_uv_offset() {
+        let mut mat: PackMat = serde_json::from_str(r#"{"color": [1, 1, 1],
+            "detail": {"tex": 1, "st": [0.75, 2, 0.33, 0], "additive": true, "before_emission": true},
+            "emission": {"mode": 1, "tex": 3, "color": [1, 0, 0, 1], "st": [0.75, 2, 0.33, 0]}}"#).expect("material");
+        mat.add_uv_offset([10.0, 0.0]);
+        let s = SurfaceMat::new(&mat, &|_| None, BakedAvail::default(), [1.0, 1.0, 0.0, 0.0]);
+
+        // 0.33 + 10 * 0.75 = 7.83; not for the emission.
+        assert!((s.lit.detail_st[2] - 0.83).abs() < 1e-5);
+        assert_eq!(s.lit.detail_st[3], 0.0);
+        assert_eq!(s.lit.detail, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(s.lit.emission_st, [0.75, 2.0, 0.33, 0.0]);
+        assert_ne!(s.lit.get_variant() & 1 << 19, 0);
     }
 
     #[test]

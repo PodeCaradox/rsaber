@@ -4,6 +4,8 @@
 // TrackLaneRingsManager, TrackLaneRingsRotationEffect(Spawner), TrackLaneRingsPositionStepEffectSpawner)
 // and are simulated frame by frame like there.
 
+use std::array;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3, Zero};
@@ -1156,9 +1158,23 @@ impl EnvRuntime {
             Box::from([])
         };
 
+        let mut uv_offsets: HashMap<u32, [f32; 2]> = HashMap::new(); // Per group of PackUvRandom
+
         let renderers = if !pack.meshes.is_empty() {
             Box::from_iter(pack.renderers.iter().filter(|renderer| renderer.emissive.is_none()).map(|renderer| {
-                let model = create_surface(model_reg, &mesh_data, renderer.mesh, renderer.mat.as_ref(), &get_slot, baked, renderer.lightmap_st);
+                // Random offset of the secondary texture coordinates.
+                let mat_opt = match (&renderer.uv_random, &renderer.mat) {
+                    (Some(random), Some(mat)) => {
+                        let offset = *uv_offsets.entry(random.group).or_insert_with(|| array::from_fn(|i| {
+                            random.min[i] + (random.max[i] - random.min[i]) * rand::random::<f32>()
+                        }));
+                        let mut mat = mat.clone();
+                        mat.add_uv_offset(offset);
+                        Some(mat)
+                    },
+                    _ => renderer.mat.clone(),
+                };
+                let model = create_surface(model_reg, &mesh_data, renderer.mesh, mat_opt.as_ref(), &get_slot, baked, renderer.lightmap_st);
 
                 let scale = to_vec(&renderer.scale);
                 let rot = to_quat(&renderer.rot);

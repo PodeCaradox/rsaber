@@ -59,6 +59,7 @@ const VARIANT_GRADIENT: u32 = 0x8000u;
 const VARIANT_SPECTRO: u32 = 0x10000u;
 const VARIANT_DISPLACEMENT_MASK: u32 = 0x20000u;
 const VARIANT_FLIPBOOK: u32 = 0x40000u;
+const VARIANT_DETAIL: u32 = 0x80000u;
 
 // Input
 
@@ -117,6 +118,8 @@ struct Surface {
     disp_mask: vec4<f32>, // displacement mask: texture layer (-1: none, -2: 3D noise), multiplier, offset, unused
     disp_mask_st: vec4<f32>, // uv1; 3D noise: offset, scale
     disp_mask_speed: vec4<f32>, // uv per 20 s; 3D noise: panning per 10 s
+    detail: vec4<f32>, // occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, unused
+    detail_st: vec4<f32>,
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -171,6 +174,7 @@ struct VertexOut {
     @location(10) @interpolate(flat) fx: vec4<f32>,
     @location(11) @interpolate(flat) fx_slots: u32,
     @location(12) @interpolate(flat) fx_extra: vec2<f32>, // 5th value, its FX_*
+    @location(13) @interpolate(flat) detail_intensity: f32,
 }
 
 // Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
@@ -266,6 +270,10 @@ fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, 
     out.fx = in.fx;
     out.fx_slots = in.fx_slots;
     out.fx_extra = vec2<f32>(in.fx2.x, f32(in.fx_slots2 & 0xffu));
+    out.detail_intensity = 0.0;
+    if variant_has(VARIANT_DETAIL, surfaces[in.surface].detail.x >= 0.0) {
+        out.detail_intensity = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DETAIL_INTENSITY, surfaces[in.surface].detail.y);
+    }
 
     return out;
 }
@@ -285,6 +293,7 @@ const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
 const FX_DISPLACEMENT_STRENGTH: u32 = 11u; // Vertex shader only.
 const FX_DISTORTION_STRENGTH: u32 = 12u;
 const FX_DISPLACEMENT_AXIS_X: u32 = 13u; // Vertex shader only, also 14 (y), 15 (z).
+const FX_DETAIL_INTENSITY: u32 = 16u; // Read in the vertex shader.
 
 // Surface fields that float FX events can set (all are emission parameters).
 struct FxFields {
@@ -506,6 +515,20 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         color += specular * mix(vec3<f32>(0.04), base, metallic) * specular_intensity;
     }
 
+    // Detail texture of the occlusion (OCCLUSION_DETAIL, OCCLUSION_BEFORE_EMISSION).
+
+    var detail_after = 1.0;
+    if variant_has(VARIANT_DETAIL, (*surf).detail.x >= 0.0) {
+        let uv = in.uv0 * (*surf).detail_st.xy + (*surf).detail_st.zw;
+        let detail = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).detail.x + 0.5), uv0_dx * (*surf).detail_st.xy, uv0_dy * (*surf).detail_st.xy).r;
+        let factor = 1.0 + in.detail_intensity * (detail - 1.0);
+        if (*surf).detail.z > 0.5 {
+            color *= factor;
+        } else {
+            detail_after = factor;
+        }
+    }
+
     // Emission (Beat Saber: Custom/SimpleLit). The emission (2 channels) of the source (emission
     // texture or 3D noise), distorted, masked and times the brightness, gives the color (or the
     // coordinate in a gradient texture), times _EmissionTexColor (premultiplied by its alpha).
@@ -595,6 +618,9 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     // Dirt texture.
 
+    if variant_has(VARIANT_DETAIL, (*surf).detail.x >= 0.0) {
+        color *= detail_after;
+    }
     if variant_has(VARIANT_DIRT, (*surf).dirt.x >= 0.0) {
         let uv = in.uv0 * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
         let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), uv0_dx * (*surf).dirt_st.xy, uv0_dy * (*surf).dirt_st.xy).r;
