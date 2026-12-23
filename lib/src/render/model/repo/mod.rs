@@ -41,6 +41,9 @@ pub use floor::*;
 
 mod fogring;
 pub use fogring::*;
+mod envfire;
+pub use envfire::*;
+
 mod menusmoke;
 pub use menusmoke::*;
 

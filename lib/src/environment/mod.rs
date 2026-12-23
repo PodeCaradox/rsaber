@@ -14,6 +14,7 @@ mod collision;
 mod songaudio;
 pub use songaudio::{SongAudio, SongAudioAction};
 mod evswitch;
+mod fire;
 mod fogenv;
 pub use fogenv::gamma_to_linear;
 mod fx;

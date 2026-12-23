@@ -57,6 +57,7 @@ const VARIANT_MASK: u32 = 0x2000u;
 const VARIANT_MASK2: u32 = 0x4000u;
 const VARIANT_GRADIENT: u32 = 0x8000u;
 const VARIANT_SPECTRO: u32 = 0x10000u;
+const VARIANT_PRIVATE_LIGHT: u32 = 0x20000u;
 
 // Input
 
@@ -88,7 +89,7 @@ struct Surface {
     fog: vec4<f32>, // start offset, scale, height scale, height offset
     lightmap_st: vec4<f32>,
     probe: vec4<f32>, // box projection size offset, reflection probe intensity
-    probe2: vec4<f32>, // box projection position offset
+    probe2: vec4<f32>, // box projection position offset, private point light (1 = on)
     dirt: vec4<f32>, // texture layer (< 0: none), intensity
     dirt_st: vec4<f32>,
     emission: vec4<f32>, // mode, texture layer, brightness, fog suppression
@@ -386,6 +387,13 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         sp *= sp;
         sp *= sp;
         specular += sp * light_color * falloff;
+    }
+
+    // PRIVATE_POINT_LIGHT: position in fx (world), color in emission (surfaces without emission).
+    if variant_has(VARIANT_PRIVATE_LIGHT, (*surf).probe2.w > 0.5) {
+        let to_light = in.fx.xyz - in.world_pos;
+        let d2 = max(dot(to_light, to_light), 1.0e-5);
+        diffuse += max(dot(n, to_light) * inverseSqrt(d2), 0.0) / d2 * in.emission.rgb;
     }
 
     specular *= k;

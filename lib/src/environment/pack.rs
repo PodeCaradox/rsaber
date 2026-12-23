@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
-use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, TexData};
+use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, FireTexture, TexData};
 
 pub const PACK_FORMAT: u32 = 1;
 const PACK_BIN_FILE: &str = "env.bin";
@@ -114,6 +114,92 @@ pub struct Pack {
     pub reflections: Vec<PackReflection>, // Lasers reflected by colliders.
     #[serde(default)]
     pub song_audio: Option<PackSongAudio>, // EnvironmentStartEndSongAudioEffect (see songaudio.rs).
+    #[serde(default)]
+    pub fires: Vec<PackFire>, // BurstFireEffect, ContinuousFireEffect (see fire.rs).
+    #[serde(default)]
+    pub fire_mats: Vec<PackFireMat>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum PackFireKind {
+    Burst,
+    Continuous,
+}
+
+#[derive(Deserialize)]
+pub struct PackFire {
+    pub kind: PackFireKind,
+    pub group: i32, // Light group and element whose color events start the fire.
+    pub element: i32,
+    pub renderers: Vec<PackFireRenderer>,
+    pub fade_out: f32, // [s]
+    #[serde(default)]
+    pub fade_in: f32, // [s], continuous only
+    #[serde(default)]
+    pub sustain: f32, // [s], continuous only
+    pub curve: Vec<[f32; 4]>, // Alpha of the flipbook (see animcurve.rs).
+    pub bloom_curve: Vec<[f32; 4]>, // Alpha of the light.
+    #[serde(default)]
+    pub light: Option<PackFireLight>,
+    #[serde(default)]
+    pub lit: Option<PackFireLit>,
+}
+
+#[derive(Deserialize)]
+pub struct PackFireRenderer {
+    pub mesh: u32,
+    pub mat: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    #[serde(default = "minus_one")]
+    pub group: i32,
+    #[serde(default = "minus_one")]
+    pub anim: i32,
+}
+
+// The light id that gets the color of the fire (FireEffect._customLightColorContribution).
+#[derive(Deserialize)]
+pub struct PackFireLight {
+    pub id: i32,
+    pub color: [f32; 3], // sRGB
+}
+
+// Surfaces lit by the fire: emission (_EmissionTexColor) or private point light (PackMat::private_light).
+#[derive(Deserialize)]
+pub struct PackFireLit {
+    pub renderers: Vec<u32>,
+    pub emission: bool,
+    pub color: [f32; 4], // sRGB (HDR)
+}
+
+#[derive(Deserialize)]
+pub struct PackFireMat {
+    pub tex: String,
+    pub rows_main: u32, // Rows of the flipbook and of the color gradient above it.
+    pub rows_gradient: u32,
+    pub cols: f32,
+    pub rows: f32,
+    pub nonloop: f32,
+    pub speed: f32,
+    pub alpha_mul: f32,
+    pub intensity: f32,
+    pub gradient: [f32; 2], // Position, panning speed
+    #[serde(default)]
+    pub blend: bool,
+    #[serde(default)]
+    pub vertex_alpha: bool,
+    #[serde(default)]
+    pub square_alpha: bool,
+    #[serde(default)]
+    pub billboard_y: bool,
+    #[serde(default)]
+    pub white_boost: f32,
+    #[serde(default)]
+    pub time_offset: f32,
+    #[serde(default)]
+    pub dissolve: Option<[f32; 6]>, // Axis, offset, gradient width, inverted
 }
 
 // Objects switched by the classic events of the map (Beat Saber: GameObjectIntSwitchEventEffect,
@@ -769,6 +855,10 @@ pub struct PackMat {
     // distance offset, distance scale, strength.
     #[serde(default)]
     pub antiflicker: Option<[f32; 3]>,
+    // Beat Saber: PRIVATE_POINT_LIGHT with POINT_LIGHT_IS_LOCAL, the color is set by a fire:
+    // position in the space of the renderer, intensity. Only surfaces without emission.
+    #[serde(default)]
+    pub private_light: Option<[f32; 4]>,
     // Spectrogram (Beat Saber: Custom/Spectrogram), see PackSpectrogram.
     #[serde(default)]
     pub spectrogram: Option<PackSpectrogram>,
@@ -1582,6 +1672,7 @@ pub struct PackData {
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
     pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
+    pub fire_textures: Vec<Option<FireTexture>>, // [fire material index]
 }
 
 // Triangles of the mesh colliders ("RCL1", count, 9 f32 per triangle, see the importer).
@@ -1743,6 +1834,14 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         }
     }
 
+    let fires_valid = pack.fires.iter().all(|fire| {
+        fire.renderers.iter().all(|renderer| (renderer.mesh as usize) < pack.meshes.len() && (renderer.mat as usize) < pack.fire_mats.len() && renderer.anim < anim_len as i32)
+            && fire.lit.as_ref().is_none_or(|lit| lit.renderers.iter().all(|renderer| *renderer < renderer_len))
+    }) && pack.fire_mats.iter().all(|mat| mat.cols >= 1.0 && mat.rows >= 1.0 && mat.rows_main >= 1 && mat.rows_gradient >= 1);
+    if !fires_valid {
+        return Err("Environment fire is invalid".to_string());
+    }
+
     if pack.material_light_mixes.iter().any(|mix| mix.renderers.iter().any(|renderer| *renderer >= renderer_len)) {
         return Err("Environment material light is invalid".to_string());
     }
@@ -1797,6 +1896,8 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
+    let fire_textures = pack.fire_mats.iter().map(|mat| Some(&mat.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)))).collect();
+
     // Mesh colliders refer to the triangles of colliders.bin (without it they have no triangles;
     // they are kept, the float FX targets refer to the colliders by index).
     let collider_tris = if pack.colliders.iter().any(|collider| collider.kind == PackColliderKind::Mesh) {
@@ -1843,6 +1944,32 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         tex_particle_textures,
         collider_tris,
         song_clips,
+        fire_textures,
+    })
+}
+
+// RGBA texture file ("RTX5", see the importer): width, height, mip count, linear RGBA8 data of all
+// mip levels.
+fn load_tex_rgba(path: &Path) -> Option<FireTexture> {
+    let bin = fs::read(path).ok()?;
+    if bin.len() < 16 || &bin[0..4] != b"RTX5" {
+        return None;
+    }
+
+    let width = u32::from_le_bytes(bin[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(bin[8..12].try_into().ok()?);
+    let mip_count = u32::from_le_bytes(bin[12..16].try_into().ok()?);
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) || mip_count == 0 || mip_count > 32 - width.max(height).leading_zeros() {
+        return None;
+    }
+
+    let len: usize = (0..mip_count).map(|mip| (width >> mip).max(1) as usize * (height >> mip).max(1) as usize * 4).sum();
+    let data = bin[16..].to_vec();
+    (data.len() == len).then_some(FireTexture {
+        width,
+        height,
+        mip_count,
+        data,
     })
 }
 
@@ -1868,6 +1995,21 @@ pub fn load_tex_r8(path: &Path) -> Option<TexData> {
         mip_count,
         data,
     })
+}
+
+#[cfg(test)]
+mod fire_tests {
+    use super::*;
+
+    #[test]
+    fn fire_of_the_importer() {
+        let fire: PackFire = serde_json::from_str(r#"{"kind": "continuous", "group": 38, "element": 0, "renderers": [{"mesh": 11, "mat": 1, "pos": [0, 0, 4.7], "rot": [0, 0, 0, 1], "scale": [12.5, 12.5, 10], "anim": 572}], "fade_in": 0.3, "fade_out": 0.4, "sustain": 2.0, "curve": [[0, 1, 0, 0]], "bloom_curve": [[0, 0, 1.9, 1.9]], "light": {"id": 376, "color": [1, 0.3, 0]}, "lit": {"renderers": [212], "emission": true, "color": [3, 1, 0, 1]}}"#).unwrap();
+        assert_eq!(fire.kind, PackFireKind::Continuous);
+        assert_eq!((fire.renderers[0].anim, fire.renderers[0].group), (572, -1));
+
+        let mat: PackFireMat = serde_json::from_str(r#"{"tex": "fire_0.tex", "rows_main": 1024, "rows_gradient": 64, "cols": 16.0, "rows": 4.0, "nonloop": 31.5, "speed": 12.0, "alpha_mul": 1.0, "intensity": 1.0, "gradient": [0.5, 0.0], "blend": true, "vertex_alpha": true, "square_alpha": true, "billboard_y": false, "white_boost": 0.0, "time_offset": 0.0, "dissolve": [0.0, 0.0, 1.0, 0.0, 1.0, 1.0]}"#).unwrap();
+        assert!(mat.dissolve.is_some() && mat.blend);
+    }
 }
 
 #[cfg(test)]

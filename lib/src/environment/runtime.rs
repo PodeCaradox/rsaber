@@ -12,17 +12,18 @@ use crate::environment::carphys::{self, CarPose, CarSim, MovementSim};
 use crate::animcurve::{self, Key};
 use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs, reflect};
 use crate::environment::evswitch::EventSwitches;
-use crate::environment::fogenv::{BakedAvail, FogEnv, Prepass, SurfaceMat};
+use crate::environment::fire::{FireEffect, FireKind, FireState, Flipbook, billboard_up};
+use crate::environment::fogenv::{self, BakedAvail, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
-use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
+use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::PackParticleDriver;
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, EnvFire, EnvFireParam, FireData, FireLook, FirePart, FireTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -71,6 +72,16 @@ impl Surface {
         }
     }
 
+    // Private point light (PackMat::private_light): world position, linear color.
+    fn set_private_light(&self, pos: &Vector3<f32>, color: &[f32; 3]) {
+        if let Surface::Lit(model, _) = self {
+            model.set_fx(0, pos.x);
+            model.set_fx(1, pos.y);
+            model.set_fx(2, pos.z);
+            model.set_emission(&[color[0], color[1], color[2], 1.0]);
+        }
+    }
+
     // Material properties set by float FX events (only lit surfaces, see FxState).
     fn set_fx(&self, props: &[u32; 4], values: &[Option<f32>; 4]) {
         if let Surface::Lit(model, _) = self {
@@ -106,6 +117,177 @@ struct RendererInst {
     pos: Vector3<f32>,
     group_opt: Option<usize>,
     anim_opt: Option<usize>, // Transform is relative to this animated node.
+}
+
+// Fire (see fire.rs).
+struct FireInst {
+    effect: FireEffect,
+    renderers: Box<[FireRenderer]>,
+    light_opt: Option<(usize, [f32; 3])>, // (slot index, linear color)
+    lit_opt: Option<FireLit>,
+}
+
+struct FireRenderer {
+    model: Rc<EnvFire>,
+    mat: Rc<FireMat>,
+    scale: Vector3<f32>,
+    rot: Quaternion<f32>,
+    pos: Vector3<f32>,
+    group_opt: Option<usize>,
+    anim_opt: Option<usize>,
+}
+
+struct FireLit {
+    renderers: Box<[(usize, Option<(Vector3<f32>, f32)>)]>, // (renderer, private point light: world position, intensity), None: emission
+    color: [f32; 4], // Gamma
+}
+
+struct FireMat {
+    flipbook: Flipbook,
+    split: f32, // Part of the texture height with the flipbook, the rest is the color gradient.
+    half_texel: f32, // of the gradient (in its v)
+    gradient: [f32; 2],
+    alpha_mul: f32,
+    intensity: f32,
+    white_boost: f32,
+    time_offset: f32,
+    flags: u32,
+    dissolve: [f32; 4],
+    billboard_y: bool,
+}
+
+impl FireMat {
+    fn new(mat: &PackFireMat) -> Self {
+        let mut flags = 0;
+        if mat.vertex_alpha {
+            flags |= FIRE_VERTEX_ALPHA;
+        }
+        if mat.square_alpha {
+            flags |= FIRE_SQUARE_ALPHA;
+        }
+
+        Self {
+            flipbook: Flipbook { cols: mat.cols, rows: mat.rows, nonloop: mat.nonloop, speed: mat.speed, blend: mat.blend },
+            split: mat.rows_main as f32 / (mat.rows_main + mat.rows_gradient) as f32,
+            half_texel: 0.5 / mat.rows_gradient as f32,
+            gradient: mat.gradient,
+            alpha_mul: mat.alpha_mul,
+            intensity: mat.intensity,
+            white_boost: mat.white_boost,
+            time_offset: mat.time_offset,
+            flags,
+            // saturate((dot(pos, axis) - offset) * sign * width + 0.5)
+            dissolve: match mat.dissolve {
+                Some([x, y, z, offset, width, invert]) => {
+                    let k = if invert > 0.5 { -width } else { width };
+                    let axis = Vector3::new(x, y, z) / Vector3::new(x, y, z).magnitude().max(1.0e-6);
+                    [axis.x * k, axis.y * k, axis.z * k, 0.5 - offset * k]
+                },
+                None => [0.0, 0.0, 0.0, 1.0],
+            },
+            billboard_y: mat.billboard_y,
+        }
+    }
+
+    fn get_look(&self, state: &FireState, ts: f32) -> FireLook {
+        let (offset, weights) = self.flipbook.eval(ts + self.time_offset - state.start);
+        // _SongTime.x is the song time / 20.
+        let gradient = (self.gradient[0] + self.gradient[1] * (ts + self.time_offset) * 0.05).rem_euclid(1.0).clamp(self.half_texel, 1.0 - self.half_texel);
+
+        FireLook {
+            st: [1.0 / self.flipbook.cols, self.split / self.flipbook.rows, offset[0], offset[1] * self.split],
+            weights,
+            color: [self.intensity, self.intensity, self.intensity, state.alpha],
+            params: [self.alpha_mul, self.split + gradient * (1.0 - self.split), self.white_boost, self.flags as f32],
+            dissolve: self.dissolve,
+        }
+    }
+}
+
+// Mesh and texture data of the fires and the (mesh, material) of its parts, None without fires.
+fn create_fire_data(pack: &Pack, vertex_data: &[u8], index_data: &[u8], textures: Vec<Option<FireTexture>>) -> Option<(Rc<FireData>, Vec<(u32, u32)>)> {
+    const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
+
+    // Every material needs its texture.
+    let textures: Vec<FireTexture> = textures.into_iter().collect::<Option<Vec<_>>>()?;
+    let mut keys: Vec<(u32, u32)> = pack.fires.iter().flat_map(|fire| fire.renderers.iter().map(|renderer| (renderer.mesh, renderer.mat))).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<FirePart> = keys.iter().map(|(mesh, mat)| {
+        let mesh = &pack.meshes[*mesh as usize];
+        let (vertex_start, index_start) = (mesh.vertex_start as usize, mesh.index_start as usize);
+        FirePart {
+            vertex_data: vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec(),
+            index_data: index_data[index_start * 2..(index_start + mesh.index_count as usize) * 2].to_vec(),
+            texture: *mat as usize,
+        }
+    }).collect();
+
+    Some((Rc::new(FireData::new(&parts, textures)), keys))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn create_fires(
+    model_reg: &mut ModelRegistry,
+    pack: &Pack,
+    data: &Rc<FireData>,
+    parts: &[(u32, u32)],
+    group_events: &lightgroups::LightGroupEvents,
+    get_slot: &dyn Fn(i32) -> Option<usize>,
+    get_group: &dyn Fn(i32) -> Option<usize>,
+    fx_renderers: &[FxRenderer],
+    renderers: &[RendererInst],
+) -> Box<[FireInst]> {
+    let mats: Vec<Rc<FireMat>> = pack.fire_mats.iter().map(|mat| Rc::new(FireMat::new(mat))).collect();
+    let to_keys = |keys: &[[f32; 4]]| -> Box<[Key]> { keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect() };
+
+    Box::from_iter(pack.fires.iter().filter_map(|fire| {
+        // Without events the fire never burns.
+        let events = lightgroups::get_brightnesses(group_events.colors.get(&(fire.group, fire.element))?);
+        let kind = match fire.kind {
+            PackFireKind::Burst => FireKind::Burst { fade_out: fire.fade_out },
+            PackFireKind::Continuous => FireKind::Continuous { fade_in: fire.fade_in, fade_out: fire.fade_out, sustain: fire.sustain },
+        };
+
+        Some(FireInst {
+            effect: FireEffect::new(kind, to_keys(&fire.curve), to_keys(&fire.bloom_curve), &events),
+            renderers: Box::from_iter(fire.renderers.iter().filter_map(|renderer| {
+                let part = parts.binary_search(&(renderer.mesh, renderer.mat)).ok()?;
+                let model = model_reg.create(EnvFireParam::new(Rc::clone(data), part as u16));
+                model.set_visible(false);
+
+                Some(FireRenderer {
+                    model,
+                    mat: Rc::clone(&mats[renderer.mat as usize]),
+                    scale: to_vec(&renderer.scale),
+                    rot: to_quat(&renderer.rot),
+                    pos: to_vec(&renderer.pos),
+                    group_opt: get_group(renderer.group),
+                    anim_opt: usize::try_from(renderer.anim).ok(),
+                })
+            })),
+            light_opt: fire.light.as_ref().and_then(|light| get_slot(light.id).map(|slot| (slot, light.color.map(srgb_to_linear)))),
+            lit_opt: fire.lit.as_ref().map(|lit| FireLit {
+                renderers: Box::from_iter(lit.renderers.iter().filter_map(|pack_index| {
+                    let Some(FxRenderer::Lit(index)) = fx_renderers.get(*pack_index as usize) else {
+                        return None;
+                    };
+                    if lit.emission {
+                        return Some((*index, None));
+                    }
+                    let private_light = pack.renderers[*pack_index as usize].mat.as_ref().filter(|mat| mat.emission.is_none())?.private_light?;
+                    let renderer = &renderers[*index];
+                    let pos = renderer.pos + renderer.rot * Vector3::new(private_light[0], private_light[1], private_light[2]).mul_element_wise(renderer.scale);
+                    Some((*index, Some((pos, private_light[3]))))
+                })),
+                color: lit.color,
+            }),
+        })
+    }))
 }
 
 // Baked glow of a light tube (Beat Saber: TubeBloomPrePassLight._dynamic3SliceSprite), see
@@ -1013,6 +1195,7 @@ pub struct EnvRuntime {
     unlit_spectros: Box<[UnlitSpectroInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
+    fires: Box<[FireInst]>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
     reflections: Box<[ReflectInst]>,
     reflect_values: Box<[Option<f32>]>, // Start value of the ColliderEventEffect per collider
@@ -1101,13 +1284,17 @@ impl EnvRuntime {
             PackParticleDriver::Event { .. } => Vec::new(),
         });
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
-            .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id))).collect();
+            .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id)))
+            .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id))).collect();
         slots.sort_unstable();
         slots.dedup();
 
         let get_slot = |light_id: i32| slots.binary_search(&light_id).ok();
         let get_group = |group: i32| usize::try_from(group).ok().filter(|group| *group < pack.groups.len());
         let get_lights = |lights: &[(i32, f32)]| -> Box<[(usize, f32)]> { Box::from_iter(lights.iter().filter_map(|(light_id, weight)| get_slot(*light_id).map(|slot| (slot, *weight)))) };
+
+        // The fires need the vertexes of their meshes.
+        let fire_data_opt = if fog_opt.is_some() { create_fire_data(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures) } else { None };
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
 
@@ -1462,6 +1649,9 @@ impl EnvRuntime {
             })
         }));
 
+        // Fires (Pyro, Metallica), started by the color events of their light group element.
+        let fires = fire_data_opt.map_or_else(|| Box::from([]), |(data, parts)| create_fires(model_reg, &pack, &data, &parts, &group_events, &get_slot, &get_group, &fx_renderers, &renderers));
+
         // Objects switched by events (Beat Saber removes the events without effects).
         let switch_events: Vec<(f32, i32, i32)> = if matches!(effects, EnvEffects::None) {
             Vec::new()
@@ -1591,6 +1781,7 @@ impl EnvRuntime {
             unlit_spectros,
             sprite_lights,
             flicker_opt,
+            fires,
             colliders_opt,
             reflections,
             reflect_values,
@@ -1867,6 +2058,14 @@ impl EnvRuntime {
                 if let Some(state) = state_opt {
                     self.states[*slot] = state;
                 }
+            }
+        }
+
+        // Fires: their light gets the color of the fire (FireEffect.NotifyAlphaWasChanged).
+        let fire_states: Vec<Option<FireState>> = self.fires.iter().map(|fire| fire.effect.eval(ts)).collect();
+        for (fire, state_opt) in self.fires.iter().zip(fire_states.iter()) {
+            if let Some((slot, color)) = &fire.light_opt {
+                self.states[*slot] = [color[0], color[1], color[2], state_opt.map_or(0.0, |state| state.light)];
             }
         }
 
@@ -2214,6 +2413,8 @@ impl EnvRuntime {
             }
         }
 
+        self.update_fires(&fire_states, ts);
+
         // Rings (interpolated between the fixed steps).
 
         let factor = (self.fixed_time / FIXED_DT).clamp(0.0, 1.0);
@@ -2263,6 +2464,51 @@ impl EnvRuntime {
                 system.set_start_color(event.particle_color);
             }
             system.update(dt, &mut || rng.value(), &self.eye, eye_rot_opt.as_ref());
+        }
+    }
+
+    fn update_fires(&self, fire_states: &[Option<FireState>], ts: f32) {
+        for (fire, state_opt) in self.fires.iter().zip(fire_states.iter()) {
+            for renderer in fire.renderers.iter() {
+                let Some(state) = state_opt.filter(|state| state.alpha > 0.0) else {
+                    renderer.model.set_visible(false);
+                    continue;
+                };
+
+                let (scale, mut rot, pos) = if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
+                    anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos)
+                } else if let Some(group) = renderer.group_opt {
+                    let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
+                    (renderer.scale, rot, pos)
+                } else {
+                    (renderer.scale, renderer.rot, renderer.pos)
+                };
+
+                if renderer.mat.billboard_y {
+                    // The turn is before the scale; the flames have the same scale in x and y.
+                    let eye = rot.conjugate() * (self.eye - pos);
+                    let (cos, sin) = billboard_up([eye.x / scale.x, eye.y / scale.y]);
+                    rot = rot * Quaternion::from_angle_z(Rad(sin.atan2(cos)));
+                }
+
+                renderer.model.set(&renderer.mat.get_look(&state, ts), &scale, &rot, &pos);
+                renderer.model.set_visible(true);
+            }
+
+            // _PrivatePointLightColor or _EmissionTexColor: the color (gamma) times the alpha. The
+            // emission of a surface can also be set by a light while the fire is off.
+            if let Some(lit) = &fire.lit_opt {
+                let light = state_opt.map_or(0.0, |state| state.light);
+                let c = [0, 1, 2].map(|i| fogenv::gamma_to_linear((lit.color[i] * light).max(0.0)));
+
+                for (index, pos) in lit.renderers.iter() {
+                    match pos {
+                        Some((pos, intensity)) => self.renderers[*index].model.set_private_light(pos, &c.map(|v| v * intensity)),
+                        None if state_opt.is_some() => self.renderers[*index].model.set_emission(&[c[0], c[1], c[2], lit.color[3] * light]),
+                        None => (),
+                    }
+                }
+            }
         }
     }
 

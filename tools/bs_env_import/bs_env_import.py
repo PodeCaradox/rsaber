@@ -2753,6 +2753,193 @@ def _sub_emitter_parent(scene, n, ps):
     return emitter
 
 
+def _fire_texture(env, mat, pack_dir, index):
+    """Flipbook texture of a fire material, written as "RTX5" (RGBA8, linear, all mip levels):
+    the _MainTex (frames in the channels R, G, B, A of each cell) on top of the _ColorGradient,
+    stacked in v. The gradient takes the rows h .. h + g (g = h / 16, at least 4), so the mip levels
+    stay apart (see pn_fire.wgsl). Returns (file, main rows, gradient rows) or None."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    tex = _tex_env(mat, "_MainTex")
+    if tex is None:
+        return None
+    rgba = _texture_rgba(env, tex)
+    if rgba is None:
+        img = _texture_rgba_image(env, tex)
+        if img is None:
+            return None
+        rgba = (img.width, img.height, img.tobytes())
+    w, h, data = rgba
+    img = Image.frombytes("RGBA", (w, h), data)
+    if max(w, h) > 2048:
+        k = 2048.0 / max(w, h)
+        w, h = max(1, int(w * k)), max(1, int(h * k))
+        img = img.resize((w, h), Image.BOX)
+    if tex.get("m_ColorSpace", 1) == 1:
+        # sRGB texture: Unity samples rgb converted to linear (alpha unchanged).
+        lut = [int(round(255.0 * (((i / 255.0) / 12.92) if i / 255.0 <= 0.04045 else ((i / 255.0 + 0.055) / 1.055) ** 2.4))) for i in range(256)]
+        r, g, b, a = img.split()
+        img = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), a))
+
+    g_rows = max(4, h // 16)
+    grad = Image.new("RGBA", (w, g_rows), (255, 255, 255, 255))
+    gtex = _tex_env(mat, "_ColorGradient")
+    if gtex is not None:
+        gimg = _texture_rgba_image(env, gtex)
+        if gimg is not None:
+            if gtex.get("m_ColorSpace", 1) == 1:
+                lut = [int(round(255.0 * (((i / 255.0) / 12.92) if i / 255.0 <= 0.04045 else ((i / 255.0 + 0.055) / 1.055) ** 2.4))) for i in range(256)]
+                r, gg, b, a = gimg.split()
+                gimg = Image.merge("RGBA", (r.point(lut), gg.point(lut), b.point(lut), a))
+            grad = gimg.resize((w, g_rows), Image.BILINEAR)
+
+    comp = Image.new("RGBA", (w, h + g_rows))
+    comp.paste(img, (0, 0))  # Rows as stored by Unity: v = 0 is the first row.
+    comp.paste(grad, (0, h))
+
+    levels = [comp.tobytes()]
+    mw, mh = comp.width, comp.height
+    cur = comp
+    while mw > 1 or mh > 1:
+        mw, mh = max(1, mw // 2), max(1, mh // 2)
+        cur = cur.resize((mw, mh), Image.BOX)
+        levels.append(cur.tobytes())
+    name = "fire_{}.tex".format(index)
+    with open(os.path.join(pack_dir, name), "wb") as f:
+        f.write(b"RTX5" + struct.pack("<3I", comp.width, comp.height, len(levels)))
+        for level in levels:
+            f.write(level)
+    return name, h, g_rows
+
+
+def _node_material(node):
+    """First material of the MeshRenderer of a node, None without it."""
+    mr = next((c for cn, c in node.comps if cn == CLASS_MESHRENDERER), None)
+    if mr is None:
+        return None
+    return next((m for m in (mr["__file"].deref(ref) for ref in mr.get("m_Materials", [])) if m is not None), None)
+
+
+def export_fire_effects(scene, store, pack_dir, renderers_out, renderer_nodes, anim_of, group_of):
+    """Fire of Pyro and Metallica (Beat Saber: BurstFireEffect, ContinuousFireEffect): flipbook
+    meshes (Custom/CustomParticles with TEXTURE_FLIPBOOK and _CUSTOM_TIME_SONG_TIME) started by the
+    color events of a light group element. The bloom renderers only draw into the bloom pre-pass
+    (off without post-processing); their curve drives the light with _lightId (fog, lightmap), the
+    private point light of the pipes (Pyro) and the emission of the lamps (Metallica).
+    Returns (fires, fire_mats)."""
+    fires, mats, mat_index = [], [], {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name not in ("BurstFireEffect", "ContinuousFireEffect") or not comp.get("m_Enabled", 1):
+                continue
+            ctl = comp["__file"].deref(comp.get("_flipBookPropertyBlockController"))
+            if ctl is None:
+                continue
+            renderers = []
+            for ref in ctl.get("_renderers", []):
+                mr = ctl["__file"].deref(ref)
+                rn = scene.node_of_pptr(ctl, ref)
+                if mr is None or rn is None:
+                    continue
+                mf = next((c for cn, c in rn.comps if cn == CLASS_MESHFILTER), None)
+                mesh = mf["__file"].deref(mf.get("m_Mesh")) if mf is not None else None
+                ms = [mr["__file"].deref(m) for m in mr.get("m_Materials", [])]
+                mat = next((m for m in ms if m is not None), None)
+                if mesh is None or mat is None or scene.shader_name(mat) != "Custom/CustomParticles":
+                    continue
+                kws = material_keywords(mat)
+                if "TEXTURE_FLIPBOOK" not in kws:
+                    print("  {}: fire material {} without TEXTURE_FLIPBOOK not supported".format(scene.sf.name, mat.get("m_Name")))
+                    continue
+                key = (mat["__file"].name, mat["__path_id"])
+                if key not in mat_index:
+                    tex = _fire_texture(scene.env, mat, pack_dir, len(mats))
+                    if tex is None:
+                        print("  {}: texture of fire material {} not supported".format(scene.sf.name, mat.get("m_Name")))
+                        continue
+                    fl = {f["first"]: f["second"] for f in mat["m_SavedProperties"]["m_Floats"]}
+                    col = mat_props(mat, "m_Colors")
+                    entry = {  # _Color is set by the effect: (1, 1, 1, alpha).
+                        "tex": tex[0], "rows_main": tex[1], "rows_gradient": tex[2],
+                        "cols": fl.get("_FlipbookColumns", 1.0), "rows": fl.get("_FlipbookRows", 1.0),
+                        "nonloop": fl.get("_FlipbookNonloopableFrames", 0.0), "speed": fl.get("_FlipbookSpeed", 1.0),
+                        "alpha_mul": round(fl.get("_AlphaMultiplier", 1.0), 5), "intensity": round(fl.get("_Intensity", 1.0), 5),
+                        "gradient": [round(fl.get("_GradientPosition", 0.5), 5), round(fl.get("_GradientPanningSpeed", 0.0), 5)],
+                        "blend": "FLIPBOOK_BLENDING_OFF" not in kws,
+                        "vertex_alpha": "VERTEX_COLOR" in kws,
+                        "square_alpha": "SQUARE_ALPHA" in kws,
+                        "billboard_y": "_BILLBOARD_Y_AXIS" in kws,
+                        "white_boost": round(fl.get("_QuestWhiteboostMultiplier", 1.0), 5) if kws & {"_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT"} else 0.0,
+                        "time_offset": round(fl.get("_TimeOffset", 0.0), 5),
+                    }
+                    if "DISSOLVE" in kws:
+                        ax = col.get("_DissolveAxisVector", {"r": 0.0, "g": 1.0, "b": 0.0})
+                        # Object space axis, Unity (x, y, z) -> rsaber (x, z, y) like the vertices.
+                        entry["dissolve"] = [ax["r"], ax["b"], ax["g"], fl.get("_DissolveOffset", 0.0),
+                                             fl.get("_DissolveGradientWidth", 1.0), 1.0 if fl.get("_InvertDissolve", 0.0) > 0.5 else 0.0]
+                    mat_index[key] = len(mats)
+                    mats.append(entry)
+                try:
+                    mesh_i = store.add(mesh)
+                except Exception as e:
+                    print("  Fire mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                    continue
+                if mesh_i is None:
+                    continue
+                entry = {"mesh": mesh_i, "mat": mat_index[key], "pos": to_rs_v(rn.pos), "rot": to_rs_q(rn.rot), "scale": to_rs_s(rn.scale)}
+                anim, rel = anim_of(rn)
+                if anim >= 0:
+                    entry.update(rs_trs(rel))
+                    entry["anim"] = anim
+                elif group_of(rn) >= 0:
+                    entry["group"] = group_of(rn)
+                renderers.append(entry)
+            if not renderers:
+                continue
+            burst = name == "BurstFireEffect"
+            fire = {"kind": "burst" if burst else "continuous", "group": comp.get("_groupId", -1), "element": comp.get("_elementId", -1),
+                    "renderers": renderers}
+            if burst:
+                fire["fade_out"] = round(comp.get("_fadeOutDuration", 1.0), 5)
+                fire["curve"] = _curve_keys(comp.get("_flipbookFadeOutCurve"))
+                fire["bloom_curve"] = _curve_keys(comp.get("_bloomFadeOutCurve"))
+            else:
+                fire["fade_in"] = round(comp.get("_fadeInDuration", 1.0), 5)
+                fire["fade_out"] = round(comp.get("_fadeOutDuration", 1.0), 5)
+                fire["sustain"] = round(comp.get("_sustainDuration", 1.0), 5)
+                fire["curve"] = _curve_keys(comp.get("_flipbookSustainCurve"))
+                fire["bloom_curve"] = _curve_keys(comp.get("_bloomSustainCurve"))
+            # FireEffect.NotifyAlphaWasChanged: the light gets the color with the alpha of the bloom.
+            light = comp["__file"].deref(comp.get("_customLightColorContribution"))
+            if comp.get("_contributeCustomLightColor") and light is not None and comp.get("_lightId", -1) >= 0:
+                c = light.get("_color", {})
+                fire["light"] = {"id": comp["_lightId"], "color": [round(c.get(k, 0.0), 5) for k in ("r", "g", "b")]}
+            # _PrivatePointLightColor or _EmissionTexColor of these renderers: color * alpha.
+            use_emission = bool(comp.get("_useEmissionColor"))
+            ctl = comp["__file"].deref(comp.get("_emissionTextureColorPropertyBlockController" if use_emission else "_privatePointLightPropertyBlockController"))
+            nodes = [scene.node_of_pptr(ctl, ref) for ref in ctl.get("_renderers", [])] if ctl is not None else []
+            lit = [i for i, n in enumerate(renderer_nodes) if any(n is t for t in nodes)]
+            if not use_emission:
+                # PRIVATE_POINT_LIGHT, POINT_LIGHT_IS_LOCAL: position in the space of the renderer.
+                for i in lit:
+                    m = _node_material(renderer_nodes[i])
+                    out = renderers_out[i].get("mat")
+                    if m is None or out is None or not {"PRIVATE_POINT_LIGHT", "POINT_LIGHT_IS_LOCAL"} <= set(material_keywords(m)):
+                        continue
+                    pos = mat_props(m, "m_Colors").get("_PrivatePointLightPosition", {})
+                    intensity = mat_props(m, "m_Floats").get("_PrivatePointLightIntensity", 1.0)
+                    out["private_light"] = to_rs_v((pos.get("r", 0.0), pos.get("g", 0.0), pos.get("b", 0.0))) + [round(intensity, 5)]
+            if lit:
+                c = comp.get("_pointLightColor", {})
+                fire["lit"] = {"renderers": lit, "emission": use_emission, "color": [round(c.get(k, 0.0), 5) for k in ("r", "g", "b", "a")]}
+            fires.append(fire)
+    return fires, mats
+
+
 def export_unlit_spectrograms(scene):
     """Spectrograms with Custom/UnlitSpectrogram (Interscope, LinkinPark): a transparent bar mask
     (disassembled: a = _Color.a where 1 - uv.y >= 1 - (_SpectrogramData[uv.x * 63] + 0.05) *
@@ -3684,6 +3871,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         with open(vfile) as f:
             version = f.read().strip()
 
+    fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
+
     pack = {
         "format": FORMAT,
         "name": scene_name,
@@ -3717,6 +3906,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     if colliders:
         pack["colliders"] = colliders
+    if fires:
+        pack["fires"] = fires
+        pack["fire_mats"] = fire_mats
 
     if env_size is not None:
         pack["size"] = env_size

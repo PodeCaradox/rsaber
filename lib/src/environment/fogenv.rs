@@ -305,7 +305,7 @@ impl SurfaceMat {
             fog: [mat.fog_start, mat.fog_scale, mat.fog_height_scale, mat.fog_height_offset],
             lightmap_st,
             probe: [mat.box_size_offset[0], mat.box_size_offset[1], mat.box_size_offset[2], mat.reflection],
-            probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], 0.0],
+            probe2: [mat.box_pos_offset[0], mat.box_pos_offset[1], mat.box_pos_offset[2], if mat.private_light.is_some() && mat.emission.is_none() { 1.0 } else { 0.0 }],
             dirt,
             dirt_st,
             emission_st: [1.0, 1.0, 0.0, 0.0],
