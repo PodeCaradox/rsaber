@@ -85,6 +85,8 @@ pub struct Pack {
     #[serde(default)]
     pub tex_particles: Vec<PackTexParticles>,
     #[serde(default)]
+    pub unlit_spectrograms: Vec<PackUnlitSpectrogram>,
+    #[serde(default)]
     pub vertex_ext: bool, // env.bin has texture coordinates and vertex colors after the indexes.
     #[serde(default)]
     pub baked: Option<PackBaked>,
@@ -557,6 +559,51 @@ pub struct PackTexParticles {
     #[serde(default)]
     pub frame: [f32; 2], // Random constant frame (0..1 over the whole sheet)
     pub driver: PackParticleDriver,
+    #[serde(default)]
+    pub max_size: f32, // ParticleSystemRenderer.maxParticleSize (part of the view height, 0: none)
+    #[serde(default)]
+    pub size_curve: Option<Vec<[f32; 4]>>, // Size over the lifetime (keys: time, value, in, out slope), quad x
+    #[serde(default)]
+    pub size_curve_y: Option<Vec<[f32; 4]>>, // Size over the lifetime, quad y (z of the quad's local space)
+    #[serde(default)]
+    pub emit_event: Option<i32>, // ParticleSystemContinuousEventEffect: event type that plays (1) or stops emitting
+    #[serde(default)]
+    pub dissolve: Option<[f32; 6]>, // DISSOLVE: axis (world), _DissolveOffset, _DissolveGradientWidth, sign
+    #[serde(default)]
+    pub height_fog: Option<[f32; 4]>, // HEIGHT_FOG (_FOGTYPE_ALPHA): _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset
+    #[serde(default)]
+    pub emitter: Option<PackEmitter>, // Parent of a birth sub emitter: the particles are emitted at its moving particles.
+}
+
+// Particle system whose particles are only emitters of a sub emitter (Unity: SubModule, type Birth):
+// they move (start speed in the shape's direction, noise) and the sub system emits at their position.
+#[derive(Deserialize, Clone)]
+pub struct PackEmitter {
+    pub shape: String,
+    pub matrix: [f32; 12],
+    #[serde(default = "one")]
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub thickness: f32,
+    pub rate: f32,
+    pub max: u32,
+    pub duration: f32,
+    #[serde(default)]
+    pub prewarm: bool,
+    pub life: [f32; 2],
+    pub speed: [f32; 2],
+    #[serde(default)]
+    pub noise: Option<[f32; 4]>, // NoiseModule: strength (min, max), frequency, scroll speed
+}
+
+// Spectrogram with Custom/UnlitSpectrogram (Interscope, LinkinPark): an alpha blended bar mask.
+// Each quad: [inner edge center (3), along the inner edge (3), inner to outer edge (3), uv.y of
+// the outer edge, data index]. A bar covers uv.y <= (value + 0.05) * scale (world, rsaber axes).
+#[derive(Deserialize, Clone)]
+pub struct PackUnlitSpectrogram {
+    pub color: [f32; 4], // _Color: rgb (linear), alpha
+    pub scale: f32, // _SpectrogramScale
+    pub quads: Vec<[f32; 11]>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -564,6 +611,17 @@ pub struct PackTexParticles {
 pub enum PackParticleDriver {
     // ParticleSystemLightWithId.ColorWasSet: the start color of all particles is the color of the light.
     Light { id: i32, intensity: f32, min_alpha: f32, set_color_only: bool },
+    // ParticleSystemLightWithIds (RuntimeLightWithIds.ProcessNewColorData): the colors of several
+    // lights, each with its intensity, mixed by max (mix 0) or add (mix 1).
+    Lights {
+        ids: Vec<(i32, f32)>,
+        mix: i32,
+        mul_alpha: bool,
+        intensity: f32,
+        max_intensity: f32,
+        min_alpha: f32,
+        set_color_only: bool,
+    },
     // ParticleSystemEventEffect: colors by the events of a classic light event type.
     Event {
         event: i32,

@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
-use cgmath::{InnerSpace, Matrix3, Quaternion, Vector3};
+use cgmath::{InnerSpace, Matrix3, Quaternion, Rad, Rotation3, Vector3};
 
-use crate::environment::pack::{PackParticleDriver, PackParticles, PackTexParticles};
+use crate::animcurve::{self, Key};
+use crate::environment::pack::{PackEmitter, PackFog, PackParticleDriver, PackParticles, PackTexParticles};
 use crate::render::model::{Billboard, BillboardParam, ModelRegistry, TexData, TexParticleDyn, create_tex_particle};
 
 const MAX_PARTICLES: u32 = 2000;
@@ -215,6 +216,9 @@ fn eval_keys<const N: usize>(keys: &[[f32; N]], t: f32, value: impl Fn(&[f32; N]
 // Unity modules: shape (sphere, hemisphere, box, rectangle), emission rate, start lifetime, speed,
 // size and rotation (random between two constants), color over the lifetime, velocity over the
 // lifetime (random constant per particle), texture sheet (random constant frame), prewarm.
+// Also: size over the lifetime (curve), horizontal billboards, the renderer's maximum particle size,
+// the material's DISSOLVE (faded along a world axis) and HEIGHT_FOG with _FOGTYPE_ALPHA, playing and
+// stopping the emission by an event (ParticleSystemContinuousEventEffect).
 pub struct TexParticleSystem {
     param: PackTexParticles,
     models: Box<[Rc<dyn TexParticleDyn>]>,
@@ -223,6 +227,147 @@ pub struct TexParticleSystem {
     emit_acc: f32,
     start_color: [f32; 4], // Current start color of all particles (linear rgb, alpha).
     rot: Quaternion<f32>,
+    size_x: Box<[Key]>, // Size over the lifetime (empty: 1).
+    size_y: Box<[Key]>,
+    emitting: bool,
+    fog: Option<PackFog>, // Bloom fog of the environment (for HEIGHT_FOG).
+    emitters: Vec<Emitter>, // Particles of the parent system (sub emitter), see PackEmitter.
+    emitter_acc: f32,
+    time: f32, // For the noise.
+}
+
+// Particle of the parent of a sub emitter.
+struct Emitter {
+    pos: Vector3<f32>,
+    vel: Vector3<f32>,
+    noise: f32, // Strength
+    age: f32,
+    life: f32,
+    acc: f32, // Emission of the sub system at this emitter.
+}
+
+// Position (shape space) and direction of an emitted particle (Unity's shapes, see PackTexParticles.shape).
+fn shape_sample(shape: &str, radius: f32, thickness: f32, random: &mut dyn FnMut() -> f32) -> (Vector3<f32>, Vector3<f32>) {
+    match shape {
+        "box" => (Vector3::new(random() - 0.5, random() - 0.5, random() - 0.5), Vector3::new(0.0, 0.0, 1.0)),
+        "rect" => (Vector3::new(random() - 0.5, random() - 0.5, 0.0), Vector3::new(0.0, 0.0, 1.0)),
+        shape => {
+            let dir = random_dir(random);
+            let inner = (1.0 - thickness.clamp(0.0, 1.0)).powi(3);
+            let r = radius * (inner + (1.0 - inner) * random()).cbrt();
+            let mut local = dir * r;
+            if shape == "hemisphere" {
+                local.z = local.z.abs();
+            }
+            (local, local / r.max(1e-6))
+        }
+    }
+}
+
+fn mat3x4(m: &[f32; 12], v: Vector3<f32>) -> Vector3<f32> {
+    Vector3::new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z)
+}
+
+// Smooth value noise in -1..1 (approximates Unity's noise module, which is not documented exactly).
+fn noise_hash(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ (z as u32).wrapping_mul(0xCB1A_B31F) ^ seed;
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5BD1_E995);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+fn value_noise(p: Vector3<f32>, seed: u32) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (ix, iy, iz) = (fx as i32, fy as i32, fz as i32);
+    let s = |v: f32| v * v * (3.0 - 2.0 * v);
+    let (u, v, w) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c = |dx: i32, dy: i32, dz: i32| noise_hash(ix + dx, iy + dy, iz + dz, seed);
+    l(l(l(c(0, 0, 0), c(1, 0, 0), u), l(c(0, 1, 0), c(1, 1, 0), u), v), l(l(c(0, 0, 1), c(1, 0, 1), u), l(c(0, 1, 1), c(1, 1, 1), u), v), w)
+}
+
+fn noise_vec(p: Vector3<f32>) -> Vector3<f32> {
+    Vector3::new(value_noise(p, 0x1234_5678), value_noise(p, 0x9ABC_DEF0), value_noise(p, 0x0F1E_2D3C))
+}
+
+// Tangent of half the vertical field of view, for the maximum particle size (a part of the view
+// height). Approximation of the Steam Frame's view (about 100 degrees).
+const VIEW_TAN_HALF: f32 = 1.19;
+
+fn curve_keys(keys: &Option<Vec<[f32; 4]>>) -> Box<[Key]> {
+    keys.as_ref().map_or_else(|| Box::from([]), |keys| keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])).collect())
+}
+
+fn eval_size(keys: &[Key], t: f32) -> f32 {
+    if keys.is_empty() { 1.0 } else { animcurve::eval(keys, t) }
+}
+
+// Beat Saber's RuntimeLightWithIds.ProcessNewColorData (ParticleSystemLightWithIds): the colors of
+// the lights with their intensities are mixed. colors: (color of the light (rgb, alpha), intensity).
+pub fn mix_light_colors(colors: &[([f32; 4], f32)], mix: i32, mul_alpha: bool, intensity: f32, max_intensity: f32) -> [f32; 4] {
+    let mut acc = [0.0f32; 4];
+    for (color, weight) in colors {
+        // ProcessColor
+        let mut c = *color;
+        c[3] *= weight;
+        if mix == 0 {
+            c[3] = c[3].max(0.0).sqrt();
+        }
+        if mul_alpha {
+            c[0] *= c[3];
+            c[1] *= c[3];
+            c[2] *= c[3];
+        }
+        match mix {
+            0 => {
+                for i in 0..4 {
+                    acc[i] = acc[i].max(c[i]);
+                }
+            }
+            1 => {
+                for i in 0..3 {
+                    acc[i] += c[i];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if mul_alpha {
+        for value in acc.iter_mut() {
+            *value *= intensity;
+        }
+        // Color.grayscale
+        let gray = 0.299 * acc[0] + 0.587 * acc[1] + 0.114 * acc[2];
+        if gray > max_intensity && gray > 0.0 {
+            let d = gray / max_intensity;
+            for value in acc.iter_mut() {
+                *value /= d;
+            }
+        }
+    } else {
+        acc[3] = (acc[3] * intensity).min(max_intensity);
+    }
+    acc
+}
+
+// DISSOLVE of Custom/CustomParticles: d = [axis x, y, z, _DissolveOffset, _DissolveGradientWidth, sign].
+fn dissolve_alpha(d: &[f32; 6], pos: &Vector3<f32>) -> f32 {
+    let along = d[0] * pos.x + d[1] * pos.y + d[2] * pos.z;
+    ((along - d[3]) * d[5] * d[4] + 0.5).clamp(0.0, 1.0)
+}
+
+// HEIGHT_FOG with _FOGTYPE_ALPHA of Custom/CustomParticles (disassembled): the alpha is multiplied by
+// smoothstep of the height above the height fog and by the bloom fog of the squared distance.
+// h = [_FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset]; heights are world z.
+fn height_fog_alpha(h: &[f32; 4], fog: &PackFog, pos: &Vector3<f32>, eye: &Vector3<f32>) -> f32 {
+    let y = pos.z * h[2] + h[3] - (fog.height_height + fog.height_start);
+    let t = if fog.height_height > 0.0 { (y / fog.height_height).clamp(0.0, 1.0) } else if y >= 0.0 { 1.0 } else { 0.0 };
+    let s = t * t * (3.0 - 2.0 * t);
+    let d2 = (*pos - *eye).magnitude2();
+    let f = (((d2 - h[0]).max(0.0)) * h[1] - fog.offset).max(0.0);
+    s / (f * fog.attenuation + 1.0)
 }
 
 struct TexParticle {
@@ -252,7 +397,28 @@ impl TexParticleSystem {
             emit_acc: 0.0,
             start_color: param.color,
             rot: Quaternion::new(r[3], r[0], r[1], r[2]),
+            size_x: curve_keys(&param.size_curve),
+            size_y: curve_keys(if param.size_curve_y.is_some() { &param.size_curve_y } else { &param.size_curve }),
+            emitting: true,
+            fog: None,
+            emitters: Vec::new(),
+            emitter_acc: 0.0,
+            time: 0.0,
         })
+    }
+
+    pub fn set_fog(&mut self, fog: Option<PackFog>) {
+        self.fog = fog;
+    }
+
+    pub fn emit_event(&self) -> Option<i32> {
+        self.param.emit_event
+    }
+
+    // ParticleSystemContinuousEventEffect.ToggleEmitting: Play or Stop (StopEmitting, the living
+    // particles stay).
+    pub fn set_emitting(&mut self, emitting: bool) {
+        self.emitting = emitting;
     }
 
     pub fn driver(&self) -> &PackParticleDriver {
@@ -273,17 +439,24 @@ impl TexParticleSystem {
     pub fn reset(&mut self, random: &mut dyn FnMut() -> f32) {
         self.particles.clear();
         self.emit_acc = 0.0;
+        self.emitting = true; // playOnAwake
+        self.emitters.clear();
+        self.emitter_acc = 0.0;
+        self.time = 0.0;
 
-        if self.param.prewarm {
-            let steps = (self.param.duration / PREWARM_STEP).ceil() as u32;
+        let prewarm = self.param.emitter.as_ref().map_or(self.param.prewarm, |emitter| emitter.prewarm);
+        let duration = self.param.emitter.as_ref().map_or(self.param.duration, |emitter| emitter.duration);
+        if prewarm {
+            let steps = (duration / PREWARM_STEP).ceil() as u32;
             for _ in 0..steps {
                 self.simulate(PREWARM_STEP, random);
             }
         }
     }
 
-    // random: [0, 1); eye: position of the eye (billboards face it).
-    pub fn update(&mut self, dt: f32, random: &mut dyn FnMut() -> f32, eye: &Vector3<f32>) {
+    // random: [0, 1); eye: position of the eye; eye_rot_opt: rotation of the head (billboards are
+    // aligned to its view plane like Unity's camera facing billboards, without it they face the eye).
+    pub fn update(&mut self, dt: f32, random: &mut dyn FnMut() -> f32, eye: &Vector3<f32>, eye_rot_opt: Option<&Quaternion<f32>>) {
         self.simulate(dt, random);
 
         let p = &self.param;
@@ -298,17 +471,37 @@ impl TexParticleSystem {
                 eval_keys(p.color_keys.as_slice(), t, |key| key[2], 1.0),
                 eval_keys(p.color_keys.as_slice(), t, |key| key[3], 1.0),
             ];
+            let mut a = alpha;
+            if let Some(d) = &p.dissolve {
+                a *= dissolve_alpha(d, &particle.pos);
+            }
+            if let Some(h) = &p.height_fog && let Some(fog) = &self.fog {
+                a *= height_fog_alpha(h, fog, &particle.pos, eye);
+            }
             let c = self.start_color;
             let color = [
                 c[0] * rgb[0] * p.tint[0],
                 c[1] * rgb[1] * p.tint[1],
                 c[2] * rgb[2] * p.tint[2],
-                c[3] * alpha * p.tint[3] * p.alpha_mul,
+                c[3] * a * p.tint[3] * p.alpha_mul,
             ];
 
             let st = frame_st(particle.frame, tiles, frame_scale);
-            let rot = if p.align == "view" { billboard_rot(&particle.pos, eye, particle.roll) } else { self.rot };
-            let size = [p.quad[0] * particle.size, p.quad[1] * particle.size];
+            let rot = match p.align.as_str() {
+                "view" => eye_rot_opt.map_or_else(|| billboard_rot(&particle.pos, eye, particle.roll), |eye_rot| view_plane_rot(eye_rot, particle.roll)),
+                "horizontal" => horizontal_rot(particle.roll),
+                _ => self.rot,
+            };
+            let mut size = [p.quad[0] * particle.size * eval_size(&self.size_x, t), p.quad[1] * particle.size * eval_size(&self.size_y, t)];
+            if p.max_size > 0.0 {
+                // ParticleSystemRenderer.maxParticleSize: at most this part of the view height.
+                let max = p.max_size * 2.0 * VIEW_TAN_HALF * (particle.pos - *eye).magnitude();
+                let largest = size[0].max(size[1]);
+                if largest > max && largest > 0.0 {
+                    let k = max / largest;
+                    size = [size[0] * k, size[1] * k];
+                }
+            }
 
             model.set(color, p.boost, st, size, &rot, &particle.pos);
         }
@@ -329,6 +522,16 @@ impl TexParticleSystem {
         }
         self.particles.retain(|particle| particle.age < particle.life);
 
+        if !self.emitting {
+            self.emit_acc = 0.0;
+            return;
+        }
+
+        if let Some(e) = self.param.emitter.clone() {
+            self.simulate_emitters(&e, dt, random);
+            return;
+        }
+
         self.emit_acc += self.param.rate.max(0.0) * dt;
         while self.emit_acc >= 1.0 {
             self.emit_acc -= 1.0;
@@ -339,28 +542,72 @@ impl TexParticleSystem {
         }
     }
 
+    // The parent's particles (emitters): emitted, moved (start speed, noise) and each emits the
+    // particles of this system at its rate (Unity: sub emitter of the type Birth emits continuously
+    // at the position of each living parent particle).
+    fn simulate_emitters(&mut self, e: &PackEmitter, dt: f32, random: &mut dyn FnMut() -> f32) {
+        self.time += dt;
+        let noise_opt = e.noise;
+        let time = self.time;
+        for emitter in self.emitters.iter_mut() {
+            emitter.age += dt;
+            emitter.pos += emitter.vel * dt;
+            if let Some(noise) = noise_opt {
+                let p = emitter.pos * noise[2] + Vector3::new(time, time, time) * noise[3];
+                emitter.pos += noise_vec(p) * (emitter.noise * dt);
+            }
+        }
+        self.emitters.retain(|emitter| emitter.age < emitter.life);
+
+        self.emitter_acc += e.rate.max(0.0) * dt;
+        while self.emitter_acc >= 1.0 {
+            self.emitter_acc -= 1.0;
+            if self.emitters.len() < e.max as usize {
+                let (local, dir) = shape_sample(&e.shape, e.radius, e.thickness, random);
+                let m = &e.matrix;
+                let mut dir = mat3x4(m, dir);
+                if dir.magnitude2() > 1e-12 {
+                    dir = dir.normalize();
+                }
+                self.emitters.push(Emitter {
+                    pos: mat3x4(m, local) + Vector3::new(m[3], m[7], m[11]),
+                    vel: dir * lerp(e.speed[0], e.speed[1], random()),
+                    noise: noise_opt.map_or(0.0, |noise| lerp(noise[0], noise[1], random())),
+                    age: 0.0,
+                    life: lerp(e.life[0], e.life[1], random()).max(0.01),
+                    acc: 0.0,
+                });
+            }
+        }
+
+        let rate = self.param.rate.max(0.0);
+        for i in 0..self.emitters.len() {
+            self.emitters[i].acc += rate * dt;
+            while self.emitters[i].acc >= 1.0 {
+                self.emitters[i].acc -= 1.0;
+                if self.particles.len() < self.models.len() {
+                    let origin = self.emitters[i].pos;
+                    let particle = self.emit_at(random, Some(origin));
+                    self.particles.push(particle);
+                }
+            }
+        }
+    }
+
     fn emit(&self, random: &mut dyn FnMut() -> f32) -> TexParticle {
+        self.emit_at(random, None)
+    }
+
+    // origin_opt: position of the emitter (sub emitter), the shape is around it.
+    fn emit_at(&self, random: &mut dyn FnMut() -> f32, origin_opt: Option<Vector3<f32>>) -> TexParticle {
         let p = &self.param;
 
         // Position and direction in the shape space.
-        let (local, dir) = match p.shape.as_str() {
-            "box" => (Vector3::new(random() - 0.5, random() - 0.5, random() - 0.5), Vector3::new(0.0, 0.0, 1.0)),
-            "rect" => (Vector3::new(random() - 0.5, random() - 0.5, 0.0), Vector3::new(0.0, 0.0, 1.0)),
-            shape => {
-                let dir = random_dir(random);
-                let inner = (1.0 - p.thickness.clamp(0.0, 1.0)).powi(3);
-                let r = p.radius * (inner + (1.0 - inner) * random()).cbrt();
-                let mut local = dir * r;
-                if shape == "hemisphere" {
-                    local.z = local.z.abs();
-                }
-                (local, local / r.max(1e-6))
-            }
-        };
+        let (local, dir) = shape_sample(&p.shape, p.radius, p.thickness, random);
 
         let m = &p.matrix;
-        let mat = |v: Vector3<f32>| Vector3::new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z);
-        let pos = mat(local) + Vector3::new(m[3], m[7], m[11]);
+        let mat = |v: Vector3<f32>| mat3x4(m, v);
+        let pos = mat(local) + origin_opt.unwrap_or(Vector3::new(m[3], m[7], m[11]));
 
         // ShapeModule.randomDirectionAmount: the direction is blended to a random direction.
         let mut dir = mat(dir);
@@ -413,6 +660,18 @@ fn frame_st(frame: u32, tiles: [u32; 2], scale: [f32; 2]) -> [f32; 4] {
     let col = frame % tx;
     let row = (frame / tx).min(ty - 1);
     [scale[0], scale[1], col as f32 * scale[0], (ty - 1 - row) as f32 * scale[1]]
+}
+
+// Billboard in the view plane of the head (Unity: render mode Billboard, alignment View): the quad's
+// local x and z are the view's right and up (rsaber: forward +y, up +z), turned by roll.
+fn view_plane_rot(eye_rot: &Quaternion<f32>, roll: f32) -> Quaternion<f32> {
+    eye_rot * Quaternion::from_angle_y(Rad(-roll))
+}
+
+// Horizontal billboard (Unity: lying in the world xz plane, turned by the start rotation around up):
+// the quad's local z is the world y (forward), turned by roll around the world z (up).
+fn horizontal_rot(roll: f32) -> Quaternion<f32> {
+    Quaternion::from_angle_z(Rad(roll)) * Quaternion::from_angle_x(Rad(-std::f32::consts::FRAC_PI_2))
 }
 
 // Rotation of a billboard quad (local xz plane) facing the eye, turned by roll around its normal.
@@ -471,6 +730,13 @@ mod tests {
             tiles: Some([1, 4]),
             frame: [0.0, 0.9999],
             driver: PackParticleDriver::Light { id: 1, intensity: 1.0, min_alpha: 0.0, set_color_only: false },
+            max_size: 0.0,
+            size_curve: None,
+            size_curve_y: None,
+            emit_event: None,
+            dissolve: None,
+            height_fog: None,
+            emitter: None,
         }
     }
 
@@ -495,6 +761,13 @@ mod tests {
             emit_acc: 0.0,
             start_color: [1.0; 4],
             rot: Quaternion::new(rot[3], rot[0], rot[1], rot[2]),
+            size_x: Box::from([]),
+            size_y: Box::from([]),
+            emitting: true,
+            fog: None,
+            emitters: Vec::new(),
+            emitter_acc: 0.0,
+            time: 0.0,
         }
     }
 
@@ -582,5 +855,139 @@ mod tests {
     impl TexParticleDyn for NullModel {
         fn set_visible(&self, _visible: bool) {}
         fn set(&self, _color: [f32; 4], _boost: [f32; 2], _st: [f32; 4], _size: [f32; 2], _rot: &Quaternion<f32>, _pos: &Vector3<f32>) {}
+    }
+
+    // RuntimeLightWithIds.ProcessNewColorData, mix 0 (max): alpha sqrt(a * intensity), rgb times it,
+    // the result scaled down to the max intensity by its grayscale.
+    #[test]
+    fn mixed_light_colors() {
+        let red = ([1.0, 0.0, 0.0, 0.25], 1.0);
+        let blue = ([0.0, 0.0, 1.0, 1.0], 0.64);
+        let c = mix_light_colors(&[red, blue], 0, true, 1.0, 1.0);
+        assert!((c[0] - 0.5).abs() < 1e-5 && c[1].abs() < 1e-6 && (c[2] - 0.8).abs() < 1e-5 && (c[3] - 0.8).abs() < 1e-5);
+
+        // Add: rgb summed, alpha stays 0; scaled down when brighter than the max intensity.
+        let white = ([1.0, 1.0, 1.0, 1.0], 1.0);
+        let c = mix_light_colors(&[white, white], 1, true, 1.0, 1.0);
+        let gray = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        assert!((gray - 1.0).abs() < 1e-5 && c[3] == 0.0);
+
+        // Without multiplyColorByAlpha: alpha times the intensity, at most the max intensity.
+        let c = mix_light_colors(&[([0.2, 0.4, 0.6, 0.9], 1.0)], 1, false, 2.0, 1.0);
+        assert!((c[0] - 0.2).abs() < 1e-6 && c[3] == 0.0);
+        let c = mix_light_colors(&[([0.2, 0.4, 0.6, 0.81], 1.0)], 0, false, 2.0, 1.0);
+        assert!((c[3] - 1.0).abs() < 1e-6 && (c[2] - 0.6).abs() < 1e-6);
+    }
+
+    // DISSOLVE: Billie's rain (axis world y, offset 9.15, width 0.4) fades out near the player.
+    #[test]
+    fn dissolve_along_axis() {
+        let d = [0.0, 1.0, 0.0, 9.15, 0.4, 1.0];
+        assert_eq!(dissolve_alpha(&d, &Vector3::new(0.0, 5.0, 0.0)), 0.0);
+        assert!((dissolve_alpha(&d, &Vector3::new(3.0, 9.15, 1.0)) - 0.5).abs() < 1e-6);
+        assert_eq!(dissolve_alpha(&d, &Vector3::new(0.0, 20.0, 0.0)), 1.0);
+        let inv = [0.0, 1.0, 0.0, 9.15, 0.4, -1.0];
+        assert_eq!(dissolve_alpha(&inv, &Vector3::new(0.0, 20.0, 0.0)), 0.0);
+    }
+
+    // HEIGHT_FOG (_FOGTYPE_ALPHA): invisible below the height fog, faded by the squared distance.
+    #[test]
+    fn height_fog() {
+        let fog = PackFog { attenuation: 0.01, offset: 0.0, height_start: 0.0, height_height: 2.0 };
+        let h = [0.0, 1.0, 1.0, 0.0];
+        let eye = Vector3::new(0.0, 0.0, 0.0);
+        assert_eq!(height_fog_alpha(&h, &fog, &Vector3::new(0.0, 0.0, 1.0), &eye), 0.0);
+        let near = height_fog_alpha(&h, &fog, &Vector3::new(0.0, 0.0, 10.0), &eye);
+        let far = height_fog_alpha(&h, &fog, &Vector3::new(0.0, 100.0, 10.0), &eye);
+        assert!((near - 1.0 / (100.0 * 0.01 + 1.0)).abs() < 1e-5);
+        assert!(far < near && far > 0.0);
+    }
+
+    // Horizontal billboards lie flat (normal up), view plane billboards use the head's rotation.
+    #[test]
+    fn billboard_alignments() {
+        let r = horizontal_rot(0.0);
+        let normal = r * Vector3::new(0.0, -1.0, 0.0);
+        assert!(normal.x.abs() < 1e-5 && normal.y.abs() < 1e-5 && (normal.z.abs() - 1.0).abs() < 1e-5);
+        let z = r * Vector3::new(0.0, 0.0, 1.0);
+        assert!((z.y - 1.0).abs() < 1e-5);
+
+        let head = Quaternion::from_angle_z(Rad(0.5));
+        let v = view_plane_rot(&head, 0.0);
+        let n = v * Vector3::new(0.0, -1.0, 0.0);
+        let back = head * Vector3::new(0.0, -1.0, 0.0);
+        assert!((n - back).magnitude() < 1e-5);
+    }
+
+    // Size over the lifetime and the continuous emission event.
+    #[test]
+    fn size_curve_and_emitting() {
+        let keys = curve_keys(&Some(vec![[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0]]));
+        assert_eq!(eval_size(&keys, 0.0), 0.0);
+        assert_eq!(eval_size(&keys, 1.0), 1.0);
+        assert_eq!(eval_size(&[], 0.3), 1.0);
+
+        let mut p = param("box");
+        p.prewarm = false;
+        let mut s = system(p);
+        s.models = (0..70).map(|_| Rc::new(NullModel) as Rc<dyn TexParticleDyn>).collect();
+        let mut r = rng(3);
+        s.set_emitting(false);
+        s.simulate(1.0, &mut r);
+        assert!(s.particles.is_empty());
+        s.set_emitting(true);
+        s.simulate(1.0, &mut r);
+        assert_eq!(s.particles.len(), 7);
+    }
+
+    // Sub emitter: the particles are emitted at the moving emitters (BTS stars).
+    #[test]
+    fn sub_emitters() {
+        let mut p = param("sphere");
+        p.prewarm = false;
+        p.rate = 4.0;
+        p.velocity = None;
+        p.matrix = [0.1, 0.0, 0.0, 100.0, 0.0, 0.1, 0.0, 100.0, 0.0, 0.0, 0.1, 100.0];
+        p.emitter = Some(PackEmitter {
+            shape: "sphere".to_string(),
+            matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0],
+            radius: 1.0,
+            thickness: 1.0,
+            rate: 1.0,
+            max: 2,
+            duration: 5.0,
+            prewarm: false,
+            life: [50.0, 50.0],
+            speed: [0.0, 0.0],
+            noise: None,
+        });
+        let mut s = system(p);
+        s.models = (0..200).map(|_| Rc::new(NullModel) as Rc<dyn TexParticleDyn>).collect();
+        let mut r = rng(7);
+        for _ in 0..300 {
+            s.simulate(1.0 / 30.0, &mut r);
+        }
+        // At most 2 emitters (max), each emits 4 per second.
+        assert_eq!(s.emitters.len(), 2);
+        assert!(s.particles.len() >= 50 && s.particles.len() <= 72, "{}", s.particles.len());
+        // Around the emitters (the shape is scaled to a radius of 0.2), not at the system's
+        // position (100, 100, 100).
+        for particle in s.particles.iter() {
+            let near = s.emitters.iter().any(|e| (particle.pos - e.pos).magnitude() < 0.25);
+            assert!(near && particle.pos.x < 50.0);
+        }
+
+        // With noise the emitters move.
+        let before: Vec<Vector3<f32>> = s.emitters.iter().map(|e| e.pos).collect();
+        if let Some(e) = s.param.emitter.as_mut() {
+            e.noise = Some([1.0, 1.0, 0.1, 0.0]);
+        }
+        for emitter in s.emitters.iter_mut() {
+            emitter.noise = 1.0;
+        }
+        for _ in 0..30 {
+            s.simulate(1.0 / 30.0, &mut r);
+        }
+        assert!(s.emitters.iter().zip(before.iter()).any(|(e, b)| (e.pos - *b).magnitude() > 1e-3));
     }
 }

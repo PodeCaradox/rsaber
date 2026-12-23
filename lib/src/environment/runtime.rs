@@ -17,12 +17,12 @@ use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
-use crate::environment::particles::{ParticleSystem, TexParticleSystem};
+use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::PackParticleDriver;
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::FogSharedRc;
-use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear};
+use crate::render::model::{Color, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -946,6 +946,34 @@ struct FlickerInst {
     off: std::cell::Cell<bool>,
 }
 
+// Spectrogram with Custom/UnlitSpectrogram: one alpha blended bar per quad of its mesh.
+struct UnlitSpectroInst {
+    color: [f32; 4],
+    scale: f32,
+    quads: Box<[[f32; 11]]>,
+    bars: Box<[Rc<SpectroBar>]>,
+}
+
+// Visible part of a quad of an unlit spectrogram (Beat Saber: Custom/UnlitSpectrogram, a pixel shows
+// where uv.y <= (value + 0.05) * _SpectrogramScale): (size [along, height], rotation, center of the
+// inner edge), None if nothing shows.
+fn unlit_spectro_bar(quad: &[f32; 11], values: &[f32; 64], scale: f32) -> Option<([f32; 2], Quaternion<f32>, Vector3<f32>)> {
+    let value = values[(quad[10] as usize).min(63)];
+    let uv_out = quad[9].max(1e-6);
+    let h = ((value + 0.05) * scale / uv_out).clamp(0.0, 1.0);
+    let along = Vector3::new(quad[3], quad[4], quad[5]);
+    let out = Vector3::new(quad[6], quad[7], quad[8]);
+    let (len, height) = (along.magnitude(), out.magnitude());
+    if h <= 0.0 || len < 1e-6 || height < 1e-6 {
+        return None;
+    }
+    let x = along / len;
+    let z = out / height;
+    let y = z.cross(x);
+    let rot = Quaternion::from(cgmath::Matrix3::from_cols(x, y, z));
+    Some(([len, height * h], rot, Vector3::new(quad[0], quad[1], quad[2])))
+}
+
 struct RectGlowInst {
     model: Rc<RectGlow>,
     light_opt: Option<(i32, f32, f32)>,
@@ -980,7 +1008,9 @@ pub struct EnvRuntime {
     particle_systems: Box<[ParticleSystem]>,
     tex_particles: Box<[(TexParticleSystem, Option<ParticleEventState>)]>,
     eye: Vector3<f32>, // Position of the head (billboard particles face it).
+    eye_rot_opt: Option<Quaternion<f32>>, // Rotation of the head (view plane of billboard particles).
     rect_glows: Box<[RectGlowInst]>,
+    unlit_spectros: Box<[UnlitSpectroInst]>,
     sprite_lights: Box<[SpriteLightInst]>,
     flicker_opt: Option<FlickerInst>,
     colliders_opt: Option<(Colliders, Box<[ColliderLink]>)>,
@@ -1028,7 +1058,7 @@ impl EnvRuntime {
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
-        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some()));
+        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
         let has_transform_spectrograms = !pack.spectrogram_targets.is_empty();
 
         let glow_ctx = BakedGlowCtx {
@@ -1064,9 +1094,10 @@ impl EnvRuntime {
         }
 
         // The particle systems with a light (ParticleSystemLightWithId) need the state of their id.
-        let particle_light_ids = pack.tex_particles.iter().filter_map(|param| match &param.driver {
-            PackParticleDriver::Light { id, .. } => Some(*id),
-            PackParticleDriver::Event { .. } => None,
+        let particle_light_ids = pack.tex_particles.iter().flat_map(|param| match &param.driver {
+            PackParticleDriver::Light { id, .. } => vec![*id],
+            PackParticleDriver::Lights { ids, .. } => ids.iter().map(|(id, _)| *id).collect(),
+            PackParticleDriver::Event { .. } => Vec::new(),
         });
         let mut slots: Vec<i32> = show.get_light_ids().chain(group_color_events.iter().map(|(light_id, _, _)| *light_id)).chain(particle_light_ids)
             .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id))).collect();
@@ -1341,8 +1372,9 @@ impl EnvRuntime {
                         system.set_start_color(state.particle_color);
                         Some(state)
                     }
-                    PackParticleDriver::Light { .. } => None,
+                    PackParticleDriver::Light { .. } | PackParticleDriver::Lights { .. } => None,
                 };
+                system.set_fog(pack.fog);
                 out.push((system, event_opt));
             }
             out.into_boxed_slice()
@@ -1439,6 +1471,19 @@ impl EnvRuntime {
         let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts);
 
         // Glowing rectangles of the player platform (RectangleFakeGlow).
+        let unlit_spectros: Box<[UnlitSpectroInst]> = if fog_env_opt.is_some() {
+            pack.unlit_spectrograms.iter().map(|spectro| {
+                let bars = spectro.quads.iter().map(|_| {
+                    let bar = model_reg.create(SpectroBarParam);
+                    bar.set_visible(false);
+                    bar
+                }).collect();
+                UnlitSpectroInst { color: spectro.color, scale: spectro.scale, quads: spectro.quads.clone().into_boxed_slice(), bars }
+            }).collect()
+        } else {
+            Box::from([])
+        };
+
         let rect_glows: Box<[RectGlowInst]> = pack.rect_glows.iter().map(|glow| {
             let model = model_reg.create(RectGlowParam::new(None));
             model.set_transform(glow.half_size, glow.half_edge, &to_quat(&glow.rot), &to_vec(&glow.pos));
@@ -1540,7 +1585,9 @@ impl EnvRuntime {
             particle_systems,
             tex_particles,
             eye: Vector3::new(0.0, 0.0, 1.7),
+            eye_rot_opt: None,
             rect_glows,
+            unlit_spectros,
             sprite_lights,
             flicker_opt,
             colliders_opt,
@@ -1621,6 +1668,7 @@ impl EnvRuntime {
     // with the head (its shape), its position offset is not turned.
     pub fn set_camera_pose(&mut self, head_pos: Vector3<f32>, head_rot_opt: Option<Quaternion<f32>>) {
         self.eye = head_pos;
+        self.eye_rot_opt = head_rot_opt;
         for particle_system in self.particle_systems.iter_mut().filter(|particle_system| particle_system.follows_camera()) {
             particle_system.set_origin(head_pos);
             particle_system.set_rotation(head_rot_opt.unwrap_or(Quaternion::one()));
@@ -1766,6 +1814,20 @@ impl EnvRuntime {
 
         for (state, light_id) in self.states.iter_mut().zip(self.slots.iter()) {
             *state = if self.fail_ts_opt.is_some() { [0.0; 4] } else { self.show.get_state(*light_id, ts) };
+        }
+
+        // Unlit spectrograms: the bars of the current spectrum.
+        let values = self.spectrogram.get();
+        for spectro in self.unlit_spectros.iter() {
+            for (quad, bar) in spectro.quads.iter().zip(spectro.bars.iter()) {
+                match unlit_spectro_bar(quad, &values, spectro.scale) {
+                    Some((size, rot, pos)) => {
+                        bar.set(spectro.color, size, &rot, &pos);
+                        bar.set_visible(true);
+                    }
+                    None => bar.set_visible(false),
+                }
+            }
         }
 
         // Glowing rectangles: RectangleFakeGlowLightWithId.ColorWasSet, the alpha times _alphaMul,
@@ -2175,12 +2237,21 @@ impl EnvRuntime {
         // The states of the light ids after the light groups (v3 lights, e.g. Dragons2).
         let light_states: Vec<Option<Rgba>> = self.tex_particles.iter().map(|(system, _)| match system.driver() {
             PackParticleDriver::Light { id, .. } => Some(self.light_state(*id)),
+            // ParticleSystemLightWithIds: the mixed color (RuntimeLightWithIds.ProcessNewColorData),
+            // then ColorWasSet like ParticleSystemLightWithId (start color as Color32, clamped).
+            PackParticleDriver::Lights { ids, mix, mul_alpha, intensity, max_intensity, .. } => {
+                let colors: Vec<(Rgba, f32)> = ids.iter().map(|(id, weight)| (self.light_state(*id), *weight)).collect();
+                let c = mix_light_colors(&colors, *mix, *mul_alpha, *intensity, *max_intensity);
+                Some(c.map(|v| v.clamp(0.0, 1.0)))
+            }
             PackParticleDriver::Event { .. } => None,
         }).collect();
         let rng = &mut self.rng;
+        let eye_rot_opt = self.eye_rot_opt;
         for ((system, event_opt), state_opt) in self.tex_particles.iter_mut().zip(light_states) {
             let light_opt = match system.driver() {
                 PackParticleDriver::Light { intensity, min_alpha, set_color_only, .. } => Some((*intensity, *min_alpha, *set_color_only)),
+                PackParticleDriver::Lights { min_alpha, set_color_only, .. } => Some((1.0, *min_alpha, *set_color_only)),
                 PackParticleDriver::Event { .. } => None,
             };
             if let Some((intensity, min_alpha, set_color_only)) = light_opt && let Some(state) = state_opt {
@@ -2189,7 +2260,7 @@ impl EnvRuntime {
             } else if let Some(event) = event_opt && event.update(dt) {
                 system.set_start_color(event.particle_color);
             }
-            system.update(dt, &mut || rng.value(), &self.eye);
+            system.update(dt, &mut || rng.value(), &self.eye, eye_rot_opt.as_ref());
         }
     }
 
@@ -2209,6 +2280,13 @@ impl EnvRuntime {
     }
 
     fn handle_event(&mut self, event: &EnvEvent) {
+        // ParticleSystemContinuousEventEffect.HandleBeatmapEvent: value 1 plays, others stop emitting.
+        for (system, _) in self.tex_particles.iter_mut() {
+            if system.emit_event() == Some(event.event_type) {
+                system.set_emitting(event.value == 1);
+            }
+        }
+
         // ParticleSystemEventEffect.HandleBeatmapEvent.
         for (system, event_opt) in self.tex_particles.iter_mut() {
             let matches = matches!(system.driver(), PackParticleDriver::Event { event: event_type, .. } if *event_type == event.event_type);
@@ -2824,6 +2902,26 @@ mod motion_tests {
         // RockMixtape's feet: _intensity 0.5, _minAlpha 0.5, saber A color.
         let scheme = PackSchemeColor { color_type: 0, intensity: 0.5, min_alpha: 0.5 };
         assert_eq!(scheme_sprite_color(&[0.8, 0.2, 0.4], &scheme), [0.4, 0.1, 0.2, 0.5]);
+    }
+
+    #[test]
+    fn unlit_spectrogram_bars() {
+        // Inner edge at (1, 2, 0) along y (0.6 m), outer edge 0.7 m along x, outer uv.y 1.
+        let quad = [1.0, 2.0, 0.0, 0.0, 0.6, 0.0, 0.7, 0.0, 0.0, 1.0, 3.0];
+        let mut values = [0.0; 64];
+        values[3] = 0.25;
+        let (size, rot, pos) = unlit_spectro_bar(&quad, &values, 1.5).unwrap();
+        // (0.25 + 0.05) * 1.5 = 0.45 of the height.
+        assert!((size[0] - 0.6).abs() < 1e-5 && (size[1] - 0.7 * 0.45).abs() < 1e-5);
+        assert!((pos - Vector3::new(1.0, 2.0, 0.0)).magnitude() < 1e-6);
+        let x = rot * Vector3::new(1.0, 0.0, 0.0);
+        let z = rot * Vector3::new(0.0, 0.0, 1.0);
+        assert!((x - Vector3::new(0.0, 1.0, 0.0)).magnitude() < 1e-5 && (z - Vector3::new(1.0, 0.0, 0.0)).magnitude() < 1e-5);
+        // Full bar at most, the 0.05 offset shows a little even without sound.
+        values[3] = 5.0;
+        assert!((unlit_spectro_bar(&quad, &values, 1.5).unwrap().0[1] - 0.7).abs() < 1e-5);
+        values[3] = 0.0;
+        assert!((unlit_spectro_bar(&quad, &values, 1.5).unwrap().0[1] - 0.7 * 0.075).abs() < 1e-5);
     }
 
     #[test]

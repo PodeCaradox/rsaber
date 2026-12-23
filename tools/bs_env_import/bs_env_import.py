@@ -2246,6 +2246,25 @@ def _minmax(v, default=0.0):
     return None  # Curves are not supported.
 
 
+def _minmax_curve_keys(v):
+    """MinMaxCurve in the curve mode as keys [time, value * scalar, in slope, out slope]
+    (constant: one key), None for other modes. Weighted keys are not supported."""
+    if not isinstance(v, dict):
+        return None
+    state = v.get("minMaxState", 0)
+    scalar = v.get("scalar", 1.0)
+    if state == 0:
+        return [[0.0, round(scalar, 6), 0.0, 0.0]]
+    if state != 1:
+        return None
+    keys = v.get("maxCurve", {}).get("m_Curve", [])
+    if not keys or any(k.get("weightedMode", 0) for k in keys):
+        return None
+    def fin(x):
+        return x if math.isfinite(x) else 0.0  # Stepped tangents (infinite) are not supported.
+    return [[round(k["time"], 6), round(k["value"] * scalar, 6), round(fin(k["inSlope"]) * scalar, 6), round(fin(k["outSlope"]) * scalar, 6)] for k in keys]
+
+
 def _gradient_keys(g):
     """Unity Gradient -> ([(t, a)], [(t, r, g, b)])."""
     alphas = [(g.get("atime%d" % i, 0) / 65535.0, g["key%d" % i]["a"]) for i in range(g.get("m_NumAlphaKeys", 0))]
@@ -2361,7 +2380,7 @@ def export_tex_particles(scene, pack_dir):
     ParticleSystemEventEffect), e.g. the falling light bars of Dragons/Dragons2/Origins and the
     stars of DaftPunk/BTS. Custom/CustomParticles with MAIN_TEXTURE, drawn as textured quads
     (mesh particles with a quad mesh, or billboards). See particles.rs."""
-    drivers = {}
+    drivers, emit_events = {}, {}
     for node in scene.nodes:
         if not node.active:
             continue
@@ -2371,6 +2390,23 @@ def export_tex_particles(scene, pack_dir):
             if name == "ParticleSystemLightWithId" and comp.get("_ID", -1) >= 0:
                 driver = {"kind": "light", "id": comp["_ID"], "intensity": round(comp.get("_intensity", 1.0), 5),
                           "min_alpha": round(comp.get("_minAlpha", 0.0), 5), "set_color_only": bool(comp.get("_setColorOnly", 0))}
+            elif name == "ParticleSystemLightWithIds":
+                # RuntimeLightWithIds: colors of several lights mixed (max or add), see rsaber's
+                # PackParticleDriver::Lights.
+                ids = [[d.get("_lightId", -1), round(d.get("_intensity", 1.0), 5)] for d in comp.get("_lightIntensityData", []) if not d.get("_usesCompositeId", 0)]
+                driver = {"kind": "lights", "ids": [i for i in ids if i[0] >= 0], "mix": comp.get("_mixType", 0),
+                          "mul_alpha": bool(comp.get("_multiplyColorByAlpha", 1)), "intensity": round(comp.get("_intensity", 1.0), 5),
+                          "max_intensity": round(comp.get("_maxIntensity", 1.0), 5), "min_alpha": round(comp.get("_minAlpha", 0.0), 5),
+                          "set_color_only": bool(comp.get("_setColorOnly", 0))}
+                if not driver["ids"]:
+                    continue
+            elif name == "ParticleSystemContinuousEventEffect":
+                # Play (event value 1) or stop emitting (other values) by a beatmap event.
+                for ref in comp.get("_particleSystems", []):
+                    ps_node = scene.node_of_pptr(comp, ref)
+                    if ps_node is not None:
+                        emit_events[id(ps_node)] = comp.get("_beatmapEvent", 0)
+                continue
             elif name == "ParticleSystemEventEffect":
                 driver = {"kind": "event", "event": comp.get("_colorEvent", 0), "on_start": bool(comp.get("_lightOnStart", 0))}
                 for key, out in (("_lightColor0", "color0"), ("_lightColor1", "color1"), ("_highlightColor0", "highlight0"), ("_highlightColor1", "highlight1")):
@@ -2382,6 +2418,19 @@ def export_tex_particles(scene, pack_dir):
             ps_node = scene.node_of_pptr(comp, comp.get("_particleSystem"))
             if ps_node is not None:
                 drivers[id(ps_node)] = driver
+
+    # Sub emitters (birth): the parent particle system emits moving emitters, the sub system emits
+    # at their positions (e.g. the stars of BTS from StarEmitterPS with noise).
+    parents = {}
+    for node in scene.nodes:
+        ps = next((c for x, c in node.comps if x == 198), None)
+        if ps is None or not node.active or not ps.get("SubModule", {}).get("enabled"):
+            continue
+        for sub in ps["SubModule"].get("subEmitters", []):
+            sub_ps = ps["__file"].deref(sub.get("emitter"))
+            sub_node = scene.by_go.get((sub_ps["__file"].name, sub_ps["m_GameObject"]["m_PathID"])) if sub_ps is not None else None
+            if sub_node is not None and sub.get("type", 0) == 0:
+                parents[id(sub_node)] = (node, ps)
 
     out, textures = [], {}
     for n in scene.nodes:
@@ -2396,17 +2445,39 @@ def export_tex_particles(scene, pack_dir):
         kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
         rate, life, speed, size = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed")), _minmax(init.get("startSize"))
         roll = _minmax(init.get("startRotation"))
-        if kind is None or None in (rate, life, speed, size, roll) or init.get("size3D") or init.get("rotation3D") or init.get("gravityModifier", {}).get("scalar", 0.0):
+        # 3D start rotation: billboards only use the z rotation (startRotation), so it is only
+        # unsupported for meshes with x or y rotations.
+        rot3d = init.get("rotation3D") and psr.get("m_RenderMode", 0) not in (0, 1, 2, 3) and any(
+            _minmax(init.get(k)) != (0.0, 0.0) for k in ("startRotationX", "startRotationY"))
+        if kind is None or None in (rate, life, speed, size, roll) or init.get("size3D") or rot3d or init.get("gravityModifier", {}).get("scalar", 0.0):
             print("  {}: particle system {} not supported".format(scene.sf.name, n.name))
             continue
-        if emission.get("m_Bursts") or any(ps.get(m, {}).get("enabled") for m in ("NoiseModule", "SubModule", "SizeModule", "RotationModule", "ForceModule", "ClampVelocityModule")):
+        if emission.get("m_Bursts") or any(ps.get(m, {}).get("enabled") for m in ("NoiseModule", "RotationModule", "ForceModule", "ClampVelocityModule")):
             print("  {}: particle system {} uses unsupported modules".format(scene.sf.name, n.name))
             continue
+        if ps.get("SubModule", {}).get("enabled"):
+            print("  {}: sub emitters of particle system {} are not supported (skipped)".format(scene.sf.name, n.name))
+        size_keys = None
+        size_mod = ps.get("SizeModule", {})
+        if size_mod.get("enabled"):
+            # Size over the lifetime: a curve (times the scalar), for both axes of the quad.
+            size_keys = _minmax_curve_keys(size_mod.get("curve"))
+            if size_keys is None:
+                print("  {}: size over the lifetime of particle system {} not supported".format(scene.sf.name, n.name))
+                continue
+            if size_mod.get("separateAxes"):
+                size_keys_y = _minmax_curve_keys(size_mod.get("y"))
+                if size_keys_y is None:
+                    continue
+            else:
+                size_keys_y = size_keys
 
         mode = psr.get("m_RenderMode", 0)
         mesh = psr["__file"].deref(psr.get("m_Mesh")) if psr.get("m_Mesh", {}).get("m_PathID") else None
         if mode == 0:
             quad, align = [1.0, 1.0], "view"
+        elif mode == 2:
+            quad, align = [1.0, 1.0], "horizontal"  # Horizontal billboard: lying flat (world xz plane).
         elif mode == 4 and mesh is not None and mesh.get("m_VertexData", {}).get("m_VertexCount") == 4 and psr.get("m_RenderAlignment") == 2:
             ext = mesh["m_LocalAABB"]["m_Extent"]
             quad, align = [ext["x"] * 2.0, ext["y"] * 2.0], "local"
@@ -2430,14 +2501,11 @@ def export_tex_particles(scene, pack_dir):
             if texel is None:
                 continue
             w, h, rgba = texel
-            # Beat Saber: rgb = tex.rgb * color, a = (tex.a * alpha)^2 (SQUARE_ALPHA), output rgb * a.
-            # rsaber's quads use one channel t with t^2: t = tex.a * sqrt(gray(tex.rgb)).
-            px = bytearray(w * h)
-            for i in range(w * h):
-                r, g, b, a = rgba[i * 4:i * 4 + 4]
-                gray = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
-                px[i] = min(255, int(round(a * gray ** 0.5)))
-            _write_tex_r8(os.path.join(pack_dir, tex_name + ".tex"), w, h, bytes(px))
+            # Beat Saber (disassembled Custom/CustomParticles, MAIN_TEXTURE): only the alpha of the
+            # texture is used, a = x * sat(x) with x = alpha * tex.a (SQUARE_ALPHA), rgb = _Intensity *
+            # _Color * vertex color * a. rsaber's quads square one channel: t = tex.a.
+            px = bytes(rgba[i * 4 + 3] for i in range(w * h))
+            _write_tex_r8(os.path.join(pack_dir, tex_name + ".tex"), w, h, px)
             textures[tex_name] = True
 
         linear = psr.get("m_ApplyActiveColorSpace", True)
@@ -2490,15 +2558,37 @@ def export_tex_particles(scene, pack_dir):
             "color": [round(conv(color[k]), 5) for k in "rgb"] + [round(color["a"], 5)],
             "alpha_keys": [[round(t, 5), round(a, 5)] for t, a in alpha_keys],
             "color_keys": [[round(k[0], 5)] + [round(conv(c), 5) for c in k[1:]] for k in color_keys],
-            "tint": [round(_srgb_to_linear(tint[k]), 5) for k in "rgb"] + [round(tint["a"], 5)],
+            "tint": [round(_srgb_to_linear(tint[k]) * floats.get("_Intensity", 1.0), 5) for k in "rgb"] + [round(tint["a"], 5)],
             "alpha_mul": round(floats.get("_AlphaMultiplier", 1.0), 5),
             "tex": tex_name + ".tex",
+            "max_size": round(psr.get("m_MaxParticleSize", 0.5), 5),
             "quad": [round(quad[0], 5), round(quad[1], 5)],
             "align": align,
             "rot": to_rs_q(n.rot),
             "boost": [round(floats.get("_BaseColorBoost", 1.0), 5), round(floats.get("_BaseColorBoostThreshold", 0.1), 5)] if "_WHITEBOOSTTYPE_ALWAYS" in kws else [0.0, 0.0],
             "driver": driver,
         }
+        if id(n) in parents:
+            emitter = _sub_emitter_parent(scene, *parents[id(n)])
+            if emitter is not None:
+                entry["emitter"] = emitter
+        if size_keys is not None:
+            entry["size_curve"] = size_keys
+            entry["size_curve_y"] = size_keys_y
+        if id(n) in emit_events:
+            entry["emit_event"] = emit_events[id(n)]
+        colors = {e["first"]: e["second"] for e in sp["m_Colors"]}
+        if "DISSOLVE" in kws:
+            # Faded along an axis of the world (Unity's particle vertices are in world space):
+            # a *= sat(sign * (dot(pos, normalize(axis)) - _DissolveOffset) * width + 0.5).
+            ax = colors.get("_DissolveAxisVector", {"r": 0.0, "g": 0.0, "b": 1.0})
+            ln = math.sqrt(ax["r"] ** 2 + ax["g"] ** 2 + ax["b"] ** 2) or 1.0
+            entry["dissolve"] = [round(ax["r"] / ln, 6), round(ax["b"] / ln, 6), round(ax["g"] / ln, 6),
+                                 round(floats.get("_DissolveOffset", 0.0), 5), round(floats.get("_DissolveGradientWidth", 1.0), 5),
+                                 -1.0 if floats.get("_InvertDissolve", 0.0) > 0.5 else 1.0]
+        if "HEIGHT_FOG" in kws and "_FOGTYPE_ALPHA" in kws:
+            # Height fog (alpha): _FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset.
+            entry["height_fog"] = [round(floats.get(k, d), 5) for k, d in (("_FogStartOffset", 0.0), ("_FogScale", 1.0), ("_FogHeightScale", 1.0), ("_FogHeightOffset", 0.0))]
         vel = ps.get("VelocityModule", {})
         if vel.get("enabled"):
             vx, vy, vz = _minmax(vel.get("x")), _minmax(vel.get("y")), _minmax(vel.get("z"))
@@ -2518,6 +2608,118 @@ def export_tex_particles(scene, pack_dir):
             entry["tiles"] = [int(uv.get("tilesX", 1)), int(uv.get("tilesY", 1))]
             entry["frame"] = [round(frame[0], 5), round(frame[1], 5)]  # Random constant frame (0..1 over the sheet).
         out.append(entry)
+    return out
+
+
+def _sub_emitter_parent(scene, n, ps):
+    """Parent of a birth sub emitter: its particles are only emitters (moving points), see rsaber's
+    PackEmitter. None if its modules are not supported."""
+    init, shape, emission = ps.get("InitialModule", {}), ps.get("ShapeModule", {}), ps.get("EmissionModule", {})
+    kind = _TEX_PARTICLE_SHAPES.get(shape.get("type")) if shape.get("enabled") else None
+    rate, life, speed = _minmax(emission.get("rateOverTime")), _minmax(init.get("startLifetime")), _minmax(init.get("startSpeed"))
+    if kind is None or None in (rate, life, speed) or emission.get("m_Bursts") or init.get("gravityModifier", {}).get("scalar", 0.0):
+        print("  {}: sub emitter parent {} not supported".format(scene.sf.name, n.name))
+        return None
+    srot = _euler_q(shape.get("m_Rotation", {}))
+    spos = vec3(shape.get("m_Position", {"x": 0.0, "y": 0.0, "z": 0.0}))
+    sscale = vec3(shape.get("m_Scale", {"x": 1.0, "y": 1.0, "z": 1.0}))
+
+    def to_world(v, point):
+        local = vmul(sscale, qrot(srot, v))
+        if point:
+            local = vadd(spos, local)
+        w = qrot(n.rot, vmul(n.scale, local))
+        return vadd(n.pos, w) if point else w
+
+    cols = [to_world(e, False) for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+    origin = to_world((0.0, 0.0, 0.0), True)
+    matrix = []
+    for axis in (0, 2, 1):
+        matrix += [round(cols[0][axis], 6), round(cols[1][axis], 6), round(cols[2][axis], 6), round(origin[axis], 5)]
+    emitter = {
+        "shape": kind,
+        "matrix": matrix,
+        "radius": round(shape.get("radius", {}).get("value", 1.0), 5),
+        "thickness": round(shape.get("radiusThickness", 1.0), 5),
+        "rate": round(rate[1], 5),
+        "max": int(init.get("maxNumParticles", 10)),
+        "duration": round(ps.get("lengthInSec", 5.0), 5),
+        "prewarm": bool(ps.get("prewarm", False)) and bool(ps.get("looping", True)),
+        "life": [round(life[0], 5), round(life[1], 5)],
+        "speed": [round(speed[0], 5), round(speed[1], 5)],
+    }
+    noise = ps.get("NoiseModule", {})
+    if noise.get("enabled"):
+        strength = _minmax(noise.get("strength"))
+        scroll = _minmax(noise.get("scrollSpeed"))
+        if strength is not None:
+            emitter["noise"] = [round(strength[0], 5), round(strength[1], 5), round(noise.get("frequency", 0.5), 5), round(scroll[1] if scroll else 0.0, 5)]
+    return emitter
+
+
+def export_unlit_spectrograms(scene):
+    """Spectrograms with Custom/UnlitSpectrogram (Interscope, LinkinPark): a transparent bar mask
+    (disassembled: a = _Color.a where 1 - uv.y >= 1 - (_SpectrogramData[uv.x * 63] + 0.05) *
+    _SpectrogramScale, rgb = _Color, both faded to the fog color and alpha 0 by the bloom fog;
+    blended with the material's _BlendSrcFactor/_BlendDstFactor). The meshes are strips of quads
+    with a constant uv.x and uv.y from 0 (inner edge) to 1 (outer edge), so each quad is exported
+    as its inner edge (center, along) and the vector to the outer edge (world, rsaber axes); the
+    visible part grows from the inner edge."""
+    specs = spectrogram_renderers(scene)
+    out = []
+    for n in scene.nodes:
+        if not n.active:
+            continue
+        mr = next((c for x, c in n.comps if x == 23), None)
+        mf = next((c for x, c in n.comps if x == 33), None)
+        if mr is None or mf is None or not mr.get("m_Enabled", 1) or specs.get((mr["__file"].name, mr["__path_id"])) != -1:
+            continue
+        mat = mr["__file"].deref(mr["m_Materials"][0]) if mr.get("m_Materials") else None
+        if mat is None or scene.shader_name(mat) != "Custom/UnlitSpectrogram":
+            continue
+        mesh = mf["__file"].deref(mf["m_Mesh"])
+        try:
+            m = decode_mesh(mesh, mesh["__file"])
+        except ValueError as e:
+            print("  {}: spectrogram {}: {}".format(scene.sf.name, n.name, e))
+            continue
+        pos, uv = m["positions"], m["uv0"]
+        if not uv:
+            continue
+        fl = {e["first"]: e["second"] for e in mat["m_SavedProperties"]["m_Floats"]}
+        col = next((e["second"] for e in mat["m_SavedProperties"]["m_Colors"] if e["first"] == "_Color"), {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0})
+        if (fl.get("_BlendSrcFactor"), fl.get("_BlendDstFactor")) != (5.0, 10.0):
+            print("  {}: blending of spectrogram {} not supported".format(scene.sf.name, n.name))
+            continue
+
+        def world(v):
+            return to_rs_v(vadd(n.pos, qrot(n.rot, vmul(n.scale, v))))
+
+        quads = []
+        for tri_list in m["submeshes"]:
+            # Group the vertices of each quad: two triangles sharing two vertices.
+            for i in range(0, len(tri_list) - 5, 6):
+                ids = sorted(set(tri_list[i:i + 6]))
+                if len(ids) != 4:
+                    continue
+                inner = [j for j in ids if uv[j][1] < 0.5]
+                outer = [j for j in ids if uv[j][1] >= 0.5]
+                if len(inner) != 2 or len(outer) != 2:
+                    continue
+                a0, a1 = world(pos[inner[0]]), world(pos[inner[1]])
+                center = [(a0[c] + a1[c]) / 2.0 for c in range(3)]
+                outer_c = [(world(pos[outer[0]])[c] + world(pos[outer[1]])[c]) / 2.0 for c in range(3)]
+                along = [a1[c] - a0[c] for c in range(3)]
+                out_v = [outer_c[c] - center[c] for c in range(3)]
+                uv_out = (uv[outer[0]][1] + uv[outer[1]][1]) / 2.0
+                index = max(0, min(63, int(uv[inner[0]][0] * 63.0)))  # ftou(uv.x * 63)
+                quads.append([round(x, 5) for x in center + along + out_v] + [round(uv_out, 5), index])
+        if quads:
+            out.append({
+                "color": [round(_srgb_to_linear(col[k]), 5) for k in "rgb"] + [round(col["a"], 5)],
+                "scale": round(fl.get("_SpectrogramScale", 1.0), 5),
+                "quads": quads,
+            })
     return out
 
 
@@ -3403,6 +3605,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         "dir_lights": export_dir_lights(scene),
         "particles": export_particles(scene),
         "tex_particles": export_tex_particles(scene, pack_dir),
+        "unlit_spectrograms": export_unlit_spectrograms(scene),
         "vertex_ext": True,
     }
 
