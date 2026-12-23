@@ -2348,7 +2348,7 @@ impl Menu {
 
         let menu_env_opt = menu_pack_opt.map(|pack_data| {
             let palette = EnvPalette::new(&pack_data.pack.colors, ColorScheme::default().get_env_colors());
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false)
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false)
         });
 
         // Beat Saber's 3D logo is part of the menu environment (DefaultMenuEnvironment/Logo); its

@@ -404,8 +404,8 @@ impl BeatmapInfo {
 
         // Beatmap v4: light events are stored in a separate lightshow file.
 
-        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events, event_box_groups)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
-            return Ok(beatmap.with_events(events, boost_events).with_event_box_groups(event_box_groups));
+        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events, event_box_groups, keywords)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
+            return Ok(beatmap.with_events(events, boost_events).with_event_box_groups(event_box_groups).with_keywords(keywords));
         }
 
         Ok(beatmap)
@@ -925,6 +925,21 @@ pub struct Beatmap {
     bpm_events: Vec<(f32, f32)>, // BPM changes: (beat, bpm), see BPMInfo::with_bpm_events()
     njs_events: Vec<NjsEvent>,
     rotation_events: Vec<RotationEvent>, // Only parsed (90/360 degree modes are not implemented yet).
+    keywords: Vec<String>, // Special event keywords, see parse_keywords().
+}
+
+// Special event keywords of the map (Beat Saber: BeatmapData.AddSpecialBasicBeatmapEventKeyword,
+// read by IsBasicEventSpecialKeywordEnabled, e.g. for GameObjectKeywordSwitchEffect): the keywords
+// of basicEventTypesWithKeywords (v3 and v4 lightshow: {"d": [{"k": keyword, "e": [types]}]}) or
+// of _specialEventsKeywordFilters (v2: {"_keywords": [{"_keyword": keyword, ...}]}).
+fn parse_keywords(value: &Value, list_key: &str, keyword_key: &str) -> Vec<String> {
+    let mut keywords: Vec<String> = Vec::new();
+    for keyword in json_array(value, list_key).iter().filter_map(|entry| entry.get(keyword_key)?.as_str()) {
+        if !keywords.iter().any(|known| known == keyword) {
+            keywords.push(keyword.to_string());
+        }
+    }
+    keywords
 }
 
 // Spawn rotation event of 90 and 360 degree maps (Beat Saber: SpawnRotationBeatmapEventData).
@@ -1234,7 +1249,18 @@ impl Beatmap {
             bpm_events: Vec::new(),
             njs_events: Vec::new(),
             rotation_events: Vec::new(),
+            keywords: Vec::new(),
         }
+    }
+
+    fn with_keywords(mut self, keywords: Vec<String>) -> Self {
+        self.keywords = keywords;
+        self
+    }
+
+    // Special event keywords of the map, see parse_keywords().
+    pub fn get_keywords(&self) -> &[String] {
+        &self.keywords
     }
 
     fn with_rotation_events(mut self, rotation_events: Vec<RotationEvent>) -> Self {
@@ -1591,6 +1617,8 @@ struct Beatmap_V2 {
     events: Vec<Value>, // Parsed leniently, see parse_events().
     #[serde(rename = "_sliders", default)]
     sliders: Vec<Value>, // v2.6 arcs, see parse_v2_sliders().
+    #[serde(rename = "_specialEventsKeywordFilters", default)]
+    special_keywords: Value, // See parse_keywords().
 }
 
 impl Beatmap_V2 {
@@ -1722,8 +1750,9 @@ impl Beatmap_V2 {
         let sliders = parse_v2_sliders(&self.sliders, &notes);
 
         let rotation_events = parse_v2_rotation_events(&self.events);
+        let keywords = parse_keywords(&self.special_keywords, "_keywords", "_keyword");
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(Vec::new(), sliders).with_rotation_events(rotation_events))
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(Vec::new(), sliders).with_rotation_events(rotation_events).with_keywords(keywords))
     }
 }
 
@@ -1823,6 +1852,8 @@ struct Beatmap_V3 {
     fx_events: Value,
     #[serde(rename = "rotationEvents", default)]
     rotation_events: Vec<Value>, // Spawn rotations (90/360 degrees), see parse_v3_rotation_events().
+    #[serde(rename = "basicEventTypesWithKeywords", default)]
+    keywords: Value, // See parse_keywords().
 }
 
 impl Beatmap_V3 {
@@ -1940,8 +1971,9 @@ impl Beatmap_V3 {
         let event_box_groups = crate::lightbox::parse_v3(&box_value);
 
         let rotation_events = parse_v3_rotation_events(&self.rotation_events);
+        let keywords = parse_keywords(&self.keywords, "d", "k");
 
-        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders).with_event_box_groups(event_box_groups).with_rotation_events(rotation_events))
+        Ok(Beatmap::new(notes, obstacles, bombs).with_events(events, boost_events).with_bpm_events(bpm_events).with_chains_and_sliders(chains, sliders).with_event_box_groups(event_box_groups).with_rotation_events(rotation_events).with_keywords(keywords))
     }
 }
 
@@ -2579,7 +2611,7 @@ fn read_dat(asset_mgr: &AssetManagerRc, filename: &str) -> Result<String> {
 }
 
 // Beatmap v4 lightshow file.
-fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>)> {
+fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>, Vec<String>)> {
     let buf = read_dat(&asset_mgr, filename)?;
     let value = parse_json(&buf)?;
 
@@ -2629,7 +2661,8 @@ fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<L
     events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
     boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
 
-    Ok((events, boost_events, crate::lightbox::parse_v4(&value)))
+    let keywords = value.get("basicEventTypesWithKeywords").map_or(Vec::new(), |keywords| parse_keywords(keywords, "d", "k"));
+    Ok((events, boost_events, crate::lightbox::parse_v4(&value), keywords))
 }
 
 fn get_version(top_value: &Value) -> Result<&str> {
@@ -2824,6 +2857,21 @@ fn parse_noodle_pos(values_opt: Option<&[f32]>) -> Result<Option<(f32, f32)>> {
             Ok(Some((values[0], values[1])))
         },
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod keyword_tests {
+    use super::parse_keywords;
+    use serde_json::json;
+
+    #[test]
+    fn keywords() {
+        let v3 = json!({"d": [{"k": "Abra-abracadabra", "e": [40]}, {"k": "B", "e": []}, {"k": "B", "e": [1]}]});
+        assert_eq!(parse_keywords(&v3, "d", "k"), vec!["Abra-abracadabra".to_string(), "B".to_string()]);
+        let v2 = json!({"_keywords": [{"_keyword": "X", "_specialEvents": [40]}]});
+        assert_eq!(parse_keywords(&v2, "_keywords", "_keyword"), vec!["X".to_string()]);
+        assert!(parse_keywords(&serde_json::Value::Null, "d", "k").is_empty());
     }
 }
 

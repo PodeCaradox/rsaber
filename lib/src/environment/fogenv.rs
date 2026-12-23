@@ -322,7 +322,7 @@ impl SurfaceMat {
         };
         // Spectrogram (Beat Saber: Custom/Spectrogram).
         if let Some(spectro) = &mat.spectrogram {
-            lit.spectro = [spectro.peak[0], spectro.peak[1], spectro.peak[2], 0.0];
+            lit.spectro = [spectro.peak[0], spectro.peak[1], spectro.peak[2], spectro.strength];
             lit.spectro2 = [1.0, spectro.index as f32, if spectro.falloff { 1.0 } else { 0.0 }, if spectro.displace { 1.0 } else { 0.0 }];
         }
         // Emission.

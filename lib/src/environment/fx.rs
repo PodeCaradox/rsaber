@@ -9,7 +9,8 @@
 
 use cgmath::Vector3;
 
-use crate::render::model::Color;
+use crate::animcurve::{self, Key};
+use crate::render::model::{Color, ENVLIT_FX_DISPLACEMENT_STRENGTH};
 
 use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
 use crate::environment::pack::{Pack, PackFxKind};
@@ -65,6 +66,21 @@ enum FxKind {
         renderers: Box<[usize]>,
         color: [f32; 3], // linear
     },
+    SpectroMultiplier {
+        animator: usize,
+    },
+}
+
+// SpectrogramRowPropertyAnimator.Update: _DisplacementStrength = curve(samples[index]) * multiplier.
+struct SpectroAnimator {
+    renderers: Box<[(usize, usize)]>, // (renderer instance, index of the value)
+    index: usize,
+    curve: Box<[Key]>,
+    multiplier: f32, // _multiplier of the prefab, until a SpectrogramMultiplierFloatFxEffectTarget sets it
+}
+
+pub fn spectro_animator_value(curve: &[Key], sample: f32, multiplier: f32) -> f32 {
+    multiplier * animcurve::eval(curve, sample)
 }
 
 struct FxTarget {
@@ -85,11 +101,13 @@ pub struct FxOutput {
     pub positions: Box<[Option<Vector3<f32>>]>, // Local position per animated node (MoveInDirectionEffect).
     pub glow_width_end: Box<[Option<f32>]>, // End width of the baked glow per tube (Parametric3SliceSpriteWidthEndFloatFxEffectTarget).
     pub emission: Box<[Option<[f32; 4]>]>, // Emission color per lit renderer instance (linear, alpha), AlphaFloatFxGroupEffectTarget.
+    pub spectro_multipliers: Box<[Option<f32>]>, // Multiplier per spectrogram animator (None: the prefab's).
     pub sdf_points: [[f32; 4]; 3],
 }
 
 pub struct FxState {
     targets: Box<[FxTarget]>,
+    animators: Box<[SpectroAnimator]>,
     timelines: Box<[Box<[FloatFxEvent]>]>,
     sdf_base: [[f32; 4]; 3],
     pub output: FxOutput,
@@ -113,11 +131,28 @@ impl FxState {
     // renderers: runtime objects of the pack renderers, renderer_count, glow_count: number of
     // renderer and glow instances.
     pub fn new(pack: &Pack, events: &LightGroupEvents, renderers: &[FxRenderer], renderer_count: usize, glow_count: usize) -> Option<Self> {
-        if pack.fx_targets.is_empty() && pack.sdf_points.is_empty() {
+        if pack.fx_targets.is_empty() && pack.sdf_points.is_empty() && pack.spectro_animators.is_empty() {
             return None;
         }
 
         let mut renderer_props = vec![[0u32; 4]; renderer_count];
+
+        // Up to 4 properties per renderer: the slot of prop (the existing one or a free one).
+        fn slot_of(props: &mut [u32; 4], prop: u32) -> Option<usize> {
+            let index = props.iter().position(|p| *p == prop).or_else(|| props.iter().position(|p| *p == 0))?;
+            props[index] = prop;
+            Some(index)
+        }
+
+        let animators = Box::from_iter(pack.spectro_animators.iter().map(|animator| SpectroAnimator {
+            renderers: Box::from_iter(animator.renderers.iter().filter_map(|pack_renderer| match renderers.get(*pack_renderer as usize).copied() {
+                Some(FxRenderer::Lit(renderer)) => slot_of(&mut renderer_props[renderer], ENVLIT_FX_DISPLACEMENT_STRENGTH).map(|index| (renderer, index)),
+                _ => None,
+            })),
+            index: (animator.index as usize).min(63),
+            curve: Box::from_iter(animator.curve.iter().map(|k| Key::new(k[0], k[1], k[2], k[3]))),
+            multiplier: animator.multiplier,
+        }));
         let mut timelines = Vec::new();
         let mut targets = Vec::new();
 
@@ -196,6 +231,9 @@ impl FxState {
                     })),
                     color: Color::from_srgb_float(color[0], color[1], color[2]).0,
                 },
+                PackFxKind::SpectroMultiplier { animator } => FxKind::SpectroMultiplier {
+                    animator: *animator as usize,
+                },
                 PackFxKind::Unknown => continue,
             };
 
@@ -215,6 +253,7 @@ impl FxState {
 
         Some(Self {
             targets: targets.into_boxed_slice(),
+            animators,
             timelines: timelines.into_boxed_slice(),
             sdf_base,
             output: FxOutput {
@@ -227,6 +266,7 @@ impl FxState {
                 positions: vec![None; pack.anim_nodes.len()].into_boxed_slice(),
                 glow_width_end: vec![None; pack.tubes.len()].into_boxed_slice(),
                 emission: vec![None; renderer_count].into_boxed_slice(),
+                spectro_multipliers: vec![None; pack.spectro_animators.len()].into_boxed_slice(),
                 sdf_points: sdf_base,
             },
         })
@@ -318,6 +358,12 @@ impl FxState {
                         }
                     }
                 },
+                FxKind::SpectroMultiplier { animator } => {
+                    // Before the first event of a trigger group the prefab's multiplier stays.
+                    if let Some(multiplier) = output.spectro_multipliers.get_mut(*animator) {
+                        *multiplier = value_opt;
+                    }
+                },
                 FxKind::Sdf { point, scale, bounds } => {
                     if let (Some(value), Some(sdf_point)) = (value_opt, output.sdf_points.get_mut(*point)) {
                         // Beat Saber: FloatSDFPointScaleEffect sets SDFPoint.sqrtRadius.
@@ -329,9 +375,34 @@ impl FxState {
     }
 }
 
+impl FxState {
+    // SpectrogramRowPropertyAnimator.Update (every frame, after the float FX): samples are
+    // BasicSpectrogramData.ProcessedSamples.
+    pub fn update_spectro(&mut self, samples: &[f32; 64]) {
+        for (animator, multiplier_opt) in self.animators.iter().zip(self.output.spectro_multipliers.iter()) {
+            let value = spectro_animator_value(&animator.curve, samples[animator.index], multiplier_opt.unwrap_or(animator.multiplier));
+            for (renderer, index) in animator.renderers.iter() {
+                self.output.renderer_values[*renderer][*index] = Some(value);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{emission_alpha, material_value};
+    use super::{emission_alpha, material_value, spectro_animator_value};
+    use crate::animcurve::Key;
+
+    #[test]
+    fn spectro_animator() {
+        // Monstercat2's teeth: linear curve (0, 0) - (1, 1) with slopes 1, multiplier 1 (prefab).
+        let curve = [Key::new(0.0, 0.0, 0.0, 1.0), Key::new(1.0, 1.0, 1.0, 0.0)];
+        assert!((spectro_animator_value(&curve, 0.5, 1.0) - 0.5).abs() < 1e-6);
+        assert!((spectro_animator_value(&curve, 0.25, 3.0) - 0.75).abs() < 1e-6);
+        // Clamped outside of the keys.
+        assert!((spectro_animator_value(&curve, 2.0, 2.0) - 2.0).abs() < 1e-6);
+        assert!(spectro_animator_value(&curve, 0.5, 0.0).abs() < 1e-6);
+    }
 
     #[test]
     fn emission_alpha_value() {

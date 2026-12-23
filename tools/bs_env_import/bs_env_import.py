@@ -455,6 +455,25 @@ FALLBACK_COLORS = {
 }
 
 
+# Unity's built-in Quad (see MeshStore.add_builtin_quad), as a stand-in mesh object.
+BUILTIN_QUAD = {"m_Name": "Quad", "m_VertexData": {"m_VertexCount": 4},
+                "m_LocalAABB": {"m_Center": {"x": 0, "y": 0, "z": 0}, "m_Extent": {"x": 0.5, "y": 0.5, "z": 0}}}
+
+
+def builtin_mesh_id(owner, pptr):
+    """Path id of a mesh in Unity's built-in resources ("Library/unity default resources"), or
+    None."""
+    if not pptr or not pptr.get("m_FileID"):
+        return None
+    externals = getattr(owner["__file"], "externals", None) or []
+    index = pptr["m_FileID"] - 1
+    if 0 <= index < len(externals):
+        path = getattr(externals[index], "path", externals[index])
+        if isinstance(path, str) and path.endswith("unity default resources"):
+            return pptr.get("m_PathID")
+    return None
+
+
 class MeshStore:
     def __init__(self):
         self.meshes = []
@@ -465,12 +484,25 @@ class MeshStore:
         self.vertex_count = 0
         self.index_count = 0
 
+    def add_builtin_quad(self):
+        """Unity's built-in Quad mesh ("Library/unity default resources", path id 10210): 1 x 1
+        in the xy plane facing -z, uv 0..1 (e.g. HipHop's boombox decals)."""
+        key = ("unity default resources", 10210)
+        if key in self.index:
+            return self.index[key]
+        m = {"positions": [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (-0.5, 0.5, 0.0), (0.5, 0.5, 0.0)],
+             "normals": [(0.0, 0.0, -1.0)] * 4,
+             "uv0": [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+             "submeshes": [[0, 2, 3, 0, 3, 1]]}  # Clockwise seen from -z (Unity's front faces).
+        return self._add(key, m, BUILTIN_QUAD)
+
     def add(self, mesh_obj):
         key = (mesh_obj["__file"].name, mesh_obj["__path_id"])
         if key in self.index:
             return self.index[key]
+        return self._add(key, decode_mesh(mesh_obj, mesh_obj["__file"]), mesh_obj)
 
-        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+    def _add(self, key, m, mesh_obj):
         pos = m["positions"]
         nrm = m["normals"]
         if not pos or len(pos) > 65535:
@@ -862,6 +894,13 @@ def fx_target_entries(scene, tc, depth=0):
     if cls == "SwitchGameObjectEffectTarget":
         options = [(0.0, scene.node_of_pptr(tc, tc.get("_gameObject01"))), (0.0, scene.node_of_pptr(tc, tc.get("_gameObject02")))]
         return [{"kind": "switch", "pair": True, "_options": options}]
+    if cls == "SpectrogramMultiplierFloatFxEffectTarget":
+        # SetValue and TriggerValue: _spectrogram.SetMultiplier(value) (a
+        # SpectrogramRowPropertyAnimator, see export_spectro_animators).
+        animator = tc["__file"].deref(tc.get("_spectrogram"))
+        if animator is None:
+            return []
+        return [{"kind": "spectro_multiplier", "_animator": (animator["__file"].name, animator["__path_id"])}]
     if cls == "AlphaFloatFxGroupEffectTarget":
         # SetColor(_staticColor.ColorWithAlpha(value)) on the property of the controllers'
         # renderers (The Rolling Stones' lips: _EmissionTexColor).
@@ -1097,7 +1136,39 @@ def export_light_mixes(scene, renderer_nodes):
     return out
 
 
-def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
+def export_spectro_animators(scene, renderer_nodes):
+    """SpectrogramRowPropertyAnimator: every frame _propertyName = _animationCurve(
+    ProcessedSamples[_dataIndex]) * _multiplier on the renderers of its property block controller
+    (e.g. _DisplacementStrength of Monstercat2's teeth). Returns the pack entries and the index of
+    each animator by (file name, path id)."""
+    renderer_of = {}
+    for index, rn in enumerate(renderer_nodes):
+        renderer_of.setdefault(id(rn), []).append(index)
+    out, index_of = [], {}
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name != "SpectrogramRowPropertyAnimator" or not comp.get("m_Enabled", 1):
+                continue
+            if comp.get("_propertyName") != "_DisplacementStrength":
+                _fx_unsupported.add("{} {}".format(name, comp.get("_propertyName")))
+                continue
+            ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController"))
+            if ctrl is None:
+                continue
+            renderers = sorted({i for rp in ctrl.get("_renderers", []) for i in renderer_of.get(id(scene.node_of_pptr(ctrl, rp)), [])})
+            if not renderers:
+                continue
+            curve = [[round(k.get(f, 0.0), 6) for f in ("time", "value", "inSlope", "outSlope")]
+                     for k in (comp.get("_animationCurve") or {}).get("m_Curve", []) if isinstance(k, dict)]
+            index_of[(comp["__file"].name, comp["__path_id"])] = len(out)
+            out.append({"renderers": renderers, "index": max(0, min(63, int(comp.get("_dataIndex", 0)))), "curve": curve,
+                        "multiplier": round(comp.get("_multiplier", 5.0), 6)})
+    return out, index_of
+
+
+def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index, animator_index=None):
     """Pack entries of the float FX targets: renderers and tubes by index."""
     renderer_of = {}
     for index, rn in enumerate(renderer_nodes):
@@ -1149,13 +1220,19 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index):
             if point is None:
                 continue
             t["point"] = point
+        elif kind == "spectro_multiplier":
+            animator = (animator_index or {}).get(t.pop("_animator"))
+            if animator is None:
+                continue
+            t["animator"] = animator
         out.append(t)
     return out
 
 
 def collect_event_switches(scene):
     """Objects switched by the classic events (GameObjectIntSwitchEventEffect,
-    GameObjectSwitchEventEffect, MeshRendererSwitchEventEffect). Returns the raw entries (with
+    GameObjectSwitchEventEffect, MeshRendererSwitchEventEffect) and by the special event keywords
+    of the map (GameObjectKeywordSwitchEffect). Returns the raw entries (with
     nodes), the ids of the switched nodes (exported although inactive) and the path ids of the
     switched renderers (exported although disabled)."""
     entries, node_ids, renderer_ids = [], set(), set()
@@ -1183,6 +1260,12 @@ def collect_event_switches(scene):
             elif name == "GameObjectSwitchEventEffect":
                 entries.append({"kind": "boost", "_on": nodes_of(comp, comp.get("_activateOnBoostObjects")),
                                 "_off": nodes_of(comp, comp.get("_deactivateOnBoostObjects"))})
+            elif name == "GameObjectKeywordSwitchEffect":
+                # Objects shown when the map enables a special event keyword (e.g. HipHop's
+                # boombox logo); the default object when none is enabled (Initialize).
+                items = [{"keyword": str(item.get("keyword", "")), "_nodes": nodes_of(comp, [item.get("gameObject")])}
+                         for item in comp.get("_gameObjectKeywordItems", []) if isinstance(item, dict)]
+                entries.append({"kind": "keyword", "_default": nodes_of(comp, [comp.get("_defaultGameObject")]), "items": items})
             elif name == "MeshRendererSwitchEventEffect":
                 def renderers_of(ptrs):
                     out = []
@@ -1228,6 +1311,11 @@ def resolve_event_switches(entries, renderer_nodes, tube_nodes):
             on, off = [node_set(sn) for sn in e["_on"]], [node_set(sn) for sn in e["_off"]]
             if any(st["renderers"] or st["tubes"] for st in on + off):
                 out.append({"kind": "boost", "on": on, "off": off})
+        elif kind == "keyword":
+            items = [{"keyword": item["keyword"], "sets": [node_set(sn) for sn in item["_nodes"]]} for item in e["items"]]
+            default = [node_set(sn) for sn in e["_default"]]
+            if any(st["renderers"] or st["tubes"] for st in default + [st for item in items for st in item["sets"]]):
+                out.append({"kind": "keyword", "default": default, "items": items})
         elif kind == "renderer":
             def renderer_sets(items):
                 return [{"renderers": [i for i, rn in enumerate(renderer_nodes) if rn is n], "active": enabled and bool(n.active)} for n, enabled in items]
@@ -1984,13 +2072,21 @@ def material_entry(scene, mat, light_entries=()):
         # Smoothness reduced where the normal changes fast (less flickering reflections).
         if "SPECULAR_ANTIFLICKER" in kws:
             entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]
-        # Vertices displaced by the spectrogram (_SPECTROGRAM_FLAT with _VERTEXMODE_DISPLACEMENT, the
-        # value set by a SpectrogramRow): vertex += normal * value * _DisplacementStrength *
-        # vertex color b * _DisplacementAxisMultiplier (object space), shaded as usual.
-        if "_SPECTROGRAM_FLAT" in kws and "_VERTEXMODE_DISPLACEMENT" in kws and fl.get("_UseSpectrogram", 1.0) > 0.5:
+        # Displaced vertices (_VERTEXMODE_DISPLACEMENT, disassembled vertex shader): vertex +=
+        # normal * value * vertex color b * _DisplacementStrength * _DisplacementAxisMultiplier
+        # (object space), shaded as usual. value: the spectrogram (_SPECTROGRAM_FLAT, set by a
+        # SpectrogramRow), else 1 (index -3); the strength can be set by a
+        # SpectrogramRowPropertyAnimator (e.g. Monstercat2's teeth).
+        # The other displacement modes (masks, bidirectional, spatial, e.g. Coldplay's ribbons) are
+        # not supported.
+        spectro = "_SPECTROGRAM_FLAT" in kws and fl.get("_UseSpectrogram", 1.0) > 0.5
+        plain = not any(k in kws for k in ("VERTEXDISPLACEMENT_MASK", "DISPLACEMENT_BIDIRECTIONAL", "DISPLACEMENT_SPATIAL")) and not any(k.startswith("_VERTEXDISPLACEMENT_MASK_SOURCE") for k in kws)
+        if "_VERTEXMODE_DISPLACEMENT" in kws and (spectro or plain):
             axis = vec4_xyz(col.get("_DisplacementAxisMultiplier") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.0})
-            strength = fl.get("_DisplacementStrength", 1.0)
-            entry["spectrogram"] = {"peak": to_rs_v(vscale(axis, strength)), "falloff": True, "displace": True}
+            strength = round(fl.get("_DisplacementStrength", 1.0), 5)
+            entry["spectrogram"] = {"peak": to_rs_v(axis), "strength": strength, "falloff": True, "displace": True}
+            if not spectro:
+                entry["spectrogram"]["index"] = -3
         return entry
 
     if shader in SPECTROGRAM_SHADERS:
@@ -3028,6 +3124,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     light_groups, anim_nodes, rotation_targets, translation_targets, anim_of, fx_targets, spectro_targets = export_light_groups(scene)
     switch_ids = {id(sn) for t in fx_targets if t["kind"] == "switch" for _, sn in t["_options"] if sn is not None}
     event_switches, event_switch_nodes, event_switch_renderers = collect_event_switches(scene)
+    keyword_switch_nodes = {id(n) for e in event_switches if e["kind"] == "keyword"
+                            for n in e["_default"] + [n for item in e["items"] for n in item["_nodes"]]}
     switch_ids |= event_switch_nodes
     renderer_nodes = []
     tube_nodes = []
@@ -3104,6 +3202,12 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             continue
 
         mesh = mf["__file"].deref(mf.get("m_Mesh"))
+        # Built-in quads only for the keyword switched objects (e.g. HipHop's boombox decals);
+        # elsewhere they are glows and laser sources drawn by other paths.
+        builtin_quad = (mesh is None and builtin_mesh_id(mf, mf.get("m_Mesh")) == 10210
+                        and is_under(node, lambda n: id(n) in keyword_switch_nodes))
+        if builtin_quad:
+            mesh = BUILTIN_QUAD
         if mesh is None:
             continue
 
@@ -3118,7 +3222,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         elif any(scene.shader_name(m) in SKIP_SHADERS for m in mats):
             continue
         try:
-            mesh_index = store.add(mesh)
+            mesh_index = store.add_builtin_quad() if builtin_quad else store.add(mesh)
         except Exception as e:
             print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
             continue
@@ -3176,7 +3280,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             if "spectrogram" in mat:
                 # Data index: -1 the array (Spectrogram), >= 0 one value (SpectrogramRow), -2 not
                 # driven by a spectrogram (the values stay 0).
-                mat["spectrogram"]["index"] = spectro_renderers.get((mr["__file"].name, mr["__path_id"]), -2)
+                if mat["spectrogram"].get("index") != -3:
+                    mat["spectrogram"]["index"] = spectro_renderers.get((mr["__file"].name, mr["__path_id"]), -2)
             color_light = next(([lid, round(inten, 4)] for lid, inten, prop in node_lights if prop == "_Color"), None)
             if color_light is not None:
                 mat["color_light"] = color_light
@@ -3191,7 +3296,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     rings = export_rings(scene, store)
 
     sdf_points, sdf_index = export_sdf_points(scene)
-    fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index)
+    spectro_animators, animator_index = export_spectro_animators(scene, renderer_nodes)
+    fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index, animator_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
     light_mixes = export_light_mixes(scene, renderer_nodes)
     if _mixes_unsupported:
@@ -3279,6 +3385,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         pack["sprite_lights"] = sprite_lights
     if light_mixes:
         pack["material_light_mixes"] = light_mixes
+    if spectro_animators:
+        pack["spectro_animators"] = spectro_animators
     if menu:
         flicker = export_logo_flicker(scene, static_tube_ids, logo_sprites)
         if flicker is not None:

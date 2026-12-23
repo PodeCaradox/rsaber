@@ -10,11 +10,22 @@
 //   _deactivateOnBoostObjects (and the other way round).
 // - MeshRendererSwitchEventEffect: renderers switched by an event type (e.g. the rain of Billie):
 //   ToggleObjects(value == 1).
+// - GameObjectKeywordSwitchEffect: Initialize activates the objects of the items whose keyword
+//   the map enables (IsBasicEventSpecialKeywordEnabled: the keywords of
+//   basicEventTypesWithKeywords / _specialEventsKeywordFilters), the default object when none.
 // Before the first event the objects keep the state of the scene. The state only depends on the
 // last event before the time, so it is evaluated directly (seeking works).
 
 use crate::environment::fx::FxRenderer;
 use crate::environment::pack::{Pack, PackEventSwitch, PackSwitchSet};
+
+// GameObjectKeywordSwitchEffect.Initialize: the activity of the items (by their keywords) and of
+// the default object for the keywords enabled by the map.
+pub fn keyword_switch_active(item_keywords: &[&str], map_keywords: &[String]) -> (Vec<bool>, bool) {
+    let items: Vec<bool> = item_keywords.iter().map(|keyword| map_keywords.iter().any(|map_keyword| map_keyword == keyword)).collect();
+    let any = items.iter().any(|active| *active);
+    (items, !any)
+}
 
 // Objects of a switched set (runtime instances).
 #[derive(Default)]
@@ -41,6 +52,8 @@ enum Entry {
         on: Box<[Set]>,
         off: Box<[Set]>,
     },
+    // Fixed for the map: (set, active).
+    Static(Box<[(Set, bool)]>),
 }
 
 pub struct EventSwitches {
@@ -70,8 +83,9 @@ pub fn int_switch_active(list_values: &[i32], default: i32, value_opt: Option<i3
 }
 
 impl EventSwitches {
-    // events: (ts, event type, value) of the map, sorted by ts; boost_events: (ts, on).
-    pub fn new(pack: &Pack, renderers: &[FxRenderer], renderer_count: usize, glow_count: usize, events: &[(f32, i32, i32)], boost_events: &[(f32, bool)]) -> Option<Self> {
+    // events: (ts, event type, value) of the map, sorted by ts; boost_events: (ts, on);
+    // keywords: the special event keywords of the map.
+    pub fn new(pack: &Pack, renderers: &[FxRenderer], renderer_count: usize, glow_count: usize, events: &[(f32, i32, i32)], boost_events: &[(f32, bool)], keywords: &[String]) -> Option<Self> {
         if pack.event_switches.is_empty() {
             return None;
         }
@@ -115,6 +129,16 @@ impl EventSwitches {
                 on: Box::from_iter(on.iter().map(make_set)),
                 off: Box::from_iter(off.iter().map(make_set)),
             }),
+            PackEventSwitch::Keyword { default, items } => {
+                let item_keywords: Vec<&str> = items.iter().map(|item| item.keyword.as_str()).collect();
+                let (items_active, default_active) = keyword_switch_active(&item_keywords, keywords);
+                let mut sets = Vec::new();
+                for (item, active) in items.iter().zip(items_active) {
+                    sets.extend(item.sets.iter().map(|set| (make_set(set), active)));
+                }
+                sets.extend(default.iter().map(|set| (make_set(set), default_active)));
+                Some(Entry::Static(sets.into_boxed_slice()))
+            },
             PackEventSwitch::Unknown => None,
         }));
 
@@ -178,6 +202,11 @@ impl EventSwitches {
                         apply(set, flag_opt.map_or(set.active, |flag| !flag));
                     }
                 },
+                Entry::Static(sets) => {
+                    for (set, active) in sets.iter() {
+                        apply(set, *active);
+                    }
+                },
             }
         }
     }
@@ -197,6 +226,15 @@ mod tests {
         assert_eq!(int_switch_active(&[1, 1, 2], 0, Some(1)), vec![false, true, false]);
         // Unknown value: all lists off.
         assert_eq!(int_switch_active(&[0, 1, 2], 0, Some(7)), vec![false, false, false]);
+    }
+
+    #[test]
+    fn keyword_switch() {
+        // No keyword enabled: only the default object.
+        assert_eq!(keyword_switch_active(&["Abra-abracadabra"], &[]), (vec![false], true));
+        // The keyword of an item: the item, not the default.
+        let keywords = vec!["Other".to_string(), "Abra-abracadabra".to_string()];
+        assert_eq!(keyword_switch_active(&["Abra-abracadabra", "X"], &keywords), (vec![true, false], false));
     }
 
     #[test]

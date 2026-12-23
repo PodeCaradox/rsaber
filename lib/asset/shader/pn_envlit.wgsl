@@ -108,8 +108,8 @@ struct Surface {
     gradient: vec4<f32>, // texture layer (< 0: none), position, speed (per 20 s), intensity
     gradient_st: vec4<f32>,
     sdf: vec4<f32>, // 3D noise: intensity of the positive, negative SDF points
-    spectro: vec4<f32>, // spectrogram: peak offset (model space)
-    spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none), light falloff, displacement
+    spectro: vec4<f32>, // spectrogram: peak offset (model space), displacement strength
+    spectro2: vec4<f32>, // spectrogram: 1 = on, data index (-1: by uv.x, -2: none, -3: 1), light falloff, displacement
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -166,6 +166,9 @@ struct VertexOut {
 
 // Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
 fn spectrogram_value(index: f32, u: f32) -> f32 {
+    if index < -2.5 {
+        return 1.0; // Displacement without a spectrogram.
+    }
     if index < -1.5 {
         return 0.0;
     }
@@ -181,8 +184,16 @@ fn spectrogram_value(index: f32, u: f32) -> f32 {
         let surf = &surfaces[in.surface];
         let value = spectrogram_value((*surf).spectro2.y, in.uv0.x);
         if (*surf).spectro2.w > 0.5 {
-            // SpectrogramRow on a lit surface: vertex += normal * value * vertex color b * peak.
-            model_pos += in.normal * (value * in.vertex_color.b) * (*surf).spectro.xyz;
+            // SimpleLit _VERTEXMODE_DISPLACEMENT: vertex += normal * value * vertex color b *
+            // _DisplacementStrength * _DisplacementAxisMultiplier (value: SpectrogramRow, or 1).
+            // The strength can be set per instance (SpectrogramRowPropertyAnimator).
+            var strength = (*surf).spectro.w;
+            for (var i = 0u; i < 4u; i++) {
+                if ((in.fx_slots >> (i * 8u)) & 0xffu) == FX_DISPLACEMENT_STRENGTH {
+                    strength = in.fx[i];
+                }
+            }
+            model_pos += in.normal * (value * in.vertex_color.b * strength) * (*surf).spectro.xyz;
         } else {
             model_pos -= (1.0 - value) * (*surf).spectro.xyz * in.uv0.y;
         }
@@ -219,6 +230,7 @@ const FX_MASK2_INTENSITY: u32 = 7u;
 const FX_GRADIENT_INTENSITY: u32 = 8u;
 const FX_SDF_POINT_INTENSITY: u32 = 9u;
 const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
+const FX_DISPLACEMENT_STRENGTH: u32 = 11u; // Vertex shader only.
 
 // Surface fields that float FX events can set (all are emission parameters).
 struct FxFields {
