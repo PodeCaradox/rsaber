@@ -895,6 +895,8 @@ pub struct PackSpectrogram {
 pub struct PackSpectroAnimator {
     pub renderers: Vec<u32>,
     pub index: u32, // _dataIndex
+    #[serde(default)]
+    pub distortion: bool, // _DistortionStrength (else _DisplacementStrength)
     pub curve: Vec<[f32; 4]>, // _animationCurve keys: time, value, in slope, out slope
     #[serde(default = "five")]
     pub multiplier: f32, // _multiplier (Beat Saber's default 5)

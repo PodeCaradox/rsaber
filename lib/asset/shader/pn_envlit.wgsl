@@ -232,6 +232,7 @@ const FX_GRADIENT_INTENSITY: u32 = 8u;
 const FX_SDF_POINT_INTENSITY: u32 = 9u;
 const FX_SDF_NEGATIVE_INTENSITY: u32 = 10u;
 const FX_DISPLACEMENT_STRENGTH: u32 = 11u; // Vertex shader only.
+const FX_DISTORTION_STRENGTH: u32 = 12u;
 
 // Surface fields that float FX events can set (all are emission parameters).
 struct FxFields {
@@ -245,6 +246,7 @@ struct FxFields {
     gradient_intensity: f32,
     sdf_point_intensity: f32,
     sdf_negative_intensity: f32,
+    distortion_strength: f32,
 }
 
 fn apply_fx(fx: ptr<function, FxFields>, slots: u32, values: vec4<f32>) {
@@ -261,6 +263,7 @@ fn apply_fx(fx: ptr<function, FxFields>, slots: u32, values: vec4<f32>) {
             case FX_GRADIENT_INTENSITY: { (*fx).gradient_intensity = value; }
             case FX_SDF_POINT_INTENSITY: { (*fx).sdf_point_intensity = value; }
             case FX_SDF_NEGATIVE_INTENSITY: { (*fx).sdf_negative_intensity = value; }
+            case FX_DISTORTION_STRENGTH: { (*fx).distortion_strength = value; }
             default: {}
         }
     }
@@ -431,7 +434,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     var fog_suppression = 0.0;
 
     if emission_mode == EMISSION_TEXTURE || emission_mode == EMISSION_NOISE {
-        var fx = FxFields((*surf).emission.z, (*surf).emission5.w, (*surf).gradient.y, (*surf).emission4.w, (*surf).emission3.w, (*surf).mask.y, (*surf).mask2.y, (*surf).gradient.w, (*surf).sdf.x, (*surf).sdf.y);
+        var fx = FxFields((*surf).emission.z, (*surf).emission5.w, (*surf).gradient.y, (*surf).emission4.w, (*surf).emission3.w, (*surf).mask.y, (*surf).mask2.y, (*surf).gradient.w, (*surf).sdf.x, (*surf).sdf.y, (*surf).distortion.y);
         if in.fx_slots != 0u {
             apply_fx(&fx, in.fx_slots, in.fx);
         }
@@ -452,7 +455,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
                 let st = (*surf).distortion_st;
                 let uv_d = uv * st.xy + st.zw + t * 0.1 * (*surf).distortion2.xy * st.xy;
                 let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32((*surf).distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
-                uv_e = uv + 0.2 * (*surf).distortion.y * (*surf).distortion.zw * d - 1.0;
+                uv_e = uv + 0.2 * fx.distortion_strength * (*surf).distortion.zw * d - 1.0;
             }
 
             let st = (*surf).emission_st;

@@ -10,7 +10,7 @@
 use cgmath::Vector3;
 
 use crate::animcurve::{self, Key};
-use crate::render::model::{Color, ENVLIT_FX_DISPLACEMENT_STRENGTH};
+use crate::render::model::{Color, ENVLIT_FX_DISPLACEMENT_STRENGTH, ENVLIT_FX_DISTORTION_STRENGTH};
 
 use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
 use crate::environment::pack::{Pack, PackFxKind};
@@ -150,7 +150,7 @@ impl FxState {
 
         let animators = Box::from_iter(pack.spectro_animators.iter().map(|animator| SpectroAnimator {
             renderers: Box::from_iter(animator.renderers.iter().filter_map(|pack_renderer| match renderers.get(*pack_renderer as usize).copied() {
-                Some(FxRenderer::Lit(renderer)) => slot_of(&mut renderer_props[renderer], ENVLIT_FX_DISPLACEMENT_STRENGTH).map(|index| (renderer, index)),
+                Some(FxRenderer::Lit(renderer)) => slot_of(&mut renderer_props[renderer], if animator.distortion { ENVLIT_FX_DISTORTION_STRENGTH } else { ENVLIT_FX_DISPLACEMENT_STRENGTH }).map(|index| (renderer, index)),
                 _ => None,
             })),
             index: (animator.index as usize).min(63),
