@@ -11,7 +11,7 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{InstCustomSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, TexData, VertexPosNormalExt, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{InstCustomSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, Submesh, TexData, VertexPosNormalExt, VertexShaderType, get_default_primitive_state, quad_bounds};
 use crate::ui::UIManagerRc;
 
 pub struct SpectroBarParam;
@@ -97,6 +97,12 @@ impl Model for SpectroBar {
     fn get_pos(&self, inst_index: u16) -> Vector3<f32> {
         assert!(inst_index == 0);
         self.inner.borrow().pos
+    }
+
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        assert!(inst_index == 0);
+        let inner = self.inner.borrow();
+        Some(quad_bounds([inner.scale.x, inner.scale.z], Vector3::new(0.0, 0.0, inner.scale.z * 0.5), &inner.rot, &inner.pos))
     }
 
     fn fill_custom_saber(&self, inst_index: u16) -> InstCustomSaberBuf {

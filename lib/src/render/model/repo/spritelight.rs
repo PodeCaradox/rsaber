@@ -46,6 +46,18 @@ fn pivot_offset(size: [f32; 2], pivot: [f32; 2]) -> Vector3<f32> {
     Vector3::new(-pivot[0] * size[0], 0.0, -pivot[1] * size[1])
 }
 
+// Bounding sphere (for the view frustum culling) of a quad in the local xz plane. size: its size,
+// center: of the quad, relative to pos in the space of the rotation.
+pub fn quad_bounds(size: [f32; 2], center: Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) -> (Vector3<f32>, f32) {
+    (*pos + rot.rotate_vector(center), (size[0] * size[0] + size[1] * size[1]).sqrt() * 0.5)
+}
+
+// Sprites and particles without alpha don't change the frame: premultiplied blending adds
+// nothing, the additive mode only its white boost, which starts above the threshold.
+pub fn draws_nothing(alpha: f32, additive: bool, boost: [f32; 2]) -> bool {
+    alpha <= 0.0 && (!additive || boost[1] >= 0.0)
+}
+
 // The texture alpha squared (SQUARE_ALPHA), on every mip level.
 pub fn square_texture(texture: &TexData) -> TexData {
     TexData {
@@ -161,6 +173,19 @@ impl<const SLOT: usize> Model for SpriteLight<SLOT> {
         self.inner.borrow().pos
     }
 
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        assert!(inst_index == 0);
+        let inner = self.inner.borrow();
+        let center = Vector3::new((0.5 - inner.pivot[0]) * inner.size[0], 0.0, (0.5 - inner.pivot[1]) * inner.size[1]);
+        Some(quad_bounds(inner.size, center, &inner.rot, &inner.pos))
+    }
+
+    fn draws_nothing(&self, inst_index: u16) -> bool {
+        assert!(inst_index == 0);
+        let inner = self.inner.borrow();
+        draws_nothing(inner.color[3], inner.additive, inner.boost)
+    }
+
     fn fill_custom_saber(&self, inst_index: u16) -> InstCustomSaberBuf {
         assert!(inst_index == 0);
         let inner = self.inner.borrow();
@@ -216,6 +241,8 @@ pub fn sprite_light_slots<'a>(textures: impl IntoIterator<Item = &'a str>) -> Ve
 
 #[cfg(test)]
 mod tests {
+    use cgmath::{InnerSpace, Rotation3};
+
     use super::*;
 
     #[test]
@@ -227,6 +254,24 @@ mod tests {
         assert_eq!(corner(0), [-1.0, 0.0]);
         assert_eq!(corner(2), [1.0, 1.0]);
         assert_eq!(q[2].uv0, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn bounds_of_a_quad() {
+        // 6 x 8 m, turned by 90 degrees around x: local z is -y.
+        let rot = Quaternion::from_angle_x(cgmath::Deg(90.0));
+        let (center, radius) = quad_bounds([6.0, 8.0], Vector3::new(0.0, 0.0, 4.0), &rot, &Vector3::new(1.0, 2.0, 3.0));
+        assert!((center - Vector3::new(1.0, -2.0, 3.0)).magnitude() < 1.0e-5);
+        assert!((radius - 5.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn nothing_drawn_without_alpha() {
+        assert!(draws_nothing(0.0, false, [0.0, 0.0]));
+        assert!(draws_nothing(0.0, true, [1.0, 0.1]));
+        assert!(!draws_nothing(0.01, true, [1.0, 0.1]));
+        // A negative threshold would brighten the frame without alpha.
+        assert!(!draws_nothing(0.0, true, [1.0, -0.1]));
     }
 
     #[test]

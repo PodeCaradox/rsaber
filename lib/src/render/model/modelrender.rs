@@ -140,6 +140,12 @@ pub trait Model {
         None
     }
 
+    // The instance doesn't change the frame (e.g. a sprite whose light is off), it is skipped. Only
+    // asked for sorted objects (InstShaderType::is_sorted()).
+    fn draws_nothing(&self, _inst_index: u16) -> bool {
+        false
+    }
+
     fn fill_simple_color(&self, _inst_index: u16) -> InstSimpleColorBuf {
         panic!("Method is not implemented");
     }
@@ -1163,6 +1169,10 @@ impl RenderNodeExec for ModelRenderer {
                                 let mut len = sort_infos_len;
                                 for model_index in model_indexes.iter() {
                                     let model = &render_info.models[*model_index as usize];
+                                    if model.draws_nothing(inst_index) {
+                                        stats.culled += 1;
+                                        continue;
+                                    }
                                     if let Some((center, radius)) = model.get_bounds(inst_index) && !frustums.visible(&center, radius) {
                                         stats.culled += 1;
                                         continue;

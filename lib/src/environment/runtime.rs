@@ -1341,7 +1341,8 @@ struct SpriteLightInst {
     set: std::cell::Cell<bool>, // The light was on once.
     rgb: std::cell::Cell<[f32; 3]>, // Last color of the light (linear).
     anim_opt: Option<(usize, Quaternion<f32>, Vector3<f32>)>, // Animated node, rotation and position relative to it.
-    slot_opt: Option<usize>, // Slot of the light (for the colors of light groups)
+    slot_opt: Option<usize>, // Slot of the light, if a light group sets its color (group_colors)
+    state: std::cell::Cell<Option<Rgba>>, // State of the light the color was calculated for
 }
 
 // SpriteLightWithId.ColorWasSet: the color of the sprite renderer for the color of the light
@@ -2010,8 +2011,8 @@ impl EnvRuntime {
             model.set_blend(additive, sprite.boost.unwrap_or([0.0, 0.0]));
             model.set_visible(!sprite.hit); // Hit points: shown on a hit.
             let anim_opt = usize::try_from(sprite.anim).ok().map(|node| (node, to_quat(&sprite.rot), to_vec(&sprite.pos)));
-            let slot_opt = sprite.light.as_ref().and_then(|light| get_slot(light.id));
-            Some(SpriteLightInst { model, hit: sprite.hit, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]), anim_opt, slot_opt })
+            let slot_opt = sprite.light.as_ref().and_then(|light| get_slot(light.id)).filter(|slot| group_colors.iter().any(|(group_slot, _, _)| group_slot == slot));
+            Some(SpriteLightInst { model, hit: sprite.hit, light_opt: sprite.light.clone(), additive, base, set: std::cell::Cell::new(false), rgb: std::cell::Cell::new([base[0], base[1], base[2]]), anim_opt, slot_opt, state: std::cell::Cell::new(None) })
         }).collect();
 
         // The flickering E of the menu logo.
@@ -2400,11 +2401,15 @@ impl EnvRuntime {
             // The state of the light, with the color of its light group element (v3 maps).
             let state = if self.fail_ts_opt.is_some() {
                 [0.0; 4]
-            } else if let Some(slot) = sprite.slot_opt && self.group_colors.iter().any(|(group_slot, _, _)| *group_slot == slot) {
+            } else if let Some(slot) = sprite.slot_opt {
                 self.states[slot]
             } else {
                 self.show.get_state(light.id, ts)
             };
+            // Performance: up to 600 sprites (Lizzo), the color only changes with the light.
+            if sprite.state.replace(Some(state)) == Some(state) {
+                continue;
+            }
             if state[3] > 0.0 {
                 sprite.rgb.set([state[0], state[1], state[2]]);
                 sprite.set.set(true);
