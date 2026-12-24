@@ -24,12 +24,12 @@ use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, Translati
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
 use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
-use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackTexMesh};
-use crate::environment::texmesh::{self, TexSwitch};
+use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackRenderer, PackTexMesh};
+use crate::environment::texmesh::{self, GlowFx, TexSwitch};
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::{FogSharedRc, FogStrip};
-use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TEXMESH_MASK, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_DISTORTION_STRENGTH, ENVLIT_FX_TEXMESH_MASK, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -412,13 +412,22 @@ struct TexMeshInst {
     color: [f32; 4], // Linear, alpha (if not set by lights)
     light_opt: Option<EmissionLight>,
     mix_opt: Option<LightMix>, // MaterialLightWithIds on _Color
+    second_opt: Option<([f32; 4], Option<EmissionLight>)>, // Second color of a glow, set by a light
     switch_opt: Option<TexSwitch>,
 }
 
 // The parts (mesh, shader) of the textured meshes.
 struct TexMeshParts {
     data: Rc<TexMeshData>,
-    parts: Vec<(u32, u32)>, // (mesh, kind)
+    parts: Vec<(u32, u32, u8)>, // (mesh, kind, culled faces), see texmesh_part().
+}
+
+// Key of the part of a textured mesh. A negative scale turns the faces around.
+fn texmesh_part(renderer: &PackRenderer) -> Option<(u32, u32, u8)> {
+    let texmesh = renderer.texmesh.as_ref()?;
+    let cull = texmesh.glow.as_ref().map_or(0, |glow| glow.cull);
+    let mirrored = renderer.scale[0] * renderer.scale[1] * renderer.scale[2] < 0.0;
+    Some((renderer.mesh, texmesh.kind, if mirrored && (1..=2).contains(&cull) { 3 - cull } else { cull }))
 }
 
 impl TexMeshParts {
@@ -426,17 +435,29 @@ impl TexMeshParts {
     fn new(pack: &Pack, vertex_data: &[u8], index_data: &[u8], texture: TexMeshTexture) -> Option<Self> {
         const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
 
-        let mut parts: Vec<(u32, u32)> = pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref().map(|texmesh| (renderer.mesh, texmesh.kind))).collect();
+        let mut parts: Vec<(u32, u32, u8)> = pack.renderers.iter().filter_map(texmesh_part).collect();
         parts.sort_unstable();
         parts.dedup();
 
-        let mesh_parts: Vec<TexMeshPart> = parts.iter().map(|(mesh, kind)| {
+        let mesh_parts: Vec<TexMeshPart> = parts.iter().map(|part @ (mesh, kind, cull)| {
+            let curved = pack.renderers.iter().any(|renderer| texmesh_part(renderer).as_ref() == Some(part) && renderer.texmesh.as_ref().and_then(|texmesh| texmesh.glow.as_ref()).is_some_and(|glow| glow.curve));
             let mesh = &pack.meshes[*mesh as usize];
             let (vertex_start, index_start) = (mesh.vertex_start as usize, mesh.index_start as usize);
+            let vertex_data = vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec();
+            let bounds_opt = curved.then(|| texmesh::curved_bounds(vertex_data.chunks_exact(VERTEX_SIZE).map(|vertex| {
+                let f = |offset: usize| f32::from_le_bytes([vertex[offset], vertex[offset + 1], vertex[offset + 2], vertex[offset + 3]]);
+                Vector3::new(f(0), f(4), f(8))
+            })));
             TexMeshPart {
-                vertex_data: vertex_data[vertex_start * VERTEX_SIZE..(vertex_start + mesh.vertex_count as usize) * VERTEX_SIZE].to_vec(),
+                vertex_data,
                 index_data: index_data[index_start * 2..(index_start + mesh.index_count as usize) * 2].to_vec(),
                 shader: texmesh::shader_of(*kind),
+                cull_opt: match cull {
+                    1 => Some(wgpu::Face::Front),
+                    2 => Some(wgpu::Face::Back),
+                    _ => None,
+                },
+                bounds_opt,
             }
         }).collect();
 
@@ -458,8 +479,9 @@ fn create_texmeshes(model_reg: &mut ModelRegistry, pack: &Pack, parts: &TexMeshP
         let Some(FxRenderer::Lit(renderer)) = fx_renderers.get(pack_index) else {
             return None;
         };
-        let part = parts.parts.binary_search(&(pack_renderer.mesh, pack_texmesh.kind)).ok()?;
-        let model = model_reg.create(TexMeshParam::new(Rc::clone(&parts.data), part as u16));
+        let part = parts.parts.binary_search(&texmesh_part(pack_renderer)?).ok()?;
+        let glow_opt = pack_texmesh.glow.as_ref().filter(|_| pack_texmesh.kind == texmesh::TEXMESH_KIND_GLOW);
+        let model = model_reg.create(TexMeshParam::new(Rc::clone(&parts.data), part as u16, glow_opt.map(|glow| texmesh::glow_variant(pack_texmesh, glow))));
         model.set_visible(false);
 
         Some(TexMeshInst {
@@ -469,6 +491,7 @@ fn create_texmeshes(model_reg: &mut ModelRegistry, pack: &Pack, parts: &TexMeshP
             color: texmesh::base_color(pack_texmesh),
             light_opt: pack_texmesh.light.and_then(|light| EmissionLight::new(light, get_slot)),
             mix_opt: pack.material_light_mixes.iter().find(|mix| mix.renderers.contains(&(pack_index as u32))).map(|mix| create_light_mix(mix, get_slot)),
+            second_opt: glow_opt.and_then(|glow| glow.second.as_ref()).map(|second| (texmesh::linear_color(&second.color), second.light.and_then(|light| EmissionLight::new(light, get_slot)))),
             switch_opt: pack_texmesh.tex_switch.as_ref().map(|switch| TexSwitch::new(switch, events)),
         })
     }).collect()
@@ -1525,7 +1548,7 @@ impl EnvRuntime {
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
-        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.spectro.is_some() || renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some())) || !pack.unlit_spectrograms.is_empty();
+        let has_spectrograms = pack.renderers.iter().any(|renderer| renderer.spectro.is_some() || renderer.mat.as_ref().is_some_and(|mat| mat.spectrogram.is_some()) || renderer.texmesh.as_ref().and_then(|texmesh| texmesh.glow.as_ref()).is_some_and(|glow| glow.spectro.is_some())) || !pack.unlit_spectrograms.is_empty();
         let has_transform_spectrograms = !pack.spectrogram_targets.is_empty() || !pack.spectro_animators.is_empty(); // Also SpectrogramRowPropertyAnimator.
 
         let glow_ctx = BakedGlowCtx {
@@ -1570,6 +1593,7 @@ impl EnvRuntime {
             .chain(pack.material_light_mixes.iter().flat_map(|mix| mix.lights.iter().map(|(id, _)| *id)))
             .chain(pack.renderers.iter().filter_map(|renderer| renderer.mat.as_ref()?.light2.as_ref()?.light.map(|light| light.0)))
             .chain(pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref()?.light.map(|light| light.0)))
+            .chain(pack.renderers.iter().filter_map(|renderer| renderer.texmesh.as_ref()?.glow.as_ref()?.second.as_ref()?.light.map(|light| light.0)))
             .chain(pack.fires.iter().filter_map(|fire| fire.light.as_ref().map(|light| light.id)))
             .chain(pack.renderers.iter().filter_map(|renderer| renderer.lightning.as_ref().map(|lightning| lightning.light.0)))
             .chain(pack.renderers.iter().flat_map(|renderer| renderer.spectro.iter().flat_map(|spectro| spectro.parts.iter().flat_map(|part| part.lights.iter().copied())))).collect();
@@ -2933,8 +2957,11 @@ impl EnvRuntime {
                 (None, Some(light)) => light.eval(&self.states),
                 (None, None) => texmesh.color,
             };
+            let glow_opt = texmesh.pack.glow.as_ref();
+            let color = if glow_opt.is_some_and(|glow| glow.alpha_only) { [texmesh.color[0], texmesh.color[1], texmesh.color[2], color[3]] } else { color };
+            let second_color = texmesh.second_opt.as_ref().map_or([0.0; 4], |(color, light_opt)| light_opt.as_ref().map_or(*color, |light| light.eval(&self.states)));
 
-            let visible = !off && color[3] > 0.0;
+            let visible = !off && color[3].max(second_color[3]) > glow_opt.map_or(0.0, |glow| glow.min_alpha);
             if visible {
                 let renderer = &self.renderers[index];
                 let mut xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
@@ -2942,6 +2969,19 @@ impl EnvRuntime {
                     (xf.scale, xf.rot) = texmesh::billboard(&texmesh.pack, &self.eye, self.eye_rot_opt.as_ref(), &xf.pos);
                 } else if texmesh.pack.facing.is_some_and(|facing| !texmesh::is_front(&facing, &self.eye, &xf.scale, &xf.rot, &xf.pos)) {
                     texmesh.model.set_visible(false);
+                    continue;
+                }
+                if let Some(glow) = glow_opt {
+                    let fx = GlowFx {
+                        time_offset_opt: self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET),
+                        mask_strength_opt: self.get_fx_value(index, ENVLIT_FX_TEXMESH_MASK),
+                        distort_strength_opt: self.get_fx_value(index, ENVLIT_FX_DISTORTION_STRENGTH),
+                        st_opt: self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][0]),
+                        padding_opt: self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][1]),
+                    };
+                    let layer_opt = texmesh.switch_opt.as_ref().and_then(|switch| switch.eval(ts, self.fail_ts_opt.is_some()));
+                    texmesh.model.set(&texmesh::get_glow_look(&texmesh.pack, glow, layer_opt, ts, &fx, &color, &second_color), &xf.scale, &xf.rot, &xf.pos);
+                    texmesh.model.set_visible(true);
                     continue;
                 }
                 let layer_opt = texmesh.switch_opt.as_ref().and_then(|switch| switch.eval(ts, self.fail_ts_opt.is_some()));

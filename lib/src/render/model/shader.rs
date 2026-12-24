@@ -1540,6 +1540,38 @@ pub const TEXMESH_ALIGN: u32 = 16;
 pub const TEXMESH_ALIGN_SQUARE: u32 = 32;
 pub const TEXMESH_SRC_ALPHA: u32 = 64;
 
+// Features of a variant of pn_glowmesh.wgsl, see there.
+pub const GLOW_TEXTURE: u32 = 1;
+pub const GLOW_SQUARE_ALPHA: u32 = 2;
+pub const GLOW_FOG: u32 = 4;
+pub const GLOW_HEIGHT_FOG: u32 = 8;
+pub const GLOW_BOOST: u32 = 0x10;
+pub const GLOW_MASK: u32 = 0x20;
+pub const GLOW_MASK_ADD: u32 = 0x40;
+pub const GLOW_MASK_MASKED_ADD: u32 = 0x80;
+pub const GLOW_MASK_UV1: u32 = 0x100;
+pub const GLOW_MASK_CLAMP: u32 = 0x200;
+pub const GLOW_MASK2: u32 = 0x400;
+pub const GLOW_MASK2_MASKED_ADD: u32 = 0x800;
+pub const GLOW_MASK2_UV1: u32 = 0x1000;
+pub const GLOW_ALIGN: u32 = 0x2000;
+pub const GLOW_ALIGN_SQUARE: u32 = 0x4000;
+pub const GLOW_VERTEX_ALPHA: u32 = 0x8000;
+pub const GLOW_VERTEX_SQUARE: u32 = 0x1_0000;
+pub const GLOW_VERTEX_RED: u32 = 0x2_0000;
+pub const GLOW_VERTEX_RGB: u32 = 0x4_0000;
+pub const GLOW_DISTORT: u32 = 0x8_0000;
+pub const GLOW_SECOND: u32 = 0x10_0000;
+pub const GLOW_TEXTURE_RGB: u32 = 0x20_0000;
+pub const GLOW_GRADIENT: u32 = 0x40_0000;
+pub const GLOW_FRAMES: u32 = 0x80_0000;
+pub const GLOW_PIXELATE: u32 = 0x100_0000;
+pub const GLOW_CLIP: u32 = 0x200_0000;
+pub const GLOW_SPECTRO: u32 = 0x400_0000;
+pub const GLOW_CURVE: u32 = 0x800_0000;
+pub const GLOW_TEXTURE_MIRROR: u32 = 0x1000_0000;
+pub const GLOW_WRAP: u32 = 0x2000_0000;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstTexMeshBuf {
@@ -1690,6 +1722,7 @@ pub mod InstShaderSize {
     pub static TexMeshAdd: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static TexMeshMax: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static TexMeshClip: usize = mem::size_of::<super::InstTexMeshBuf>();
+    pub static GlowMesh: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static Rain: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static CustomSaber: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberBlend: usize = mem::size_of::<super::InstCustomSaberBuf>();
@@ -1731,6 +1764,7 @@ pub enum InstShaderType {
     TexMeshAdd, // Added to the frame (visor texts of DaftPunk).
     TexMeshMax, // Maximum (Britney's tube).
     TexMeshClip, // Alpha clip and premultiplied alpha (crowd).
+    GlowMesh, // Added to the frame, with shader variants (see GLOW_*). No depth write (_CustomZWrite 0).
     Rain, // Added to the frame (Billie). No depth write: Beat Saber draws it at the end.
     CustomSaber, // Opaque part of a custom saber.
     CustomSaberBlend, // Alpha blended part of a custom saber.
@@ -1742,7 +1776,7 @@ impl InstShaderType {
     pub fn get_category(&self) -> usize {
         match self {
             InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
-            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => 1,
+            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => 1,
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
             InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
             InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
@@ -1779,6 +1813,7 @@ impl InstShaderType {
             InstShaderType::Lightning => "lightning",
             InstShaderType::SpectroAdd | InstShaderType::SpectroMax => "spectro",
             InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip => "texmesh",
+            InstShaderType::GlowMesh => "glowmesh",
             InstShaderType::Rain => "rain",
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => "customsaber",
         }
@@ -1817,6 +1852,7 @@ impl InstShaderType {
             InstShaderType::TexMeshAdd => (InstShaderSize::TexMeshAdd, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::TexMeshMax => (InstShaderSize::TexMeshMax, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::TexMeshClip => (InstShaderSize::TexMeshClip, INST_TEXMESH_ATTRS.as_slice()),
+            InstShaderType::GlowMesh => (InstShaderSize::GlowMesh, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::Rain => (InstShaderSize::Rain, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::CustomSaber => (InstShaderSize::CustomSaber, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberBlend => (InstShaderSize::CustomSaberBlend, INST_CUSTOMSABER_ATTRS.as_slice()),
@@ -1852,7 +1888,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
-            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => false, // See is_late().
+            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => false, // See is_late().
             InstShaderType::CustomSaber => false,
             InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
@@ -1863,7 +1899,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain)
+        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1879,7 +1915,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::Rain => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::GlowMesh | InstShaderType::Rain => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -2018,7 +2054,7 @@ impl InstShaderType {
             InstShaderType::FogRing => InstShaderImplType::Texture(InstTexture::new()), // MenuFogRing texture.
             InstShaderType::MenuSmoke => InstShaderImplType::Texture(InstTexture::new()), // SmokeParticle texture.
             InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => InstShaderImplType::Texture(InstTexture::new()), // See repo/envfx.rs.
-            InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
+            InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
         }
     }

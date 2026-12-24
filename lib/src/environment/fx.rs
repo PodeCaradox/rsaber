@@ -73,6 +73,12 @@ enum FxKind {
     SpectroMultiplier {
         animator: usize,
     },
+    Vector4 {
+        renderers: Box<[usize]>,
+        vector: usize, // 0: _MainTex_ST, 1: _CustomPadding
+        index: usize,
+        default: [f32; 4],
+    },
     Displacement {
         renderers: Box<[(usize, [usize; 3])]>, // (renderer instance, index of the values x, y, z)
         ranges: [f32; 3],
@@ -116,6 +122,14 @@ pub fn spectro_animator_value(curve: &[Key], sample: f32, multiplier: f32) -> f3
     multiplier * animcurve::eval(curve, sample)
 }
 
+// CombineGroupIdToVector4FloatFxGroupEffectTarget: the first value of one of its groups sets the
+// whole vector, the components without a value have the default.
+fn set_vector_component(vector: &mut Option<[f32; 4]>, default: &[f32; 4], index: usize, value_opt: Option<f32>) {
+    if let Some(value) = value_opt {
+        vector.get_or_insert(*default)[index] = value;
+    }
+}
+
 struct FxTarget {
     timeline: usize,
     trigger: bool,
@@ -136,6 +150,7 @@ pub struct FxOutput {
     pub emission: Box<[Option<[f32; 4]>]>, // Emission color per lit renderer instance (linear, alpha), AlphaFloatFxGroupEffectTarget.
     pub collider_values: Box<[Option<f32>]>, // Value of the ColliderEventEffect per collider (None: its start value).
     pub spectro_multipliers: Box<[Option<f32>]>, // Multiplier per spectrogram animator (None: the prefab's).
+    pub vectors: Box<[[Option<[f32; 4]>; 2]]>, // _MainTex_ST, _CustomPadding per lit renderer instance (None: of the material).
     pub sdf_points: [[f32; 4]; 3],
     pub lookup: Box<[Option<LookupValue>]>, // Values of the targets of the 3D texture lookup, in the order of the pack.
 }
@@ -277,6 +292,15 @@ impl FxState {
                         curves: curves.clone().map(|keys| Box::from_iter(keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])))),
                     }
                 },
+                PackFxKind::Vector4 { renderers: pack_renderers, padding, index, default } => FxKind::Vector4 {
+                    renderers: Box::from_iter(pack_renderers.iter().filter_map(|pack_renderer| match renderers.get(*pack_renderer as usize).copied() {
+                        Some(FxRenderer::Lit(renderer)) => Some(renderer),
+                        _ => None,
+                    })),
+                    vector: *padding as usize,
+                    index: (*index as usize).min(3),
+                    default: *default,
+                },
                 PackFxKind::LookupPreset { .. } | PackFxKind::LookupParam { .. } | PackFxKind::LookupMaterial { .. } => {
                     lookup_count += 1;
                     FxKind::Lookup { index: lookup_count - 1 }
@@ -315,6 +339,7 @@ impl FxState {
                 emission: vec![None; renderer_count].into_boxed_slice(),
                 collider_values: vec![None; pack.colliders.len()].into_boxed_slice(),
                 spectro_multipliers: vec![None; pack.spectro_animators.len()].into_boxed_slice(),
+                vectors: vec![[None; 2]; renderer_count].into_boxed_slice(),
                 sdf_points: sdf_base,
                 lookup: vec![None; lookup_count].into_boxed_slice(),
             },
@@ -324,6 +349,7 @@ impl FxState {
     pub fn update(&mut self, ts: f32) {
         let output = &mut self.output;
         output.sdf_points = self.sdf_base;
+        output.vectors.fill([None; 2]);
 
         for target in self.targets.iter() {
             let timeline = &self.timelines[target.timeline];
@@ -424,6 +450,11 @@ impl FxState {
                         }
                     }
                 },
+                FxKind::Vector4 { renderers, vector, index, default } => {
+                    for renderer in renderers.iter() {
+                        set_vector_component(&mut output.vectors[*renderer][*vector], default, *index, value_opt);
+                    }
+                },
                 FxKind::SpectroMultiplier { animator } => {
                     // Before the first event of a trigger group the prefab's multiplier stays.
                     if let Some(multiplier) = output.spectro_multipliers.get_mut(*animator) {
@@ -463,7 +494,7 @@ impl FxState {
 
 #[cfg(test)]
 mod tests {
-    use super::{displacement_axis, emission_alpha, material_value, slot_of, spectro_animator_value};
+    use super::{set_vector_component, displacement_axis, emission_alpha, material_value, slot_of, spectro_animator_value};
     use crate::animcurve::Key;
 
     #[test]
@@ -511,6 +542,19 @@ mod tests {
         // The lips of The Rolling Stones: _staticColor red, the value is the alpha.
         assert_eq!(emission_alpha(&[1.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.0, 0.25]);
         assert_eq!(emission_alpha(&[1.0, 0.0, 0.0], 0.0)[3], 0.0);
+    }
+
+    #[test]
+    fn vector_of_groups() {
+        // DaftPunk's visor texts: groups 51, 52 set z and w of _MainTex_ST.
+        let default = [0.2, 0.79, 0.0, 0.0];
+        let mut vector = None;
+        set_vector_component(&mut vector, &default, 2, None);
+        assert_eq!(vector, None);
+        set_vector_component(&mut vector, &default, 3, Some(0.5));
+        assert_eq!(vector, Some([0.2, 0.79, 0.0, 0.5]));
+        set_vector_component(&mut vector, &default, 2, Some(-2.0));
+        assert_eq!(vector, Some([0.2, 0.79, -2.0, 0.5]));
     }
 
     #[test]

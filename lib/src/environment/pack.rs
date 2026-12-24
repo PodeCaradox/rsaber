@@ -1194,6 +1194,16 @@ pub enum PackFxKind {
     SpectroMultiplier {
         animator: u32,
     },
+    // Component index of _MainTex_ST or _CustomPadding (padding) of renderers
+    // (CombineGroupIdToVector4FloatFxGroupEffectTarget): the light group of the value selects the
+    // component, the others keep the default or their last value.
+    Vector4 {
+        renderers: Vec<u32>,
+        #[serde(default)]
+        padding: bool,
+        index: u32,
+        default: [f32; 4],
+    },
     // Preset, parameter (see lookup.rs) and material of the cubes moved by a 3D texture: the value
     // -1..1 is mapped to the bounds (FloatTextureProcessor3D*EffectTarget).
     LookupPreset {
@@ -1478,6 +1488,8 @@ pub struct PackTexMesh {
     pub premul: Option<f32>, // TEXMESH_KIND_CLIP without alpha clip and fog color: scale of the alpha for the blending.
     #[serde(default, rename = "switch")]
     pub tex_switch: Option<PackTexSwitch>,
+    #[serde(default)]
+    pub glow: Option<PackGlow>, // TEXMESH_KIND_GLOW
     pub color: [f32; 4], // Gamma, alpha
     #[serde(default = "one")]
     pub intensity: f32,
@@ -1489,6 +1501,69 @@ pub struct PackTexMesh {
     pub params: [f32; 4],
     #[serde(default)]
     pub params2: [f32; 4],
+}
+
+// Further features of a glow with Custom/CustomParticles (keywords of the material), see
+// pn_glowmesh.wgsl.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct PackGlow {
+    pub cull: u8, // Unity CullMode (0 off, 1 front, 2 back)
+    pub no_tex: bool, // Without MAIN_TEXTURE
+    pub no_fog: bool,
+    pub mirror: bool, // The texture is mirrored instead of repeated.
+    pub tex_color: bool, // TEXTURE_COLOR: 4 layers from PackTexMesh::tex, r, g, b, alpha
+    pub gradient: Option<PackGlowGradient>, // COLOR_GRADIENT
+    pub mask_blend: u32, // 0: multiplied, 1: added to the texture, 2: _MASKBLEND_MASKED_ADD
+    pub mask_uv1: bool, // SECONDARY_UVS_MASK
+    pub mask_clamp: bool,
+    pub mask2_blend: u32, // 0: multiplied, 2: _MASK2BLEND_MASKED_ADD
+    pub mask2_uv1: bool,
+    pub vertex_alpha: u32, // Alpha of the vertex color: 0 not used, 1 multiplied, 2 squared
+    pub vertex_red: bool, // ... is its red channel
+    pub vertex_rgb: bool,
+    pub distort: Option<PackGlowDistort>, // DISTORTION_SIMPLE
+    pub second: Option<PackGlowSecond>, // SECONDARY_COLOR
+    pub clip: bool, // Alpha clip (PackTexMesh::cutout)
+    pub blend_frames: bool, // Flipbook without FLIPBOOK_BLENDING_OFF
+    pub pixelate: Option<[f32; 2]>, // _PixelateResolution
+    // _SPECTROGRAM_FULL: _UV3Scale, _UV3Offset of the coordinate (uv1.x), the normal is the movement
+    // of the vertex by the value 1. curve: _CURVE_VERTICES_AROUND_Z.
+    pub spectro: Option<[f32; 2]>,
+    pub curve: bool,
+    pub wrap: bool, // CUSTOM_WRAPPING: _CustomPadding (0) and _MainTex_ST are set by float FX events.
+    pub clamped: Vec<u32>, // ... layers of clamped textures
+    pub alpha_only: bool, // The light only sets the alpha.
+    pub min_alpha: f32, // Not drawn up to this alpha (_disableOnZeroAlpha)
+}
+
+// The color gradient is a texture with 3 layers: x = alpha, y = position + speed * time / 20.
+#[derive(Deserialize, Clone)]
+pub struct PackGlowGradient {
+    pub tex: u32,
+    pub pos: f32,
+    pub speed: f32,
+}
+
+// Moves the texture coordinates by strength * axes * 0.2 * the texture (2 layers).
+#[derive(Deserialize, Clone)]
+pub struct PackGlowDistort {
+    pub tex: u32,
+    pub st: [f32; 4],
+    pub pan: [f32; 2], // Texture coordinates (before the scale) per 10 seconds
+    pub strength: f32,
+    pub axes: [f32; 2],
+}
+
+// Second color, mixed by a texture.
+#[derive(Deserialize, Clone)]
+pub struct PackGlowSecond {
+    pub tex: u32,
+    pub st: [f32; 4],
+    pub pan: [f32; 2],
+    pub color: [f32; 4], // Gamma, alpha
+    #[serde(default)]
+    pub light: Option<PackLightColor>,
 }
 
 // The alpha is multiplied by 1 + strength * (mask - 1).
@@ -1513,14 +1588,29 @@ pub struct PackTexSwitch {
 impl PackTexMesh {
     // Number of used layers.
     fn get_layer_len(&self) -> u32 {
-        let tex = self.tex.saturating_add(if self.flipbook.is_some() { 4 } else { 1 });
+        let glow = self.glow.as_ref();
+        let tex = self.tex.saturating_add(if self.flipbook.is_some() || glow.is_some_and(|glow| glow.tex_color) { 4 } else { 1 });
+        let tex = glow.and_then(|glow| glow.gradient.as_ref()).map_or(tex, |gradient| tex.max(gradient.tex.saturating_add(3)));
+        let tex = glow.and_then(|glow| glow.distort.as_ref()).map_or(tex, |distort| tex.max(distort.tex.saturating_add(2)));
+        let tex = glow.and_then(|glow| glow.second.as_ref()).map_or(tex, |second| tex.max(second.tex.saturating_add(1)));
         let masks = self.mask.iter().chain(self.mask2.iter()).map(|mask| mask.tex.saturating_add(1));
         let switched = self.tex_switch.iter().flat_map(|switch| switch.values.iter().map(|(_, layer)| layer.saturating_add(1)));
         masks.chain(switched).fold(tex, u32::max)
     }
 
     fn is_valid(&self) -> bool {
-        self.flipbook.is_none_or(|f| f[0] >= 1.0 && f[1] >= 1.0 && f[3] >= 0.0 && f[0] * f[1] - f[3] >= 1.0)
+        self.flipbook.is_none_or(|f| f[0] >= 1.0 && f[1] >= 1.0 && f[3] >= 0.0 && f[0] * f[1] - f[3] >= 1.0) && self.glow.as_ref().is_none_or(|glow| self.is_glow_valid(glow))
+    }
+
+    // These features share values of the instance, see InstTexMeshBuf and texmesh.rs.
+    fn is_glow_valid(&self, glow: &PackGlow) -> bool {
+        let frames = glow.blend_frames;
+        let shared2 = [self.mask2.is_some(), self.align.is_some(), glow.second.is_some()];
+        let shared3 = [glow.distort.is_some(), glow.gradient.is_some(), frames, glow.clip, glow.wrap];
+
+        shared2.iter().filter(|used| **used).count() <= 1 && shared3.iter().filter(|used| **used).count() <= 1 && !((glow.distort.is_some() || glow.wrap) && self.align.is_some())
+            && !(glow.spectro.is_some() && self.mask.is_some()) && (!frames || self.flipbook.is_some()) && (glow.pixelate.is_none() || frames) && !(glow.tex_color && self.flipbook.is_some())
+            && (glow.second.is_none() || (0.0..=255.0).contains(&self.white_boost))
     }
 }
 

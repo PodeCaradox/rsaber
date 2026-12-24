@@ -866,6 +866,7 @@ impl ModelRenderer {
             (TexMeshAdd, fill_tex_mesh),
             (TexMeshMax, fill_tex_mesh),
             (TexMeshClip, fill_tex_mesh),
+            (GlowMesh, fill_tex_mesh),
             (Rain, fill_tex_mesh),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),

@@ -508,6 +508,23 @@ def color_array_renderers(scene):
     return out
 
 
+def property_block_floats(scene, names):
+    """Values of the float properties names set by a MaterialPropertyValuesSetter: {(file, path id of
+    the renderer): {name: value}}."""
+    out = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "MaterialPropertyValuesSetter":
+                continue
+            values = {e["_propertyName"]: float(e["value"]) for e in comp.get("_floats") or [] if e.get("_propertyName") in names}
+            ctrl = comp["__file"].deref(comp.get("_materialPropertyBlockController")) if values else None
+            for rp in (ctrl or {}).get("_renderers", []):
+                r = ctrl["__file"].deref(rp)
+                if r is not None:
+                    out.setdefault((r["__file"].name, r["__path_id"]), {}).update(values)
+    return out
+
+
 def mesh_packing_ids(scene):
     """_MeshPackingId of the renderers set by a MaterialPropertyValuesSetter (as float or int):
     {(file, path id of the renderer): id}."""
@@ -642,6 +659,26 @@ class MeshStore:
                 result.append((self._add(key + (start,), sub, mesh_obj), part))
         self.index[key] = result
         return result
+
+    def add_spectro_glow(self, mesh_obj, strength_axes):
+        """Mesh of a glow with SPATIAL_DISPLACEMENT by a white texture and _SPECTROGRAM_FULL (see
+        glow_entry): the normal is the movement of the vertex by the value 1 (normalized(tangent +
+        cross(tangent, normal) + normal) * _DisplacementAxes * _DisplacementStrength), uv1 = uv2
+        (x: coordinate in the spectrogram). None without normals and tangents."""
+        key = (mesh_obj["__file"].name, mesh_obj["__path_id"], "spectro_glow", tuple(strength_axes))
+        if key in self.index:
+            return self.index[key]
+        m = decode_mesh(mesh_obj, mesh_obj["__file"])
+        if not (m["normals"] and m["tangents"] and m["uv2"]):
+            self.index[key] = None
+            return None
+        moves = []
+        for n, t in zip(m["normals"], m["tangents"]):
+            b = (t[1] * n[2] - t[2] * n[1], t[2] * n[0] - t[0] * n[2], t[0] * n[1] - t[1] * n[0])
+            d = tuple(t[k] + b[k] + n[k] for k in range(3))
+            length = vlen(d) or 1.0
+            moves.append(tuple(d[k] / length * strength_axes[k] for k in range(3)))
+        return self._add(key, dict(m, normals=moves, uv1=m["uv2"]), mesh_obj)
 
     def _add(self, key, m, mesh_obj):
         pos = m["positions"]
@@ -1013,6 +1050,11 @@ def export_light_groups(scene):
             trigger = bool(comp.get("_isTriggerOnly", 0))
             for element, ptr in enumerate(targets):
                 for entry in fx_target_entries(scene, comp["__file"].deref(ptr)):
+                    if entry["kind"] == "vector4":
+                        # The light group of the value selects the component.
+                        entry["index"] = entry.pop("_groups").get(g["id"], -1)
+                        if not 0 <= entry["index"] <= 3:
+                            continue
                     entry.update({"group": g["id"], "element": element})
                     if trigger:
                         entry["trigger"] = True
@@ -1196,6 +1238,24 @@ def fx_target_entries(scene, tc, depth=0):
         if animator is None:
             return []
         return [{"kind": "spectro_multiplier", "_animator": (animator["__file"].name, animator["__path_id"])}]
+    if cls == "CombineGroupIdToVector4FloatFxGroupEffectTarget":
+        # SetValue, TriggerValue: _data (at first _defaultValue)[index of the light group] = value,
+        # then the whole vector is set (DaftPunk's visor texts, see texmesh_entry).
+        padding = {"_MainTex_ST": False, "_CustomPadding": True}.get(tc.get("_propertyName"))
+        ctrl = tc["__file"].deref(tc.get("_materialPropertyBlockController"))
+        if padding is None or ctrl is None:
+            _fx_unsupported.add("{} {}".format(cls, tc.get("_propertyName")))
+            return []
+        nodes = [rn for rn in (scene.node_of_pptr(ctrl, rp) for rp in ctrl.get("_renderers", [])) if rn is not None]
+        groups = {}
+        for e in tc.get("_lightGroupsToIndices", []):
+            group = tc["__file"].deref(e.get("lightGroup"))
+            if group is not None:
+                groups[group.get("_groupId", -1)] = int(e.get("index", 0))
+        if not nodes or not groups:
+            return []
+        d = tc.get("_defaultValue") or {}
+        return [{"kind": "vector4", "_nodes": nodes, "_groups": groups, "padding": padding, "default": [round(d.get(k, 0.0), 6) for k in ("x", "y", "z", "w")]}]
     if cls == "VertexDisplacementFloatFxGroupEffectTarget":
         # _DisplacementAxisMultiplier = (x curve(value) * range x, y curve(value) * range y,
         # z curve(value) * range z) (CalculateDisplacementVector, e.g. Lattice's cubes).
@@ -1520,7 +1580,7 @@ def resolve_fx_targets(fx_targets, renderer_nodes, tube_nodes, sdf_index, animat
     for t in fx_targets:
         t = dict(t)
         kind = t["kind"]
-        if kind in ("material", "emission_alpha", "displacement"):
+        if kind in ("material", "emission_alpha", "displacement", "vector4"):
             t["renderers"] = sorted({i for n in t.pop("_nodes") for i in renderer_of.get(id(n), [])})
             if not t["renderers"]:
                 continue
@@ -2128,6 +2188,12 @@ def _texture_rgba_image(env, tex):
             img = Image.frombytes("RGB", (w, h), data[:w * h * 2], "raw", "BGR;16").convert("RGBA")
         elif fmt == 10:  # DXT1
             img = Image.frombytes("RGBA", (w, h), _decode_dxt1(data, w, h)[:w * h * 4])
+        elif fmt in (26, 27):  # BC4, BC5 (e.g. Monstercat2's screen), never sRGB
+            bw, bh = (w + 3) // 4 * 4, (h + 3) // 4 * 4
+            size = (bw // 4) * (bh // 4) * (8 if fmt == 26 else 16)
+            img = Image.frombytes("L" if fmt == 26 else "RGB", (bw, bh), data[:size], "bcn", 4 if fmt == 26 else 5).crop((0, 0, w, h))
+            r, g = (img, Image.new("L", (w, h), 0)) if fmt == 26 else img.split()[:2]
+            img = Image.merge("RGBA", (r, g, Image.new("L", (w, h), 0), Image.new("L", (w, h), 255)))
         elif fmt in (12, 25):  # DXT5, BC7
             bw, bh = (w + 3) // 4 * 4, (h + 3) // 4 * 4
             size = (bw // 4) * (bh // 4) * 16
@@ -2141,7 +2207,7 @@ def _texture_rgba_image(env, tex):
     except Exception:
         return None
 
-    if tex.get("m_ColorSpace", 1) == 0 or fmt in (15, 18):
+    if tex.get("m_ColorSpace", 1) == 0 or fmt in (15, 18, 26, 27):
         # Linear texture: stored as sRGB like the others (rsaber samples them as sRGB).
         def to_srgb(v):
             return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
@@ -3437,6 +3503,213 @@ def texmesh_glow(kws, fl, mesh):
     return out
 
 
+# Keywords of the glows of glow_entry() (in addition to TEXMESH_KEYWORDS and GLOW_KEYWORDS).
+GLOW_MESH_KEYWORDS = {"_MASKBLEND_MASKED_ADD", "_MASK2BLEND_MASKED_ADD", "SECONDARY_UVS_MASK", "SECONDARY_UVS_MASK2", "_SECONDARY_UVS_IMPORT",
+                      "DISTORTION_SIMPLE", "SECONDARY_COLOR", "TEXTURE_COLOR", "COLOR_GRADIENT", "PIXELATE", "SPATIAL_DISPLACEMENT",
+                      "_SPECTROGRAM_FULL", "_CURVE_VERTICES_AROUND_Z"}
+_glows_unsupported = set()
+
+
+def _texture_wrap(mat, prop):
+    """Wrap modes u, v of a texture of a material (0: repeat, 1: clamp, 2: mirror)."""
+    tex = _tex_env(mat, prop)
+    s = (tex or {}).get("m_TextureSettings") or {}
+    return s.get("m_WrapU", 0), s.get("m_WrapV", 0)
+
+
+def glow_entry(scene, mr, mat, light_entries, mesh, store):
+    """Glow with Custom/CustomParticles in the color of a light, whose features texmesh_entry()
+    doesn't have (disassembled shader, see pn_glowmesh.wgsl): (texmesh entry, mesh index) or None if
+    not supported (with a message)."""
+    if scene.shader_name(mat) != "Custom/CustomParticles" or mesh is None:
+        return None
+    light = next((e for e in light_entries if e[2] == "_Color"), None)
+    if light is None:
+        return None
+    kws, fl, col = set(material_keywords(mat)), mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+    f = lambda name, default=0.0: round(fl.get(name, default), 6)
+    textures = scene.texmesh_textures
+
+    def unsupported(what):
+        _glows_unsupported.add("{} ({})".format(mat.get("m_Name"), what))
+
+    if (fl.get("_BlendSrcFactor"), fl.get("_BlendDstFactor"), fl.get("_BlendOp", 0.0)) != (1.0, 1.0, 0.0):
+        return unsupported("blend mode")
+    extra = kws - TEXMESH_KEYWORDS - GLOW_KEYWORDS - GLOW_MESH_KEYWORDS
+    extra |= kws & {"_BILLBOARD_FULL", "_BILLBOARD_CAMERA_FACING", "_FOGTYPE_LERP", "MIPMAP_BIAS", "REMAP_WHITEBOOST_START"}
+    if "MASK2" in kws:
+        extra |= kws & {"_MASK2BLEND_ADD"}
+    if extra:
+        return unsupported(", ".join(sorted(extra)))
+    if "CUSTOM_WRAPPING" in kws and any(_uv2(col.get("_CustomPadding"), [0.0, 0.0])):
+        return unsupported("_CustomPadding")
+
+    # A white pixel is no texture.
+    main = _tex_env(mat, "_MainTex")
+    if main is not None and main["m_Width"] * main["m_Height"] == 1:
+        rgba = _texture_rgba_image(scene.env, main)
+        if rgba is not None and rgba.getpixel((0, 0)) == (255, 255, 255, 255):
+            kws.discard("MAIN_TEXTURE")
+    has_tex, flipbook, clip = "MAIN_TEXTURE" in kws, "TEXTURE_FLIPBOOK" in kws, "_CUTOUTTYPE_ALPHA_CLIP" in kws
+    gradient, spectro = "COLOR_GRADIENT" in kws, "SPATIAL_DISPLACEMENT" in kws and "_SPECTROGRAM_FULL" in kws
+    distort = "DISTORTION_SIMPLE" in kws and has_tex
+    second = "SECONDARY_COLOR" in kws
+    blend_frames = flipbook and "FLIPBOOK_BLENDING_OFF" not in kws
+    align = "VIEW_ALIGN_DISAPPEAR" in kws
+    pan = lambda name: _uv2(col.get(name), [0.0, 0.0])
+    glow = {"cull": int(fl.get("_CullMode", 0.0)), "no_tex": not has_tex, "no_fog": "_FOGTYPE_ALPHA" not in kws}
+
+    # Values which share their place in the instance data, see PackTexMesh::is_glow_valid().
+    if sum(("MASK2" in kws, align, second)) > 1 or sum((distort, gradient, blend_frames, clip)) > 1 or (distort and align) or (spectro and "MASK" in kws):
+        return unsupported("combination of keywords")
+    if ("PIXELATE" in kws and not blend_frames) or (("TEXTURE_COLOR" in kws) and flipbook and not gradient) or ((distort or second) and flipbook):
+        return unsupported("combination of keywords")
+    boost = f("_QuestWhiteboostMultiplier", 1.0) if kws & {"_WHITEBOOSTTYPE_MAINEFFECT", "_WHITEBOOSTTYPE_ALWAYS"} else 0.0
+    if second and not 0.0 <= boost <= 255.0:
+        return unsupported("_QuestWhiteboostMultiplier")
+
+    def add_layers(prop, channels):
+        return textures.add_group(_tex_env(mat, prop), channels)
+
+    # Texture.
+    layer = 0
+    if has_tex:
+        if flipbook:
+            layer = add_layers("_MainTex", range(4))
+        elif "TEXTURE_COLOR" in kws and not gradient:
+            # The color of the texture, its alpha as alpha (disassembled with _ALPHACHANNEL_RED).
+            layer = add_layers("_MainTex", range(4))
+            glow["tex_color"] = True
+        else:
+            layer = textures.add(mat, "_MainTex", 0 if "_ALPHACHANNEL_RED" in kws else 3)
+        if layer is None:
+            return unsupported("_MainTex")
+        wrap = _texture_wrap(mat, "_MainTex")
+        if wrap == (2, 2):
+            glow["mirror"] = True
+    if gradient:
+        glow["gradient"] = {"tex": add_layers("_ColorGradient", range(3)), "pos": f("_GradientPosition"), "speed": f("_GradientPanningSpeed")}
+        if glow["gradient"]["tex"] is None:
+            return unsupported("_ColorGradient")
+    if distort:
+        axes = col.get("_DistortionAxes", {"r": 1.0, "g": 1.0})
+        glow["distort"] = {"tex": add_layers("_DistortionTex", range(2)), "st": TextureStore.st(mat, "_DistortionTex"), "pan": pan("_DistortionPanning"),
+                           "strength": f("_DistortionStrength"), "axes": [round(axes["r"], 6), round(axes["g"], 6)]}
+        if glow["distort"]["tex"] is None:
+            return unsupported("_DistortionTex")
+    if second:
+        c = col.get("_SecondaryColor", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+        glow["second"] = {"tex": textures.add(mat, "_SecondaryColorTex", 0), "st": TextureStore.st(mat, "_SecondaryColorTex"), "pan": pan("_SecondaryColorPanning"),
+                          "color": [round(c[k], 5) for k in ("r", "g", "b", "a")]}
+        if glow["second"]["tex"] is None:
+            return unsupported("_SecondaryColorTex")
+        entry = next((e for e in light_entries if e[2] == "_SecondaryColor"), None)
+        if entry is not None:
+            glow["second"]["light"] = [entry[0]] + list(entry[3] or [round(entry[1], 5), 0.0, 0, 1.0, False, False])
+    if blend_frames:
+        glow["blend_frames"] = True
+        if "PIXELATE" in kws:
+            glow["pixelate"] = _uv2(col.get("_PixelateResolution"), [64.0, 64.0])
+    if clip:
+        glow["clip"] = True
+
+    out = {
+        "kind": 4, "tex": layer, "st": TextureStore.st(mat, "_MainTex") if has_tex else [1.0, 1.0, 0.0, 0.0], "pan": pan("_UvPanning"),
+        "freeze": "_CUSTOM_TIME_FREEZE" in kws, "time_offset": f("_TimeOffset"),
+        "square": "SQUARE_ALPHA" in kws, "fog": [f("_FogStartOffset"), f("_FogScale", 1.0), f("_FogHeightScale", 1.0), f("_FogHeightOffset")],
+        "height_fog": "HEIGHT_FOG" in kws and not glow["no_fog"], "alpha_mul": f("_AlphaMultiplier", 1.0), "cutout": f("_Cutout") if clip else 0.0,
+        "white_boost": boost, "intensity": f("_Intensity", 1.0),
+    }
+    if flipbook:
+        out["flipbook"] = [f("_FlipbookColumns", 1.0), f("_FlipbookRows", 1.0), f("_FlipbookSpeed", 1.0), f("_FlipbookNonloopableFrames")]
+    if align:
+        factor = fl.get("_ViewAlignFactor", 1.0)
+        out["align"] = [round(factor, 6), round(fl.get("_ViewAlignOffset", 0.0) + (1.0 if factor < 0.0 else 0.0), 6)]
+        out["align_square"] = fl.get("_SquareAngleForViewAlignDisappear", 0.0) == 1.0
+
+    # Masks.
+    for name, kw, prop in (("mask", "MASK", "_Mask"), ("mask2", "MASK2", "_Mask2")):
+        if kw not in kws:
+            continue
+        mask = textures.add(mat, prop + "Tex", 0 if kw + "_RED_IS_ALPHA" in kws else 3)
+        if mask is None:
+            return unsupported(prop + "Tex")
+        out[name] = {"tex": mask, "st": TextureStore.st(mat, prop + "Tex"), "pan": pan(prop + "Panning"), "strength": f(prop + "Strength", 1.0)}
+        glow[name + "_blend"] = 2 if "_{}BLEND_MASKED_ADD".format(kw) in kws else 1 if "_{}BLEND_ADD".format(kw) in kws else 0
+        glow[name + "_uv1"] = "_SECONDARY_UVS_IMPORT" in kws and "SECONDARY_UVS_" + kw in kws
+        if name == "mask" and _texture_wrap(mat, prop + "Tex") == (1, 1):
+            glow["mask_clamp"] = True
+
+    # Vertex colors (Unity: white without).
+    data = decode_mesh(mesh, mesh["__file"]) if mesh is not BUILTIN_QUAD else {}
+    if "VERTEX_COLOR" in kws and data.get("colors"):
+        glow["vertex_alpha"] = 2 if "VERTEX_SQUARE_ALPHA" in kws else 1
+        glow["vertex_red"] = "VERTEX_RED_IS_ALPHA" in kws
+        glow["vertex_rgb"] = "_VERTEXCHANNELS_A" not in kws
+
+    # Vertexes moved by the spectrogram.
+    if spectro:
+        white = _tex_env(mat, "_DisplacementTex")
+        rgba = _texture_rgba_image(scene.env, white) if white is not None and white["m_Width"] * white["m_Height"] == 1 else None
+        if rgba is None or rgba.getpixel((0, 0))[:3] != (255, 255, 255):
+            return unsupported("_DisplacementTex")
+        axes = vec4_xyz(col.get("_DisplacementAxes") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.0})
+        mesh_index = store.add_spectro_glow(mesh, [round(a * fl.get("_DisplacementStrength", 0.0), 6) for a in axes])
+        values = scene.uv3_values.get((mr["__file"].name, mr["__path_id"]), {})
+        glow["spectro"] = [round(values.get("_UV3Scale", fl.get("_UV3Scale", 1.0)), 6), round(values.get("_UV3Offset", fl.get("_UV3Offset", 0.0)), 6)]
+        glow["curve"] = "_CURVE_VERTICES_AROUND_Z" in kws
+    else:
+        if "_SPECTROGRAM_FULL" in kws or "_CURVE_VERTICES_AROUND_Z" in kws:
+            return unsupported("_SPECTROGRAM_FULL without SPATIAL_DISPLACEMENT")
+        if "SPATIAL_DISPLACEMENT" in kws:
+            # The auroras: their mesh has neither normals nor tangents, the direction depends on
+            # what Unity gives the shader for them, which isn't part of the data. Drawn without.
+            if data.get("normals") or data.get("tangents"):
+                return unsupported("SPATIAL_DISPLACEMENT")
+            print("  {}: SPATIAL_DISPLACEMENT of {} left out (mesh without normals)".format(scene.sf.name, mat.get("m_Name")))
+        mesh_index = store.add_builtin_quad() if mesh is BUILTIN_QUAD else store.add(mesh)
+    if mesh_index is None:
+        return unsupported("mesh")
+
+    c = col.get("_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
+    out["color"] = [round(c[k], 5) for k in ("r", "g", "b", "a")]
+    out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
+    flags = scene.light_flags.get((mr["__file"].name, mr["__path_id"], light[0], "_Color"), {})
+    if flags.get("unsupported"):
+        return unsupported("light: " + flags["unsupported"])
+    if flags.get("alpha_only"):
+        glow["alpha_only"] = True
+    if flags.get("off_at_zero"):
+        glow["min_alpha"] = 0.01  # MaterialPropertyBlockColorSetter: SetRendererState(alpha > 0.01)
+    out["glow"] = glow
+    return out, mesh_index
+
+
+def light_flags(scene):
+    """Rare options of the lights of the renderers (see material_lights): {(file, path id of the
+    renderer, light id, property): {"alpha_only": MaterialLightWithId._setAlphaOnly (the color of the
+    material stays), "off_at_zero": MaterialPropertyBlockColorSetter._disableOnZeroAlpha}}."""
+    out = {}
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name == "MaterialLightWithId":
+                r = comp["__file"].deref(comp.get("_meshRenderer"))
+                if r is not None:
+                    flags = out.setdefault((r["__file"].name, r["__path_id"], comp.get("_ID", -1), comp.get("_colorProperty", "_Color")), {})
+                    if comp.get("_setAlphaOnly", 0):
+                        flags["alpha_only"] = True
+                    elif comp.get("_alphaIntoColor", 0) or comp.get("_setColorOnly", 0):
+                        flags["unsupported"] = "_alphaIntoColor, _setColorOnly"
+            elif name == "InstancedMaterialLightWithId":
+                setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
+                ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
+                for ptr in (ctrl or {}).get("_renderers", []):
+                    r = ctrl["__file"].deref(ptr)
+                    if r is not None and setter.get("_disableOnZeroAlpha", 0):
+                        out.setdefault((r["__file"].name, r["__path_id"], comp.get("_ID", -1), setter.get("_property", "_Color")), {})["off_at_zero"] = True
+    return out
+
+
 def texture_switches(scene):
     """TextureIntSwitchEventEffect (Britney's tube, the visor texts of DaftPunk): the last event of
     _beatmapEventType selects the texture of _texturePropertyName by its value, the texture of
@@ -3466,10 +3739,18 @@ class TexMeshTextures:
         self.index = {}  # (file, path id, channel) -> layer
         self.layers = []  # (PIL L image, counts for the size)
 
-    def add_texture(self, tex, channel, size_counts=True):
+    def add_group(self, tex, channels):
+        """Consecutive layers of the channels, the first one or None."""
+        layers = [self.add_texture(tex, c) for c in channels]
+        if None not in layers and layers != list(range(layers[0], layers[0] + len(layers))):
+            # Some channels already have a layer elsewhere.
+            layers = [self.add_texture(tex, c, group=len(channels)) for c in channels]
+        return None if None in layers else layers[0]
+
+    def add_texture(self, tex, channel, size_counts=True, group=0):
         if tex is None or tex.get("__class_id") != 28:
             return None
-        key = (tex["__file"].name, tex["__path_id"], channel)
+        key = (tex["__file"].name, tex["__path_id"], channel) + ((group,) if group else ())
         if key not in self.index:
             img = _texture_rgba_image(self.env, tex)
             if img is None:
@@ -3485,12 +3766,14 @@ class TexMeshTextures:
         entry = next((e for e in mat["m_SavedProperties"]["m_TexEnvs"] if e["first"] == prop), None)
         return self.add_texture(mat["__file"].deref(entry["second"]["m_Texture"]) if entry is not None else None, channel)
 
-    def write(self, pack_dir):
+    def write(self, pack_dir, needed=False):
         """File texmesh.tex: "RTX6", width, height, mip count, layer count, then R8 layer by layer,
-        each with all mip levels. None without layers."""
-        if not self.layers:
-            return None
+        each with all mip levels. None without layers, if not needed."""
         from PIL import Image
+        if not self.layers:
+            if not needed:
+                return None
+            self.layers.append((Image.new("L", (1, 1), 255), True))  # Only glows without texture (Halloween2026)
         sizes = [img.size for img, counts in self.layers if counts] or [(256, 256)]
         w, h = (min(1024, max(s[axis] for s in sizes)) for axis in (0, 1))
         mips = max(w, h).bit_length()
@@ -3592,7 +3875,7 @@ def texmesh_entry(scene, mr, mat, light_entries, switches, mesh=None):
                 out[name] = {"tex": mask, "st": TextureStore.st(mat, prop + "Tex"), "pan": _uv2(col.get(prop + "Panning"), [0.0, 0.0]), "strength": f(prop + "Strength", 1.0)}
         if key in switches:
             event, default, values, comp = switches[key]
-            table = []
+            table, clamped = [], set()
             for value, ptr in sorted(values.items()):
                 tex = comp["__file"].deref(ptr)
                 # Britney: one 1024 texture, the others have 64.
@@ -3600,7 +3883,14 @@ def texmesh_entry(scene, mr, mat, light_entries, switches, mesh=None):
                 index = textures.add_texture(tex, channel, not big)
                 if index is not None:
                     table.append([value, index])
+                    if (tex.get("m_TextureSettings") or {}).get("m_WrapU", 0) == 1:
+                        clamped.add(index)
             out["switch"] = {"event": event, "default": default, "values": table}
+        if "CUSTOM_WRAPPING" in kws and kind == 0 and key in switches and "MASK2" not in kws and "_FOGTYPE_ALPHA" in kws:
+            # Float FX events move the texture and set the distance of its repetitions (DaftPunk's
+            # visor texts), see pn_glowmesh.wgsl.
+            out["kind"] = 4
+            out["glow"] = {"cull": int(fl.get("_CullMode", 0.0)), "wrap": True, "clamped": sorted(clamped)}
 
     c = col.get("_Color", {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0})
     out["color"] = [round(c[k], 5) for k in ("r", "g", "b", "a")]
@@ -4689,6 +4979,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     packing_ids = mesh_packing_ids(scene)
     uv_randoms = uv_random_groups(scene)
     scene.texmesh_textures = TexMeshTextures(env)
+    scene.uv3_values = property_block_floats(scene, ("_UV3Scale", "_UV3Offset"))
+    scene.light_flags = light_flags(scene)
     # Hit points of the lasers with collisions: sprites placed by the runtime, see export_collisions().
     hit_nodes = {id(hn) for node in scene.nodes if node.active for name, comp in node.comps if name == "TubeBloomPrePassLightCollisionEffect" and comp.get("m_Enabled", 1)
                  for hn in [scene.node_of_pptr(comp, comp.get("_hitPointGameObject"))] if hn is not None}
@@ -4742,10 +5034,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             continue
         # Textured meshes (crowd, texture switches, rain, glows), see texmesh_entry().
         tex_mesh = BUILTIN_QUAD if mesh is None and builtin_mesh_id(mf, mf.get("m_Mesh")) == 10210 else mesh
-        texmesh = texmesh_entry(scene, mr, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0], tex_switches, tex_mesh) if ca is None else None
-        if texmesh is not None:
+        light_entries = [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0]
+        texmesh = texmesh_entry(scene, mr, mats[0], light_entries, tex_switches, tex_mesh) if ca is None else None
+        glow = glow_entry(scene, mr, mats[0], light_entries, tex_mesh, store) if ca is None and texmesh is None else None
+        if texmesh is not None or glow is not None:
             try:
-                mesh_index = store.add_builtin_quad() if tex_mesh is BUILTIN_QUAD else store.add(mesh)
+                if glow is not None:
+                    texmesh, mesh_index = glow
+                else:
+                    mesh_index = store.add_builtin_quad() if tex_mesh is BUILTIN_QUAD else store.add(mesh)
             except Exception as e:
                 print("  Mesh {} skipped: {}".format(tex_mesh.get("m_Name"), e))
                 mesh_index = None
@@ -4912,6 +5209,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
     lookup = export_lookup(scene, renderer_nodes, renderers, tubes, anim_nodes, fx_targets)
     light_mixes = export_light_mixes(scene, renderer_nodes, renderers)
+    if _glows_unsupported:
+        print("  Glows without texture (not supported): {}".format(", ".join(sorted(_glows_unsupported))))
+        _glows_unsupported.clear()
     if _mixes_unsupported:
         print("  MaterialLightWithIds properties not supported: {}".format(", ".join(sorted(_mixes_unsupported))))
         _mixes_unsupported.clear()
@@ -5008,7 +5308,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     noise_file = scene.noise3d.write(pack_dir)
     if noise_file is not None:
         pack["noise3d"] = noise_file
-    texmesh_file = scene.texmesh_textures.write(pack_dir)
+    texmesh_file = scene.texmesh_textures.write(pack_dir, any("texmesh" in r for r in renderers))
     if texmesh_file:
         pack["texmesh_tex"] = texmesh_file
     logo_sprites = {} if menu else None
