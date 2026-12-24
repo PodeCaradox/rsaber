@@ -75,9 +75,8 @@ export component ComboHud inherits WindowBase {
     in property<length> score-y: 510px; // Center of the ScoreCanvas
     in property<string> score: "0"; // Groups of thousands like in Beat Saber (e.g. "1 018 393").
     in property<string> percent: "100,0 %";
-    in property<string> rank: "SS";
     in property<int> fps; // Frame rate of the renderer (0: not known yet).
-    in property<bool> advanced: true; // Beat Saber "Erweitertes HUD": percentage and rank.
+    in property<bool> advanced: true; // Beat Saber "Erweitertes HUD": percentage (and RankHud).
 
     // Frame rate above the upper line (e.g. to check whether the Steam Frame holds 144 Hz).
     HudText {
@@ -87,8 +86,7 @@ export component ComboHud inherits WindowBase {
         font-size: 44px;
     }
 
-    // ScoreCanvas (65 x 40 units, 6 px): ScoreText at the top (font size 15), RelativeScoreText (12)
-    // and ImmediateRankText (33).
+    // ScoreCanvas (65 x 40 units, 6 px): ScoreText at the top (font size 15), RelativeScoreText (12).
     HudText {
         center-y: root.score-y - 75px + self.font-size * 0.074;
         text: root.score;
@@ -101,12 +99,21 @@ export component ComboHud inherits WindowBase {
         color: #ffffff80;
         font-size: 72px;
     }
+}
 
-    if (root.advanced) : HudText {
-        center-y: root.score-y + 123px + self.font-size * 0.074;
+// ImmediateRankText: font size 33 of 0.02 m, own window: every font size is embedded with all
+// glyphs, larger ones than 120 px make the program too large to build.
+export component RankHud inherits WindowBase {
+    default-font-family: Const.bs-font;
+    background: #00000000;
+
+    in property<string> rank: "SS";
+
+    HudText {
+        center-y: root.height / 2 + self.font-size * 0.074;
         text: root.rank;
         color: #ffffff80;
-        font-size: 198px;
+        font-size: 120px;
     }
 }
 
@@ -267,7 +274,7 @@ export component ScoreHud inherits WindowBase {
     }
 }
 
-// TextPanel of the multiplier: 100 x 100 units (3 px).
+// TextPanel of the multiplier: 100 x 100 units (2 px).
 export component MultiplierHud inherits WindowBase {
     default-font-family: Const.bs-font-slanted;
     background: #00000000;
@@ -275,23 +282,23 @@ export component MultiplierHud inherits WindowBase {
     in property<int> multiplier: 1;
 
     Text {
-        x: 97px;
-        y: 41.4px;
+        x: 64.7px;
+        y: 27.6px;
         text: "x";
         color: #ffffff;
-        font-size: 90px;
+        font-size: 60px;
         font-weight: 500;
         vertical-alignment: top;
     }
 
     Text {
-        x: 86px;
+        x: 57.3px;
         y: 0px;
-        width: 150px;
-        height: 300px;
+        width: 100px;
+        height: 200px;
         text: root.multiplier;
         color: #ffffff;
-        font-size: 180px;
+        font-size: 120px;
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;

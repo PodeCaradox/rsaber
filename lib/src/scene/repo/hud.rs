@@ -11,7 +11,7 @@ use cgmath::{Quaternion, Rad, Rotation3, Vector3};
 use crate::render::model::{ModelRegistry, Window, WindowParam};
 use crate::scene::format_score;
 use crate::ui::slintimpl;
-use crate::ui::{CircleHud, ComboHud, ComboLabelHud, ComboNumberHud, EnergyHud, LineHud, MultiplierHud, ScoreHud, UILoop};
+use crate::ui::{CircleHud, ComboHud, ComboLabelHud, ComboNumberHud, EnergyHud, LineHud, MultiplierHud, RankHud, ScoreHud, UILoop};
 
 use super::gameplay::Scoring;
 
@@ -140,6 +140,8 @@ fn battery_energy(energy: f32, lives: u32) -> i32 {
 
 const PANEL_WINDOW: (f32, f32) = (1.4, 2.4); // [m] 420 x 720 px, from -0.2 m to 2.2 m
 const RIGHT_WINDOW: (f32, f32) = (1.2, 1.7); // [m] 360 x 510 px, from 0.15 m to 1.85 m
+const RANK_WINDOW: (f32, f32) = (1.32, 0.99); // [m] 240 x 180 px, font size 120 px = 0.66 m
+const RANK_Y: f32 = -0.41; // [m] ImmediateRankText in the ScoreCanvas
 const MULTIPLIER_Y: f32 = 1.3; // [m] MultiplierCanvas in the right panel
 const TEXT_PANEL_OFFSET: [f32; 2] = [-0.013, -0.058]; // [m] TextPanel in the MultiplierCanvas
 const LINE_SIZE: (f32, f32) = (0.998, 0.058); // [m] Sprite Rect16 on 100 x 6 units, 0.1 units of its edge are transparent
@@ -151,6 +153,7 @@ pub struct Hud {
     layout: HudLayout,
     ui_loop: UILoop,
     panel: slintimpl::Weak<ComboHud>,
+    rank: slintimpl::Weak<RankHud>,
     number: (Rc<Window>, slintimpl::Weak<ComboNumberHud>),
     lines: [Rc<Window>; 2],
     right: slintimpl::Weak<ScoreHud>,
@@ -185,6 +188,10 @@ impl Hud {
         }));
         place(&panel, PANEL_WINDOW, layout.point(false, [0.0, 1.0, 0.0]));
 
+        let rank = model_reg.create(WindowParam::new(240, 180, || RankHud::new().unwrap()));
+        place(&rank, RANK_WINDOW, layout.point(false, [0.0, layout.score_y + RANK_Y, 0.0]));
+        rank.set_visible(visible && advanced); // CoreGameHUDController.Initialize: _immediateRankGO
+
         let label = model_reg.create(WindowParam::new(480, 120, || ComboLabelHud::new().unwrap()));
         place(&label, (1.2 * 0.7, 0.3), layout.point(false, [0.0, layout.combo_y + 0.13, 0.0]));
 
@@ -207,7 +214,7 @@ impl Hud {
         place(&right, RIGHT_WINDOW, layout.point(true, [0.0, 1.0, 0.0]));
 
         let multiplier = [0, 1, 2].map(|index| {
-            let window = model_reg.create(WindowParam::new(300, 300, || MultiplierHud::new().unwrap()));
+            let window = model_reg.create(WindowParam::new(200, 200, || MultiplierHud::new().unwrap()));
             place(&window, (1.0, 1.0), layout.point(true, [TEXT_PANEL_OFFSET[0], MULTIPLIER_Y + TEXT_PANEL_OFFSET[1], 0.0]));
             window.set_visible(visible && index == 0);
 
@@ -238,6 +245,7 @@ impl Hud {
             layout,
             ui_loop: ui_loop.clone(),
             panel: panel.as_weak::<ComboHud>(),
+            rank: rank.as_weak::<RankHud>(),
             number: (number, number_weak),
             lines,
             right: right.as_weak::<ScoreHud>(),
@@ -305,16 +313,19 @@ impl Hud {
         let combo = scoring.combo.try_into().unwrap_or(i32::MAX);
         let energy = scoring.energy;
         let battery_energy = battery_energy(energy, scoring.battery_lives());
-        let (panel, number, energy_weak) = (self.panel.clone(), self.number.1.clone(), self.energy.clone());
+        let (panel, rank_weak, number, energy_weak) = (self.panel.clone(), self.rank.clone(), self.number.1.clone(), self.energy.clone());
 
         self.ui_loop.add_callback(move || {
             if let Some(window) = panel.upgrade() {
                 window.set_score(score.into());
-                window.set_rank(rank.into());
 
                 if let Some(percent) = percent_opt {
                     window.set_percent(percent.into());
                 }
+            }
+
+            if let Some(window) = rank_weak.upgrade() {
+                window.set_rank(rank.into());
             }
 
             if let Some(window) = number.upgrade() {
