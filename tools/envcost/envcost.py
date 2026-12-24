@@ -65,7 +65,7 @@ def surface_weight(mat):
     if mat.get("detail"): w += 0.31
     if mat.get("antiflicker"): w += 0.14
     if mat.get("light2"): w += 0.08
-    if mat.get("spectrogram"): w += -0.30 if mat.get("displacement") is None else 0.0
+    if mat.get("spectrogram"): w += 0.0 if mat["spectrogram"].get("displace") else -0.30
     e = mat.get("emission")
     if e:
         w += {1: 0.44, 2: 0.16, 3: 0.57}.get(e.get("mode"), 0.0)
