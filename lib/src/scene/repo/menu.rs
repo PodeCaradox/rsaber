@@ -4171,6 +4171,7 @@ impl Menu {
                 },
                 "cancel" => {
                     latency.result_opt = None;
+                    latency.failed = false;
                 },
                 _ => (),
             }
@@ -4305,10 +4306,10 @@ impl Menu {
     // Results -> level selection.
     fn leave_results(&self, inner: &mut Inner) {
         inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
-        self.results_window.set_visible_animated(false);
-        self.search_window.set_visible_animated(true);
-        self.leaderboard_window.set_visible_animated(true);
-        self.settings_window.set_visible_animated(true);
+        self.results_window.set_visible_back(false);
+        self.search_window.set_visible_back(true);
+        self.leaderboard_window.set_visible_back(true);
+        self.settings_window.set_visible_back(true);
     }
 
     // Main menu: SOLO shows the level selection with the player settings, EINSTELLUNGEN
@@ -4338,7 +4339,11 @@ impl Menu {
                     },
                     MainMenuMessage::Settings => {
                         let open = !self.settings_window.is_visible();
-                        self.settings_window.set_visible_animated(open);
+                        if open {
+                            self.settings_window.set_visible_animated(true);
+                        } else {
+                            self.settings_window.set_visible_back(false); // Dismissed.
+                        }
                         self.set_settings_mode(1);
 
                         self.ui_loop.add_callback({
@@ -4352,10 +4357,10 @@ impl Menu {
                         });
                     },
                     MainMenuMessage::Back => {
-                        self.search_window.set_visible_animated(false);
-                        self.leaderboard_window.set_visible_animated(false);
-                        self.settings_window.set_visible_animated(false);
-                        self.main_menu_window.set_visible_animated(true);
+                        self.search_window.set_visible_back(false);
+                        self.leaderboard_window.set_visible_back(false);
+                        self.settings_window.set_visible_back(false);
+                        self.main_menu_window.set_visible_back(true);
 
                         self.ui_loop.add_callback({
                             let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();

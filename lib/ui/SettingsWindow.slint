@@ -2,6 +2,8 @@ import { Const } from "Const.slint";
 import { WindowBase } from "WindowBase.slint";
 
 import { UiFx } from "UiFx.slint";
+import { BsDialog } from "BsDialog.slint";
+
 // Left screen of Beat Saber's level selection (GameplaySetupViewController) and, opened with the
 // settings button of the main menu, the settings (room adjustment, audio, graphics).
 //
@@ -498,6 +500,7 @@ export component SettingsWindow inherits WindowBase {
     callback reset-controller();
 
     VerticalLayout {
+        opacity: latency-dialog.parent-alpha;
         padding-left: 5 * LocalConst.unit;
         padding-right: 5 * LocalConst.unit;
         spacing: 3 * LocalConst.unit;
@@ -772,22 +775,13 @@ export component SettingsWindow inherits WindowBase {
                     font-size: 28px;
                 }
 
-                // rsaber: tap test, the median offset of trigger presses to the heard clicks.
+                // rsaber: tap test, the median offset of trigger presses to the heard clicks (see
+                // latency-dialog).
                 HorizontalLayout {
-                    spacing: 1 * LocalConst.unit;
+                    alignment: end;
                     height: 7 * LocalConst.unit;
 
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.latency-test-text;
-                        color: #ffffff;
-                        font-family: Const.bs-font-slanted;
-                        font-size: 32px;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                    }
-
-                    if root.latency-test-state == 0 || root.latency-test-state == 3: ActionButton {
+                    ActionButton {
                         y: 0.5 * LocalConst.unit;
                         horizontal-stretch: 0;
                         width: 22 * LocalConst.unit;
@@ -795,28 +789,6 @@ export component SettingsWindow inherits WindowBase {
 
                         clicked => {
                             root.latency-test("start");
-                        }
-                    }
-
-                    if root.latency-test-state == 2: ActionButton {
-                        y: 0.5 * LocalConst.unit;
-                        horizontal-stretch: 0;
-                        width: 16 * LocalConst.unit;
-                        text: "ANWENDEN";
-
-                        clicked => {
-                            root.latency-test("apply");
-                        }
-                    }
-
-                    if root.latency-test-state == 2: ActionButton {
-                        y: 0.5 * LocalConst.unit;
-                        horizontal-stretch: 0;
-                        width: 16 * LocalConst.unit;
-                        text: "ABBRECHEN";
-
-                        clicked => {
-                            root.latency-test("cancel");
                         }
                     }
                 }
@@ -1456,6 +1428,26 @@ export component SettingsWindow inherits WindowBase {
                     wrap: word-wrap;
                 }
             }
+        }
+    }
+
+    // Tap test "Latenz messen" as a modal dialog.
+
+    latency-dialog := BsDialog {
+        width: 100%;
+        height: 100%;
+        shown: root.latency-test-state != 0;
+        title: "LATENZ MESSEN";
+        message: root.latency-test-text;
+        yes-text: root.latency-test-state == 2 ? "ANWENDEN" : "";
+        no-text: root.latency-test-state == 2 ? "ABBRECHEN" : (root.latency-test-state == 3 ? "OK" : "");
+
+        yes => {
+            root.latency-test("apply");
+        }
+
+        no => {
+            root.latency-test("cancel");
         }
     }
 }

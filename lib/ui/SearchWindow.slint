@@ -5,6 +5,7 @@ import { WindowBase } from "WindowBase.slint";
 
 import { UiFx } from "UiFx.slint";
 import { BsModal } from "BsModal.slint";
+import { BsDialog } from "BsDialog.slint";
 // Level selection like in Beat Saber ("SOLO"): tabs for the music packs, the own maps, the
 // favorites and the search, the pack covers in a grid (rows of covers; only the row of the
 // selected pack is shown, all rows open while the pointer is over the grid, like Beat
@@ -528,7 +529,6 @@ component SmallButton {
     in property<string> text;
     in property<image> icon;
     in property<bool> has-icon: false;
-    in property<bool> warn: false;
 
     callback clicked();
 
@@ -537,7 +537,7 @@ component SmallButton {
 
     Rectangle {
         border-radius: 6px;
-        background: root.warn ? (touch.has-hover ? #d0404ad0 : #a0303ab0) : (touch.has-hover ? #ffffff26 : #ffffff12);
+        background: touch.has-hover ? #ffffff26 : #ffffff12;
 
         HorizontalLayout {
             padding-left: 14px;
@@ -812,7 +812,7 @@ export component SearchWindow inherits WindowBase {
     // Filter panel as a Beat Saber modal view (see BsModal.slint): progress of its animation.
     property<float> filter-p: root.show-bs-filter ? 1 : 0;
     animate filter-p { duration: root.show-bs-filter ? BsModal.present-duration : BsModal.dismiss-duration; }
-    property<float> filter-parent-alpha: root.filter-p > 0 ? BsModal.parent-alpha(root.show-bs-filter, root.filter-p) : 1;
+    property<float> filter-parent-alpha: (root.filter-p > 0 ? BsModal.parent-alpha(root.show-bs-filter, root.filter-p) : 1) * delete-dialog.parent-alpha;
     in property<string> bs-filter-summary; // Active filters ("" if none).
     in-out property<bool> select-mode: false; // Check boxes for downloading several maps.
     in property<int> checked-count; // Checked maps.
@@ -1905,16 +1905,10 @@ export component SearchWindow inherits WindowBase {
                     }
 
                     if (root.detail-item.can-delete) : SmallButton {
-                        text: root.confirm-delete ? "WIRKLICH LÖSCHEN?" : "LÖSCHEN";
-                        warn: root.confirm-delete;
+                        text: "LÖSCHEN";
 
                         clicked => {
-                            if (root.confirm-delete) {
-                                root.confirm-delete = false;
-                                root.delete-song();
-                            } else {
-                                root.confirm-delete = true;
-                            }
+                            root.confirm-delete = true;
                         }
                     }
                 }
@@ -2037,16 +2031,10 @@ export component SearchWindow inherits WindowBase {
                     alignment: center;
 
                     SmallButton {
-                        text: root.confirm-delete-playlist ? "WIRKLICH LÖSCHEN?" : "LÖSCHEN";
-                        warn: root.confirm-delete-playlist;
+                        text: "LÖSCHEN";
 
                         clicked => {
-                            if (root.confirm-delete-playlist) {
-                                root.confirm-delete-playlist = false;
-                                root.delete-playlist();
-                            } else {
-                                root.confirm-delete-playlist = true;
-                            }
+                            root.confirm-delete-playlist = true;
                         }
                     }
                 }
@@ -2308,6 +2296,41 @@ export component SearchWindow inherits WindowBase {
                     }
                 }
             }
+        }
+    }
+
+    // Delete a level or a playlist: confirmation as a modal dialog.
+
+    delete-dialog := BsDialog {
+        width: 100%;
+        height: 100%;
+        property<bool> playlist; // Kept during the dismiss animation.
+
+        shown: root.confirm-delete || root.confirm-delete-playlist;
+        title: self.playlist ? "PLAYLIST LÖSCHEN" : "LEVEL LÖSCHEN";
+        message: self.playlist ? "Möchtest du diese Playlist wirklich löschen?" : "Möchtest du dieses Level wirklich löschen?";
+        yes-text: "JA";
+        no-text: "NEIN";
+
+        changed shown => {
+            if (self.shown) {
+                self.playlist = root.confirm-delete-playlist;
+            }
+        }
+
+        yes => {
+            if (root.confirm-delete-playlist) {
+                root.confirm-delete-playlist = false;
+                root.delete-playlist();
+            } else {
+                root.confirm-delete = false;
+                root.delete-song();
+            }
+        }
+
+        no => {
+            root.confirm-delete = false;
+            root.confirm-delete-playlist = false;
         }
     }
 }

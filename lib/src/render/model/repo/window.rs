@@ -97,6 +97,7 @@ struct Inner {
     fog_background: bool,
     shown_opt: Option<std::time::Instant>, // Start of the present transition (set_visible_animated).
     hidden_opt: Option<std::time::Instant>, // Start of the dismiss transition (set_visible_animated).
+    direction: f32, // moveOffsetMultiplier of the transition (1: forward, -1: back).
 }
 
 // Present transition of Beat Saber's view controllers (HMUI.ViewControllerTransitionHelpers:
@@ -108,6 +109,13 @@ pub const PRESENT_TRANSITION_OFFSET: f32 = 2.0; // [UI units]
 // Dismissing (DoHorizontalTransition, toDismissViewController): at the same time and with the same
 // easing the alpha goes from its value to 0 (Mathf.Lerp(baseCanvasGroupAlpha, 0, t)) and the view
 // moves out by -moveOffset x t; then the view is deactivated (ImmediateTransition).
+//
+// DoPresentTransition uses the moveOffsetMultiplier 1, DoDismissTransition (going back) -1: the
+// views move in the other direction.
+
+fn present_offset(direction: f32) -> f32 {
+    PRESENT_TRANSITION_OFFSET * direction // [UI units] moveOffset
+}
 
 pub fn present_transition(elapsed: f32) -> f32 {
     let t = (elapsed / PRESENT_TRANSITION_DURATION).clamp(0.0, 1.0);
@@ -152,6 +160,7 @@ impl Window {
                 fog_background: false,
                 shown_opt: None,
                 hidden_opt: None,
+                direction: 1.0,
             }),
         }
     }
@@ -165,7 +174,19 @@ impl Window {
     // fades and moves in, a window that is hidden fades and moves out (present and dismiss
     // transitions, see present_transition()). A window that is moving out gets no input.
     pub fn set_visible_animated(&self, visible: bool) {
+        self.set_visible_direction(visible, 1.0);
+    }
+
+    // Going back (DismissViewController, DismissFlowCoordinator): the other direction.
+    pub fn set_visible_back(&self, visible: bool) {
+        self.set_visible_direction(visible, -1.0);
+    }
+
+    fn set_visible_direction(&self, visible: bool, direction: f32) {
         self.finish_hide();
+        if visible != self.is_visible() {
+            self.inner.borrow_mut().direction = direction;
+        }
         if visible {
             if !self.is_visible() {
                 self.inner.borrow_mut().shown_opt = Some(std::time::Instant::now());
@@ -337,13 +358,13 @@ impl Model for Window {
         let (opacity, pos) = match (inner.hidden_opt, inner.shown_opt) {
             (Some(hidden), _) => {
                 let p = present_transition(hidden.elapsed().as_secs_f32());
-                let offset = inner.rot * Vector3::new(-PRESENT_TRANSITION_OFFSET * 10.0 * px_size * p, 0.0, 0.0);
+                let offset = inner.rot * Vector3::new(-present_offset(inner.direction) * 10.0 * px_size * p, 0.0, 0.0);
                 (inner.opacity * (1.0 - p), inner.pos + offset)
             },
             (None, Some(shown)) => {
                 let p = present_transition(shown.elapsed().as_secs_f32());
                 // 2 UI units = 2 x 10 px of the window texture along the window's x axis.
-                let offset = inner.rot * Vector3::new(PRESENT_TRANSITION_OFFSET * 10.0 * px_size * (1.0 - p), 0.0, 0.0);
+                let offset = inner.rot * Vector3::new(present_offset(inner.direction) * 10.0 * px_size * (1.0 - p), 0.0, 0.0);
                 (inner.opacity * p, inner.pos + offset)
             },
             (None, None) => (inner.opacity, inner.pos),
@@ -363,5 +384,11 @@ mod transition_tests {
         assert!((present_transition(0.2) - (1.0 - 0.5f32.powi(4))).abs() < 1.0e-6); // OutQuart at half time.
         assert_eq!(present_transition(0.4), 1.0);
         assert_eq!(present_transition(1.0), 1.0);
+    }
+
+    #[test]
+    fn dismiss_moves_back() {
+        assert_eq!(present_offset(1.0), 2.0);
+        assert_eq!(present_offset(-1.0), -2.0);
     }
 }
