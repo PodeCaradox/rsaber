@@ -39,6 +39,10 @@ struct VertexIn {
 const SQUARE_ALPHA: u32 = 1u;
 const HEIGHT_FOG: u32 = 2u;
 const CLIP: u32 = 4u; // Alpha clip, blended, fades into the color of the fog
+const MASK_ADD: u32 = 8u; // The mask is added to the texture
+const ALIGN: u32 = 16u; // Fades out seen from the side (mask2_st: factor, offset of the cosine)
+const ALIGN_SQUARE: u32 = 32u; // The cosine is squared
+const SRC_ALPHA: u32 = 64u; // Added times the alpha
 const BASE_COLOR_BOOST: f32 = 1.05; // Beat Saber without post-processing: _BaseColorBoost (threshold 0)
 
 struct VertexOut {
@@ -52,6 +56,8 @@ struct VertexOut {
     @location(6) @interpolate(flat) layers: vec4<f32>,
     @location(7) @interpolate(flat) params: vec4<f32>,
     @location(8) @interpolate(flat) params2: vec4<f32>,
+    @location(9) normal: vec3<f32>,
+    @location(10) @interpolate(flat) align: vec2<f32>,
 }
 
 @vertex fn vs_main(in: VertexIn) -> VertexOut {
@@ -68,6 +74,8 @@ struct VertexOut {
     out.layers = in.layers;
     out.params = in.params;
     out.params2 = in.params2;
+    out.align = in.mask2_st.xy;
+    out.normal = select(vec3<f32>(0.0, 0.0, 1.0), apply_rot(in.normal / in.model_scale, in.model_rot), (u32(in.layers.w + 0.5) & ALIGN) != 0u);
 
     return out;
 }
@@ -87,10 +95,20 @@ struct VertexOut {
     }
 
     if in.layers.y >= 0.0 {
-        a *= 1.0 + in.params.x * (textureSampleGrad(tex, tex_smp, in.mask_uv.xy, i32(in.layers.y + 0.5), mask_dx.xy, mask_dy.xy).r - 1.0);
+        let mask = textureSampleGrad(tex, tex_smp, in.mask_uv.xy, i32(in.layers.y + 0.5), mask_dx.xy, mask_dy.xy).r;
+        if (flags & MASK_ADD) != 0u {
+            a += in.params.x * mask * in.color.a;
+        } else {
+            a *= 1.0 + in.params.x * (mask - 1.0);
+        }
     }
     if in.layers.z >= 0.0 {
         a *= 1.0 + in.params.y * (textureSampleGrad(tex, tex_smp, in.mask_uv.zw, i32(in.layers.z + 0.5), mask_dx.zw, mask_dy.zw).r - 1.0);
+    }
+
+    if (flags & ALIGN) != 0u {
+        let c = abs(dot(normalize(in.normal), normalize(in.world_pos - uni.cam_pos)));
+        a *= min(select(c, c * c, (flags & ALIGN_SQUARE) != 0u) * in.align.x + in.align.y, 1.0);
     }
 
     a *= in.params2.x;
@@ -107,5 +125,11 @@ struct VertexOut {
 
     a *= 1.0 - amount;
     let boost = max((a * in.params.z - in.params.w) / (1.0 - in.params.w), 0.0);
-    return vec4<f32>(clamp(in.color.rgb * a + vec3<f32>(boost * boost * BASE_COLOR_BOOST), vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+    var rgb = clamp(in.color.rgb * a + vec3<f32>(boost * boost * BASE_COLOR_BOOST), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (flags & SRC_ALPHA) != 0u {
+        rgb *= clamp(a, 0.0, 1.0);
+    }
+
+    // Alpha: 0 for the added meshes, premultiplied glows cover the frame.
+    return vec4<f32>(rgb, a * in.params2.w);
 }

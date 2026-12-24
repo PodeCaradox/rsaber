@@ -29,7 +29,7 @@ use crate::environment::texmesh::{self, TexSwitch};
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::{FogSharedRc, FogStrip};
-use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TEXMESH_MASK, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
 use crate::settings::EnvEffects;
 
 const ENV_PHONG_PARAM: PhongParam = PhongParam::new(0.6, 0.5, 0.25, 24.0);
@@ -2930,9 +2930,15 @@ impl EnvRuntime {
             let visible = !off && color[3] > 0.0;
             if visible {
                 let renderer = &self.renderers[index];
-                let xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+                let mut xf = self.get_transform(&renderer.scale, &renderer.rot, &renderer.pos, renderer.group_opt, renderer.anim_opt);
+                if texmesh.pack.billboard != 0 {
+                    (xf.scale, xf.rot) = texmesh::billboard(&texmesh.pack, &self.eye, self.eye_rot_opt.as_ref(), &xf.pos);
+                } else if texmesh.pack.facing.is_some_and(|facing| !texmesh::is_front(&facing, &self.eye, &xf.scale, &xf.rot, &xf.pos)) {
+                    texmesh.model.set_visible(false);
+                    continue;
+                }
                 let layer_opt = texmesh.switch_opt.as_ref().and_then(|switch| switch.eval(ts, self.fail_ts_opt.is_some()));
-                texmesh.model.set(&texmesh::get_look(&texmesh.pack, layer_opt, ts, self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET), &color), &xf.scale, &xf.rot, &xf.pos);
+                texmesh.model.set(&texmesh::get_look(&texmesh.pack, layer_opt, ts, self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET), self.get_fx_value(index, ENVLIT_FX_TEXMESH_MASK), &color), &xf.scale, &xf.rot, &xf.pos);
             }
             texmesh.model.set_visible(visible);
         }

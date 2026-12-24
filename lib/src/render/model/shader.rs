@@ -863,6 +863,7 @@ pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (Spect
 // _DisplacementAxisMultiplier x, y, z in rsaber's axes (VertexDisplacementFloatFxGroupEffectTarget).
 pub const ENVLIT_FX_DISPLACEMENT_AXIS: [u32; 3] = [13, 14, 15];
 pub const ENVLIT_FX_DETAIL_INTENSITY: u32 = 16; // _OcclusionDetailIntensity
+pub const ENVLIT_FX_TEXMESH_MASK: u32 = 17; // _MaskStrength (only textured meshes, see texmesh.rs)
 
 // Properties which can be set per instance: the fragment shader reads the first 5.
 pub const ENVLIT_FX_SLOTS: usize = 8;
@@ -1523,6 +1524,10 @@ const INST_TEXMESH_ATTRS: [VertexAttribute; 11] = vertex_attr_array![ // See ver
 pub const TEXMESH_SQUARE_ALPHA: u32 = 1;
 pub const TEXMESH_HEIGHT_FOG: u32 = 2;
 pub const TEXMESH_CLIP: u32 = 4;
+pub const TEXMESH_MASK_ADD: u32 = 8;
+pub const TEXMESH_ALIGN: u32 = 16;
+pub const TEXMESH_ALIGN_SQUARE: u32 = 32;
+pub const TEXMESH_SRC_ALPHA: u32 = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]

@@ -1458,6 +1458,24 @@ pub struct PackTexMesh {
     pub mask: Option<PackTexMeshMask>,
     #[serde(default)]
     pub mask2: Option<PackTexMeshMask>,
+    #[serde(default)]
+    pub mask_add: bool, // The mask is added to the texture, else multiplied.
+    #[serde(default)]
+    pub billboard: u32, // 1: parallel to the view plane, 2: facing the eye.
+    #[serde(default = "one")]
+    pub billboard_scale: f32,
+    // VIEW_ALIGN_DISAPPEAR: factor and offset of the cosine (squared: align_square) between the
+    // normal and the view direction.
+    #[serde(default)]
+    pub align: Option<[f32; 2]>,
+    #[serde(default)]
+    pub align_square: bool,
+    #[serde(default)]
+    pub facing: Option<[f32; 3]>, // Flat mesh with culling: direction of the visible side (object space).
+    #[serde(default)]
+    pub src_alpha: bool, // Added times the alpha (blend mode SrcAlpha, One).
+    #[serde(default)]
+    pub premul: Option<f32>, // TEXMESH_KIND_CLIP without alpha clip and fog color: scale of the alpha for the blending.
     #[serde(default, rename = "switch")]
     pub tex_switch: Option<PackTexSwitch>,
     pub color: [f32; 4], // Gamma, alpha
