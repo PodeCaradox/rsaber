@@ -78,6 +78,13 @@ pub struct LightGroupEvents {
 }
 
 impl LightGroupEvents {
+    // Beat Saber: LightColorBeatmapEventData.DisableStrobe for all color events.
+    pub fn disable_strobes(&mut self) {
+        for event in self.colors.values_mut().flat_map(|events| events.iter_mut()) {
+            event.strobe_frequency = 0;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.colors.is_empty() && self.rotations.is_empty() && self.translations.is_empty() && self.floats.is_empty()
     }

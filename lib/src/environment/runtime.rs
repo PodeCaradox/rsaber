@@ -20,7 +20,7 @@ use crate::environment::fx::{FxRenderer, FxState};
 use crate::environment::meshparticles::{MeshParticleNoise, MeshParticleParam, MeshParticles, Range};
 use crate::environment::lightning::{Lightning, Noise, Transform};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
-use crate::environment::lightshow::{EnvPalette, LightShow, Rgba};
+use crate::environment::lightshow::{EnvPalette, LightShow, Rgba, filter_events};
 use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackTexMesh};
@@ -1510,8 +1510,14 @@ impl EnvRuntime {
             post_bloom,
         };
 
+        // Environment effects: the filtered basic events and boost events, without effects no light
+        // group events.
+        let (events, boost_events) = filter_events(events, boost_events, effects);
+        let events = events.as_slice();
+        let event_box_groups = if matches!(effects, EnvEffects::None) { &[] } else { event_box_groups };
+
         let switch_boost_events = if pack.event_switches.is_empty() { Vec::new() } else { boost_events.clone() };
-        let show = LightShow::new(&pack.light_switch, palette, events, boost_events, effects);
+        let show = LightShow::new(&pack.light_switch, palette, events, boost_events);
 
         // Light groups ("v3 lights"): events per element, element i has light id start + i.
 
@@ -1520,6 +1526,11 @@ impl EnvRuntime {
         } else {
             lightgroups::LightGroupEvents::default()
         };
+
+        // Strobe filter: BeatmapDataStrobeFilterTransform, LightColorBeatmapEventData.DisableStrobe.
+        if matches!(effects, EnvEffects::StrobeFilter) {
+            group_events.disable_strobes();
+        }
 
         let mut group_color_events: Vec<(i32, Box<[ColorEvent]>, Option<[f32; 4]>)> = Vec::new();
         for light_group in pack.light_groups.iter().filter(|light_group| light_group.color) {
@@ -1850,7 +1861,7 @@ impl EnvRuntime {
             Box::from([])
         };
 
-        // Events of the moving effects (Beat Saber removes all of them without effects).
+        // Events of the moving effects (without effects only the default events).
 
         let mut event_types: Vec<i32> = Vec::new();
         for group in groups.iter() {
@@ -1870,9 +1881,7 @@ impl EnvRuntime {
         event_types.sort_unstable();
         event_types.dedup();
 
-        let move_events = if matches!(effects, EnvEffects::None) {
-            Box::from([])
-        } else {
+        let move_events = {
             let mut counts = vec![0u32; event_types.len()];
 
             Box::from_iter(events.iter().filter_map(|(ts, event_type, value, _)| {
@@ -1951,14 +1960,9 @@ impl EnvRuntime {
         }).collect());
         let lightning_timing = pack.lightning_tex.as_ref().map_or_else(|| Box::from([]), |tex| tex.timing.clone().into_boxed_slice());
 
-        // Objects switched by events (Beat Saber removes the events without effects).
-        let switch_events: Vec<(f32, i32, i32)> = if matches!(effects, EnvEffects::None) {
-            Vec::new()
-        } else {
-            events.iter().map(|(ts, event_type, value, _)| (*ts, *event_type, *value)).collect()
-        };
-        let switch_boosts: &[(f32, bool)] = if matches!(effects, EnvEffects::None) { &[] } else { &switch_boost_events };
-        let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, switch_boosts, keywords);
+        // Objects switched by events (without effects only the default events).
+        let switch_events: Vec<(f32, i32, i32)> = events.iter().map(|(ts, event_type, value, _)| (*ts, *event_type, *value)).collect();
+        let switches_opt = EventSwitches::new(&pack, &fx_renderers, renderers.len(), glows.len(), &switch_events, &switch_boost_events, keywords);
 
         // Textured meshes (crowds, Britney's tube, visor texts of DaftPunk, Billie's rain).
         let texmeshes = texmesh_parts_opt.as_ref().map_or_else(|| Box::from([]), |parts| create_texmeshes(model_reg, &pack, parts, &get_slot, &fx_renderers, &switch_events));
