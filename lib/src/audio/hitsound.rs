@@ -1,19 +1,18 @@
-// Hit sounds like in Beat Saber: one voice per note, started before the note
-// reaches the player (so the sound is aligned to the beat), the volume follows
-// the saber speed and the voice is muted if the note is missed.
+// Hit sounds like in Beat Saber: one voice per note, scheduled before the note reaches the player
+// (so the sound is aligned to the beat of the song), with a random pitch and the direction of the
+// saber. The rules are in scene/repo/notesound.rs.
 //
 // The sounds are imported from the user's own Beat Saber installation (see
 // tools/bs_env_import), they are not part of rsaber.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use crate::audio::{AudioInput, AudioSource, AudioSourceState};
+use crate::audio::{AudioInput, AudioSource, AudioSourceState, AudioTimestamp, RandomPicker};
 
-const GAIN: f32 = 0.8;
 const VOLUME_SMOOTHING: f32 = 0.004; // Per sample, avoids clicks on volume changes.
 
 struct Clip {
@@ -23,59 +22,58 @@ struct Clip {
 
 pub struct HitSoundBank {
     clips: Vec<Clip>,
-    short_l: Vec<usize>,
-    short_r: Vec<usize>,
-    long_l: Vec<usize>,
-    long_r: Vec<usize>,
-    bad: Vec<usize>,
+    pickers: RefCell<Pickers>,
+}
+
+struct Pickers {
+    short: RandomPicker, // NoteCutSoundEffectManager._shortCutEffectsAudioClips
+    long: RandomPicker, // _longCutEffectsAudioClips
+    bad: RandomPicker, // NoteCutSoundEffect._badCutSoundEffectAudioClips
+    bomb: RandomPicker, // BombCutSoundEffectManager._bombExplosionAudioClips (the same clips)
 }
 
 impl HitSoundBank {
     pub fn load(dir: &Path) -> Option<Self> {
-        let mut bank = Self {
-            clips: Vec::new(),
-            short_l: Vec::new(),
-            short_r: Vec::new(),
-            long_l: Vec::new(),
-            long_r: Vec::new(),
-            bad: Vec::new(),
-        };
+        let mut clips = Vec::new();
+        let mut lists: [Vec<usize>; 3] = Default::default();
 
-        for (prefix, count) in [("HitShortLeft", 5), ("HitShortRight", 5), ("HitLongLeft", 5), ("HitLongRight", 5), ("BadCut", 4)] {
+        // The lists of the game contain the clips of both hands, any saber uses all of them.
+
+        for (prefix, count, list) in [("HitShortLeft", 5, 0), ("HitShortRight", 5, 0), ("HitLongLeft", 5, 1), ("HitLongRight", 5, 1), ("BadCut", 4, 2)] {
             for i in 0..=count {
                 let Some(clip) = load_wav(&dir.join(format!("{}{}.wav", prefix, i))) else {
                     continue;
                 };
 
-                let index = bank.clips.len();
-                bank.clips.push(clip);
-
-                match prefix {
-                    "HitShortLeft" => bank.short_l.push(index),
-                    "HitShortRight" => bank.short_r.push(index),
-                    "HitLongLeft" => bank.long_l.push(index),
-                    "HitLongRight" => bank.long_r.push(index),
-                    _ => bank.bad.push(index),
-                }
+                lists[list].push(clips.len());
+                clips.push(clip);
             }
         }
 
-        (!bank.short_l.is_empty() && !bank.short_r.is_empty()).then_some(bank)
+        let [short, long, bad] = lists;
+
+        (!short.is_empty()).then(|| Self {
+            clips,
+            pickers: RefCell::new(Pickers {
+                long: RandomPicker::new(if long.is_empty() { short.clone() } else { long }),
+                short: RandomPicker::new(short),
+                bomb: RandomPicker::new(bad.clone()),
+                bad: RandomPicker::new(bad),
+            }),
+        })
     }
 
-    pub fn pick(&self, right: bool, long: bool, random: u32) -> usize {
-        let list = match (right, long && !self.long_l.is_empty() && !self.long_r.is_empty()) {
-            (false, false) => &self.short_l,
-            (true, false) => &self.short_r,
-            (false, true) => &self.long_l,
-            (true, true) => &self.long_r,
-        };
-
-        list[random as usize % list.len()]
+    pub fn pick(&self, long: bool, random: u32) -> Option<usize> {
+        let pickers = &mut *self.pickers.borrow_mut();
+        if long { pickers.long.pick(random) } else { pickers.short.pick(random) }
     }
 
     pub fn pick_bad(&self, random: u32) -> Option<usize> {
-        (!self.bad.is_empty()).then(|| self.bad[random as usize % self.bad.len()])
+        self.pickers.borrow_mut().bad.pick(random)
+    }
+
+    pub fn pick_bomb(&self, random: u32) -> Option<usize> {
+        self.pickers.borrow_mut().bomb.pick(random)
     }
 
     // gain: volume of the effects (settings).
@@ -94,26 +92,48 @@ impl HitSoundBank {
         let handle = HitSoundsHandle {
             tx,
             next_id: Cell::new(1),
+            ts: OnceCell::new(),
         };
 
         (input, handle)
     }
 }
 
+// Volume and direction of a voice.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceLevel {
+    pub volume: f32,
+    pub pan: [f32; 2], // Gains of the left and right channel (notesound::stereo_gains).
+}
+
 enum Command {
+    // Starts at the time of the source [s] (at once, if it already passed).
     Start {
         id: u64,
         clip: usize,
-        volume: f32,
+        at: f64,
+        pitch: f32,
+        level: VoiceLevel,
     },
-    Volume {
+    Level {
         id: u64,
-        volume: f32,
+        level: VoiceLevel,
     },
     Stop {
         id: u64,
     },
-    StopAll,
+    // The voice falls silent exponentially [1/s] (missed notes that are gone).
+    Fall {
+        id: u64,
+        rate: f32,
+    },
+    // Volume of all voices linearly to 0 [1/s] (dissolving notes).
+    FadeAll {
+        rate: f32,
+    },
+    Pause {
+        paused: bool,
+    },
     // Gain of all effects (Beat Saber AudioManager.sfxVolume, e.g. from "Adaptive SFX").
     Gain {
         gain: f32,
@@ -123,26 +143,40 @@ enum Command {
 pub struct HitSoundsHandle {
     tx: Sender<Command>,
     next_id: Cell<u64>,
+    ts: OnceCell<AudioTimestamp>,
 }
 
 impl HitSoundsHandle {
-    pub fn start(&self, clip: usize, volume: f32) -> u64 {
+    // Clock of the added source (AudioEngine.add), needed to schedule sounds.
+    pub fn set_timestamp(&self, ts: AudioTimestamp) {
+        let _ = self.ts.set(ts);
+    }
+
+    // Time of the source, that is heard now [s].
+    fn now(&self) -> f64 {
+        self.ts.get().and_then(|ts| ts.get_timestamp()).unwrap_or(0.0)
+    }
+
+    // delay: real time from now until the sound is heard [s] (Beat Saber: AudioSource.PlayScheduled).
+    pub fn start(&self, clip: usize, delay: f64, pitch: f32, level: VoiceLevel) -> u64 {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
 
         let _ = self.tx.send(Command::Start {
             id,
             clip,
-            volume,
+            at: self.now() + delay,
+            pitch,
+            level,
         });
 
         id
     }
 
-    pub fn set_volume(&self, id: u64, volume: f32) {
-        let _ = self.tx.send(Command::Volume {
+    pub fn set_level(&self, id: u64, level: VoiceLevel) {
+        let _ = self.tx.send(Command::Level {
             id,
-            volume,
+            level,
         });
     }
 
@@ -152,8 +186,24 @@ impl HitSoundsHandle {
         });
     }
 
-    pub fn stop_all(&self) {
-        let _ = self.tx.send(Command::StopAll);
+    pub fn fall(&self, id: u64, rate: f32) {
+        let _ = self.tx.send(Command::Fall {
+            id,
+            rate,
+        });
+    }
+
+    pub fn fade_all(&self, rate: f32) {
+        let _ = self.tx.send(Command::FadeAll {
+            rate,
+        });
+    }
+
+    // Beat Saber: AudioListener.pause, the sounds stop and go on where they were.
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.tx.send(Command::Pause {
+            paused,
+        });
     }
 
     // Gain of all effects relative to the one given to create (1: unchanged).
@@ -174,35 +224,17 @@ impl AudioInput for HitSounds {
     type Source = HitSoundsSource;
 
     fn build(self, channels: u16, sample_rate: u32) -> Self::Source {
-        // Resample the clips to the output sample rate (linear interpolation is
-        // good enough for short effects).
-
-        let clips = self.clips.into_iter().map(|clip| {
-            if clip.sample_rate == sample_rate || clip.samples.is_empty() {
-                clip.samples
-            } else {
-                let ratio = clip.sample_rate as f64 / sample_rate as f64;
-                let len = (clip.samples.len() as f64 / ratio) as usize;
-
-                Arc::from_iter((0..len).map(|i| {
-                    let pos = i as f64 * ratio;
-                    let index = pos as usize;
-                    let frac = (pos - index as f64) as f32;
-                    let a = clip.samples[index.min(clip.samples.len() - 1)];
-                    let b = clip.samples[(index + 1).min(clip.samples.len() - 1)];
-                    a + (b - a) * frac
-                }))
-            }
-        }).collect();
-
         HitSoundsSource {
             channels: channels.max(1) as usize,
-            clips,
+            sample_rate: sample_rate as f64,
+            clips: self.clips,
             rx: self.rx,
             voices: Vec::new(),
             disconnected: false,
-            base_gain: GAIN * self.gain,
-            gain: GAIN * self.gain,
+            paused: false,
+            frame: 0,
+            base_gain: self.gain,
+            gain: self.gain,
         }
     }
 }
@@ -210,57 +242,81 @@ impl AudioInput for HitSounds {
 struct Voice {
     id: u64,
     clip: usize,
-    pos: usize,
-    volume: f32,
-    target_volume: f32,
+    start: u64, // [frames] of the source
+    step: f64, // Clip frames per frame (sample rate and pitch).
+    pos: f64, // [clip frames]
+    level: [f32; 2],
+    target: [f32; 2],
     stopping: bool,
+    fall: f32, // Factor of the target per frame.
+    fade_opt: Option<f32>, // Volume per frame, until 0.
 }
 
 pub struct HitSoundsSource {
     channels: usize,
-    clips: Vec<Arc<[f32]>>,
+    sample_rate: f64,
+    clips: Vec<Clip>,
     rx: Receiver<Command>,
     voices: Vec<Voice>,
     disconnected: bool,
+    paused: bool,
+    frame: u64, // Played frames (without pauses), like the timestamp of the engine.
     base_gain: f32,
     gain: f32,
 }
 
-impl AudioSource for HitSoundsSource {
-    fn get_samples(&mut self, buf: &mut [f32]) -> AudioSourceState {
+fn level_gains(level: &VoiceLevel) -> [f32; 2] {
+    level.pan.map(|pan| pan * level.volume)
+}
+
+impl HitSoundsSource {
+    fn handle_commands(&mut self) {
         loop {
             match self.rx.try_recv() {
-                Ok(Command::Start { id, clip, volume }) => {
-                    if clip < self.clips.len() {
+                Ok(Command::Start { id, clip, at, pitch, level }) => {
+                    if let Some(info) = self.clips.get(clip) {
+                        let gains = level_gains(&level);
+
                         self.voices.push(Voice {
                             id,
                             clip,
-                            pos: 0,
-                            volume,
-                            target_volume: volume,
+                            start: (at * self.sample_rate).max(0.0) as u64,
+                            step: info.sample_rate as f64 * pitch as f64 / self.sample_rate,
+                            pos: 0.0,
+                            level: gains,
+                            target: gains,
                             stopping: false,
+                            fall: 1.0,
+                            fade_opt: None,
                         });
                     }
                 },
-                Ok(Command::Volume { id, volume }) => {
+                Ok(Command::Level { id, level }) => {
                     if let Some(voice) = self.voices.iter_mut().find(|voice| voice.id == id && !voice.stopping) {
-                        voice.target_volume = volume;
+                        voice.target = level_gains(&level);
                     }
                 },
                 Ok(Command::Stop { id }) => {
                     if let Some(voice) = self.voices.iter_mut().find(|voice| voice.id == id) {
-                        voice.target_volume = 0.0;
+                        voice.target = [0.0; 2];
                         voice.stopping = true;
                     }
+                },
+                Ok(Command::Fall { id, rate }) => {
+                    if let Some(voice) = self.voices.iter_mut().find(|voice| voice.id == id) {
+                        voice.fall = (-rate as f64 / self.sample_rate).exp() as f32;
+                    }
+                },
+                Ok(Command::FadeAll { rate }) => {
+                    for voice in self.voices.iter_mut() {
+                        voice.fade_opt = Some((rate as f64 / self.sample_rate) as f32);
+                    }
+                },
+                Ok(Command::Pause { paused }) => {
+                    self.paused = paused;
                 },
                 Ok(Command::Gain { gain }) => {
                     self.gain = self.base_gain * gain;
-                },
-                Ok(Command::StopAll) => {
-                    for voice in self.voices.iter_mut() {
-                        voice.target_volume = 0.0;
-                        voice.stopping = true;
-                    }
                 },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -269,33 +325,63 @@ impl AudioSource for HitSoundsSource {
                 },
             }
         }
+    }
+}
+
+impl AudioSource for HitSoundsSource {
+    fn get_samples(&mut self, buf: &mut [f32]) -> AudioSourceState {
+        self.handle_commands();
+
+        if self.paused {
+            return if self.disconnected { AudioSourceState::Drop } else { AudioSourceState::Paused };
+        }
 
         buf.fill(0.0);
 
         let channels = self.channels;
         let gain = self.gain;
+        let frames = (buf.len() / channels) as u64;
 
         for voice in self.voices.iter_mut() {
-            let samples = &self.clips[voice.clip];
+            let samples = &self.clips[voice.clip].samples;
+            let skip = voice.start.saturating_sub(self.frame).min(frames) as usize;
 
-            for frame in buf.chunks_exact_mut(channels) {
-                if voice.pos >= samples.len() {
+            for frame in buf.chunks_exact_mut(channels).skip(skip) {
+                let index = voice.pos as usize;
+                if index >= samples.len() {
                     break;
                 }
 
-                voice.volume += (voice.target_volume - voice.volume) * VOLUME_SMOOTHING;
-                let sample = samples[voice.pos] * voice.volume * gain;
-
-                for value in frame.iter_mut() {
-                    *value += sample;
+                for (level, target) in voice.level.iter_mut().zip(voice.target.iter_mut()) {
+                    *target *= voice.fall;
+                    if let Some(fade) = voice.fade_opt {
+                        *target = (*target - fade).max(0.0);
+                    }
+                    *level += (*target - *level) * VOLUME_SMOOTHING;
                 }
 
-                voice.pos += 1;
+                // Linear interpolation between the samples of the clip.
+                let a = samples[index];
+                let b = samples.get(index + 1).copied().unwrap_or(0.0);
+                let sample = (a + (b - a) * (voice.pos - index as f64) as f32) * gain;
+
+                for (channel, value) in frame.iter_mut().enumerate() {
+                    *value += sample * if channels == 1 { 0.5 * (voice.level[0] + voice.level[1]) } else { voice.level[channel & 1] };
+                }
+
+                voice.pos += voice.step;
+            }
+
+            // Not started yet: the level is the one of the start.
+            if skip as u64 == frames {
+                voice.level = voice.target;
             }
         }
 
+        self.frame += frames;
+
         let clips = &self.clips;
-        self.voices.retain(|voice| voice.pos < clips[voice.clip].len() && !(voice.stopping && voice.volume < 0.0005));
+        self.voices.retain(|voice| (voice.pos as usize) < clips[voice.clip].samples.len() && !(voice.stopping && voice.level.iter().all(|level| *level < 0.0005)));
 
         if self.disconnected && self.voices.is_empty() {
             AudioSourceState::Drop
@@ -352,4 +438,59 @@ fn load_wav(path: &Path) -> Option<Clip> {
         samples,
         sample_rate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(rate: u32) -> (HitSoundsSource, HitSoundsHandle) {
+        let bank = HitSoundBank {
+            clips: vec![Clip { samples: Arc::from(vec![1.0; 100]), sample_rate: 1000 }],
+            pickers: RefCell::new(Pickers {
+                short: RandomPicker::new(vec![0]),
+                long: RandomPicker::new(vec![0]),
+                bad: RandomPicker::new(Vec::new()),
+                bomb: RandomPicker::new(Vec::new()),
+            }),
+        };
+        let (input, handle) = bank.create(1.0);
+        (input.build(2, rate), handle)
+    }
+
+    const LEVEL: VoiceLevel = VoiceLevel { volume: 1.0, pan: [1.0, 0.5] };
+
+    #[test]
+    fn scheduled_start_pitch_and_pan() {
+        let (mut source, handle) = source(1000);
+        handle.start(0, 0.0305, 2.0, LEVEL);
+
+        let mut buf = [0.0; 40]; // 20 frames
+        source.get_samples(&mut buf);
+        assert!(buf.iter().all(|value| *value == 0.0));
+
+        // Starts at frame 30, 100 samples at pitch 2 last 50 frames.
+        source.get_samples(&mut buf);
+        assert_eq!((buf[18], buf[20], buf[21]), (0.0, 1.0, 0.5));
+
+        let mut buf = [0.0; 160];
+        source.get_samples(&mut buf);
+        assert!(buf[78] > 0.4 && buf[80] == 0.0);
+        assert!(source.voices.is_empty());
+    }
+
+    #[test]
+    fn pause_keeps_the_position() {
+        let (mut source, handle) = source(1000);
+        handle.start(0, 0.0, 1.0, LEVEL);
+
+        let mut buf = [0.0; 100];
+        source.get_samples(&mut buf);
+        handle.set_paused(true);
+        assert!(matches!(source.get_samples(&mut buf), AudioSourceState::Paused));
+        assert_eq!((source.frame, source.voices[0].pos), (50, 50.0));
+        handle.set_paused(false);
+        assert!(matches!(source.get_samples(&mut buf), AudioSourceState::Playing));
+        assert!(source.voices.is_empty());
+    }
 }

@@ -19,3 +19,9 @@ pub mod pausefx;
 
 #[path = "../../../lib/src/audio/latency.rs"]
 pub mod latency;
+
+#[path = "../../../lib/src/audio/notesound.rs"]
+pub mod notesound;
+
+#[path = "../../../lib/src/scene/repo/notemove.rs"]
+pub mod notemove;

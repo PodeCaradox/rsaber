@@ -27,6 +27,8 @@ mod flyingtext;
 
 mod gameplay;
 
+mod hud;
+
 mod saberfx;
 
 mod notemove;

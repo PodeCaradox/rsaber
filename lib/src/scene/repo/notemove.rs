@@ -775,9 +775,108 @@ pub fn process_time_rows(notes: &[RowNote], slider_times: &[f32]) -> Vec<RowResu
     results
 }
 
+// Arcs and chains with the notes of their ends (BeatmapObjectsInTimeRowProcessor.
+// HandleCurrentTimeSliceAllNotesAndSlidersDidFinishTimeSlice).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowSlider {
+    pub chain: bool, // SliderData.Type.Burst
+    pub time: f32,
+    pub line: f32,
+    pub layer: f32,
+    pub tail_time: f32,
+    pub tail_line: f32,
+    pub tail_layer: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderResult {
+    pub has_head_note: bool,
+    pub has_tail_note: bool,
+    pub has_head_slider: bool,
+    pub has_tail_slider: bool,
+    pub head_before_layer: f32, // Layer the head jumps from (headBeforeJumpLineLayer).
+    pub tail_before_layer: f32,
+}
+
+// The color doesn't matter for the notes of the ends. note_results: of process_time_rows() for the
+// notes.
+pub fn process_sliders(notes: &[RowNote], note_results: &[RowResult], sliders: &[RowSlider]) -> Vec<SliderResult> {
+    let same_time = |a: f32, b: f32| (a - b).abs() < TIME_EPS;
+    let note_at = |time: f32, line: f32, layer: f32| notes.iter().rposition(|note| same_time(note.time, time) && note.line == line && note.layer == layer);
+
+    let mut results: Vec<SliderResult> = sliders.iter().map(|slider| {
+        let head_opt = note_at(slider.time, slider.line, slider.layer);
+        let tail_opt = note_at(slider.tail_time, slider.tail_line, slider.tail_layer);
+
+        SliderResult {
+            has_head_note: head_opt.is_some(),
+            has_tail_note: tail_opt.is_some(),
+            has_head_slider: false,
+            has_tail_slider: false,
+            head_before_layer: head_opt.map_or(slider.layer, |index| note_results[index].before_jump_layer),
+            tail_before_layer: tail_opt.map_or(slider.tail_layer, |index| note_results[index].before_jump_layer),
+        }
+    }).collect();
+
+    // Arcs that continue others: the game only compares arcs that start at the same time, so an arc
+    // starting where another one ends still fades in and out (also an arc back to its own start
+    // doesn't fade).
+    for (i, a) in sliders.iter().enumerate() {
+        for (j, b) in sliders.iter().enumerate() {
+            if !a.chain && !b.chain && same_time(a.time, b.time) && !results[j].has_head_note && a.line == b.tail_line && a.layer == b.tail_layer {
+                results[i].has_tail_slider = true;
+                results[j].has_head_slider = true;
+            }
+        }
+    }
+
+    // Arcs starting at the last link of a chain.
+    for (i, arc) in sliders.iter().enumerate() {
+        if arc.chain {
+            continue;
+        }
+
+        for chain in sliders.iter().filter(|chain| chain.chain && arc.line == chain.tail_line && arc.layer == chain.tail_layer) {
+            if same_time(arc.time, chain.time) || same_time(arc.time, chain.tail_time) {
+                results[i].has_head_note = true;
+                results[i].head_before_layer = chain.tail_layer;
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_ends() {
+        let note = |time: f32, line: f32, layer: f32, color: i8| RowNote { time, line, layer, color, cut: 1 };
+        let arc = |time: f32, line: f32, layer: f32, tail_time: f32, tail_line: f32, tail_layer: f32| RowSlider { chain: false, time, line, layer, tail_time, tail_line, tail_layer };
+
+        // A single note in the top layer jumps from the floor, so does the arc from it, also with a
+        // note of the other color.
+        let notes = [note(1.0, 1.0, 2.0, 0)];
+        let rows = process_time_rows(&notes, &[1.0, 2.0]);
+        let result = process_sliders(&notes, &rows, &[arc(1.0, 1.0, 2.0, 2.0, 1.0, 1.0)])[0];
+        assert!(result.has_head_note && !result.has_tail_note);
+        assert_eq!((result.head_before_layer, result.tail_before_layer), (0.0, 1.0));
+
+        // An arc at the end of another one: no continuation (only arcs with the same start time).
+        let results = process_sliders(&[], &[], &[arc(1.0, 0.0, 0.0, 2.0, 1.0, 1.0), arc(2.0, 1.0, 1.0, 3.0, 0.0, 0.0)]);
+        assert!(results.iter().all(|result| !result.has_head_slider && !result.has_tail_slider));
+        let results = process_sliders(&[], &[], &[arc(1.0, 0.0, 0.0, 2.0, 1.0, 1.0), arc(1.0, 1.0, 1.0, 3.0, 2.0, 0.0)]);
+        assert!(results[0].has_head_slider && !results[0].has_tail_slider);
+        assert!(!results[1].has_head_slider && results[1].has_tail_slider);
+
+        // The last link of a chain is a head note.
+        let chain = RowSlider { chain: true, ..arc(0.5, 0.0, 0.0, 1.0, 2.0, 1.0) };
+        let results = process_sliders(&[], &[], &[chain, arc(1.0, 2.0, 1.0, 2.0, 0.0, 0.0)]);
+        assert!(results[1].has_head_note);
+        assert_eq!(results[1].head_before_layer, 1.0);
+    }
 
     #[test]
     fn variable_njs() {

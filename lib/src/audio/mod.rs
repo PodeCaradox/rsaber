@@ -25,6 +25,9 @@ pub use loudness::*;
 mod lowpass;
 pub use lowpass::*;
 
+mod notesound;
+pub use notesound::*;
+
 mod pcmclip;
 pub use pcmclip::*;
 
