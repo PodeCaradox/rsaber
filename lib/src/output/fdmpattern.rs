@@ -140,6 +140,16 @@ pub fn quantize_center(center: [f32; 2]) -> ([u8; 2], [f32; 2]) {
     (cell, quantized)
 }
 
+// The cells (of both views) nearest to the wanted ones, for the time until their map is ready.
+pub fn nearest_map(wanted: &[[u8; 2]; 2], ready: impl Iterator<Item = [[u8; 2]; 2]>) -> Option<[[u8; 2]; 2]> {
+    let dist = |cells: &[[u8; 2]; 2]| -> u32 {
+        cells.iter().flatten().zip(wanted.iter().flatten()).map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum()
+    };
+
+    // The cells break a tie, so the choice doesn't depend on the order.
+    ready.min_by_key(|cells| (dist(cells), *cells))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +248,20 @@ mod tests {
         assert_eq!(cell, [8, 0]);
         assert!((center[0] - 8.5 / 16.0).abs() < 1.0e-6 && (center[1] - 0.5 / 16.0).abs() < 1.0e-6);
         assert_eq!(quantize_center([1.0, 2.0]).0, [15, 15]);
+    }
+
+    #[test]
+    fn nearest_ready_map() {
+        let center = [[8, 8], [7, 8]];
+        let left = [[2, 8], [1, 8]];
+
+        assert_eq!(nearest_map(&center, [].into_iter()), None);
+        assert_eq!(nearest_map(&left, [center, left].into_iter()), Some(left));
+        assert_eq!(nearest_map(&[[4, 8], [3, 8]], [center, left].into_iter()), Some(left));
+        assert_eq!(nearest_map(&[[15, 0], [14, 0]], [left, center].into_iter()), Some(center));
+
+        // Same distance: independent of the order.
+        let tie = [[5, 8], [4, 8]];
+        assert_eq!(nearest_map(&tie, [center, left].into_iter()), nearest_map(&tie, [left, center].into_iter()));
     }
 }
