@@ -23,7 +23,7 @@ struct VertexIn {
     @location(3) p2: vec4<f32>, // w: half jump duration [s]
     @location(4) p3: vec4<f32>, // w: color intensity (alpha of _Color, the rgb carries it too)
     @location(5) p4: vec4<f32>, // w: 1 = heights squeezed above the track lane (_TrackLaneYPosition >= 0), 0 = not
-    @location(6) p5: vec4<f32>, // w: white boost (_BaseColorBoost)
+    @location(6) p5: vec4<f32>, // w: _TailHeadNoteJumpOffsetDifference [m]
     @location(7) p6: vec4<f32>, // w: 1 = two segments (p0..p3, p3..p6), 0 = one (p0..p3)
     @location(8) color: vec4<f32>, // rgb times the color intensity, width [m] (_Width)
     @location(9) param: vec4<f32>, // depth of the head at its time, rise of the head (with the jump offset), random (_Random), length of the path [m] (_SliderLength)
@@ -41,6 +41,12 @@ const UV_PANNING: vec2<f32> = vec2<f32>(1.8, 0.17);
 const ATTRACTOR_ATTACK: f32 = 0.25; // [s]
 const ATTRACTOR_FADE_LENGTH: f32 = 0.5; // [m]
 const ATTRACTOR_FADE_OFFSET: f32 = 0.0;
+
+// Beat Saber: global _BaseColorBoost (threshold 0) of the main effect of the camera
+// (MainCameraMainEffectContainer: NoPostProcessMainEffect, _baseColorBoost 1.05,
+// _baseColorBoostThreshold 0, set by MainEffectCore.SetGlobalShaderValues), white boost of the
+// arcs (_WHITEBOOSTTYPE_ALWAYS).
+const BASE_COLOR_BOOST: f32 = 1.05;
 
 // Implementation
 
@@ -62,7 +68,6 @@ struct VertexOut {
     @location(0) color: vec4<f32>, // rgb, alpha of the vertex
     @location(1) uv: vec2<f32>, // Noise texture
     @location(2) side: f32, // 0..1 across the strip
-    @location(3) boost: f32, // _BaseColorBoost
 }
 
 // Beat Saber (vertex shader, _TrackLaneYPosition >= 0): the height is squeezed into the space
@@ -119,7 +124,8 @@ struct Moved {
 // Beat Saber (Custom/SliderNoteCrossedStrips vertex shader, SliderMovement): the arc object moves
 // linearly with the NJS (the head arrives at its time), every vertex jumps like a note on the
 // parabola of the jump (gravity lerped from the head to the tail, _HeadNoteJumpData,
-// _TailNoteJumpData): y = top - g / 2 * (hjd - tp)^2 with tp the time since its jump started
+// _TailNoteJumpData; the tail follows the jump offset of the player height with
+// _TailHeadNoteJumpOffsetDifference): y = top - g / 2 * (hjd - tp)^2 with tp the time since its jump started
 // (_TimeSinceHeadNoteJump - z / _JumpSpeed, at least 0).
 fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     let v = in.p1.w;
@@ -131,7 +137,7 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     let s = (hjd - tp) / hjd;
 
     var out: Moved;
-    out.pos = vec3<f32>(p.x, dt * v + in.param.x, p.y - rise * s * s);
+    out.pos = vec3<f32>(p.x, dt * v + in.param.x, p.y + in.p5.w * zn - rise * s * s);
     out.tp = tp;
     return out;
 }
@@ -212,7 +218,6 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
     out.color = vec4<f32>(in.color.rgb, in.p3.w * fade_in * fade_out * ends * near);
     out.uv = uv;
     out.side = 1.0 - in.pos.y;
-    out.boost = in.p5.w;
 
     return out;
 }
@@ -225,5 +230,5 @@ fn move_point(in: Arc, p: vec3<f32>) -> Moved {
 
     // Beat Saber (_WHITEBOOSTTYPE_ALWAYS): rgb * alpha + alpha^2 * _BaseColorBoost -
     // _BaseColorBoostThreshold (0), saturated.
-    return vec4<f32>(clamp(in.color.rgb * alpha + vec3<f32>(alpha * alpha * in.boost), vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
+    return vec4<f32>(clamp(in.color.rgb * alpha + vec3<f32>(alpha * alpha * BASE_COLOR_BOOST), vec3<f32>(0.0), vec3<f32>(1.0)), 0.0);
 }

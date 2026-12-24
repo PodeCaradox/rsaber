@@ -13,7 +13,7 @@ pub const LOWPASS_MUFFLED: f32 = 150.0; // [Hz] Beat Saber: MainAudioEffects.Tri
 // Beat Saber: MainAudioMixer, default snapshot, group Music: -3.93 dB.
 pub const MUSIC_GAIN: f32 = 0.636;
 
-const SMOOTH: f32 = 8.0; // [1/s] Beat Saber: MainAudioEffects._smooth
+const SMOOTH: f32 = 16.0; // [1/s] Beat Saber: MainAudioEffects._smooth (value of the gameplay scenes)
 const RESONANCE_Q: f32 = 1.0; // Unity: AudioLowPassFilter.lowpassResonanceQ (default)
 
 pub struct AudioLowPass<T> {
@@ -23,17 +23,14 @@ pub struct AudioLowPass<T> {
 }
 
 impl<T: AudioInput> AudioLowPass<T> {
-    // volume: volume of the settings (multiplied with the music group volume of Beat Saber).
-    pub fn new(inner_input: T, volume: f32) -> (Self, AudioLowPassHandle) {
-        let target = Arc::new(AtomicU32::new(LOWPASS_NORMAL.to_bits()));
-
-        let input = Self {
+    // gain: additional gain, for the song MUSIC_GAIN times the volume of the settings. The filter
+    // of Beat Saber is on the audio listener, so all sounds of the game share the handle.
+    pub fn new(inner_input: T, handle: &AudioLowPassHandle, gain: f32) -> Self {
+        Self {
             inner_input,
-            target: Arc::clone(&target),
-            gain: MUSIC_GAIN * volume.max(0.0),
-        };
-
-        (input, AudioLowPassHandle { target })
+            target: Arc::clone(&handle.target),
+            gain: gain.max(0.0),
+        }
     }
 }
 
@@ -52,6 +49,11 @@ impl<T: AudioInput> AudioInput for AudioLowPass<T> {
             state: vec![[0.0; 4]; channels.max(1) as usize],
         }
     }
+}
+
+// Beat Saber: MainAudioEffects.LateUpdate.
+fn next_cutoff(cutoff: f32, target: f32, dt: f32) -> f32 {
+    if (cutoff - target).abs() < 1.0 { target } else { cutoff + (target - cutoff) * (dt * SMOOTH).min(1.0) }
 }
 
 pub struct AudioLowPassSource<T> {
@@ -79,11 +81,7 @@ impl<T: AudioSource> AudioSource for AudioLowPassSource<T> {
 
         let target = f32::from_bits(self.target.load(Ordering::Relaxed));
         let dt = (buf.len() / self.channels) as f32 / self.sample_rate;
-        self.cutoff += (target - self.cutoff) * (dt * SMOOTH).min(1.0);
-
-        if (self.cutoff - target).abs() < 1.0 {
-            self.cutoff = target;
-        }
+        self.cutoff = next_cutoff(self.cutoff, target, dt);
 
         if self.cutoff >= LOWPASS_NORMAL {
             if self.active {
@@ -121,13 +119,33 @@ impl<T: AudioSource> AudioSource for AudioLowPassSource<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct AudioLowPassHandle {
     target: Arc<AtomicU32>,
 }
 
 impl AudioLowPassHandle {
+    pub fn new() -> Self {
+        Self {
+            target: Arc::new(AtomicU32::new(LOWPASS_NORMAL.to_bits())),
+        }
+    }
+
     // Target cutoff frequency [Hz].
     pub fn set_target(&self, cutoff: f32) {
         self.target.store(cutoff.to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_like_main_audio_effects() {
+        // Lerp with 16 * dt, the last hertz is skipped.
+        assert_eq!(next_cutoff(22000.0, 150.0, 0.01), 22000.0 - 21850.0 * 0.16);
+        assert_eq!(next_cutoff(150.9, 150.0, 0.01), 150.0);
+        assert_eq!(next_cutoff(22000.0, 150.0, 1.0), 150.0);
     }
 }

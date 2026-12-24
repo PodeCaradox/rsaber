@@ -76,6 +76,17 @@ pub const PRO_SMALL_BOX: NoteBoxDef = NoteBoxDef {
 };
 
 impl NoteBoxDef {
+    // Beat Saber: NoteBigCuttableColliderSize (only on the prefab NormalGameNote), notes with any
+    // cut direction get a box as high as wide.
+    pub fn squared(&self) -> NoteBoxDef {
+        let side = self.half[0].max(self.half[2]);
+
+        NoteBoxDef {
+            center: self.center,
+            half: [side, self.half[1], side],
+        }
+    }
+
     pub fn scaled(&self, scale: f32) -> NoteBoxDef {
         NoteBoxDef {
             center: self.center.map(|v| v * scale),
@@ -110,12 +121,15 @@ impl NoteMods {
     }
 
     // Big (good cuts) and small (good and bad cuts) box of a note. frame_move: distance the note
-    // moved towards the player since the previous frame [m].
-    pub fn note_boxes(&self, frame_move: f32) -> (NoteBoxDef, NoteBoxDef) {
+    // moved towards the player since the previous frame [m]. any: can be cut in any direction.
+    // BeatmapObjectsInstaller: Pro Mode only replaces the prefab of the normal notes, chain heads
+    // keep their own (BurstSliderHeadNote, without NoteBigCuttableColliderSize).
+    pub fn note_boxes(&self, frame_move: f32, any: bool, chain_head: bool) -> (NoteBoxDef, NoteBoxDef) {
         let s = self.box_scale();
 
-        if !self.pro_mode {
-            return (NOTE_BIG_BOX.scaled(s), NOTE_SMALL_BOX.scaled(s));
+        if !self.pro_mode || chain_head {
+            let big = if any && !chain_head { NOTE_BIG_BOX.squared() } else { NOTE_BIG_BOX };
+            return (big.scaled(s), NOTE_SMALL_BOX.scaled(s));
         }
 
         // ProModeTrailingCollidersController: the trailing boxes are spread over the movement
@@ -138,6 +152,18 @@ impl NoteMods {
 // Beat Saber: BombNote/Mesh (sphere collider).
 pub const BOMB_RADIUS: f32 = 0.18; // [m]
 
+// Radius of the notes and chain links for the order of the cuts (Beat Saber: BoxCuttableBySaber.
+// RefreshRadius in Awake: the largest coordinate of the world bounds of the big collider, its center
+// is 1 m above the origin of the prefab).
+pub const NOTE_CUT_RADIUS: f32 = 1.25; // [m]
+pub const LINK_CUT_RADIUS: f32 = 1.1; // [m]
+
+// Order of the objects cut by a saber in the same frame (Beat Saber: NoteCutter.Cut): squared distance
+// to the previous blade top minus the squared radius, the smallest first.
+pub fn cut_order(prev_top: &V3, pos: &V3, radius: f32) -> f32 {
+    (prev_top - pos).magnitude2() - radius * radius
+}
+
 pub const SABER_LEN: f32 = 1.0; // [m] (Beat Saber: blade bottom at the saber origin, top at 1 m)
 
 const CUT_ANGLE_TOLERANCE: f32 = 60.0; // [deg]
@@ -145,19 +171,79 @@ const MIN_BLADE_SPEED: f32 = 2.0; // [m/s]
 const SABER_CLASH_DIST: f32 = 0.08; // [m]
 const SABER_CLASH_DELAY: f32 = 0.1; // [s]
 
-// Beat Saber: HapticPresetSO (duration [s], strength), sharedassets bundle: HitNoteHapticPreset,
-// HitNoteBadCutHapticPreset, HitBombHapticPreset and HitChainHeadHapticPreset (0.13 s, 1.0),
-// ClashSaberHapticPreset and ObstacleSaberHapticPreset (0.01 s, 0.75, continuous).
-pub const HAPTIC_CUT: (f32, f32) = (0.13, 1.0);
-pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
+// Beat Saber: the HapticPresetSO assets of the gameplay (maincore/sharedassets bundles):
+// HitNoteHapticPreset (also for notes with arcs), HitNoteBadCutHapticPreset, HitBombHapticPreset,
+// HitChainHeadHapticPreset, HitChainLinkHapticPreset, ArcSaberHapticPreset, ObstacleSaberHapticPreset
+// and ClashSaberHapticPreset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HapticPreset {
+    HitNote,
+    BadCut,
+    Bomb,
+    ChainHead,
+    ChainLink,
+    Arc,
+    Obstacle,
+    Clash,
+}
 
-// Chain links and arcs (NoteCutHapticEffect._chainLinkPreset: HitChainLinkHapticPreset,
-// SliderHapticFeedbackInteractionEffect._hapticPreset: ArcSaberHapticPreset, maincore assets).
-pub const HAPTIC_CHAIN_LINK: (f32, f32) = (0.13, 1.0);
-pub const HAPTIC_ARC: (f32, f32) = (0.01, 0.75);
+impl HapticPreset {
+    const COUNT: usize = 8;
 
-// Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
-pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
+    // Duration [s], strength, continuous.
+    fn values(self) -> (f32, f32, bool) {
+        match self {
+            Self::HitNote | Self::BadCut | Self::Bomb | Self::ChainHead | Self::ChainLink => (0.13, 1.0, false),
+            Self::Arc | Self::Obstacle | Self::Clash => (0.01, 0.75, true),
+        }
+    }
+}
+
+const RUMBLE_CONTINUOUS_PULSE: f32 = 1.0 / 60.0; // [s]
+
+// Rumble of a controller (Beat Saber: RumbleHapticFeedbackPlayer): every frame the strongest of the
+// played presets is sent as a pulse, so the cut of a note is felt also while the saber follows an arc.
+#[derive(Clone, Default)]
+pub struct Rumble {
+    end_times: [Option<f32>; HapticPreset::COUNT], // [s] Active presets
+}
+
+impl Rumble {
+    pub fn play(&mut self, preset: HapticPreset, time: f32) {
+        self.end_times[preset as usize] = Some(time + preset.values().0);
+    }
+
+    // Beat Saber: LateUpdate, the pulse of this frame (duration [s], strength).
+    pub fn update(&mut self, time: f32) -> Option<(f32, f32)> {
+        use HapticPreset::*;
+
+        let mut pulse: Option<(f32, f32)> = None;
+
+        for preset in [HitNote, BadCut, Bomb, ChainHead, ChainLink, Arc, Obstacle, Clash] {
+            let (_, strength, continuous) = preset.values();
+
+            let Some(end_time) = self.end_times[preset as usize] else {
+                continue;
+            };
+
+            // Weaker ones wait, a continuous one is only played in the frame it is chosen.
+            if pulse.is_some_and(|(_, max)| strength < max) {
+                continue;
+            }
+
+            if continuous {
+                self.end_times[preset as usize] = None;
+                pulse = Some((RUMBLE_CONTINUOUS_PULSE, strength));
+            } else if end_time < time {
+                self.end_times[preset as usize] = None;
+            } else {
+                pulse = Some((end_time - time, strength));
+            }
+        }
+
+        pulse
+    }
+}
 
 const MOVEMENT_SAMPLES: usize = 500;
 const SWING_RATING_TIME: f32 = 0.4; // [s]
@@ -447,6 +533,11 @@ impl CutRect {
             cut_dir: last.top - prev.top,
             blade_speed: movement.get_blade_speed(),
         })
+    }
+
+    // Beat Saber: the cut point of a bomb (BombNoteController.HandleWasCutBySaber).
+    pub fn center(&self) -> V3 {
+        self.center
     }
 
     pub fn overlaps_box(&self, pos: &V3, rot: &Quaternion<f32>, def: &NoteBoxDef) -> bool {
@@ -752,7 +843,8 @@ impl SwingRatingCounter {
     }
 }
 
-// Beat Saber: CutScoreBuffer. Returns the score and if the accuracy score is the maximum.
+// Beat Saber: CutScoreBuffer. Returns the score and if the accuracy score is the maximum
+// (FlyingScoreEffect.InitAndPresent, also for chain links with 0 of 0).
 fn calc_cut_score(def: &ScoreDef, before_rating: f32, after_rating: f32, center_dist: f32) -> (u32, bool) {
     let lerp = |(min, max): (u32, u32), rating: f32| min as f32 + (max as f32 - min as f32) * rating;
 
@@ -760,7 +852,7 @@ fn calc_cut_score(def: &ScoreDef, before_rating: f32, after_rating: f32, center_
     let after = round_to_int(lerp(def.after, after_rating));
     let acc = round_to_int(def.center_dist as f32 * (1.0 - (center_dist / MAX_CENTER_DIST).clamp(0.0, 1.0)));
 
-    (before + after + acc + def.fixed, def.center_dist > 0 && acc >= def.center_dist)
+    (before + after + acc + def.fixed, acc == def.center_dist)
 }
 
 // Beat Saber: ScoreController.LateUpdate. A scoring element gets its multiplier, when its note
@@ -870,14 +962,25 @@ enum ElementState {
         counter: SwingRatingCounter,
         center_dist: f32,
         cut_time: f32,
+        score: u32, // Current score
     },
     Finished {
         cut_score: u32,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementKind {
+    GoodCut,
+    BadCut,
+    Miss,
+    Bomb, // Cut
+    BombMissed,
+}
+
 // Beat Saber: ScoringElement (GoodCutScoringElement, BadCutScoringElement, MissScoringElement).
 struct ScoringElement {
+    kind: ElementKind,
     id: Option<u32>, // Good cuts (flying score).
     note_time: f32,
     order: u32, // Beat Saber: ScoringElement.executionOrder (elements with the same note time).
@@ -896,10 +999,12 @@ impl ScoringElement {
     }
 }
 
-pub struct FinishedCut {
+// Score of a good cut, changed by its swing rating (Beat Saber: CutScoreBuffer, didChange and
+// didFinish event).
+pub struct CutScoreChange {
     pub id: u32,
     pub score: u32,
-    pub acc_max: bool,
+    pub max_score: u32,
 }
 
 // Unity: Mathf.Approximately.
@@ -913,6 +1018,7 @@ pub struct Scoring {
     pub max_score: u32, // Immediate maximum multiplied score.
     pub combo: u32,
     pub max_combo: u32,
+    pub combo_broken: bool, // Beat Saber: ComboController.comboBreakingEventHappenedEvent
     pub multiplier: u32,
     counter: MultiplierCounter,
     max_counter: MultiplierCounter,
@@ -940,6 +1046,7 @@ impl Scoring {
             max_score: 0,
             combo: 0,
             max_combo: 0,
+            combo_broken: false,
             multiplier: 1,
             counter: MultiplierCounter::new(),
             max_counter: MultiplierCounter::new(),
@@ -961,6 +1068,10 @@ impl Scoring {
         }
     }
 
+    pub fn battery_lives(&self) -> u32 {
+        self.battery_lives
+    }
+
     // Multiplier progress 0..1 (for the HUD).
     pub fn get_multiplier_fraction(&self) -> f32 {
         self.counter.fraction()
@@ -969,15 +1080,7 @@ impl Scoring {
     // Modifiers of the level (Beat Saber: GameplayModifiers). "1 Leben" (instaFail) and
     // "4 Leben" use the battery energy (GameEnergyCounter: energy type battery, start energy 1).
     pub fn set_modifiers(&mut self, modifiers: crate::modifiers::ModifierSet) {
-        use crate::modifiers::Modifier;
-
-        self.battery_lives = if modifiers.is_on(Modifier::OneLife) {
-            1
-        } else if modifiers.is_on(Modifier::FourLives) {
-            4
-        } else {
-            0
-        };
+        self.battery_lives = modifiers.battery_lives();
 
         if self.battery_lives > 0 {
             self.energy = 1.0;
@@ -1049,14 +1152,14 @@ impl Scoring {
 
     fn break_combo(&mut self) {
         self.combo = 0;
+        self.combo_broken = true;
     }
 
     // Good cut: the swing rating continues with the next blade samples. Returns the id of
     // the cut and the current (not yet final) score. Without swing rating (e.g. chain links),
     // the score is final.
     #[expect(clippy::too_many_arguments)]
-    pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32, note_time: f32, def: &ScoreDef) -> (u32, u32) {
-        self.good_cuts += 1;
+    pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32, note_time: f32, def: &ScoreDef) -> (u32, u32, bool) {
         self.combo += 1;
         self.max_combo = self.max_combo.max(self.combo);
         self.add_energy_change(if def.link { ENERGY_LINK_GOOD_CUT } else { ENERGY_GOOD_CUT });
@@ -1064,12 +1167,12 @@ impl Scoring {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
 
-        let (state, score) = if !def.has_swing() || movement.last().is_none() {
-            let (score, _) = calc_cut_score(def, 0.0, 0.0, center_dist);
-            (ElementState::Finished { cut_score: score }, score)
+        let (state, score, acc_max) = if !def.has_swing() || movement.last().is_none() {
+            let (score, acc_max) = calc_cut_score(def, 0.0, 0.0, center_dist);
+            (ElementState::Finished { cut_score: score }, score, acc_max)
         } else {
             let counter = SwingRatingCounter::new(movement, note_pos, note_rot, def.rate_before(), def.rate_after());
-            let (score, _) = calc_cut_score(def, counter.before_rating, counter.after_rating, center_dist);
+            let (score, acc_max) = calc_cut_score(def, counter.before_rating, counter.after_rating, center_dist);
 
             (
                 ElementState::Rating {
@@ -1077,12 +1180,15 @@ impl Scoring {
                     counter,
                     center_dist,
                     cut_time: time,
+                    score,
                 },
                 score,
+                acc_max,
             )
         };
 
         self.add_element(ScoringElement {
+            kind: ElementKind::GoodCut,
             id: Some(id),
             note_time,
             order: def.execution_order(),
@@ -1095,11 +1201,12 @@ impl Scoring {
             max_multiplier: 1,
         });
 
-        (id, score)
+        (id, score, acc_max)
     }
 
-    fn add_failed_element(&mut self, def: &ScoreDef, note_time: f32) {
+    fn add_failed_element(&mut self, kind: ElementKind, def: &ScoreDef, note_time: f32) {
         self.add_element(ScoringElement {
+            kind,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1115,28 +1222,26 @@ impl Scoring {
 
     // Bad cut: wrong saber, wrong direction or too slow (Beat Saber: BadCutScoringElement).
     pub fn bad_cut_def(&mut self, def: &ScoreDef, note_time: f32) {
-        self.bad_cuts += 1;
         self.break_combo();
         self.add_energy_change(if def.link { ENERGY_LINK_BAD_CUT } else { ENERGY_BAD_CUT });
-        self.add_failed_element(def, note_time);
+        self.add_failed_element(ElementKind::BadCut, def, note_time);
     }
 
     // Beat Saber: MissScoringElement.
     pub fn miss_def(&mut self, def: &ScoreDef, note_time: f32) {
-        self.misses += 1;
         self.break_combo();
         self.add_energy_change(if def.link { ENERGY_LINK_MISS } else { ENERGY_MISS });
-        self.add_failed_element(def, note_time);
+        self.add_failed_element(ElementKind::Miss, def, note_time);
     }
 
     // A bomb was cut (Beat Saber: scoring type NoScore, multiplier event negative, no maximum
     // score, energy -0.15).
     pub fn bomb(&mut self, note_time: f32) {
-        self.bomb_hits += 1;
         self.break_combo();
         self.add_energy_change(ENERGY_BOMB);
 
         self.add_element(ScoringElement {
+            kind: ElementKind::Bomb,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1154,6 +1259,7 @@ impl Scoring {
     // break, no energy).
     pub fn bomb_missed(&mut self, note_time: f32) {
         self.add_element(ScoringElement {
+            kind: ElementKind::BombMissed,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1196,9 +1302,9 @@ impl Scoring {
     }
 
     // End of the frame: energy changes of the frame, finished swing ratings, multipliers and
-    // score. time: game time [s], song_time: song time [s]. Returns the cuts whose swing rating
-    // finished in this frame.
-    pub fn update(&mut self, time: f32, song_time: f32) -> Vec<FinishedCut> {
+    // score. time: game time [s], song_time: song time [s]. Returns the cuts whose score
+    // was changed by their swing rating in this frame.
+    pub fn update(&mut self, time: f32, song_time: f32) -> Vec<CutScoreChange> {
         // Energy (Beat Saber: GameEnergyCounter.LateUpdate).
 
         if !approximately(self.next_frame_energy_change, 0.0) {
@@ -1211,25 +1317,28 @@ impl Scoring {
         // Swing ratings (Beat Saber: CutScoreBuffer, finished after the post-swing or after
         // 0.4 s; without blade samples, e.g. saber not tracked, after the rating time).
 
-        let mut finished = Vec::new();
+        let mut changes = Vec::new();
 
         for element in self.without_multiplier.iter_mut().chain(self.with_multiplier.iter_mut()) {
-            let result = match &element.state {
-                ElementState::Rating { counter, center_dist, cut_time, .. } if counter.finished || time - cut_time > SWING_RATING_TIME + 0.1 => {
-                    Some(calc_cut_score(&element.def, counter.before_rating, counter.after_rating, *center_dist))
-                },
-                _ => None,
+            let ElementState::Rating { counter, center_dist, cut_time, score: current, .. } = &mut element.state else {
+                continue;
             };
 
-            if let Some((score, acc_max)) = result {
+            let (score, _) = calc_cut_score(&element.def, counter.before_rating, counter.after_rating, *center_dist);
+
+            if score != *current {
+                *current = score;
+
                 if let Some(id) = element.id {
-                    finished.push(FinishedCut {
+                    changes.push(CutScoreChange {
                         id,
                         score,
-                        acc_max,
+                        max_score: element.max_cut_score,
                     });
                 }
+            }
 
+            if counter.finished || time - *cut_time > SWING_RATING_TIME + 0.1 {
                 element.state = ElementState::Finished { cut_score: score };
             }
         }
@@ -1266,6 +1375,16 @@ impl Scoring {
                 continue;
             }
 
+            // The results count the finished elements (BeatmapObjectExecutionRatingsRecorder.
+            // HandleScoringForNoteDidFinish).
+            match element.kind {
+                ElementKind::GoodCut => self.good_cuts += 1,
+                ElementKind::BadCut => self.bad_cuts += 1,
+                ElementKind::Miss => self.misses += 1,
+                ElementKind::Bomb => self.bomb_hits += 1,
+                ElementKind::BombMissed => (),
+            }
+
             if element.max_cut_score > 0 {
                 let ElementState::Finished { cut_score } = element.state else {
                     unreachable!()
@@ -1278,7 +1397,7 @@ impl Scoring {
             self.with_multiplier.remove(i);
         }
 
-        finished
+        changes
     }
 
     // Total multiplier of the modifiers (Beat Saber: GameplayModifiersModelSO.GetTotalMultiplier,
@@ -1735,7 +1854,7 @@ mod tests {
         // Chain head: no post-swing (85), chain link: fixed 20.
         assert_eq!(ScoreDef::for_note(true, false, false).max(), 85);
         assert_eq!(ScoreDef::CHAIN_LINK.max(), 20);
-        assert_eq!(calc_cut_score(&ScoreDef::CHAIN_LINK, 0.0, 0.0, 0.3), (20, false));
+        assert_eq!(calc_cut_score(&ScoreDef::CHAIN_LINK, 0.0, 0.0, 0.3), (20, true));
     }
 
     fn fixed_cut(scoring: &mut Scoring, note_time: f32) {
@@ -2063,6 +2182,10 @@ mod tests {
         // A cut bomb or the head in a wall: no full combo (BombExecutionRating,
         // ObstacleExecutionRating).
         scoring.bomb(2.0);
+        assert!(scoring.combo_broken); // HUD: at once, the results count finished elements.
+        assert_eq!((scoring.good_cuts, scoring.bomb_hits), (1, 0));
+        scoring.update(0.0, 2.0);
+        assert_eq!(scoring.bomb_hits, 1);
         assert!(!scoring.is_full_combo(false));
 
         let mut scoring = Scoring::new();
@@ -2277,7 +2400,7 @@ mod tests {
 
                     let pos = V3::new(hand.x, 0.9 - (t - ts) * njs, hand.z);
                     let rot = if i % 2 == 0 { identity() } else { up };
-                    let (big, small) = NoteMods::default().note_boxes(njs * dt);
+                    let (big, small) = NoteMods::default().note_boxes(njs * dt, false, false);
 
                     if !rect.overlaps_box(&pos, &rot, &big) && !rect.overlaps_box(&pos, &rot, &small) {
                         continue;
@@ -2341,5 +2464,56 @@ mod tests {
             arc.update(10.0, 10.0);
             assert!((arc.interaction() - interaction).abs() < 1.0e-6, "factor {factor} haptic {haptic}");
         }
+    }
+
+    // Beat Saber: NoteBigCuttableColliderSize and BeatmapObjectsInstaller.
+    #[test]
+    fn note_boxes_by_type() {
+        let normal = NoteMods::default();
+
+        assert_eq!(normal.note_boxes(0.0, false, false).0.half, [0.4, 0.5, 0.25]);
+        assert_eq!(normal.note_boxes(0.0, true, false).0.half, [0.4, 0.5, 0.4]); // Dot note: as high as wide.
+        assert_eq!(normal.note_boxes(0.0, true, true).0.half, [0.4, 0.5, 0.25]); // Chain head.
+
+        let pro = NoteMods { pro_mode: true, ..NoteMods::default() };
+        assert_eq!(pro.note_boxes(0.0, true, false).0.half, [0.25, 0.25, 0.25]);
+        assert_eq!(pro.note_boxes(0.0, false, true).0.half, [0.4, 0.5, 0.25]);
+        assert_eq!(pro.note_boxes(1.0, false, true).1.half, NOTE_SMALL_BOX.half);
+    }
+
+    // Beat Saber: NoteCutter.Cut, the nearest note first, a bomb at the same place after the notes.
+    #[test]
+    fn cut_order_by_distance() {
+        let top = V3::new(0.0, 1.0, 1.0);
+        let near = cut_order(&top, &V3::new(0.3, 1.0, 1.0), NOTE_CUT_RADIUS);
+        let far = cut_order(&top, &V3::new(0.9, 1.0, 1.0), NOTE_CUT_RADIUS);
+        let bomb = cut_order(&top, &V3::new(0.3, 1.0, 1.0), BOMB_RADIUS);
+
+        assert!(near < far && far < bomb);
+    }
+
+    // Beat Saber: RumbleHapticFeedbackPlayer.UpdateRumbles.
+    #[test]
+    fn rumble_strongest_preset() {
+        let mut rumble = Rumble::default();
+        assert_eq!(rumble.update(0.0), None);
+
+        rumble.play(HapticPreset::Arc, 1.0);
+        assert_eq!(rumble.update(1.0), Some((1.0 / 60.0, 0.75)));
+        assert_eq!(rumble.update(1.01), None); // Continuous: only while it is played.
+
+        // The cut isn't interrupted by the arc.
+        rumble.play(HapticPreset::HitNote, 2.0);
+
+        for i in 0..13 {
+            let time = 2.0 + i as f32 * 0.01;
+            rumble.play(HapticPreset::Arc, time);
+            let (duration, strength) = rumble.update(time).unwrap();
+            assert!((duration - (0.13 - i as f32 * 0.01)).abs() < 1.0e-5);
+            assert_eq!(strength, 1.0);
+        }
+
+        rumble.play(HapticPreset::Arc, 2.2);
+        assert_eq!(rumble.update(2.2), Some((1.0 / 60.0, 0.75)));
     }
 }

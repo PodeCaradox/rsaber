@@ -199,6 +199,11 @@ impl HandDistance {
         }
     }
 
+    // Pause (SaberActivityCounter.HandleDidPauseEvent): the movement during it doesn't count.
+    pub fn pause(&mut self) {
+        self.prev = [None; 2];
+    }
+
     pub fn total(&self) -> f32 {
         self.distance[0] + self.distance[1]
     }
@@ -238,6 +243,17 @@ mod tests {
         assert_eq!(format_distance(999), "999m");
         assert_eq!(format_distance(12345), "12.3km");
         assert_eq!(format_distance(1234567), "1 234.6km");
+    }
+
+    #[test]
+    fn hand_distance_pause() {
+        let mut distance = HandDistance::default();
+        distance.update(2.0, [Some([0.0; 3]), None]);
+        distance.pause();
+        distance.update(3.0, [Some([1.0, 0.0, 0.0]), None]);
+        assert_eq!(distance.total(), 0.0);
+        distance.update(3.1, [Some([1.0, 0.2, 0.0]), None]);
+        assert!((distance.total() - 0.2).abs() < 1.0e-6);
     }
 
     #[test]
