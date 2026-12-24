@@ -360,6 +360,7 @@ impl SurfaceMat {
             gradient_st: [1.0, 1.0, 0.0, 0.0],
             disp_mask: [-1.0, 1.0, 0.0, 0.0],
             disp_mask_st: [1.0, 1.0, 0.0, 0.0],
+            mpm: [-1.0, 0.0, 0.0, 0.0],
             ..Default::default()
         };
         // Spectrogram (Beat Saber: Custom/Spectrogram).
@@ -438,6 +439,31 @@ impl SurfaceMat {
             emission = [gamma_to_linear(e.color[0]), gamma_to_linear(e.color[1]), gamma_to_linear(e.color[2]), e.color[3]];
 
             emission_light_opt = e.light.and_then(|light| EmissionLight::new(light, get_slot));
+        }
+
+        // Metal, emission, occlusion and smoothness texture: it has its own emission path.
+        if let Some(mpm) = &mat.mpm {
+            lit.emission[0] = 0.0;
+            if mat.emission.is_none() {
+                lit.emission5 = [1.0, 1.0, 0.0, 0.0];
+            }
+            lit.mpm = [mpm.tex as f32, mpm.grayscale, mpm.white_offset, mpm.colored_metal];
+
+            let rim = mpm.rim.unwrap_or([0.0; 6]);
+            lit.mpm2 = [rim[0], 1.0 + rim[1], rim[2], rim[3]];
+            // The threshold must be above the fixed start of the angle (0.05).
+            lit.mpm3 = [rim[4], rim[5], mpm.occlusion, mpm.threshold_angle.max(0.051)];
+        }
+
+        if let Some(dissolve) = &mat.dissolve {
+            let a = dissolve.axis;
+            let length = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            if length > 1e-6 {
+                let c = dissolve.color;
+                lit.dissolve = [a[0] / length, a[1] / length, a[2] / length, dissolve.progress];
+                lit.dissolve2 = [dissolve.range[0], dissolve.range[1], dissolve.falloff.max(1e-4), 0.0];
+                lit.dissolve3 = [gamma_to_linear(c[0]) * dissolve.intensity, gamma_to_linear(c[1]) * dissolve.intensity, gamma_to_linear(c[2]) * dissolve.intensity, c[3]];
+            }
         }
 
         Self {
@@ -853,6 +879,21 @@ mod tests {
         let rim = surface(r#"{"color": [1, 1, 1], "light2": {"kind": 3, "edge": 0.4, "intensity": 0.5, "color": [1, 1, 1, 1]}}"#);
         assert_eq!(rim.second_color(&[1.0, 0.5, 0.0, 0.5]), Some([0.25, 0.125, 0.0]));
         assert_eq!(rim.lit.get_variant() & 7 << 20, 1 << 22);
+    }
+
+    #[test]
+    fn metal_texture_and_dissolve() {
+        let s = surface(r#"{"color": [1, 1, 1], "emission": {"mode": 1, "tex": 4, "brightness": 0.875, "color": [1, 0, 0, 1]},
+            "mpm": {"tex": 4, "grayscale": 0.25, "white_offset": 2, "colored_metal": 1, "threshold_angle": 0.2, "rim": [-2.5, -0.5, 5, 0, 0, 0]},
+            "dissolve": {"axis": [-2, 0, 0], "range": [-8.67, 8.39], "falloff": 2, "color": [1, 1, 1, 0.902]}}"#);
+        // Not also the emission of the emission texture.
+        assert_eq!(s.lit.get_variant() & 0xfff_ff00, 3 << 26);
+        assert_eq!(s.lit.emission[2], 0.875);
+        assert_eq!(s.lit.mpm, [4.0, 0.25, 2.0, 1.0]);
+        assert_eq!(s.lit.mpm2, [-2.5, 0.5, 5.0, 0.0]);
+        assert_eq!(s.lit.dissolve, [-1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(s.lit.dissolve3, [1.0, 1.0, 1.0, 0.902]);
+        assert_eq!(surface(r#"{"color": [1, 1, 1]}"#).lit.get_variant() & 0xfff_ff00, 0);
     }
 
     #[test]

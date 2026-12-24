@@ -1143,6 +1143,7 @@ FX_PROPS = {
     "_DisplacementStrength": 11,
     "_OcclusionDetailIntensity": 16,
     "_MaskStrength": 17,
+    "_DissolveProgress": 18,
 }
 
 _fx_unsupported = set()
@@ -2407,6 +2408,53 @@ def srgb4(c, default):
     return [round(c[k], 4) for k in ("r", "g", "b", "a")] if c is not None else default
 
 
+# Textures with metallic, emission, occlusion and smoothness in their channels and the reflection
+# colored by the vertex color (Custom/SimpleLit, disassembled for DaftPunk's helmets). The other
+# materials with a part of these keywords have other shader variants.
+MPM_KEYWORDS = {"METAL_SMOOTHNESS_TEXTURE", "_METALLIC_TEXTURE_MPM_R", "_SMOOTHNESS_TEXTURE_MPM_A", "OCCLUSION", "_OCCLUSION_SOURCE_MPM_B",
+                "_EMISSIONTEXTURE_SIMPLE", "_EMISSION_TEXTURE_SOURCE_MPM_G", "_EMISSIONCOLORTYPE_WHITEBOOST", "ENABLE_EMISSION_ANGLE_DISAPPEAR",
+                "OCCLUSION_BEFORE_EMISSION", "_VERTEXMODE_COLOR"}
+
+
+def is_mpm(kws):
+    return MPM_KEYWORDS <= set(kws) and not any(k in kws for k in ("DIFFUSE", "SPECULAR", "LIGHTMAP"))
+
+
+def material_mpm(kws, fl, layer):
+    out = {
+        "tex": layer,
+        "grayscale": round(fl.get("_ReflectionProbeGrayscale", 0.0), 5),
+        "white_offset": round(fl.get("_WhiteOffset", 0.0), 5),
+        "colored_metal": round(fl.get("_ColoredMetalMultiplier", 0.0), 5),
+        "occlusion": round(fl.get("_OcclusionIntensity", 1.0), 5),
+        "threshold_angle": round(fl.get("_ThresholdAngle", 0.0), 5),
+    }
+    if "ENABLE_RIM_DIM" in kws:
+        # Darker and less smooth where the surface is seen from the side (Helmet01).
+        out["rim"] = [round(fl.get("_Rim" + k, 0.0), 5) for k in ("Scale", "Offset", "Darkening", "Smoothness", "CameraDistanceOffset", "CameraDistanceScale")]
+    return out
+
+
+def material_dissolve(kws, fl, col):
+    """Dissolve of a surface along an axis (world space, from the origin of the renderer): nothing
+    is drawn where dot(position, axis * sign(progress)) < start + |progress| * (end - start), next
+    to it the color saturate(1 - distance * falloff)^3 * alpha is mixed in. None if none."""
+    if not {"DISSOLVE", "DISSOLVE_COLOR", "DISSOLVE_PROGRESS", "_DISSOLVE_SPACE_WORLD_CENTERED"} <= set(kws) or "DISSOLVE_TEXTURE" in kws:
+        return None
+    if fl.get("_InvertDissolve", 0.0) > 0.5 or fl.get("_CutColorBacksideFalloff", 1.0) != 1.0:
+        print("  Inverted dissolve or another falloff of the back side is not supported")
+        return None
+    c = col.get("_DissolveColor") or {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}
+    return {
+        "axis": to_rs_v(vec4_xyz(col.get("_DissolveAxisVector"))),
+        "progress": round(fl.get("_DissolveProgress", 0.0), 5),
+        "range": [round(fl.get("_DissolveStartValue", 0.0), 5), round(fl.get("_DissolveEndValue", 1.0), 5)],
+        "falloff": round(fl.get("_CutColorFalloff", 1.0), 5),
+        "color": [round(c[k], 5) for k in ("r", "g", "b", "a")],
+        "intensity": round(fl.get("_DissolveColorIntensity", 1.0), 5),
+    }
+
+
 def emission_mode(mat, kws=None):
     """Source of the emission of Custom/SimpleLit supported by rsaber: 1 emission texture
     (_EMISSIONTEXTURE_SIMPLE), 3 3D noise (_EMISSION_TEXTURE_SOURCE_SDF), 2 vertex color
@@ -2414,6 +2462,8 @@ def emission_mode(mat, kws=None):
     kws = material_keywords(mat) if kws is None else kws
     if "_EMISSIONTEXTURE_FLIPBOOK" in kws and "FLIPBOOK_BLENDING_OFF" in kws:
         return 1  # See material_emission.
+    if is_mpm(kws):
+        return 1  # Green channel of the texture, see material_mpm.
     if "_EMISSIONTEXTURE_SIMPLE" in kws:
         if "_EMISSION_TEXTURE_SOURCE_SDF" in kws:
             return 3
@@ -2457,12 +2507,14 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             "brightness": round(fl.get("_EmissionBrightness", 1.0), 5),
         }
         if mode == 1:
-            layer = textures.add(mat, "_EmissionTex")
+            mpm = is_mpm(kws)
+            tex_prop = "_MetalSmoothnessTex" if mpm else "_EmissionTex"
+            layer = textures.add(mat, tex_prop)
             if layer is None:
                 return None
             out["tex"] = layer
-            out["st"] = TextureStore.st(mat, "_EmissionTex")
-            out["speed"] = _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
+            out["st"] = TextureStore.st(mat, tex_prop)
+            out["speed"] = [0.0, 0.0] if mpm else _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
             if "_SECONDARY_UVS_IMPORT" in kws and "SECONDARY_UVS_EMISSION" in kws:
                 out["uv1"] = True
             if "_EMISSIONTEXTURE_FLIPBOOK" in kws:
@@ -2534,7 +2586,7 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
         if fl.get("_TimeOffset", 0.0):
             out["time_offset"] = round(fl["_TimeOffset"], 5)
     out["color"] = srgb4(col.get(prop), [0.0, 0.0, 0.0, 1.0])
-    out["fog_suppression"] = round(fl.get("_MainEffectFogSuppression", 0.0), 5)
+    out["fog_suppression"] = round(fl.get("_EmissionFogSuppression" if mode == 1 and is_mpm(kws) else "_MainEffectFogSuppression", 0.0), 5)
     light = next((e for e in light_entries if e[2] == prop), None)
     if light is not None:
         out["light"] = [light[0]] + list(light[3] or [round(light[1], 5), 0.0, 0, 1.0, False, False])
@@ -2637,10 +2689,9 @@ def material_entry(scene, mat, light_entries=(), uv_random=False):
             # Baked lighting (see export_baked): lightmap colored by the lights, reflection probe
             # (box projection), metallic and smoothness scaled by the vertex color (r, a).
             "lightmap": "LIGHTMAP" in kws,
-            # Without MULTIPLY_REFLECTIONS (only DaftPunk's Helmet02) the metal colors the
-            # reflection differently: not reproduced, drawn like older packs, see rsaber's
-            # SurfaceMat.
-            "probe": "REFLECTION_PROBE" in kws and "MULTIPLY_REFLECTIONS" in kws,
+            # Without MULTIPLY_REFLECTIONS (only DaftPunk's Helmet02) only with the reflection of
+            # material_mpm.
+            "probe": "REFLECTION_PROBE" in kws and ("MULTIPLY_REFLECTIONS" in kws or is_mpm(kws)),
             "box": "REFLECTION_PROBE_BOX_PROJECTION" in kws,
             "box_size_offset": to_rs_s(vec4_xyz(col.get("_ReflectionProbeBoxProjectionSizeOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
             "box_pos_offset": to_rs_v(vec4_xyz(col.get("_ReflectionProbeBoxProjectionPositionOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
@@ -2699,6 +2750,11 @@ def material_entry(scene, mat, light_entries=(), uv_random=False):
             emission["additive"] = uv_random
         if emission is not None:
             entry["emission"] = emission
+            if emission["mode"] == 1 and is_mpm(kws):
+                entry["mpm"] = material_mpm(kws, fl, emission["tex"])
+        dissolve = material_dissolve(kws, fl, col)
+        if dissolve is not None and "detail" not in entry and "light2" not in entry:
+            entry["dissolve"] = dissolve
         # Smoothness reduced where the normal changes fast (less flickering reflections).
         if "SPECULAR_ANTIFLICKER" in kws:
             entry["antiflicker"] = [round(fl.get("_AntiflickerDistanceOffset", 0.0), 5), round(fl.get("_AntiflickerDistanceScale", 1.0), 5), round(fl.get("_AntiflickerStrength", 0.0), 5)]

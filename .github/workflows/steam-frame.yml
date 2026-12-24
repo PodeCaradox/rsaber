@@ -164,12 +164,12 @@ jobs:
           python3 tools/ci/preprocess_shader.py "$shader" > "/tmp/$(basename "$shader")"
           naga "/tmp/$(basename "$shader")"
         done
-        for variant in 2147549183 2147483749 2147484262 2147484671 2147549187 2147614719 2147745791 2147746303 2148008447 2150629887 2148532327 2151677993 2147483919 2172674319 2189488399 2181103631 2172650511 2164261647; do
+        for variant in 2147549183 2147483749 2147484262 2147484671 2147549187 2147614719 2147745791 2147746303 2148008447 2150629887 2148532327 2151677993 2147483919 2172674319 2189488399 2181103631 2172650511 2164261647 2348810340; do
           echo "Validating pn_envlit.wgsl (variant: $variant)"
           python3 tools/ci/preprocess_shader.py lib/asset/shader/pn_envlit.wgsl "#ENVLIT_VARIANT#=const VARIANT: u32 = ${variant}u;" > /tmp/pn_envlit_variant.wgsl
           naga /tmp/pn_envlit_variant.wgsl
         done
-        for variant in 29 5427 24605 24767 25149 35859 101395 163858 524303 525375 1573183 3670335 4194915 25166879 33783838 201326595 271029311; do
+        for variant in 29 5427 24605 24767 25149 35859 101395 163858 524303 525375 1573183 3670335 4194915 25166879 33783838 201326595 271029311 536870973; do
           echo "Validating pn_glowmesh.wgsl (variant: $variant)"
           python3 tools/ci/preprocess_shader.py lib/asset/shader/pn_glowmesh.wgsl "#ENVLIT_VARIANT#=const VARIANT: u32 = ${variant}u;" > /tmp/pn_glowmesh_variant.wgsl
           naga /tmp/pn_glowmesh_variant.wgsl

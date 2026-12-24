@@ -761,6 +761,12 @@ pub struct EnvLitParam {
     pub detail: [f32; 4], // Occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, second light (ENVLIT_LIGHT2_*, 0: none)
     pub detail_st: [f32; 4],
     pub light2: [f32; 4], // Private point light: position, rim light: w = edge start
+    pub mpm: [f32; 4], // MPM texture (DaftPunk's helmets): layer (< 0: none), grayscale, white offset, colored metal multiplier
+    pub mpm2: [f32; 4], // Rim dim: scale, 1 + offset, darkening, smoothness
+    pub mpm3: [f32; 4], // Rim dim: camera distance offset, scale; occlusion intensity, threshold angle
+    pub dissolve: [f32; 4], // Axis (normalized), progress
+    pub dissolve2: [f32; 4], // Start, end, falloff of the color (0: no dissolve), unused
+    pub dissolve3: [f32; 4], // Linear color, alpha
 }
 
 impl EnvLitParam {
@@ -792,7 +798,8 @@ impl EnvLitParam {
     // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
     // 18: emission flipbook, 19: occlusion detail,
     // 20: private point light, 21: its position is local, 22: rim light, 23: a texture uses uv1,
-    // 24: float FX (per instance, see EnvLitMesh::get_variant()), 25: displacement, 31: specialized.
+    // 24: float FX (per instance, see EnvLitMesh::get_variant()), 25: displacement,
+    // 26: MPM texture, 27: dissolve, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -819,6 +826,8 @@ impl EnvLitParam {
             (22, light2 == ENVLIT_LIGHT2_RIM),
             (23, (self.dirt[0] >= 0.0 && self.dirt[2] > 0.5) || (emission_flags & (ENVLIT_EMISSION_UV1 | ENVLIT_EMISSION_MASK_UV1 | ENVLIT_EMISSION_MASK2_UV1) != 0 && textured)),
             (25, self.spectro2[0] > 0.5 && self.spectro2[3] > 0.5),
+            (26, self.mpm[0] >= 0.0),
+            (27, self.dissolve2[2] > 0.0),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -875,6 +884,7 @@ pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (Spect
 pub const ENVLIT_FX_DISPLACEMENT_AXIS: [u32; 3] = [13, 14, 15];
 pub const ENVLIT_FX_DETAIL_INTENSITY: u32 = 16; // _OcclusionDetailIntensity
 pub const ENVLIT_FX_TEXMESH_MASK: u32 = 17; // _MaskStrength (only textured meshes, see texmesh.rs)
+pub const ENVLIT_FX_DISSOLVE_PROGRESS: u32 = 18; // _DissolveProgress
 
 // Properties which can be set per instance: the fragment shader reads the first 5.
 pub const ENVLIT_FX_SLOTS: usize = 8;
@@ -882,7 +892,7 @@ pub const ENVLIT_FX_FRAGMENT_SLOTS: usize = 5;
 
 // Properties only read by the vertex shader.
 pub fn envlit_fx_vertex_only(prop: u32) -> bool {
-    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || prop == ENVLIT_FX_DETAIL_INTENSITY || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
+    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || prop == ENVLIT_FX_DETAIL_INTENSITY || prop == ENVLIT_FX_DISSOLVE_PROGRESS || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
 }
 
 impl InstEnvLitBuf {
@@ -2240,7 +2250,7 @@ mod tests {
     fn param() -> EnvLitParam {
         let mut param = EnvLitParam::zeroed();
         param.param[3] = (ENVLIT_DIFFUSE | ENVLIT_SPECULAR | ENVLIT_FOG | ENVLIT_HEIGHT_FOG) as f32;
-        for layer in [&mut param.dirt, &mut param.distortion, &mut param.mask, &mut param.mask2, &mut param.gradient, &mut param.disp_mask, &mut param.detail] {
+        for layer in [&mut param.dirt, &mut param.distortion, &mut param.mask, &mut param.mask2, &mut param.gradient, &mut param.disp_mask, &mut param.detail, &mut param.mpm] {
             layer[0] = -1.0;
         }
         param
@@ -2281,6 +2291,18 @@ mod tests {
             spectro.spectro2[3] = mode;
             assert_eq!(spectro.get_variant() & DISPLACEMENT, DISPLACEMENT);
         }
+    }
+
+    // The progress of the dissolve only needs the vertex shader (no FX path in the fragment shader).
+    #[test]
+    fn variant_of_dissolving_metal() {
+        let mut mpm = param();
+        mpm.mpm[0] = 0.0;
+        assert_eq!(mpm.get_variant(), 0x8400_000f);
+        mpm.dissolve2[2] = 2.0;
+        assert_eq!(mpm.get_variant(), 0x8c00_000f);
+        assert!(envlit_fx_vertex_only(ENVLIT_FX_DISSOLVE_PROGRESS));
+        assert!(!envlit_variant_reads_fx(mpm.get_variant()));
     }
 
     #[test]

@@ -432,6 +432,42 @@ pub struct PackDetail {
     pub additive: bool, // The texture coordinates have the additive offset of the renderer.
 }
 
+// Texture with metallic (r), emission (g), occlusion (b) and smoothness (a) of a surface, whose
+// reflection is colored by the vertex color (Beat Saber: DaftPunk's helmets, _METALLIC_TEXTURE_MPM_R,
+// ...), see pn_envlit.wgsl. The texture coordinates, the brightness and the color of the emission
+// are those of the emission of the material.
+#[derive(Deserialize, Clone)]
+pub struct PackMpm {
+    pub tex: u32, // Layer of the texture array
+    #[serde(default)]
+    pub grayscale: f32, // _ReflectionProbeGrayscale
+    #[serde(default)]
+    pub white_offset: f32,
+    #[serde(default)]
+    pub colored_metal: f32, // _ColoredMetalMultiplier
+    #[serde(default = "one")]
+    pub occlusion: f32,
+    #[serde(default)]
+    pub threshold_angle: f32, // ENABLE_EMISSION_ANGLE_DISAPPEAR
+    // ENABLE_RIM_DIM: scale, offset, darkening, smoothness, camera distance offset, scale.
+    #[serde(default)]
+    pub rim: Option<[f32; 6]>,
+}
+
+// Dissolve along an axis through the origin of the renderer (Beat Saber: DISSOLVE_PROGRESS,
+// _DISSOLVE_SPACE_WORLD_CENTERED), the progress can be set by float FX events.
+#[derive(Deserialize, Clone)]
+pub struct PackDissolve {
+    pub axis: [f32; 3], // World space
+    #[serde(default)]
+    pub progress: f32, // -1..1
+    pub range: [f32; 2], // _DissolveStartValue, _DissolveEndValue
+    pub falloff: f32, // _CutColorFalloff
+    pub color: [f32; 4], // sRGB, alpha (DISSOLVE_COLOR)
+    #[serde(default = "one")]
+    pub intensity: f32,
+}
+
 // Second color of a surface besides the emission (Beat Saber: PRIVATE_POINT_LIGHT or
 // _RIMLIGHT_LERP), see pn_envlit.wgsl.
 #[derive(Deserialize, Clone)]
@@ -936,6 +972,10 @@ pub struct PackMat {
     pub detail: Option<PackDetail>,
     #[serde(default)]
     pub light2: Option<PackSecondLight>,
+    #[serde(default)]
+    pub mpm: Option<PackMpm>,
+    #[serde(default)]
+    pub dissolve: Option<PackDissolve>,
     #[serde(default)]
     pub emission: Option<PackEmission>,
     // Smoothness reduced where the normal changes fast (Beat Saber: SPECULAR_ANTIFLICKER):
