@@ -1909,6 +1909,13 @@ impl EnvRuntime {
         }
         let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
 
+        // Performance: smaller shader variant of the surfaces without float FX material properties.
+        for (index, renderer) in renderers.iter().enumerate() {
+            if let Surface::Lit(model, _) = &renderer.model && fx_opt.as_ref().is_none_or(|fx| fx.output.renderer_props[index].iter().all(|prop| *prop == 0)) {
+                model.set_no_fx();
+            }
+        }
+
         let light_mixes = Box::from_iter(pack.material_light_mixes.iter().filter_map(|mix| {
             let lit = Box::from_iter(mix.renderers.iter().filter_map(|pack_renderer| match fx_renderers.get(*pack_renderer as usize) {
                 Some(FxRenderer::Lit(index)) => Some(*index),

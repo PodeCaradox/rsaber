@@ -202,7 +202,6 @@ pub struct FogRenderer {
     sky_bg: BindGroup,
     line_view: TextureView,
     passes: Box<[BlurPass]>, // Downsample, upsample and final passes
-    final_view: TextureView,
     inner: RefCell<Inner>,
 }
 
@@ -270,7 +269,9 @@ impl FogRenderer {
         let line_add_pipeline = create_pipeline(&asset_mgr, &output_device, "/shader/fog_line.wgsl", &[], &uni_bg_layout, Some(line_layout()), Some(BlendState { color: additive, alpha: additive }));
         let line_max_pipeline = create_pipeline(&asset_mgr, &output_device, "/shader/fog_line.wgsl", &[], &uni_bg_layout, Some(line_layout()), Some(BlendState { color: max, alpha: max }));
 
-        let line_capacity = 256;
+        // Enough for all lights of the environments (a larger buffer in the middle of a song
+        // could drop a frame).
+        let line_capacity = 2048;
         let line_buf = create_line_buf(&output_device, line_capacity);
 
         // Pyramid bloom.
@@ -443,7 +444,6 @@ impl FogRenderer {
             sky_bg,
             line_view,
             passes: passes.into_boxed_slice(),
-            final_view,
             inner: RefCell::new(Inner {
                 line_buf,
                 line_capacity,
@@ -620,7 +620,7 @@ impl RenderNodeExec for FogRenderer {
 
         // Pyramid bloom.
 
-        for pass in self.passes.iter() {
+        for (index, pass) in self.passes.iter().enumerate() {
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -641,31 +641,15 @@ impl RenderNodeExec for FogRenderer {
             render_pass.set_pipeline(&pass.pipeline);
             render_pass.set_bind_group(0, &pass.bg, &[]);
             render_pass.draw(0..3, 0..1);
-        }
 
-        // Sky gradient.
+            // Sky gradient, added to the final texture in the same render pass (on a tile based
+            // GPU a pass of its own would load and store the texture again).
 
-        {
-            let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.final_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            render_pass.set_pipeline(&self.sky_pipeline);
-            render_pass.set_bind_group(0, &self.sky_bg, &[]);
-            render_pass.draw(0..3, 0..1);
+            if index + 1 == self.passes.len() {
+                render_pass.set_pipeline(&self.sky_pipeline);
+                render_pass.set_bind_group(0, &self.sky_bg, &[]);
+                render_pass.draw(0..3, 0..1);
+            }
         }
     }
 }

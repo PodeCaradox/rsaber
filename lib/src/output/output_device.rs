@@ -476,7 +476,17 @@ impl OutputDevice {
         self.inner.borrow().foveated_targets.values().cloned().collect()
     }
 
+    // Color or depth buffer which is only rendered to (never sampled or copied): the driver knows
+    // that it can stay in the tile memory of the GPU.
+    pub fn create_render_buffer(&self, width: u32, height: u32, layers: u32, sample_count: u32, format: TextureFormat) -> Texture {
+        self.create_texture_with_usage(width, height, layers, sample_count, format, TextureUsages::RENDER_ATTACHMENT)
+    }
+
     pub fn create_texture(&self, width: u32, height: u32, layers: u32, sample_count: u32, format: TextureFormat) -> Texture {
+        self.create_texture_with_usage(width, height, layers, sample_count, format, TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
+    }
+
+    fn create_texture_with_usage(&self, width: u32, height: u32, layers: u32, sample_count: u32, format: TextureFormat, usage: TextureUsages) -> Texture {
         self.device.create_texture(&TextureDescriptor {
             label: None,
             size: Extent3d {
@@ -488,7 +498,7 @@ impl OutputDevice {
             sample_count,
             dimension: TextureDimension::D2,
             format,
-            usage: TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING, // TODO: let the caller specify the usages?
+            usage,
             view_formats: &[],
         })
     }

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use cgmath::{ElementWise, InnerSpace, One, Quaternion, Vector3, Zero};
@@ -7,7 +7,7 @@ use wgpu::{AddressMode, BufferUsages, Face, FilterMode, FrontFace, MipmapFilterM
 
 use crate::asset::AssetManagerRc;
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
-use crate::render::model::{Color, ENVLIT_FX_SLOTS, EnvLitParam, EnvLitResources, EnvLitSource, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
+use crate::render::model::{Color, ENVLIT_FX_SLOTS, ENVLIT_VARIANT_FX, envlit_variant_reads_fx, EnvLitParam, EnvLitResources, EnvLitSource, InstEnvLitBuf, InstPhongColorBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, PhongParam, Submesh, VertexShaderType, get_default_primitive_state};
 use crate::ui::UIManagerRc;
 
 // Texture of the baked lighting of an environment: RGB8 (sRGB) with all mip levels, cube maps
@@ -474,6 +474,7 @@ impl ModelFactory for EnvLitMeshParam {
             submesh: self.submesh,
             surface: self.surface,
             handle,
+            has_fx: Cell::new(true),
             inner: RefCell::new(LitInner {
                 color: self.color,
                 reflection: [0.0; 3],
@@ -493,6 +494,7 @@ pub struct EnvLitMesh {
     submesh: u16,
     surface: u32,
     handle: ModelHandle,
+    has_fx: Cell<bool>, // Material properties can be set by float FX events.
     inner: RefCell<LitInner>,
 }
 
@@ -508,8 +510,15 @@ struct LitInner {
 }
 
 impl EnvLitMesh {
+    // No float FX event sets material properties of this object: a smaller shader variant. Must be
+    // called before the renderer is created (it creates the pipelines of the variants).
+    pub fn set_no_fx(&self) {
+        self.has_fx.set(false);
+    }
+
     // Material properties set by float FX events (ENVLIT_FX_*, up to ENVLIT_FX_SLOTS), see set_fx().
     pub fn set_fx_slots(&self, props: &[u32]) {
+        debug_assert!(self.has_fx.get() || props.iter().all(|prop| *prop == 0));
         let mut inner = self.inner.borrow_mut();
         let pack = |props: &[u32]| props.iter().take(4).enumerate().fold(0, |slots, (index, prop)| slots | ((prop & 0xff) << (index * 8)));
         inner.fx_slots = [pack(props), pack(props.get(4..).unwrap_or(&[]))];
@@ -565,7 +574,8 @@ impl Model for EnvLitMesh {
 
     fn get_variant(&self, inst_index: u16) -> Option<u32> {
         if inst_index == self.submesh {
-            self.data.get_surface_variant(self.surface)
+            let variant = self.data.get_surface_variant(self.surface)?;
+            Some(if self.has_fx.get() && envlit_variant_reads_fx(variant) { variant | ENVLIT_VARIANT_FX } else { variant })
         } else {
             None
         }

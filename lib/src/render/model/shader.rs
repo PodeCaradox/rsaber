@@ -791,13 +791,16 @@ impl EnvLitParam {
     // Bits 0..7: flags (DIFFUSE, ...), 8..9: emission mode, 10: dirt, 11: antiflicker,
     // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
     // 18: emission flipbook, 19: occlusion detail,
-    // 20: private point light, 21: its position is local, 22: rim light, 31: specialized.
+    // 20: private point light, 21: its position is local, 22: rim light, 23: a texture uses uv1,
+    // 24: float FX (per instance, see EnvLitMesh::get_variant()), 25: displacement, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
         let emission_mode = if emission_mode <= 3 { emission_mode } else { 0 };
 
         let light2 = (self.detail[3] + 0.5) as u32;
+        let emission_flags = (self.distortion2[2] + 0.5) as u32;
+        let textured = emission_mode == ENVLIT_EMISSION_TEXTURE || emission_mode == ENVLIT_EMISSION_NOISE; // Paths with masks
 
         let mut variant = ENVLIT_VARIANT_SPECIALIZED | flags | (emission_mode << 8);
         for (bit, used) in [
@@ -814,6 +817,8 @@ impl EnvLitParam {
             (20, light2 == ENVLIT_LIGHT2_POINT || light2 == ENVLIT_LIGHT2_POINT_LOCAL),
             (21, light2 == ENVLIT_LIGHT2_POINT_LOCAL),
             (22, light2 == ENVLIT_LIGHT2_RIM),
+            (23, (self.dirt[0] >= 0.0 && self.dirt[2] > 0.5) || (emission_flags & (ENVLIT_EMISSION_UV1 | ENVLIT_EMISSION_MASK_UV1 | ENVLIT_EMISSION_MASK2_UV1) != 0 && textured)),
+            (25, self.spectro2[0] > 0.5 && self.spectro2[3] > 0.5),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -825,6 +830,12 @@ impl EnvLitParam {
 }
 
 pub const ENVLIT_VARIANT_SPECIALIZED: u32 = 0x8000_0000;
+pub const ENVLIT_VARIANT_FX: u32 = 1 << 24;
+
+// The fragment shader reads the float FX values only for these emission modes.
+pub fn envlit_variant_reads_fx(variant: u32) -> bool {
+    matches!((variant >> 8) & 3, ENVLIT_EMISSION_TEXTURE | ENVLIT_EMISSION_NOISE)
+}
 
 // Source of the constant VARIANT of pn_envlit.wgsl (0: generic shader, the features are read
 // from the surface).
@@ -2177,6 +2188,67 @@ impl InstShaderImplType {
             InstShaderImplType::BurnMark(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Texture(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::TextureArray(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param() -> EnvLitParam {
+        let mut param = EnvLitParam::zeroed();
+        param.param[3] = (ENVLIT_DIFFUSE | ENVLIT_SPECULAR | ENVLIT_FOG | ENVLIT_HEIGHT_FOG) as f32;
+        for layer in [&mut param.dirt, &mut param.distortion, &mut param.mask, &mut param.mask2, &mut param.gradient, &mut param.disp_mask, &mut param.detail] {
+            layer[0] = -1.0;
+        }
+        param
+    }
+
+    #[test]
+    fn variant_of_plain_surface() {
+        assert_eq!(param().get_variant(), 0x8000_000f);
+    }
+
+    // Rare features only cost something on the surfaces which use them.
+    #[test]
+    fn variant_bits_of_rare_features() {
+        const UV1: u32 = 1 << 23;
+        const DISPLACEMENT: u32 = 1 << 25;
+
+        let mut emission = param();
+        emission.emission[0] = ENVLIT_EMISSION_TEXTURE as f32;
+        assert_eq!(emission.get_variant(), 0x8000_010f);
+
+        emission.distortion2[2] = ENVLIT_EMISSION_MASK_ADD as f32;
+        assert_eq!(emission.get_variant() & UV1, 0);
+        for flag in [ENVLIT_EMISSION_UV1, ENVLIT_EMISSION_MASK_UV1, ENVLIT_EMISSION_MASK2_UV1] {
+            emission.distortion2[2] = (ENVLIT_EMISSION_MASK_ADD | flag) as f32;
+            assert_eq!(emission.get_variant() & UV1, UV1);
+        }
+
+        let mut dirt = param();
+        dirt.dirt[0] = 0.0;
+        assert_eq!(dirt.get_variant() & UV1, 0);
+        dirt.dirt[2] = 1.0;
+        assert_eq!(dirt.get_variant() & UV1, UV1);
+
+        let mut spectro = param();
+        spectro.spectro2[0] = 1.0;
+        assert_eq!(spectro.get_variant() & (DISPLACEMENT | 1 << 16), 1 << 16);
+        for mode in [1.0, 2.0] {
+            spectro.spectro2[3] = mode;
+            assert_eq!(spectro.get_variant() & DISPLACEMENT, DISPLACEMENT);
+        }
+    }
+
+    #[test]
+    fn variant_reads_fx_only_with_emission() {
+        assert!(!envlit_variant_reads_fx(param().get_variant()));
+        for (mode, reads) in [(ENVLIT_EMISSION_TEXTURE, true), (ENVLIT_EMISSION_VERTEX, false), (ENVLIT_EMISSION_NOISE, true)] {
+            let mut emission = param();
+            emission.emission[0] = mode as f32;
+            assert_eq!(envlit_variant_reads_fx(emission.get_variant()), reads);
         }
     }
 }

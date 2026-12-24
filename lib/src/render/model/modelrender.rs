@@ -353,6 +353,9 @@ pub struct ModelRenderer {
     inner: RefCell<Inner>,
 }
 
+// Shader variants per submesh (index in a u8, 0 is the generic pipeline).
+const MAX_VARIANTS: usize = u8::MAX as usize - 1;
+
 struct RenderInfo {
     mesh: Mesh,
     models: Box<[Rc<dyn Model>]>, // [model_index]
@@ -363,7 +366,7 @@ struct RenderInfo {
 
 struct InstShaderInfo {
     inst_size: u64,
-    pipeline: RenderPipeline,
+    pipeline_opt: Option<RenderPipeline>, // Generic pipeline, None: every instance has a variant
     variants: Box<[(u32, RenderPipeline)]>, // Shader variants (see EnvLitParam::get_variant())
     bg_opt: Option<BindGroup>,
 }
@@ -462,6 +465,11 @@ impl ModelRenderer {
             let models = model_info.models.into_boxed_slice();
             let models_len = models.len() as u64;
 
+            // The generic shader of the environment surfaces is large, it is only compiled if an
+            // instance has no variant (loading time).
+            let submesh_len = mesh.get_submeshes().len() as u16;
+            let needs_generic = models.iter().any(|model| (0..submesh_len).all(|inst_index| model.get_variant(inst_index).is_none()));
+
             let inst_sh_infos: Box<[InstShaderInfo]> = mesh.get_submeshes().iter().zip(model_info.inst_sh_impls.iter()).enumerate().map(|(inst_index, (submesh, inst_sh_impl))| {
                 let inst_sh_type = submesh.get_inst_sh_type();
                 let inst_sh_layout = inst_sh_type.get_layout();
@@ -552,18 +560,18 @@ impl ModelRenderer {
                 // EnvLitParam::get_variant(). Pipelines and shaders are cached by OutputDevice,
                 // so the surfaces of all meshes with the same variant share one pipeline.
 
-                let pipeline = create_pipeline(0);
-
                 let mut variant_keys: Vec<u32> = models.iter().filter_map(|model| model.get_variant(inst_index as u16)).collect();
                 variant_keys.sort_unstable();
                 variant_keys.dedup();
-                variant_keys.truncate(u8::MAX as usize - 1);
+                variant_keys.truncate(MAX_VARIANTS);
 
-                let variants = variant_keys.into_iter().map(|variant| (variant, create_pipeline(variant))).collect();
+                let variants: Box<[(u32, RenderPipeline)]> = variant_keys.into_iter().map(|variant| (variant, create_pipeline(variant))).collect();
+
+                let pipeline_opt = (needs_generic || variants.len() >= MAX_VARIANTS).then(|| create_pipeline(0));
 
                 InstShaderInfo {
                     inst_size,
-                    pipeline,
+                    pipeline_opt,
                     variants,
                     bg_opt,
                 }
@@ -875,7 +883,7 @@ impl ModelRenderer {
 
         // Shader variant (see EnvLitParam::get_variant()), 0: generic pipeline.
         let pipeline = match variant {
-            0 => &inst_sh_info.pipeline,
+            0 => inst_sh_info.pipeline_opt.as_ref().expect("Instance without shader variant"),
             variant => &inst_sh_info.variants[variant as usize - 1].1,
         };
 
@@ -930,7 +938,7 @@ impl RenderNodeExec for ModelRenderer {
         let color_format = output_info.get_color_format();
 
         let multisample_view_opt = if sample_count > 1 {
-            let texture = self.output_device.create_texture(width, height, view_len, sample_count, color_format);
+            let texture = self.output_device.create_render_buffer(width, height, view_len, sample_count, color_format);
             self.output_device.set_foveated_target("scene-msaa", Some(&texture)); // Foveated rendering (XR).
             Some(texture.create_view(&Default::default()))
         } else {
@@ -940,7 +948,7 @@ impl RenderNodeExec for ModelRenderer {
 
         // Setup depth buffer.
 
-        let depth_texture = self.output_device.create_texture(width, height, view_len, sample_count, output_info.get_depth_format());
+        let depth_texture = self.output_device.create_render_buffer(width, height, view_len, sample_count, output_info.get_depth_format());
         let depth_view = depth_texture.create_view(&Default::default());
 
         // Setup color buffer.
@@ -1358,7 +1366,8 @@ impl Frustums {
         buf.clear();
 
         for model_index in model_indexes.iter() {
-            if let Some((center, radius)) = models[*model_index as usize].get_bounds(inst_index) && !self.visible(&center, radius) {
+            let model = &models[*model_index as usize];
+            if model.draws_nothing(inst_index) || model.get_bounds(inst_index).is_some_and(|(center, radius)| !self.visible(&center, radius)) {
                 stats.culled += 1;
             } else {
                 buf.push(*model_index);

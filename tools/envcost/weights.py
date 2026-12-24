@@ -29,6 +29,7 @@ VARIANTS = {
     "+vertex ms": BASE | 0x80, "+emission texture": BASE | 0x100, "+emission vertex": BASE | 0x200, "+emission noise": BASE | 0x300,
     "+dirt": BASE | 0x400, "+antiflicker": BASE | 0x800, "+em. distortion": BASE | 0x1100, "+em. mask": BASE | 0x2100,
     "+em. masks 1, 2": BASE | 0x6100, "+em. gradient": BASE | 0x8100, "+spectrogram": BASE | 0x10000, "+em. flipbook": BASE | 0x40100,
+    "+em. tex, FX": BASE | 0x1000100, "+em. tex, uv1": BASE | 0x800100, "+em. masks, all": BASE | 0x1806100, "+displacement": BASE | 0x2010000,
     "+detail": BASE | 0x80000, "+point light": BASE | 0x100000, "+rim light": BASE | 0x400000, "generic": 0,
 }
 OTHERS = ["pn_fire", "pn_lightning", "pn_rain", "pn_spectro", "pn_texmesh", "pn_phongc", "p_envglow", "p_glow", "p_particle", "p_bloom", "p_menusmoke", "p_fogring", "pn_obstacleglow", "pn_customsaber", "bg_fog"]

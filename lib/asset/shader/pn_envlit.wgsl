@@ -50,6 +50,12 @@ fn variant_has(bit: u32, surface_value: bool) -> bool {
     return surface_value;
 }
 
+// Rare feature: false if the variant doesn't have it, otherwise the value of the surface or the
+// instance decides.
+fn variant_may(bit: u32) -> bool {
+    return !VARIANT_SPECIALIZED || (VARIANT & bit) != 0u;
+}
+
 const VARIANT_DIRT: u32 = 0x400u;
 const VARIANT_ANTIFLICKER: u32 = 0x800u;
 const VARIANT_DISTORTION: u32 = 0x1000u;
@@ -63,6 +69,9 @@ const VARIANT_DETAIL: u32 = 0x80000u;
 const VARIANT_POINT_LIGHT: u32 = 0x100000u;
 const VARIANT_POINT_LIGHT_LOCAL: u32 = 0x200000u;
 const VARIANT_RIM_LIGHT: u32 = 0x400000u;
+const VARIANT_UV1: u32 = 0x800000u; // Emission, mask or dirt with uv1 (see variant_may())
+const VARIANT_FX: u32 = 0x1000000u; // Material properties set by float FX events (see variant_may())
+const VARIANT_DISPLACEMENT: u32 = 0x2000000u; // Displacement instead of Custom/Spectrogram
 
 // Input
 
@@ -218,7 +227,7 @@ fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, 
     if variant_has(VARIANT_SPECTRO, surfaces[in.surface].spectro2.x > 0.5) {
         let surf = &surfaces[in.surface];
         let value = spectrogram_value((*surf).spectro2.y, in.uv0.x);
-        if (*surf).spectro2.w > 1.5 {
+        if variant_may(VARIANT_DISPLACEMENT) && (*surf).spectro2.w > 1.5 {
             // SimpleLit DISPLACEMENT_SPATIAL + DISPLACEMENT_BIDIRECTIONAL: vertex += (vertex
             // color rgb * 2 - 1) * _DisplacementAxisMultiplier * _DisplacementStrength (object
             // space, rsaber axes x, z, y). The axis can be set per instance
@@ -242,7 +251,7 @@ fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, 
                 mask = m.rbg * (*surf).disp_mask.y + (*surf).disp_mask.z;
             }
             model_pos += (vec3<f32>(c.r, c.b, c.g) * 2.0 - 1.0) * mask * axis * strength;
-        } else if (*surf).spectro2.w > 0.5 {
+        } else if variant_may(VARIANT_DISPLACEMENT) && (*surf).spectro2.w > 0.5 {
             // SimpleLit _VERTEXMODE_DISPLACEMENT: vertex += normal * value * vertex color b *
             // _DisplacementStrength * _DisplacementAxisMultiplier (value: SpectrogramRow, or 1).
             // The strength can be set per instance (SpectrogramRowPropertyAnimator, float FX).
@@ -459,7 +468,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     let to_frag = in.world_pos - uni.cam_pos;
     // Custom/Spectrogram shading (not for the displacement, which is shaded as usual).
-    let spectro = variant_has(VARIANT_SPECTRO, (*surf).spectro2.x > 0.5) && (*surf).spectro2.w < 0.5;
+    let spectro = variant_has(VARIANT_SPECTRO, (*surf).spectro2.x > 0.5) && !variant_has(VARIANT_DISPLACEMENT, (*surf).spectro2.w > 0.5);
 
     // Beat Saber: SPECULAR_ANTIFLICKER, less smoothness where the normal changes fast (near the
     // camera).
@@ -563,7 +572,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
     if emission_mode == EMISSION_TEXTURE || emission_mode == EMISSION_NOISE {
         var fx = FxFields((*surf).emission.z, (*surf).emission5.w, (*surf).gradient.y, (*surf).emission4.w, (*surf).emission3.w, (*surf).mask.y, (*surf).mask2.y, (*surf).gradient.w, (*surf).sdf.x, (*surf).sdf.y, (*surf).distortion.y);
-        if in.fx_slots != 0u {
+        if variant_may(VARIANT_FX) && in.fx_slots != 0u {
             apply_fx(&fx, in.fx_slots, in.fx);
             if in.fx_extra.y > 0.5 {
                 apply_fx(&fx, u32(in.fx_extra.y + 0.5), vec4<f32>(in.fx_extra.x, 0.0, 0.0, 0.0));
@@ -584,7 +593,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         if flipbook {
             value = vec2<f32>(flipbook_emission(in.uv0, uv0_dx, uv0_dy, t, (*surf).emission3, (*surf).emission_st, i32((*surf).emission.y + 0.5)));
         } else if emission_mode == EMISSION_TEXTURE {
-            let e_uv1 = (emission_flags & EMISSION_UV1) != 0u;
+            let e_uv1 = variant_may(VARIANT_UV1) && (emission_flags & EMISSION_UV1) != 0u;
             var uv_e = select(uv, in.uv1, e_uv1);
             if variant_has(VARIANT_DISTORTION, (*surf).distortion.x >= 0.0) {
                 let st = (*surf).distortion_st;
@@ -604,14 +613,14 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
         if variant_has(VARIANT_MASK, (*surf).mask.x >= 0.0) {
             let st = (*surf).mask_st;
-            let m_uv1 = (emission_flags & EMISSION_MASK_UV1) != 0u;
+            let m_uv1 = variant_may(VARIANT_UV1) && (emission_flags & EMISSION_MASK_UV1) != 0u;
             let uv_m = select(uv, in.uv1, m_uv1) * st.xy + st.zw + t20 * (*surf).mask.zw * st.xy;
             let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask.x + 0.5), select(uv_dx, uv1_dx, m_uv1) * st.xy, select(uv_dy, uv1_dy, m_uv1) * st.xy).xy;
             value = select(value * (1.0 + fx.mask_intensity * (m - 1.0)), value + fx.mask_intensity * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
         }
         if variant_has(VARIANT_MASK2, (*surf).mask2.x >= 0.0) {
             let st = (*surf).mask2_st;
-            let m_uv1 = (emission_flags & EMISSION_MASK2_UV1) != 0u;
+            let m_uv1 = variant_may(VARIANT_UV1) && (emission_flags & EMISSION_MASK2_UV1) != 0u;
             let uv_m = select(uv, in.uv1, m_uv1) * st.xy + st.zw + t20 * (*surf).mask2.zw * st.xy;
             let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask2.x + 0.5), select(uv_dx, uv1_dx, m_uv1) * st.xy, select(uv_dy, uv1_dy, m_uv1) * st.xy).xy;
             value = select(value * (1.0 + fx.mask2_intensity * (m - 1.0)), value + fx.mask2_intensity * m, (emission_flags & EMISSION_MASK2_ADD) != 0u);
@@ -658,7 +667,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         color *= detail_after;
     }
     if variant_has(VARIANT_DIRT, (*surf).dirt.x >= 0.0) {
-        let d_uv1 = (*surf).dirt.z > 0.5;
+        let d_uv1 = variant_may(VARIANT_UV1) && (*surf).dirt.z > 0.5;
         let uv = select(in.uv0, in.uv1, d_uv1) * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
         let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), select(uv0_dx, uv1_dx, d_uv1) * (*surf).dirt_st.xy, select(uv0_dy, uv1_dy, d_uv1) * (*surf).dirt_st.xy).r;
         color *= 1.0 + (*surf).dirt.y * (dirt - 1.0);
