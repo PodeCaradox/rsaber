@@ -31,8 +31,8 @@ pub struct FireState {
 }
 
 impl FireEffect {
-    // events: (time, brightness), sorted. The last fire without a further event burns on (Beat
-    // Saber: until the end of the song).
+    // events: (time, brightness), sorted. The last fire without a further event burns on until
+    // the end of the song, see set_song_end().
     pub fn new(kind: FireKind, curve: Box<[Key]>, bloom_curve: Box<[Key]>, events: &[(f32, f32)]) -> Self {
         let mut spans: Vec<(f32, f32)> = Vec::new();
 
@@ -64,6 +64,14 @@ impl FireEffect {
             curve,
             bloom_curve,
             spans: spans.into_boxed_slice(),
+        }
+    }
+
+    // ContinuousFireEffect.HandleColorChangeBeatmapEvent: without a further event the fire ends
+    // (and fades out before) at IAudioTimeSource.songEndTime.
+    pub fn set_song_end(&mut self, song_end: f32) {
+        if let Some((_, end)) = self.spans.last_mut() && end.is_infinite() {
+            *end = song_end;
         }
     }
 
@@ -194,6 +202,13 @@ mod tests {
         assert!(fire.eval(4.5).is_none() && fire.eval(5.5).is_none());
         // Without a further event it burns on.
         assert_eq!(fire.eval(100.0).unwrap(), FireState { start: 7.0, alpha: 1.0, light: 1.0 });
+
+        // With the length of the song it fades out in the last 0.4 s.
+        let mut fire = fire;
+        fire.set_song_end(100.2);
+        assert!(near(fire.eval(99.7).unwrap().alpha, 1.0));
+        assert!(near(fire.eval(100.0).unwrap().alpha, 0.5));
+        assert!(fire.eval(100.2).is_none());
     }
 
     #[test]

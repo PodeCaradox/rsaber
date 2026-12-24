@@ -11,7 +11,8 @@
 // - Own: rsaber creates the maps (fdmpattern.rs), centered straight ahead or, with eye tracking
 //   (XR_EXT_eye_gaze_interaction), where the player looks. The maps never change after they are
 //   created (the implementation reads them while the command buffer is recorded), a set of
-//   quantized centers is kept instead.
+//   quantized centers is kept instead. A new map is uploaded in the background, until it is ready
+//   the nearest map is used (waiting for the GPU in the middle of a song would drop frames).
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -93,6 +94,14 @@ struct MapImage {
     view: vk::ImageView,
 }
 
+// Upload of a map which is still running on the GPU.
+struct MapUpload {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
 // Key of an own map: level and the quantized center of each view.
 type MapKey = (FoveationLevel, [[u8; 2]; 2]);
 
@@ -105,6 +114,7 @@ pub struct Foveation {
     texel: [u32; 2],
     neutral: MapImage,
     maps: HashMap<MapKey, (MapImage, u64)>, // With the frame of the last use.
+    pending_opt: Option<(MapKey, MapImage, MapUpload)>, // One new map at a time.
     retired: Vec<(MapImage, u64)>, // With the frame when it was retired.
     runtime_views: Vec<vk::ImageView>, // Views of the runtime's maps, by swapchain image index.
     bound: Vec<vk::Image>, // Render targets which have a map registered.
@@ -137,6 +147,7 @@ impl Foveation {
             texel,
             neutral: MapImage { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() },
             maps: HashMap::new(),
+            pending_opt: None,
             retired: Vec::new(),
             runtime_views: Vec::new(),
             bound: Vec::new(),
@@ -149,7 +160,9 @@ impl Foveation {
         // ceil(size / maxFragmentDensityTexelSize) texels, the size of the own maps is enough.
         let neutral_size = map_size;
         let data = vec![fdmpattern::FULL_DENSITY; (neutral_size[0] * neutral_size[1] * 2 * 2) as usize];
-        fov.neutral = fov.create_map(neutral_size, &data)?;
+        let (neutral, upload) = fov.create_map(neutral_size, &data)?;
+        fov.neutral = neutral;
+        fov.finish_upload(upload)?;
 
         unsafe { hal_dev.enable_fragment_density_map(fov.neutral.view) };
 
@@ -223,12 +236,65 @@ impl Foveation {
     }
 
     fn own_map(&mut self, level: FoveationLevel, centers: [[f32; 2]; 2]) -> Option<vk::ImageView> {
+        self.poll_upload();
+
         let quantized = centers.map(fdmpattern::quantize_center);
         let key = (level, quantized.map(|(cell, _)| cell));
 
-        if let Some((map, last_use)) = self.maps.get_mut(&key) {
-            *last_use = self.frame;
-            return Some(map.view);
+        if !self.maps.contains_key(&key) && self.pending_opt.is_none() {
+            let data = fdmpattern::density_map(self.map_size[0], self.map_size[1], &quantized.map(|(_, center)| center), level);
+
+            if let Ok((map, upload)) = self.create_map(self.map_size, &data) {
+                self.pending_opt = Some((key, map, upload));
+            }
+        }
+
+        // The map of the key or, until it is ready, the nearest one of the level. The first map
+        // of a level is waited for (start, changed setting, menu <-> song).
+
+        let find = |maps: &HashMap<MapKey, (MapImage, u64)>| fdmpattern::nearest_map(&key.1, maps.keys().filter(|(map_level, _)| *map_level == level).map(|(_, cells)| *cells));
+
+        let cells_opt = match find(&self.maps) {
+            None => {
+                self.wait_upload();
+
+                if !self.maps.contains_key(&key) {
+                    // The upload was the one of another level.
+                    let data = fdmpattern::density_map(self.map_size[0], self.map_size[1], &quantized.map(|(_, center)| center), level);
+
+                    if let Ok((map, upload)) = self.create_map(self.map_size, &data) {
+                        self.pending_opt = Some((key, map, upload));
+                        self.wait_upload();
+                    }
+                }
+
+                find(&self.maps)
+            },
+            cells_opt => cells_opt,
+        };
+
+        let (map, last_use) = self.maps.get_mut(&(level, cells_opt?))?;
+        *last_use = self.frame;
+        Some(map.view)
+    }
+
+    // Takes over the pending map if the GPU has finished its upload.
+    fn poll_upload(&mut self) {
+        // Err (device lost): finish_upload() returns the error too.
+        if let Some((_, _, upload)) = &self.pending_opt && !matches!(unsafe { self.vk_dev.get_fence_status(upload.fence) }, Ok(false)) {
+            self.wait_upload();
+        }
+    }
+
+    // Waits for the pending map and takes it over.
+    fn wait_upload(&mut self) {
+        let Some((key, map, upload)) = self.pending_opt.take() else {
+            return;
+        };
+
+        if self.finish_upload(upload).is_err() {
+            self.destroy_map(map);
+            return;
         }
 
         // Make room: the least recently used map is retired.
@@ -238,15 +304,18 @@ impl Foveation {
             self.retired.push((map, self.frame));
         }
 
-        let data = fdmpattern::density_map(self.map_size[0], self.map_size[1], &quantized.map(|(_, center)| center), level);
+        self.maps.insert(key, (map, self.frame));
+    }
 
-        match self.create_map(self.map_size, &data) {
-            Ok(map) => {
-                let view = map.view;
-                self.maps.insert(key, (map, self.frame));
-                Some(view)
-            },
-            Err(_) => None,
+    // Waits for the upload (returns at once if it is done) and frees its resources.
+    fn finish_upload(&self, upload: MapUpload) -> Result<(), vk::Result> {
+        unsafe {
+            let result = self.vk_dev.wait_for_fences(&[upload.fence], true, u64::MAX);
+            self.vk_dev.destroy_fence(upload.fence, None);
+            self.vk_dev.free_command_buffers(self.cmd_pool, &[upload.cmd]);
+            self.vk_dev.destroy_buffer(upload.buffer, None);
+            self.vk_dev.free_memory(upload.memory, None);
+            result
         }
     }
 
@@ -271,9 +340,9 @@ impl Foveation {
     }
 
     // Creates a map with two layers (one per eye) and uploads the data (layer by layer, two
-    // bytes per texel). The upload is waited for, so the map is ready when a render pass is
-    // recorded (the implementation reads it then).
-    fn create_map(&self, size: [u32; 2], data: &[u8]) -> Result<MapImage, vk::Result> {
+    // bytes per texel). The map must not be used before the upload is finished (see
+    // finish_upload()): the implementation reads it when a render pass is recorded.
+    fn create_map(&self, size: [u32; 2], data: &[u8]) -> Result<(MapImage, MapUpload), vk::Result> {
         let dev = &self.vk_dev;
 
         let image = unsafe {
@@ -305,7 +374,7 @@ impl Foveation {
         let buf_type = self.find_memory_type(buf_req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
         let buf_memory = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(buf_req.size).memory_type_index(buf_type), None) }?;
 
-        let result = (|| -> Result<(), vk::Result> {
+        let result = (|| -> Result<(vk::CommandBuffer, vk::Fence), vk::Result> {
             unsafe {
                 dev.bind_buffer_memory(buffer, buf_memory, 0)?;
                 let ptr = dev.map_memory(buf_memory, 0, buf_size, vk::MemoryMapFlags::empty())?;
@@ -361,31 +430,23 @@ impl Foveation {
                 let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
                 let cmds = [cmd];
                 let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-                let submit_result = dev.queue_submit(self.vk_queue, &[submit], fence).and_then(|_| dev.wait_for_fences(&[fence], true, u64::MAX));
-                dev.destroy_fence(fence, None);
-                dev.free_command_buffers(self.cmd_pool, &cmds);
-                submit_result
+
+                if let Err(err) = dev.queue_submit(self.vk_queue, &[submit], fence) {
+                    dev.destroy_fence(fence, None);
+                    dev.free_command_buffers(self.cmd_pool, &cmds);
+                    return Err(err);
+                }
+
+                Ok((cmd, fence))
             }
         })();
 
-        unsafe {
-            dev.destroy_buffer(buffer, None);
-            dev.free_memory(buf_memory, None);
-        }
-
-        if let Err(err) = result {
-            unsafe {
-                dev.destroy_image(image, None);
-                dev.free_memory(memory, None);
-            }
-
-            return Err(err);
-        }
-
-        let view = match self.create_view(image) {
-            Ok(view) => view,
+        let (cmd, fence) = match result {
+            Ok(submitted) => submitted,
             Err(err) => {
                 unsafe {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(buf_memory, None);
                     dev.destroy_image(image, None);
                     dev.free_memory(memory, None);
                 }
@@ -394,7 +455,21 @@ impl Foveation {
             },
         };
 
-        Ok(MapImage { image, memory, view })
+        let upload = MapUpload { cmd, fence, buffer, memory: buf_memory };
+
+        match self.create_view(image) {
+            Ok(view) => Ok((MapImage { image, memory, view }, upload)),
+            Err(err) => {
+                let _ = self.finish_upload(upload);
+
+                unsafe {
+                    dev.destroy_image(image, None);
+                    dev.free_memory(memory, None);
+                }
+
+                Err(err)
+            },
+        }
     }
 
     fn destroy_map(&self, map: MapImage) {
@@ -412,6 +487,11 @@ impl Drop for Foveation {
 
         unsafe {
             let _ = self.vk_dev.device_wait_idle();
+        }
+
+        if let Some((_, map, upload)) = self.pending_opt.take() {
+            let _ = self.finish_upload(upload);
+            self.destroy_map(map);
         }
 
         for (map, _) in std::mem::take(&mut self.maps).into_values() {

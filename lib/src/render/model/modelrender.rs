@@ -9,11 +9,12 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use cgmath::{InnerSpace, Matrix4, SquareMatrix, Vector3, Vector4};
 use hashbrown::HashMap;
-use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
+use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
 
 use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexState, ViewMat};
+use crate::render::fade;
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, FogSharedRc};
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
 use crate::render::model::{envlit_variant_source, InstArcBuf, InstBurnMarkBuf, InstCustomSaberBuf, InstEnvGlowBuf, InstEnvLitBuf, InstEnvFxBuf, InstTexMeshBuf, InstFogRingBuf, InstFakeGlowBuf, InstGlowBuf, InstGridBuf, InstMirrorBuf, InstNoteBuf, InstNoteDebrisBuf, InstNoteGlowBuf, InstObstacleBuf, InstParticleBuf, InstPhongColorBuf, InstSaberBuf, InstShaderImplType, InstShaderSize, InstShaderType, InstSimpleColorBuf, InstTrailBuf, InstWindowBuf, Mesh};
@@ -138,6 +139,12 @@ pub trait Model {
     // instance is always drawn.
     fn get_bounds(&self, _inst_index: u16) -> Option<(Vector3<f32>, f32)> {
         None
+    }
+
+    // The instance doesn't change the frame (e.g. a sprite whose light is off), it is skipped. Only
+    // asked for sorted objects (InstShaderType::is_sorted()).
+    fn draws_nothing(&self, _inst_index: u16) -> bool {
+        false
     }
 
     fn fill_simple_color(&self, _inst_index: u16) -> InstSimpleColorBuf {
@@ -338,6 +345,7 @@ pub struct ModelRenderer {
     uni_bg: BindGroup,
     fog_opt: Option<FogSharedRc>,
     background_opt: Option<RenderPipeline>, // Fog as background
+    fade_pipeline: RenderPipeline, // Fade of the scene transitions (see render/fade.rs).
     clear_color: [f64; 3],
     split_scene: bool, // Each step of drawing is a measured render pass (setting "Szene aufgeteilt messen").
     render_infos: Box<[RenderInfo]>,
@@ -669,6 +677,49 @@ impl ModelRenderer {
             })
         });
 
+        // Fade of the scene transitions: black over everything, only drawn during a fade.
+
+        let fade_pipeline = {
+            let pipeline_layout = output_device.create_pipeline_layout(&OutputPipelineLayoutDesc {
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+
+            let shader_module = output_device.create_shader_module(Arc::clone(&asset_mgr), &OutputShaderModuleDesc {
+                name: "/shader/fade.wgsl",
+                placeholders: &shader_placeholders,
+            });
+
+            output_device.create_render_pipeline(&OutputRenderPipelineDesc {
+                layout: Some(&pipeline_layout),
+                vertex: OutputVertexState {
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: output_info.get_depth_format(),
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: MultisampleState {
+                    count: output_info.get_sample_count(),
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(OutputFragmentState {
+                    targets: &[Some(ColorTargetState {
+                        format: output_info.get_color_format(),
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: output_info.get_view_mask(),
+                shader_module,
+            })
+        };
+
         // Allocate offset and sort buffer.
 
         let offsets = Box::from_iter(render_infos.iter().map(|render_info|
@@ -693,6 +744,7 @@ impl ModelRenderer {
             uni_bg,
             fog_opt,
             background_opt,
+            fade_pipeline,
             clear_color: [0.0; 3],
             split_scene: crate::settings::Settings::get().split_scene_profile,
             render_infos,
@@ -1007,6 +1059,7 @@ impl RenderNodeExec for ModelRenderer {
 
         const PHASE_NAMES: [&str; 5] = ["Objekte", "Umgebung", "Hintergrund", "Glows", "Transparent"];
         let split = self.split_scene;
+        let fade = fade::value();
 
         let mut stats = DrawStats::default();
         let mut state = DrawState::default();
@@ -1036,7 +1089,9 @@ impl RenderNodeExec for ModelRenderer {
 
             let render_pass = render_pass_opt.as_mut().unwrap();
 
+            // Completely black (end of a transition): the scene isn't visible, only the cover is drawn.
             match phase {
+                _ if fade <= 0.0 => (),
                 0 => {
                     // Opaque objects (not the environment surfaces).
 
@@ -1163,6 +1218,10 @@ impl RenderNodeExec for ModelRenderer {
                                 let mut len = sort_infos_len;
                                 for model_index in model_indexes.iter() {
                                     let model = &render_info.models[*model_index as usize];
+                                    if model.draws_nothing(inst_index) {
+                                        stats.culled += 1;
+                                        continue;
+                                    }
                                     if let Some((center, radius)) = model.get_bounds(inst_index) && !frustums.visible(&center, radius) {
                                         stats.culled += 1;
                                         continue;
@@ -1214,6 +1273,14 @@ impl RenderNodeExec for ModelRenderer {
                         sort_infos_index = end;
                     }
                 },
+            }
+
+            // Fade of the scene transitions, over everything.
+
+            if phase == PHASE_NAMES.len() - 1 && let Some(instance) = fade::cover_instance(fade) {
+                render_pass.set_pipeline(&self.fade_pipeline);
+                render_pass.draw(0..3, instance..instance + 1);
+                state.pipeline_opt = None;
             }
 
             if split {

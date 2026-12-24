@@ -15,7 +15,7 @@ use wgpu::util::BufferInitDescriptor;
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputDeviceRc;
-use crate::render::model::{InstCustomSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, ModelRegistry, Submesh, TexData, VertexPosNormalExt, VertexShaderType, get_default_primitive_state, square_texture};
+use crate::render::model::{InstCustomSaberBuf, InstShaderImplType, InstShaderType, Mesh, Model, ModelFactory, ModelHandle, ModelRegistry, Submesh, TexData, VertexPosNormalExt, VertexShaderType, get_default_primitive_state, draws_nothing, quad_bounds, square_texture};
 use crate::ui::UIManagerRc;
 
 pub const TEX_PARTICLE_SLOTS: usize = 4;
@@ -99,6 +99,18 @@ impl<const SLOT: usize> Model for TexParticle<SLOT> {
     fn get_pos(&self, inst_index: u16) -> Vector3<f32> {
         assert!(inst_index == 0);
         self.inner.borrow().pos
+    }
+
+    fn get_bounds(&self, inst_index: u16) -> Option<(Vector3<f32>, f32)> {
+        assert!(inst_index == 0);
+        let inner = self.inner.borrow();
+        Some(quad_bounds([inner.scale.x, inner.scale.z], Vector3::zero(), &inner.rot, &inner.pos))
+    }
+
+    fn draws_nothing(&self, inst_index: u16) -> bool {
+        assert!(inst_index == 0);
+        let inner = self.inner.borrow();
+        draws_nothing(inner.color[3], true, inner.boost)
     }
 
     fn fill_custom_saber(&self, inst_index: u16) -> InstCustomSaberBuf {

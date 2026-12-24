@@ -14,6 +14,7 @@ use crate::net::NetManager;
 use crate::output::OutputDeviceRc;
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::burnmark::{BurnMarkRenderer, BurnMarkShared};
+use crate::render::fade::{TRANSITION_LEVEL_FINISHED, TRANSITION_LEVEL_QUIT, TRANSITION_START_LEVEL};
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, load_custom_saber, format_score};
@@ -1324,7 +1325,7 @@ impl Game {
             pack_data.pack.song_audio.as_ref().and_then(|audio| SongAudio::new(audio, counts)).map(|state| (state, clips))
         });
 
-        let env_opt = pack_data_opt.map(|pack_data| {
+        let mut env_opt = pack_data_opt.map(|pack_data| {
             let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors()).with_saber_colors(color_l.0, color_r.0);
 
             let events: Vec<_> = beatmap.get_events().iter().filter_map(|event| {
@@ -1519,6 +1520,10 @@ impl Game {
         } else {
             None
         };
+
+        if let Some(env) = env_opt.as_mut() && let Some(song_length) = song_length_opt {
+            env.set_song_end(song_length);
+        }
 
         let song_duration = song_length_opt.unwrap_or(song_duration);
 
@@ -2195,6 +2200,7 @@ impl Scene for Game {
         let action = if inner.failed || inner.pause_control.can_change(now) { action } else { PAUSE_ACTION_NONE };
 
         match action {
+            _ if scene_mgr.in_transition() => (), // The level is left (the scene fades out).
             PAUSE_ACTION_CONTINUE if inner.paused && !inner.failed && inner.resume_start_opt.is_none() => {
                 self.resume(scene_mgr, inner);
             },
@@ -2208,8 +2214,7 @@ impl Scene for Game {
 
                 match SongInfo::load(Arc::clone(&self.song_asset_mgr)) {
                     Ok(song_info) => {
-                        scene_mgr.load(GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice).with_practice_start_speed(self.practice, self.practice_start, self.practice_speed)).expect("Unable to load scene");
-                        return;
+                        scene_mgr.start_transition(TRANSITION_START_LEVEL, GameParam::new(Arc::clone(&self.song_asset_mgr), song_info, self.beatmap_info_index, #[cfg(feature = "test")] false).with_practice(self.practice).with_practice_start_speed(self.practice, self.practice_start, self.practice_speed));
                     },
                     Err(_) => done = true,
                 }
@@ -2221,7 +2226,7 @@ impl Scene for Game {
             _ => (),
         }
 
-        let pause_button = [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_pause_button());
+        let pause_button = !scene_mgr.in_transition() && [scene_input.pose_l_opt, scene_input.pose_r_opt].into_iter().flatten().any(|pose| pose.get_pause_button());
 
         // Beat Saber "Pausedrücken-Dauer": Sofort pauses on the press, Lang after the button is held
         // 0.75 s (GameCoreSceneSetup, PauseButtonResponse), also in the resume animation. In the pause
@@ -2237,7 +2242,7 @@ impl Scene for Game {
 
         // Beat Saber: PauseController.HandleSystemStateChange, the level pauses when the input
         // focus is lost (system menu, headset taken off).
-        if !scene_input.focused && !inner.failed && inner.pause_control.state != pausefx::PauseState::Paused {
+        if !scene_input.focused && !inner.failed && inner.pause_control.state != pausefx::PauseState::Paused && !scene_mgr.in_transition() {
             self.pause(scene_mgr, inner, false);
         }
 
@@ -2326,7 +2331,7 @@ impl Scene for Game {
                 // End of the level (Beat Saber: GameSongController.LateUpdate, 0.2 s before the end
                 // of the song).
 
-                if audio_info.handle.at_eof() || self.song_length_opt.is_some_and(|length| inner.prev_audio_ts >= length - SONG_END_OFFSET) {
+                if !scene_mgr.in_transition() && (audio_info.handle.at_eof() || self.song_length_opt.is_some_and(|length| inner.prev_audio_ts >= length - SONG_END_OFFSET)) {
                     done = true;
                     results = true;
                 } else if let Some(ts) = audio_info.ts.get_timestamp() {
@@ -2468,11 +2473,7 @@ impl Scene for Game {
 
         // If we are finished, then go to menu (with the results like in Beat Saber).
 
-        if done {
-            if let Some(audio_info) = &self.audio_info_opt {
-                audio_info.handle.pause();
-            }
-
+        if done && !scene_mgr.in_transition() {
             let end_state = if inner.failed {
                 crate::playerstats::LevelEndState::Failed
             } else if results {
@@ -2483,7 +2484,9 @@ impl Scene for Game {
             self.record_stats(inner, end_state);
 
             let menu_param = if results { MenuParam::new().with_results(self.create_results(inner)) } else { MenuParam::new() };
-            scene_mgr.load(menu_param).expect("Unable to load scene");
+
+            // MenuTransitionsHelper: the level goes on while it fades out.
+            scene_mgr.start_transition(if matches!(end_state, crate::playerstats::LevelEndState::Incomplete) { TRANSITION_LEVEL_QUIT } else { TRANSITION_LEVEL_FINISHED }, menu_param);
         }
     }
 

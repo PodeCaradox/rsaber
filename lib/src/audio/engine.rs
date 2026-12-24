@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::iter;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -54,6 +55,7 @@ pub struct AudioEngine {
     stream: Rc<Stream>,
     worker_tx: Sender<WorkerMessage>,
     playing: Cell<bool>,
+    gain: Arc<AtomicU32>, // Of all sounds (fade of the scene transitions).
 }
 
 type WorkerMessage = (Box<dyn FnOnce() -> Box<dyn AudioSource + Send> + Send>, AudioPosAtomic);
@@ -103,7 +105,8 @@ impl AudioEngine {
 
         // Setup stream.
 
-        let stream = Self::build_stream(&device, &config, Arc::clone(&inner_mutex));
+        let gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let stream = Self::build_stream(&device, &config, Arc::clone(&inner_mutex), Arc::clone(&gain));
 
         // Start worker.
 
@@ -115,10 +118,11 @@ impl AudioEngine {
             stream: Rc::new(stream),
             worker_tx,
             playing: Cell::new(false),
+            gain,
         }
     }
 
-    fn build_stream(device: &Device, config: &StreamConfig, inner_mutex: InnerMutex) -> Stream {
+    fn build_stream(device: &Device, config: &StreamConfig, inner_mutex: InnerMutex, gain: Arc<AtomicU32>) -> Stream {
         // We don't want to make heap allocation in the mixer thread, so allocate source_buf early.
         // TODO: how can we determine the size of the buffer, since cpal can't guarantee requested
         // buffer size?
@@ -126,6 +130,7 @@ impl AudioEngine {
         let sample_rate = config.sample_rate;
         let mut source_buf = Vec::from_iter(iter::repeat_n(0.0, CHANNELS as usize * sample_rate as usize));
         let mut frame_count = 0_u64;
+        let mut level = 1.0_f32;
         let simd_arch = simd::get_simd_arch();
         let mut latency_smoother = crate::audio::LatencySmoother::new();
 
@@ -200,6 +205,20 @@ impl AudioEngine {
                 }
             }
 
+            // Gain of all sounds, linear from the previous to the new value within the buffer.
+
+            let next_level = f32::from_bits(gain.load(Ordering::Relaxed));
+            if level != 1.0 || next_level != 1.0 {
+                let step = (next_level - level) / (buf_len / CHANNELS as usize).max(1) as f32;
+                for frame in buf.chunks_mut(CHANNELS as usize) {
+                    level += step;
+                    for sample in frame {
+                        *sample *= level;
+                    }
+                }
+                level = next_level;
+            }
+
             frame_count += buf_len as u64 / CHANNELS as u64;
         },
         |_| {
@@ -224,6 +243,11 @@ impl AudioEngine {
         self.worker_tx.send((Box::new(move || Box::new(input.build(CHANNELS, sample_rate))), Arc::clone(&pos_atomic))).unwrap();
 
         AudioTimestamp::new(sample_rate, Rc::clone(&self.stream), pos_atomic)
+    }
+
+    // Gain of all sounds (Beat Saber: AudioManager.mainVolumeFade).
+    pub fn set_gain(&self, gain: f32) {
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     pub fn start(&self) {

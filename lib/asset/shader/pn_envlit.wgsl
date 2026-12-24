@@ -97,7 +97,7 @@ struct Surface {
     lightmap_st: vec4<f32>,
     probe: vec4<f32>, // box projection size offset, reflection probe intensity
     probe2: vec4<f32>, // box projection position offset
-    dirt: vec4<f32>, // texture layer (< 0: none), intensity
+    dirt: vec4<f32>, // texture layer (< 0: none), intensity, 1 = uv1
     dirt_st: vec4<f32>,
     emission: vec4<f32>, // mode, texture layer, brightness, fog suppression
     emission_st: vec4<f32>,
@@ -159,6 +159,10 @@ const EMISSION_MASK_ADD: u32 = 1u;
 const EMISSION_MASK2_ADD: u32 = 2u;
 const EMISSION_GRADIENT_ALPHA: u32 = 4u;
 const EMISSION_FLIPBOOK: u32 = 8u;
+// The texture uses uv1 without the multiplier of uv0 (_SECONDARY_UVS_IMPORT).
+const EMISSION_MASK_UV1: u32 = 16u;
+const EMISSION_MASK2_UV1: u32 = 32u;
+const EMISSION_UV1: u32 = 64u;
 
 // Beat Saber: the lightmaps hold the light / 2 in gamma space, 2^2.2.
 const LIGHTMAP_SCALE: f32 = 4.5947933;
@@ -580,17 +584,18 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         if flipbook {
             value = vec2<f32>(flipbook_emission(in.uv0, uv0_dx, uv0_dy, t, (*surf).emission3, (*surf).emission_st, i32((*surf).emission.y + 0.5)));
         } else if emission_mode == EMISSION_TEXTURE {
-            var uv_e = uv;
+            let e_uv1 = (emission_flags & EMISSION_UV1) != 0u;
+            var uv_e = select(uv, in.uv1, e_uv1);
             if variant_has(VARIANT_DISTORTION, (*surf).distortion.x >= 0.0) {
                 let st = (*surf).distortion_st;
                 let uv_d = uv * st.xy + st.zw + t * 0.1 * (*surf).distortion2.xy * st.xy;
                 let d = textureSampleGrad(surface_tex, repeat_smp, uv_d, i32((*surf).distortion.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
-                uv_e = uv + 0.2 * fx.distortion_strength * (*surf).distortion.zw * d - 1.0;
+                uv_e += 0.2 * fx.distortion_strength * (*surf).distortion.zw * d - 1.0;
             }
 
             let st = (*surf).emission_st;
             let uv_t = uv_e * st.xy + st.zw + t20 * (*surf).emission2.xy * st.xy;
-            value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32((*surf).emission.y + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            value = textureSampleGrad(surface_tex, repeat_smp, uv_t, i32((*surf).emission.y + 0.5), select(uv_dx, uv1_dx, e_uv1) * st.xy, select(uv_dy, uv1_dy, e_uv1) * st.xy).xy;
         } else {
             let p = vec3<f32>(in.world_pos.x, in.world_pos.z, in.world_pos.y) * fx.noise_scale + (*surf).emission3.xyz + t * (*surf).emission4.xyz; // Unity axes
             let sdf = sdf_emission(in.world_pos, fx.sdf_point_intensity, fx.sdf_negative_intensity);
@@ -599,14 +604,16 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
 
         if variant_has(VARIANT_MASK, (*surf).mask.x >= 0.0) {
             let st = (*surf).mask_st;
-            let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask.zw * st.xy;
-            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            let m_uv1 = (emission_flags & EMISSION_MASK_UV1) != 0u;
+            let uv_m = select(uv, in.uv1, m_uv1) * st.xy + st.zw + t20 * (*surf).mask.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask.x + 0.5), select(uv_dx, uv1_dx, m_uv1) * st.xy, select(uv_dy, uv1_dy, m_uv1) * st.xy).xy;
             value = select(value * (1.0 + fx.mask_intensity * (m - 1.0)), value + fx.mask_intensity * m, (emission_flags & EMISSION_MASK_ADD) != 0u);
         }
         if variant_has(VARIANT_MASK2, (*surf).mask2.x >= 0.0) {
             let st = (*surf).mask2_st;
-            let uv_m = uv * st.xy + st.zw + t20 * (*surf).mask2.zw * st.xy;
-            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask2.x + 0.5), uv_dx * st.xy, uv_dy * st.xy).xy;
+            let m_uv1 = (emission_flags & EMISSION_MASK2_UV1) != 0u;
+            let uv_m = select(uv, in.uv1, m_uv1) * st.xy + st.zw + t20 * (*surf).mask2.zw * st.xy;
+            let m = textureSampleGrad(surface_tex, repeat_smp, uv_m, i32((*surf).mask2.x + 0.5), select(uv_dx, uv1_dx, m_uv1) * st.xy, select(uv_dy, uv1_dy, m_uv1) * st.xy).xy;
             value = select(value * (1.0 + fx.mask2_intensity * (m - 1.0)), value + fx.mask2_intensity * m, (emission_flags & EMISSION_MASK2_ADD) != 0u);
         }
         value *= fx.emission_brightness;
@@ -651,8 +658,9 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         color *= detail_after;
     }
     if variant_has(VARIANT_DIRT, (*surf).dirt.x >= 0.0) {
-        let uv = in.uv0 * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
-        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), uv0_dx * (*surf).dirt_st.xy, uv0_dy * (*surf).dirt_st.xy).r;
+        let d_uv1 = (*surf).dirt.z > 0.5;
+        let uv = select(in.uv0, in.uv1, d_uv1) * (*surf).dirt_st.xy + (*surf).dirt_st.zw;
+        let dirt = textureSampleGrad(surface_tex, repeat_smp, uv, i32((*surf).dirt.x + 0.5), select(uv0_dx, uv1_dx, d_uv1) * (*surf).dirt_st.xy, select(uv0_dy, uv1_dy, d_uv1) * (*surf).dirt_st.xy).r;
         color *= 1.0 + (*surf).dirt.y * (dirt - 1.0);
     }
 

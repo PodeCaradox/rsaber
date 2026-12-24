@@ -3,6 +3,8 @@ pub use graph::*;
 
 pub mod burnmark;
 
+pub mod fade;
+
 pub mod fog;
 
 pub mod model;

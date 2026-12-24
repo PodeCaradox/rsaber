@@ -1,0 +1,179 @@
+import { Const } from "Const.slint";
+import { UiFx } from "UiFx.slint";
+import { BsModal } from "BsModal.slint";
+
+// Confirmation like Beat Saber's modal dialog (DisconnectPrompt/DisconnectPromptModal, a
+// HMUI.ModalView without a panel of its own, the view below is dimmed), 10 px per UI unit:
+// - Wrapper 44 units wide, in the middle, a VerticalLayoutGroup: header 8, space 6, message, space
+//   6, buttons 10 units.
+// - Header: BG (RoundRect10, skew 0.18, white, alpha 0.2 to 0 from left to right) with 5 units of
+//   padding, title 6 units, italic, upper case.
+// - Message: 4 units, italic, centered.
+// - Buttons (spacing 2, height 8, content padding 6, text 4 units, italic, upper case, alpha
+//   0.75): "yes" with BG #00000080 and an underline (white, alpha 0.5), "no" with the gradient
+//   (0, 0.75, 1) to (0, 0.38, 0.5) from top to bottom.
+
+global LocalConst {
+    out property<length> unit: 10px;
+    out property<float> skew: 0.18;
+}
+
+component SkewRect {
+    in property<brush> fill;
+
+    path := Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        fill: root.fill;
+        stroke-width: 0px;
+
+        MoveTo { x: LocalConst.skew * path.viewbox-height; y: 0; }
+        LineTo { x: path.viewbox-width; y: 0; }
+        LineTo { x: path.viewbox-width - LocalConst.skew * path.viewbox-height; y: path.viewbox-height; }
+        LineTo { x: 0; y: path.viewbox-height; }
+        Close {}
+    }
+}
+
+component DialogButton {
+    in property<string> text;
+    in property<bool> primary;
+
+    callback clicked();
+
+    width: label.preferred-width + 12 * LocalConst.unit;
+    height: 8 * LocalConst.unit;
+
+    SkewRect {
+        fill: root.primary
+            ? (touch.has-hover ? @linear-gradient(180deg, #4cc6ff 0%, #4cc6ff 100%) : @linear-gradient(180deg, #00c0ff 0%, #006080 100%))
+            : (touch.has-hover ? @linear-gradient(180deg, #ffffff33 0%, #ffffff33 100%) : @linear-gradient(180deg, #00000080 0%, #00000080 100%));
+    }
+
+    if (!root.primary) : Rectangle {
+        x: 0;
+        y: parent.height - 2px;
+        width: parent.width - LocalConst.skew * parent.height;
+        height: 2px;
+        background: #ffffff80;
+    }
+
+    label := Text {
+        text: root.text;
+        color: touch.has-hover ? #ffffff : #ffffffbf;
+        font-family: Const.bs-font-slanted;
+        font-size: 4 * LocalConst.unit;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        changed has-hover => { if (self.has-hover && self.enabled) { UiFx.hover(); } }
+
+        clicked => {
+            UiFx.click();
+            root.clicked();
+        }
+    }
+}
+
+// Covers its parent, shown by `shown`.
+export component BsDialog {
+    in property<bool> shown: false;
+    in property<string> title;
+    in property<string> message;
+    in property<string> yes-text; // Empty: no button.
+    in property<string> no-text;
+    out property<float> parent-alpha: root.p > 0 ? BsModal.parent-alpha(root.shown, root.p) : 1; // Of the view below.
+
+    callback yes();
+    callback no();
+
+    property<string> last-message; // Stays during the dismiss animation.
+    property<float> p: root.shown ? 1 : 0;
+    animate p { duration: root.shown ? BsModal.present-duration : BsModal.dismiss-duration; }
+
+    changed message => {
+        if (root.message != "") {
+            root.last-message = root.message;
+        }
+    }
+
+    init => {
+        root.last-message = root.message;
+    }
+
+    if (root.p > 0) : Rectangle {
+        width: 100%;
+        height: 100%;
+        opacity: BsModal.alpha(root.shown, root.p);
+        transform-scale-x: BsModal.scale-x(root.shown, root.p);
+        transform-scale-y: BsModal.scale-y(root.shown, root.p);
+
+        TouchArea {} // Blocker.
+
+        wrapper := VerticalLayout {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 44 * LocalConst.unit;
+            height: self.preferred-height;
+            spacing: 6 * LocalConst.unit;
+
+            Rectangle {
+                height: 8 * LocalConst.unit;
+
+                Rectangle {
+                    width: title-text.preferred-width + 10 * LocalConst.unit;
+                    height: 100%;
+
+                    SkewRect {
+                        fill: @linear-gradient(90deg, #ffffff33 0%, #ffffff00 100%);
+                    }
+
+                    title-text := Text {
+                        text: root.title;
+                        color: #ffffff;
+                        font-family: Const.bs-font-slanted;
+                        font-size: 6 * LocalConst.unit;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: root.last-message;
+                color: #ffffff;
+                font-family: Const.bs-font-slanted;
+                font-size: 4 * LocalConst.unit;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 10 * LocalConst.unit;
+
+                HorizontalLayout {
+                    x: (parent.width - self.width) / 2;
+                    y: 1 * LocalConst.unit;
+                    width: self.preferred-width;
+                    height: 8 * LocalConst.unit;
+                    spacing: 2 * LocalConst.unit;
+
+                    if (root.yes-text != "") : DialogButton {
+                        text: root.yes-text;
+                        clicked => { root.yes(); }
+                    }
+
+                    if (root.no-text != "") : DialogButton {
+                        text: root.no-text;
+                        primary: true;
+                        clicked => { root.no(); }
+                    }
+                }
+            }
+        }
+    }
+}
