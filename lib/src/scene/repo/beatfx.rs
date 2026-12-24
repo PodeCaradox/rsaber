@@ -12,7 +12,8 @@
 //   and a sprite (GradientStripe, 28x140 px at 128 px/m, SpriteV scale (1, 3, 1), 0.029 m up,
 //   material BeatEffect: additive, _AlphaMultiplier 0.2) with the alpha _transparencyCurve(t) and
 //   the scale (_spriteXScaleCurve(t), _spriteYScaleCurve(t)).
-// - BeatLineManager.HandleNoteWasSpawned: every spawned note adds a highlight at its time to the
+// - BeatLineManager (only bound by GameplayCoreInstaller for maps with rotation events, 90 and 360
+//   degrees: the other modes have no beat lines). HandleNoteWasSpawned: every spawned note adds a highlight at its time to the
 //   beat line at its beat position (the middle of its jump): x of the note, 0.05 m above the floor
 //   (_linesYPosition), along the track (TubeBloomPrePassLight 500 m long, 0.02 m wide, centered).
 //   Notes at the same position share a line.
@@ -182,7 +183,7 @@ fn track_rot() -> Quaternion<f32> {
 
 impl BeatFx {
     // short: ShortBeatEffect (EnvironmentSizeData.ceilingType 1).
-    pub fn new(model_reg: &mut ModelRegistry, mut notes: Vec<BeatNote>, hide_spawn_effect: bool, short: bool) -> Self {
+    pub fn new(model_reg: &mut ModelRegistry, mut notes: Vec<BeatNote>, hide_spawn_effect: bool, short: bool, beat_lines: bool) -> Self {
         notes.sort_by(|a, b| a.time.total_cmp(&b.time));
         let mut spawn_order: Vec<usize> = (0..notes.len()).collect();
         spawn_order.sort_by(|a, b| notes[*a].spawn_time.total_cmp(&notes[*b].spawn_time));
@@ -198,7 +199,7 @@ impl BeatFx {
             Effect { light, sprite, start_opt: None, color: [0.0; 3], pos: Vector3::new(0.0, 0.0, 0.0) }
         }).collect();
 
-        let lines = (0..MAX_LINES).map(|_| {
+        let lines = (0..if beat_lines { MAX_LINES } else { 0 }).map(|_| {
             let tube = model_reg.create(TubeLightParam::new());
             let radius = LINE_WIDTH * 0.5 * LINE_BAKED_GLOW_SCALE;
             tube.set_glow_param([0.5, 1.0, 0.0, 0.01]);

@@ -1033,8 +1033,13 @@ impl NjsTimeline {
 
     // Lowest relative note jump speed of the map (0 without slower events), Beat Saber spawns the
     // objects early enough for it (VariableMovementDataProvider.Init).
-    pub fn min_relative(&self) -> f32 {
-        self.events.iter().map(|(_, value, _)| *value).fold(0.0, f32::min)
+    // Events after the last object don't count, an eased change towards them up to its time
+    // (BeatmapObjectSpawnControllerHelpers.GetMinRelativeNoteJumpSpeedUntilLastBeatmapObject).
+    pub fn min_relative(&self, last_object_ts: f32) -> f32 {
+        let count = self.events.partition_point(|(ts, _, _)| *ts <= last_object_ts);
+        let min = self.events[..count].iter().map(|(_, value, _)| *value).fold(0.0, f32::min);
+
+        if count > 0 { min.min(self.get(last_object_ts)) } else { min }
     }
 
     // Relative note jump speed at the song time: the value of the last event, eased to the
@@ -1136,7 +1141,6 @@ impl Beatmap {
             chain.tail_x = 3.0 - chain.tail_x;
             chain.note_type = mirror_type(chain.note_type);
             chain.cut_dir = mirror_dir(chain.cut_dir);
-            chain.angle_offset = -chain.angle_offset;
         }
 
         for slider in self.sliders.iter_mut() {
@@ -1446,7 +1450,6 @@ pub struct Chain {
     pub y: f32,
     pub note_type: NoteType,
     pub cut_dir: NoteCutDir,
-    pub angle_offset: f32, // [deg], see Note::get_angle_offset().
     pub tail_bpm_pos: f32,
     pub tail_x: f32,
     pub tail_y: f32,
@@ -1958,7 +1961,7 @@ impl Beatmap_V3 {
 
         let bpm_events = self.bpm_events.iter().filter_map(|raw_event| Some((json_f32(raw_event, "b").unwrap_or(0.0), json_f32(raw_event, "m")?))).collect();
 
-        let chains = parse_v3_chains(&self.chains, &notes);
+        let chains = parse_v3_chains(&self.chains);
         let sliders = parse_v3_sliders(&self.sliders, &notes);
 
         let box_value = serde_json::json!({
@@ -2115,7 +2118,7 @@ impl Beatmap_V4 {
         }
 
         let chains = parse_v4_chains(&self.chains, &self.chain_datas, &self.note_datas);
-        let sliders = parse_v4_sliders(&self.sliders, &self.slider_datas, &self.note_datas);
+        let sliders = parse_v4_sliders(&self.sliders, &self.slider_datas, &self.note_datas, &notes);
 
         for raw_obstacle in lenient_vec(self.obstacles) {
             if let Some(raw_obstacle_data) = v4_data(&self.obstacle_datas, raw_obstacle.data_index) { 
@@ -2404,18 +2407,19 @@ fn parse_tail_pos(raw_x: i32, raw_y: i32) -> Option<(f32, f32)> {
     Some(convert_pos(raw_x, raw_y)) // Outside of the grid like the color notes.
 }
 
-// Angle offset of the color note at the position (map version 3 has none for chains and arcs,
-// they are attached to the color notes).
-fn find_angle_offset(notes: &[Note], bpm_pos: f32, x: f32, y: f32, note_type: NoteType) -> f32 {
+// Angle offset of an arc end: the one of the note at the position, of any color, 0 for notes
+// without direction (Beat Saber: NoteData.GetCutDirectionAngleOffsetForSlider, the maps have none for
+// the arcs).
+fn find_angle_offset(notes: &[Note], bpm_pos: f32, x: f32, y: f32) -> f32 {
     notes.iter()
-        .find(|note| (note.bpm_pos - bpm_pos).abs() < 1.0e-3 && note.x == x && note.y == y && note.note_type == note_type)
-        .map_or(0.0, |note| note.angle_offset)
+        .rfind(|note| (note.bpm_pos - bpm_pos).abs() < 1.0e-3 && note.x == x && note.y == y)
+        .map_or(0.0, |note| if note.cut_dir == NoteCutDir::Any { 0.0 } else { note.angle_offset })
 }
 
 const MAX_CHAIN_SLICES: i32 = 256;
 
 // Map version 3: burstSliders (b, x, y, c, d, tb, tx, ty, sc, s).
-fn parse_v3_chains(raw_chains: &[Value], notes: &[Note]) -> Vec<Chain> {
+fn parse_v3_chains(raw_chains: &[Value]) -> Vec<Chain> {
     raw_chains.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
         let bpm_pos = json_f32_or(raw, "b", 0.0);
         let tail_bpm_pos = json_f32_or(raw, "tb", 0.0);
@@ -2429,7 +2433,6 @@ fn parse_v3_chains(raw_chains: &[Value], notes: &[Note]) -> Vec<Chain> {
             y,
             note_type,
             cut_dir,
-            angle_offset: find_angle_offset(notes, bpm_pos, x, y, note_type),
             tail_bpm_pos,
             tail_x,
             tail_y,
@@ -2472,13 +2475,13 @@ fn parse_v3_sliders(raw_sliders: &[Value], notes: &[Note]) -> Vec<Slider> {
             y,
             note_type,
             cut_dir,
-            angle_offset: find_angle_offset(notes, bpm_pos, x, y, note_type),
+            angle_offset: find_angle_offset(notes, bpm_pos, x, y),
             mult: json_f32_or(raw, "mu", 0.0),
             tail_bpm_pos,
             tail_x,
             tail_y,
             tail_cut_dir,
-            tail_angle_offset: find_angle_offset(notes, tail_bpm_pos, tail_x, tail_y, note_type),
+            tail_angle_offset: find_angle_offset(notes, tail_bpm_pos, tail_x, tail_y),
             tail_mult: json_f32_or(raw, "tmu", 0.0),
             mid_anchor: parse_mid_anchor(json_i32_or_0(raw, "m")),
         })
@@ -2505,7 +2508,6 @@ fn parse_v4_chains(raw_chains: &[Value], raw_chain_datas: &[Value], note_datas: 
             y,
             note_type,
             cut_dir: head.cut_dir,
-            angle_offset: if head.angle_offset.is_finite() { head.angle_offset } else { 0.0 },
             tail_bpm_pos,
             tail_x,
             tail_y,
@@ -2517,7 +2519,7 @@ fn parse_v4_chains(raw_chains: &[Value], raw_chain_datas: &[Value], note_datas: 
 
 // Map version 4: arcs (hb, tb, hi/ti: index of the head/tail in colorNotesData, ai: index in
 // arcsData) and arcsData (m, tm: control point multipliers, a: mid anchor mode).
-fn parse_v4_sliders(raw_sliders: &[Value], raw_slider_datas: &[Value], note_datas: &[Lenient<Beatmap_V4_NoteData>]) -> Vec<Slider> {
+fn parse_v4_sliders(raw_sliders: &[Value], raw_slider_datas: &[Value], note_datas: &[Lenient<Beatmap_V4_NoteData>], notes: &[Note]) -> Vec<Slider> {
     let null = Value::Null; // Missing data: default values.
 
     raw_sliders.iter().filter(|raw| raw.is_object()).filter_map(|raw| {
@@ -2529,7 +2531,6 @@ fn parse_v4_sliders(raw_sliders: &[Value], raw_slider_datas: &[Value], note_data
 
         let (x, y, note_type) = parse_note(head.x, head.y, head.note_type).ok()?;
         let (tail_x, tail_y) = parse_tail_pos(tail.x, tail.y)?;
-        let finite_or_0 = |v: f32| if v.is_finite() { v } else { 0.0 };
 
         (tail_bpm_pos >= bpm_pos).then(|| Slider {
             bpm_pos,
@@ -2537,13 +2538,13 @@ fn parse_v4_sliders(raw_sliders: &[Value], raw_slider_datas: &[Value], note_data
             y,
             note_type,
             cut_dir: head.cut_dir,
-            angle_offset: finite_or_0(head.angle_offset),
+            angle_offset: find_angle_offset(notes, bpm_pos, x, y),
             mult: json_f32_or(data, "m", 0.0),
             tail_bpm_pos,
             tail_x,
             tail_y,
             tail_cut_dir: tail.cut_dir,
-            tail_angle_offset: finite_or_0(tail.angle_offset),
+            tail_angle_offset: find_angle_offset(notes, tail_bpm_pos, tail_x, tail_y),
             tail_mult: json_f32_or(data, "tm", 0.0),
             mid_anchor: parse_mid_anchor(json_i32_or_0(data, "a")),
         })
@@ -2906,5 +2907,27 @@ mod rotation_event_tests {
         let raw: Vec<Value> = serde_json::from_str(r#"[{"b": 1.0, "i": 1}, {"b": 2.0, "i": 5}]"#).unwrap();
         let datas: Vec<Value> = serde_json::from_str(r#"[{"t": 0, "r": 45.0}, {"t": 1, "r": -15.0}]"#).unwrap();
         assert_eq!(parse_v4_rotation_events(&raw, &datas), vec![RotationEvent { bpm_pos: 1.0, early: false, rotation: -15.0 }]);
+    }
+}
+
+#[cfg(test)]
+mod note_rule_tests {
+    use super::*;
+
+    #[test]
+    fn min_relative_njs_until_the_last_object() {
+        let timeline = NjsTimeline { events: Box::from([(10.0, -2.0, 0), (20.0, -8.0, 1), (30.0, -9.0, 0)]) };
+        // After all events, in the eased change (half way from -2 to -8), before the first event.
+        assert_eq!(timeline.min_relative(40.0), -9.0);
+        assert!((timeline.min_relative(15.0) - -5.0).abs() < 1.0e-5);
+        assert_eq!(timeline.min_relative(5.0), 0.0);
+    }
+
+    #[test]
+    fn arc_angle_offset_of_the_note() {
+        let note = |cut_dir: NoteCutDir| Note::new(4.0, 0.0, 1.0, NoteType::Left, cut_dir, None, None, None).with_angle_offset(20.0);
+        assert_eq!(find_angle_offset(&[note(NoteCutDir::Up)], 4.0, 0.0, 1.0), 20.0);
+        assert_eq!(find_angle_offset(&[note(NoteCutDir::Any)], 4.0, 0.0, 1.0), 0.0);
+        assert_eq!(find_angle_offset(&[note(NoteCutDir::Up)], 5.0, 0.0, 1.0), 0.0);
     }
 }

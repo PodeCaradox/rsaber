@@ -156,9 +156,6 @@ pub const HAPTIC_RUMBLE: (f32, f32) = (0.01, 0.75);
 pub const HAPTIC_CHAIN_LINK: (f32, f32) = (0.13, 1.0);
 pub const HAPTIC_ARC: (f32, f32) = (0.01, 0.75);
 
-// Beat Saber: NoteCutSoundEffectManager._audioSamplesBeatAlignOffset
-pub const HIT_SOUND_BEAT_OFFSET: f32 = 0.185; // [s]
-
 const MOVEMENT_SAMPLES: usize = 500;
 const SWING_RATING_TIME: f32 = 0.4; // [s]
 
@@ -876,8 +873,18 @@ enum ElementState {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementKind {
+    GoodCut,
+    BadCut,
+    Miss,
+    Bomb, // Cut
+    BombMissed,
+}
+
 // Beat Saber: ScoringElement (GoodCutScoringElement, BadCutScoringElement, MissScoringElement).
 struct ScoringElement {
+    kind: ElementKind,
     id: Option<u32>, // Good cuts (flying score).
     note_time: f32,
     order: u32, // Beat Saber: ScoringElement.executionOrder (elements with the same note time).
@@ -913,6 +920,7 @@ pub struct Scoring {
     pub max_score: u32, // Immediate maximum multiplied score.
     pub combo: u32,
     pub max_combo: u32,
+    pub combo_broken: bool, // Beat Saber: ComboController.comboBreakingEventHappenedEvent
     pub multiplier: u32,
     counter: MultiplierCounter,
     max_counter: MultiplierCounter,
@@ -940,6 +948,7 @@ impl Scoring {
             max_score: 0,
             combo: 0,
             max_combo: 0,
+            combo_broken: false,
             multiplier: 1,
             counter: MultiplierCounter::new(),
             max_counter: MultiplierCounter::new(),
@@ -1049,6 +1058,7 @@ impl Scoring {
 
     fn break_combo(&mut self) {
         self.combo = 0;
+        self.combo_broken = true;
     }
 
     // Good cut: the swing rating continues with the next blade samples. Returns the id of
@@ -1056,7 +1066,6 @@ impl Scoring {
     // the score is final.
     #[expect(clippy::too_many_arguments)]
     pub fn good_cut(&mut self, saber: usize, movement: &SaberMovement, note_pos: &V3, note_rot: &Quaternion<f32>, center_dist: f32, time: f32, note_time: f32, def: &ScoreDef) -> (u32, u32) {
-        self.good_cuts += 1;
         self.combo += 1;
         self.max_combo = self.max_combo.max(self.combo);
         self.add_energy_change(if def.link { ENERGY_LINK_GOOD_CUT } else { ENERGY_GOOD_CUT });
@@ -1083,6 +1092,7 @@ impl Scoring {
         };
 
         self.add_element(ScoringElement {
+            kind: ElementKind::GoodCut,
             id: Some(id),
             note_time,
             order: def.execution_order(),
@@ -1098,8 +1108,9 @@ impl Scoring {
         (id, score)
     }
 
-    fn add_failed_element(&mut self, def: &ScoreDef, note_time: f32) {
+    fn add_failed_element(&mut self, kind: ElementKind, def: &ScoreDef, note_time: f32) {
         self.add_element(ScoringElement {
+            kind,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1115,28 +1126,26 @@ impl Scoring {
 
     // Bad cut: wrong saber, wrong direction or too slow (Beat Saber: BadCutScoringElement).
     pub fn bad_cut_def(&mut self, def: &ScoreDef, note_time: f32) {
-        self.bad_cuts += 1;
         self.break_combo();
         self.add_energy_change(if def.link { ENERGY_LINK_BAD_CUT } else { ENERGY_BAD_CUT });
-        self.add_failed_element(def, note_time);
+        self.add_failed_element(ElementKind::BadCut, def, note_time);
     }
 
     // Beat Saber: MissScoringElement.
     pub fn miss_def(&mut self, def: &ScoreDef, note_time: f32) {
-        self.misses += 1;
         self.break_combo();
         self.add_energy_change(if def.link { ENERGY_LINK_MISS } else { ENERGY_MISS });
-        self.add_failed_element(def, note_time);
+        self.add_failed_element(ElementKind::Miss, def, note_time);
     }
 
     // A bomb was cut (Beat Saber: scoring type NoScore, multiplier event negative, no maximum
     // score, energy -0.15).
     pub fn bomb(&mut self, note_time: f32) {
-        self.bomb_hits += 1;
         self.break_combo();
         self.add_energy_change(ENERGY_BOMB);
 
         self.add_element(ScoringElement {
+            kind: ElementKind::Bomb,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1154,6 +1163,7 @@ impl Scoring {
     // break, no energy).
     pub fn bomb_missed(&mut self, note_time: f32) {
         self.add_element(ScoringElement {
+            kind: ElementKind::BombMissed,
             id: None,
             note_time,
             order: ORDER_FAILED,
@@ -1264,6 +1274,16 @@ impl Scoring {
             if !element.is_finished() {
                 i += 1;
                 continue;
+            }
+
+            // The results count the finished elements (BeatmapObjectExecutionRatingsRecorder.
+            // HandleScoringForNoteDidFinish).
+            match element.kind {
+                ElementKind::GoodCut => self.good_cuts += 1,
+                ElementKind::BadCut => self.bad_cuts += 1,
+                ElementKind::Miss => self.misses += 1,
+                ElementKind::Bomb => self.bomb_hits += 1,
+                ElementKind::BombMissed => (),
             }
 
             if element.max_cut_score > 0 {
@@ -2063,6 +2083,10 @@ mod tests {
         // A cut bomb or the head in a wall: no full combo (BombExecutionRating,
         // ObstacleExecutionRating).
         scoring.bomb(2.0);
+        assert!(scoring.combo_broken); // HUD: at once, the results count finished elements.
+        assert_eq!((scoring.good_cuts, scoring.bomb_hits), (1, 0));
+        scoring.update(0.0, 2.0);
+        assert_eq!(scoring.bomb_hits, 1);
         assert!(!scoring.is_full_combo(false));
 
         let mut scoring = Scoring::new();
