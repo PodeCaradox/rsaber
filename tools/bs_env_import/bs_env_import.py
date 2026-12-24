@@ -5223,8 +5223,10 @@ def export_logo_flicker(scene, static_tube_ids, logo_sprites):
 
 
 def _in_logo(node):
+    """Sprites of the menu without a light: the logo and the feet icon at the place of the player
+    (PlayersPlace/MenuFeet; its version texts aren't imported)."""
     while node is not None:
-        if node.name == "Logo":
+        if node.name in ("Logo", "MenuFeet"):
             return True
         node = node.parent
     return False
@@ -5241,7 +5243,8 @@ def _sprite_blend(scene, sr):
     floats = mat_props(mat, "m_Floats")
     blend = "add" if floats.get("_BlendDstFactor", 10.0) == 1.0 else "premul"
     boost = None
-    if "_WHITEBOOSTTYPE_ALWAYS" in material_keywords(mat):
+    # _WHITEBOOSTTYPE_MAINEFFECT (BakedGlowSprite of the MenuFeet): also without post-processing.
+    if material_keywords(mat) & {"_WHITEBOOSTTYPE_ALWAYS", "_WHITEBOOSTTYPE_MAINEFFECT"}:
         boost = [round(floats.get("_BaseColorBoost", 1.0), 5), round(floats.get("_BaseColorBoostThreshold", 0.1), 5)]
     return blend, boost
 
