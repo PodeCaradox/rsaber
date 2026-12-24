@@ -318,12 +318,13 @@ impl InstGridBuf {
     }
 }
 
-const INST_WINDOW_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+const INST_WINDOW_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
     12 => Uint32x2, // bind_id
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
     11 => Float32, // curve_radius (0: flat)
+    10 => Float32, // fog_background (0 or 1)
 ];
 
 pub struct InstWindow {
@@ -382,16 +383,19 @@ pub struct InstWindowBuf {
     bind_id: [u32; 2],
     model_buf: ModelBuf,
     curve_radius: f32,
+    fog_background: f32,
 }
 
 impl InstWindowBuf {
     // curve_radius: radius (m) of the cylinder the window is bent on (like Beat Saber's
     // CurvedCanvasSettings), the edges bend toward the viewer; 0 for a flat window.
-    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, curve_radius: f32) -> Self {
+    // fog_background: the black background of the window shows the bloom fog (see p_window.wgsl).
+    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, curve_radius: f32, fog_background: bool) -> Self {
         Self {
             bind_id: [sampler_id.0, texture_id.0],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
             curve_radius,
+            fog_background: if fog_background { 1.0 } else { 0.0 },
         }
     }
 }

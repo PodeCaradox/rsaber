@@ -717,6 +717,7 @@ impl Menu {
         {
             let r = SCREEN_CURVE_RADIUS - 0.02;
             vkbd_window.set_curve_radius(r);
+            vkbd_window.set_fog_background(true);
             vkbd_window.set_pos(&Vector3::new(0.0, SCREEN_DIST - SCREEN_CURVE_RADIUS + r, SCREEN_HEIGHT));
             vkbd_window.set_rot(&Quaternion::from_angle_z(Rad(0.0)));
         }

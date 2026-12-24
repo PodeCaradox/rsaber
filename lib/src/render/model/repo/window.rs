@@ -94,6 +94,7 @@ struct Inner {
     pos: Vector3<f32>,
     rot: Quaternion<f32>,
     curve_radius: f32,
+    fog_background: bool,
     shown_opt: Option<std::time::Instant>, // Start of the present transition (set_visible_animated).
     hidden_opt: Option<std::time::Instant>, // Start of the dismiss transition (set_visible_animated).
 }
@@ -148,6 +149,7 @@ impl Window {
                 pos: Vector3::zero(),
                 rot: Quaternion::one(),
                 curve_radius: 0.0,
+                fog_background: false,
                 shown_opt: None,
                 hidden_opt: None,
             }),
@@ -208,6 +210,12 @@ impl Window {
     // edges come toward the viewer. 0: flat.
     pub fn set_curve_radius(&self, radius: f32) {
         self.inner.borrow_mut().curve_radius = radius.max(0.0);
+    }
+
+    // The black background of the window shows the bloom fog behind it (Beat Saber: the UI material
+    // UIFogBG, e.g. of the keyboard).
+    pub fn set_fog_background(&self, fog_background: bool) {
+        self.inner.borrow_mut().fog_background = fog_background;
     }
 
     pub fn intersect(&self, pose: &dyn ScenePose) -> Option<(f32, f32, f32)> { // TODO: introduce struct for return type?
@@ -341,7 +349,7 @@ impl Model for Window {
             (None, None) => (inner.opacity, inner.pos),
         };
 
-        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, opacity, inner.scale.1), &inner.rot, &pos, inner.curve_radius)
+        InstWindowBuf::fill(self.sampler_id, self.texture_id, &Vector3::new(inner.scale.0, opacity, inner.scale.1), &inner.rot, &pos, inner.curve_radius, inner.fog_background)
     }
 }
 
