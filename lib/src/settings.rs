@@ -187,9 +187,15 @@ pub struct Settings {
     pub color_scheme: String, // "user0".."user3" or the name of an environment (its default colors)
     pub user_color_schemes: [UserColorScheme; USER_COLOR_SCHEMES],
     pub bloom: bool, // Cheap bloom (glow of the bright lights over the image).
-    // Beat Saber "Rauch" (QualitySettings smokeGraphics, on in the PC presets kStandalone, off in
-    // kStandaloneMobileGPU): the smoke of the menu (BigSmokePS).
+    // Beat Saber "Rauch" (QualitySettings smokeGraphics, on in the PC preset kStandalone, off in
+    // kStandaloneMobileGPU, the preset for the Steam Frame): the smoke of the menu (BigSmokePS).
+    // New name in the file: the old default was on, but the texture was never loaded.
+    #[serde(rename = "smoke_graphics")]
     pub smoke: bool,
+    // Beat Saber "Spiegel" (QualitySettings.mirror): off or low (default of kStandaloneMobileGPU, the
+    // preset for the Steam Frame): the floor mirror shows the notes and bombs. Medium and high
+    // render the scene a second time and are not available.
+    pub mirror: bool,
     // Beat Saber "Kantenglättung" (QualitySettings.antiAliasingLevel): MSAA samples 1 (off), 2,
     // 4. Default like Beat Saber on standalone headsets with a mobile GPU (SettingPresets
     // kStandaloneMobileGPU, kQuest3: 4). Takes effect after a restart.
@@ -299,7 +305,8 @@ impl Default for Settings {
             // Beat Saber on the Steam Frame draws no glow over the notes (their colors stay
             // pure in the reference screenshots), so the extra bloom overlay is off.
             bloom: false,
-            smoke: true,
+            smoke: false,
+            mirror: true,
             antialiasing: 4,
             render_scale: 1.0,
             split_scene_profile: false,

@@ -1304,6 +1304,10 @@ def apply_scene_conditions(scene):
     - ConditionalActivation: SetActive(_activateOnFalse ? !value : value),
     - ConditionalMove: localPosition += _offset if (_activateOnFalse == 0) == value,
     - ConditionalMaterialSwitcher: the renderer gets _material1 if value, else _material0,
+    - Mirror: the renderer gets _noMirrorMaterial. Beat Saber uses it with the mirror settings off
+      and low, low is the preset of the PC version for mobile GPUs (kStandaloneMobileGPU, chosen
+      for Qualcomm Adreno like in the Steam Frame), the material in the scene is only the one
+      which the editor saved last (sometimes the mirror, sometimes not),
     - CopyPosition (static source): position = source.position (CopyPositionUpdater, every frame;
       a source moved at runtime is not followed)."""
     changed = False
@@ -1339,6 +1343,16 @@ def apply_scene_conditions(scene):
                     continue  # The material pointer is relative to the component's file.
                 renderer["m_Materials"][0] = mat
                 changed = True
+            elif name == "Mirror":
+                renderer = comp["__file"].deref(comp.get("_renderer"))
+                mat = comp.get("_noMirrorMaterial")
+                if not comp.get("m_Enabled", 1) or renderer is None or mat is None or comp["__file"].deref(mat) is None:
+                    continue
+                if comp["__file"] is not renderer["__file"] or not renderer.get("m_Materials"):
+                    continue
+                if renderer["m_Materials"][0] != mat:
+                    renderer["m_Materials"][0] = mat
+                    changed = True
             elif name == "CopyPosition":
                 src = scene.node_of_pptr(comp, comp.get("source"))
                 if src is None or node.parent is None:
@@ -4053,6 +4067,45 @@ def export_sky(scene):
     return None
 
 
+def export_fake_mirror(scene):
+    """Mirror setting "low" of Beat Saber (FakeMirrorObjectsInstaller, FakeMirrorSettings): the
+    notes, bombs and walls are drawn a second time below the floor and shine through the floor
+    mirror (additive floor material). They are only drawn where the stencil is set by the
+    SetDepthOnly meshes (DisableWhenMirrorIsEnabled): rects [x0, y0, x1, y1, height]."""
+    settings = None
+    installer = False
+    rects = []
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        comps = dict((name, comp) for name, comp in node.comps)
+        installer |= "FakeMirrorObjectsInstaller" in comps
+        settings = comps.get("FakeMirrorSettings", settings)
+        if "DisableWhenMirrorIsEnabled" not in comps:
+            continue
+        mf = comps.get(CLASS_MESHFILTER)
+        mesh = mf["__file"].deref(mf.get("m_Mesh")) if mf is not None else None
+        if mesh is None:
+            continue
+        c, e = vec3(mesh["m_LocalAABB"]["m_Center"]), vec3(mesh["m_LocalAABB"]["m_Extent"])
+        pts = []
+        for i in range(8):
+            v = [(c[k] + (e[k] if i >> k & 1 else -e[k])) * node.scale[k] for k in range(3)]
+            pts.append(to_rs_v([a + b for a, b in zip(qrot(node.rot, v), node.pos)]))
+        rects.append([min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts), max(p[2] for p in pts)])
+    if not installer or settings is None or not rects:
+        return None
+    entry = {
+        "transparency": round(settings.get("_fakeMirrorTransparency", 0.1), 5),
+        "rects": rects,
+    }
+    if settings.get("_useVertexDistortion", 0):
+        # Noise scale, strength, scale of the distance; direction (rsaber axes).
+        entry["distortion"] = [round(settings.get(k, d), 5) for k, d in (("_vertexDistortionNoiseScale", 1.5), ("_vertexDistortionStrength", 0.08), ("_vertexDistortionZposMultiplier", 0.1))]
+        entry["distortion_dir"] = to_rs_v(vec3(settings["_vertexDistortionDirectionality"]))
+    return entry
+
+
 def export_dir_lights(scene):
     """Beat Saber's directional lights (max. 5, see LightManager), colored by light ids."""
     res = []
@@ -5043,6 +5096,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     if lookup is not None:
         pack["lookup"] = lookup
     if not menu:
+        fake_mirror = export_fake_mirror(scene)
+        if fake_mirror is not None:
+            pack["fake_mirror"] = fake_mirror
         song_audio = export_song_audio(scene, env, bs_dir, pack_dir)
         if song_audio is not None:
             pack["song_audio"] = song_audio
@@ -6511,6 +6567,8 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
       (Custom/SimpleLit, occlusion = 1 - _OcclusionIntensity + _OcclusionIntensity * dirt).
     - menu_smoke.tex: _MainTex (SmokeParticle, R8) of the BigSmokeParticle material of
       MenuEnvironmentCore/BigSmokePS (Custom/CustomParticles with _ALPHACHANNEL_RED: alpha = red).
+    - move_back.tex: _MainTex (MoveBack, alpha) of the MoveBackWall material (wall in front of the
+      player in the game).
     Personal use only, never commit them."""
     try:
         from PIL import Image
@@ -6521,7 +6579,7 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
     for path in shared_bundles + sorted(glob.glob(os.path.join(bundle_dir, "maincore_assets_all_*.bundle"))) + sorted(glob.glob(os.path.join(bundle_dir, "maincore_scenes_all_*.bundle"))):
         env.load_bundle(path)
 
-    ring_mat = floor_mat = smoke_mat = None
+    ring_mat = floor_mat = smoke_mat = wall_mat = None
     for sf in env.files.values():
         for path_id, o in sf.objects.items():
             if o.class_id != CLASS_GAMEOBJECT:
@@ -6537,12 +6595,14 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
                 mat = _renderer_material(go)
                 if mat is not None and mat.get("m_Name") == "MenuFloor":
                     floor_mat = mat
+            elif wall_mat is None and name == "MoveBackWall":
+                wall_mat = _renderer_material(go)
             elif smoke_mat is None and name == "BigSmokePS":
                 for c in go["m_Component"]:
                     psr = go["__file"].deref(c["component"])
                     if psr is not None and psr["__class_id"] == CLASS_PARTICLESYSTEMRENDERER and psr.get("m_Materials"):
                         smoke_mat = psr["__file"].deref(psr["m_Materials"][0])
-        if ring_mat is not None and floor_mat is not None and smoke_mat is not None:
+        if ring_mat is not None and floor_mat is not None and smoke_mat is not None and wall_mat is not None:
             break
 
     model_dir = os.path.join(out_dir, "models")
@@ -6577,6 +6637,12 @@ def export_menu_textures(shared_bundles, bundle_dir, out_dir):
     if img is not None:
         _write_tex_r8(os.path.join(model_dir, "menu_smoke.tex"), img.width, img.height, img.split()[0].tobytes())
         done.append("smoke")
+
+    tex = _main_tex(wall_mat)
+    alpha = _texture_alpha(env, tex) if tex is not None else None
+    if alpha is not None:
+        _write_tex_r8(os.path.join(model_dir, "move_back.tex"), alpha[0], alpha[1], bytes(alpha[2]))
+        done.append("move back wall")
 
     print("  Menu textures: {}".format(", ".join(done) if done else "not found"))
 

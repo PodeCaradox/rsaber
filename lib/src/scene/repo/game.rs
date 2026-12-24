@@ -586,6 +586,7 @@ struct Inner {
     game_stats: GameStats,
     beat_fx: BeatFx,
     hud: Hud,
+    move_back_wall_opt: Option<Rc<MoveBackWall>>,
     hud_fps: u32,
 }
 
@@ -1275,6 +1276,9 @@ impl Game {
         // the song time): 800 x 400 px at 3 mm per px, its bottom edge above the frame rate.
         // 0.003 m per pixel, up to 15 lines (the measured parts of the scene, see the setting
         // "Szene aufgeteilt messen"), the text is aligned at the bottom.
+        // Wall which tells the player to move back (Beat Saber: MoveBackWall), with the imported texture.
+        let move_back_wall_opt = models_opt.as_ref().and_then(|models| models.get_texture_repeat(MOVE_BACK_TEXTURE, &output_device)).map(|tex| model_reg.create(MoveBackWallParam::new(tex)));
+
         let perf_hud = model_reg.create(WindowParam::new(1000, 800, || PerfHud::new().unwrap()));
         perf_hud.set_visible(show_huds && hud_settings.show_perf);
         perf_hud.set_scale(3.0, 2.4);
@@ -1302,6 +1306,11 @@ impl Game {
 
         if let Some(fog) = &fog_opt {
             model_reg.set_fog(Rc::clone(fog));
+
+            // Setting "Spiegel": the floor mirror shows the notes and bombs.
+            if settings.mirror && let Some(fake_mirror) = pack_data_opt.as_ref().and_then(|pack_data| pack_data.pack.fake_mirror.as_ref()) {
+                model_reg.set_floor_mirror(fake_mirror.to_floor_mirror());
+            }
 
             // Cheap bloom (setting "Bloom"): the blurred lights of the bloom fog prepass are
             // added to the frame.
@@ -1613,6 +1622,7 @@ impl Game {
             game_stats,
             beat_fx,
             hud,
+            move_back_wall_opt,
             hud_fps: 0,
         };
         
@@ -2221,6 +2231,11 @@ impl Scene for Game {
                 pausefx::MenuButtonAction::Continue => self.resume(scene_mgr, inner),
                 pausefx::MenuButtonAction::None => (),
             }
+        }
+
+        // MoveBackWall.Update, also in the pause.
+        if let (Some(wall), Some(head)) = (&inner.move_back_wall_opt, scene_input.head_pos_opt) {
+            wall.update(nm::from_game([head.x, head.y, head.z])[2]);
         }
 
         // Beat Saber: PauseController.HandleSystemStateChange, the level pauses when the input

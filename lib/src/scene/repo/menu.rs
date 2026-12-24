@@ -800,6 +800,7 @@ impl Menu {
                 window.set_override_colors(settings.override_colors);
                 window.set_bloom(settings.bloom);
                 window.set_smoke(settings.smoke);
+                window.set_mirror(settings.mirror);
                 window.set_split_scene(settings.split_scene_profile);
                 window.set_foveation_eye_tracked(settings.foveation_eye_tracked);
                 window.set_left_handed(settings.left_handed);
@@ -855,6 +856,7 @@ impl Menu {
                             settings.override_colors = window.get_override_colors();
                             settings.bloom = window.get_bloom();
                             settings.smoke = window.get_smoke();
+                            settings.mirror = window.get_mirror();
                             settings.split_scene_profile = window.get_split_scene();
                             settings.foveation_eye_tracked = window.get_foveation_eye_tracked();
                             settings.left_handed = window.get_left_handed();

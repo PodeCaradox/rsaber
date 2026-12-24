@@ -353,6 +353,11 @@ impl Model for Cube {
         InstNoteGlowBuf::fill(color, mode, &scale, &rot, &pos)
     }
 
+    // The halves of a cut note are debris, they are not reflected.
+    fn in_floor_mirror(&self) -> bool {
+        matches!(self.inner.borrow().mode, CubeMode::Single)
+    }
+
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
         assert!(self.body.contains(&inst_index));
 

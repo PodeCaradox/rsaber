@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use cgmath::{InnerSpace, Matrix4, SquareMatrix, Vector3, Vector4};
 use hashbrown::HashMap;
-use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, FilterMode, IndexFormat, LoadOp, MultisampleState, Operations, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
+use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, CompareFunction, DepthStencilState, Face, FilterMode, FrontFace, IndexFormat, LoadOp, MultisampleState, Operations, PrimitiveState, QueueWriteBufferView, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, SamplerBindingType, ShaderStages, StoreOp, TextureFormat, TextureSampleType, TextureView, TextureViewDimension};
 
 use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
@@ -141,6 +141,12 @@ pub trait Model {
         None
     }
 
+    // The object is reflected by the floor mirror (Beat Saber: MirroredBeatmapObjectManager), only
+    // asked for the note shader.
+    fn in_floor_mirror(&self) -> bool {
+        false
+    }
+
     // The instance doesn't change the frame (e.g. a sprite whose light is off), it is skipped. Only
     // asked for sorted objects (InstShaderType::is_sorted()).
     fn draws_nothing(&self, _inst_index: u16) -> bool {
@@ -239,6 +245,30 @@ pub trait Model {
 type ModelInfos = HashMap<TypeId, ModelInfo>;
 type Visibles = Rc<RefCell<Box<[HashSet<u32>]>>>; // Box[inst_index]->HashSet[model_index]
 
+// Floor mirror which shows the notes and bombs (Beat Saber: FakeMirrorSettings and the areas of the
+// SetDepthOnly meshes, mirror setting "low"), constant for a scene, so it is compiled into the
+// shader (pn_notemirror.wgsl).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloorMirror {
+    pub transparency: f32,
+    pub height: f32, // [m]
+    pub rects: Vec<[f32; 4]>, // x0, y0, x1, y1
+    pub distortion: [f32; 3], // Noise scale, strength (0: none), scale of the distance
+    pub distortion_dir: [f32; 3],
+}
+
+impl FloorMirror {
+    pub fn to_wgsl(&self) -> String {
+        let list = |values: &[f32]| values.iter().map(|value| format!("{value:?}")).collect::<Vec<_>>().join(", ");
+        let rects = self.rects.iter().map(|rect| format!("vec4<f32>({})", list(rect))).collect::<Vec<_>>().join(", ");
+
+        format!(
+            "const MIRROR_TRANSPARENCY: f32 = {:?};\nconst MIRROR_HEIGHT: f32 = {:?};\nconst MIRROR_RECT_COUNT: i32 = {len};\nvar<private> MIRROR_RECTS: array<vec4<f32>, {len}> = array<vec4<f32>, {len}>({rects});\nconst MIRROR_DISTORTION: vec3<f32> = vec3<f32>({});\nconst MIRROR_DISTORTION_DIR: vec3<f32> = vec3<f32>({});",
+            self.transparency, self.height, list(&self.distortion), list(&self.distortion_dir), len = self.rects.len(),
+        )
+    }
+}
+
 pub struct ModelRegistry {
     asset_mgr: AssetManagerRc,
     output_device: OutputDeviceRc,
@@ -246,6 +276,7 @@ pub struct ModelRegistry {
     model_infos: ModelInfos,
     fog_opt: Option<FogSharedRc>,
     clear_color: [f64; 3], // Linear background color (without fog).
+    floor_mirror_opt: Option<FloorMirror>,
 }
 
 struct ModelInfo {
@@ -265,7 +296,13 @@ impl ModelRegistry {
             model_infos: HashMap::new(),
             fog_opt: None,
             clear_color: [0.0; 3],
+            floor_mirror_opt: None,
         }
+    }
+
+    // Notes and bombs are reflected by the floor.
+    pub fn set_floor_mirror(&mut self, floor_mirror: FloorMirror) {
+        self.floor_mirror_opt = (!floor_mirror.rects.is_empty()).then_some(floor_mirror);
     }
 
     // Background color (linear), if there is no fog (e.g. the menu like in Beat Saber).
@@ -368,6 +405,7 @@ struct InstShaderInfo {
     inst_size: u64,
     pipeline_opt: Option<RenderPipeline>, // Generic pipeline, None: every instance has a variant
     variants: Box<[(u32, RenderPipeline)]>, // Shader variants (see EnvLitParam::get_variant())
+    mirror_pipeline_opt: Option<RenderPipeline>, // Reflection in the floor mirror
     bg_opt: Option<BindGroup>,
 }
 
@@ -376,8 +414,17 @@ struct Inner {
     sort_infos: Box<[SortInfo]>,
     env_draws: Vec<EnvDraw>, // Reused every frame (no allocation).
     env_groups: Vec<(usize, usize, f32)>, // Range in env_draws, distance of the nearest
+    mirror_draws: Vec<MirrorDraw>, // Reused every frame.
     cull_buf: Vec<u32>, // Model indexes of the instances in the view (reused every frame).
     render_buf_opt: Option<RenderBuf>,
+}
+
+// Instances drawn a second time as reflection in the floor mirror (the data is already in the buffer).
+struct MirrorDraw {
+    render_info_index: u16,
+    inst_index: u16,
+    offset: u64,
+    len: u32,
 }
 
 struct RenderBuf {
@@ -386,7 +433,7 @@ struct RenderBuf {
 }
 
 impl ModelRenderer {
-    fn new(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, model_infos: ModelInfos, fog_opt: Option<FogSharedRc>, in_out: ModelRendererInOut) -> Self {
+    fn new(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, model_infos: ModelInfos, fog_opt: Option<FogSharedRc>, floor_mirror_opt: Option<FloorMirror>, in_out: ModelRendererInOut) -> Self {
         let output_info = output_device.get_output_info();
         let mut buf_size = 0;
 
@@ -569,10 +616,64 @@ impl ModelRenderer {
 
                 let pipeline_opt = (needs_generic || variants.len() >= MAX_VARIANTS).then(|| create_pipeline(0));
 
+                // Reflection of the notes in the floor mirror: mirrored triangles, added to the
+                // frame.
+                let mirrored = matches!(inst_sh_type, InstShaderType::Note) && models.iter().any(|model| model.in_floor_mirror());
+                let mirror_pipeline_opt = floor_mirror_opt.as_ref().filter(|_| mirrored).map(|floor_mirror| {
+                    let floor_mirror_source = floor_mirror.to_wgsl();
+                    let mut placeholders = Vec::from(shader_placeholders);
+                    placeholders.push(("#FLOOR_MIRROR#", floor_mirror_source.as_str()));
+
+                    let shader_module = output_device.create_shader_module(Arc::clone(&asset_mgr), &OutputShaderModuleDesc {
+                        name: "/shader/pn_notemirror.wgsl",
+                        placeholders: &placeholders,
+                    });
+
+                    output_device.create_render_pipeline(&OutputRenderPipelineDesc {
+                        layout: Some(&pipeline_layout),
+                        vertex: OutputVertexState {
+                            buffers: &[
+                                Some(vertex_sh_type.get_layout()),
+                                Some(inst_sh_type.get_layout()),
+                            ],
+                        },
+                        primitive: PrimitiveState {
+                            front_face: match submesh.get_primitive_state().front_face {
+                                FrontFace::Ccw => FrontFace::Cw,
+                                FrontFace::Cw => FrontFace::Ccw,
+                            },
+                            cull_mode: Some(Face::Back),
+                            ..*submesh.get_primitive_state()
+                        },
+                        depth_stencil: Some(DepthStencilState {
+                            format: output_info.get_depth_format(),
+                            depth_write_enabled: Some(false),
+                            depth_compare: Some(CompareFunction::Greater),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: MultisampleState {
+                            count: output_info.get_sample_count(),
+                            mask: !0,
+                            alpha_to_coverage_enabled: false,
+                        },
+                        fragment: Some(OutputFragmentState {
+                            targets: &[Some(ColorTargetState {
+                                format: output_info.get_color_format(),
+                                blend: Some(*InstShaderType::Additive.get_pipeline_config().get_blend_state()),
+                                write_mask: ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: output_info.get_view_mask(),
+                        shader_module,
+                    })
+                });
+
                 InstShaderInfo {
                     inst_size,
                     pipeline_opt,
                     variants,
+                    mirror_pipeline_opt,
                     bg_opt,
                 }
             }).collect();
@@ -741,6 +842,7 @@ impl ModelRenderer {
             sort_infos,
             env_draws: Vec::new(),
             env_groups: Vec::new(),
+            mirror_draws: Vec::new(),
             cull_buf: Vec::new(),
             render_buf_opt: None,
         };
@@ -859,6 +961,7 @@ impl ModelRenderer {
             (EnvGlow, fill_env_glow),
             (FogRing, fill_fog_ring),
             (MenuSmoke, fill_fog_ring),
+            (MoveBack, fill_fog_ring),
             (Fire, fill_env_fx),
             (Lightning, fill_env_fx),
             (SpectroAdd, fill_env_fx),
@@ -918,7 +1021,7 @@ impl RenderNodeBuildWithParam for ModelRenderer {
     type Param = ModelRegistry;
 
     fn build(asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, param: Self::Param, in_out: Self::InOut) -> Self {
-        let mut model_renderer = ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, param.fog_opt, in_out);
+        let mut model_renderer = ModelRenderer::new(asset_mgr, output_device, stats, param.model_infos, param.fog_opt, param.floor_mirror_opt, in_out);
         model_renderer.clear_color = param.clear_color;
         model_renderer
     }
@@ -1080,6 +1183,8 @@ impl RenderNodeExec for ModelRenderer {
         let env_draws = &mut inner.env_draws;
         let env_groups = &mut inner.env_groups;
         let cull_buf = &mut inner.cull_buf;
+        let mirror_draws = &mut inner.mirror_draws;
+        mirror_draws.clear();
         let offsets = &mut inner.offsets;
 
         for (phase, &phase_name) in PHASE_NAMES.iter().enumerate() {
@@ -1113,6 +1218,19 @@ impl RenderNodeExec for ModelRenderer {
                             if model_index_it_len > 0 && !inst_sh_type.is_late() && !inst_sh_type.is_sorted() && !matches!(inst_sh_type, InstShaderType::EnvLit) {
                                 frustums.cull(&render_info.models, inst_index as u16, model_indexes, cull_buf, &mut stats);
                                 if !cull_buf.is_empty() {
+                                    let inst_sh_info = &render_info.inst_sh_infos[inst_index];
+
+                                    if inst_sh_info.mirror_pipeline_opt.is_some() {
+                                        // Reflected instances (all but e.g. the debris) first.
+                                        let mirrored = |model_index: &u32| render_info.models[*model_index as usize].in_floor_mirror();
+                                        cull_buf.sort_unstable_by_key(|model_index| !mirrored(model_index));
+                                        let len = cull_buf.iter().take_while(|model_index| mirrored(model_index)).count() as u32;
+
+                                        if len > 0 {
+                                            mirror_draws.push(MirrorDraw { render_info_index: render_info_index as u16, inst_index: inst_index as u16, offset: offsets[render_info_index][inst_index], len });
+                                        }
+                                    }
+
                                     Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, cull_buf.iter().copied(), cull_buf.len() as u32, &mut stats);
                                 }
                             }
@@ -1178,6 +1296,28 @@ impl RenderNodeExec for ModelRenderer {
                         let first = &env_draws[*start];
                         let model_index_it = env_draws[*start..*end].iter().map(|draw| draw.model_index);
                         Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, first.render_info_index, first.inst_index, first.variant, model_index_it, (*end - *start) as u32, &mut stats);
+                    }
+
+                    // Reflections in the floor mirror, over the floor.
+
+                    for draw in mirror_draws.iter() {
+                        let render_info = &self.render_infos[draw.render_info_index as usize];
+                        let inst_sh_info = &render_info.inst_sh_infos[draw.inst_index as usize];
+                        let submesh = &render_info.mesh.get_submeshes()[draw.inst_index as usize];
+
+                        if let (Some(pipeline), Some(bg)) = (&inst_sh_info.mirror_pipeline_opt, &inst_sh_info.bg_opt) {
+                            render_pass.set_pipeline(pipeline);
+                            render_pass.set_bind_group(1, bg, &[]);
+                            render_pass.set_vertex_buffer(0, render_info.mesh.get_vertex_buf().slice(..));
+                            render_pass.set_index_buffer(render_info.mesh.get_index_buf().slice(..), IndexFormat::Uint16);
+                            render_pass.set_vertex_buffer(1, self.buf.slice(draw.offset..draw.offset + draw.len as u64 * inst_sh_info.inst_size));
+                            render_pass.draw_indexed(submesh.get_indices(), submesh.get_base_vertex(), 0..draw.len);
+                            stats.draw_calls += 1;
+                        }
+                    }
+
+                    if !mirror_draws.is_empty() {
+                        state = DrawState { pipeline_changes: state.pipeline_changes + mirror_draws.len() as u32, ..DrawState::default() };
                     }
                 },
                 2 => {
@@ -1427,4 +1567,39 @@ struct DrawState {
     pipeline_opt: Option<RenderPipeline>,
     bg_opt: Option<BindGroup>,
     pipeline_changes: u32,
+}
+
+#[cfg(test)]
+mod floor_mirror_tests {
+    use super::*;
+
+    // Constants of the shader, floats need a decimal point in WGSL.
+    #[test]
+    fn floor_mirror_wgsl() {
+        let mirror = FloorMirror { transparency: 0.25, height: 0.0, rects: vec![[-2.25, 8.0, 2.25, 214.0]], distortion: [1.5, 0.08, 0.1], distortion_dir: [1.0, 0.5, 0.0] };
+        let source = mirror.to_wgsl();
+        assert!(source.contains("MIRROR_TRANSPARENCY: f32 = 0.25;"));
+        assert!(source.contains("MIRROR_HEIGHT: f32 = 0.0;"));
+        assert!(source.contains("array<vec4<f32>, 1>(vec4<f32>(-2.25, 8.0, 2.25, 214.0))"));
+        assert!(source.contains("MIRROR_DISTORTION: vec3<f32> = vec3<f32>(1.5, 0.08, 0.1);"));
+    }
+
+    // Like pn_notemirror.wgsl: the depth of the floor, where the reflection is seen, is linear on
+    // the screen (the clip coordinates of the reflected points can be interpolated).
+    #[test]
+    fn floor_depth_is_linear() {
+        let view = cgmath::perspective(cgmath::Deg(90.0), 1.0, 0.1, 1000.0) * Matrix4::from_angle_x(cgmath::Deg(-80.0)) * Matrix4::from_translation(Vector3::new(0.0, 0.0, -1.7));
+        let eye = Vector3::new(0.0, 0.0, 1.7);
+        let clip = |pos: Vector3<f32>| view * pos.extend(1.0);
+        let shader = |pos: Vector3<f32>| {
+            let floor = clip(eye + (pos - eye) * (eye.z / (eye.z - pos.z)));
+            let clip = clip(pos);
+            Vector4::new(clip.x, clip.y, floor.z / floor.w * clip.w, clip.w)
+        };
+
+        let (a, b) = (Vector3::new(-0.6, 5.0, -0.8), Vector3::new(0.9, 12.0, -1.6));
+        let mid = shader((a + b) * 0.5);
+        let lerp = (shader(a) + shader(b)) * 0.5;
+        assert!((mid - lerp).magnitude() < 1.0e-4, "{mid:?} {lerp:?}");
+    }
 }

@@ -483,7 +483,8 @@ export component SettingsWindow inherits WindowBase {
     in property<[color]> scheme-colors: [];
     in-out property<bool> bloom: false;
     in-out property<bool> show-perf: false;
-    in-out property<bool> smoke: true; // Beat Saber "Rauch" (smokeGraphics).
+    in-out property<bool> smoke: false; // Beat Saber "Rauch" (smokeGraphics).
+    in-out property<bool> mirror: true; // Beat Saber "Spiegel" (off, low).
     in-out property<bool> split-scene: false;
     in property<string> env-info;
     in property<string> info-text; // Version and diagnostics of rsaber.
@@ -1397,6 +1398,15 @@ export component SettingsWindow inherits WindowBase {
                 ToggleRow {
                     label: "Rauch"; // Beat Saber SETTINGS_SMOKE.
                     checked <=> root.smoke;
+
+                    toggled => {
+                        root.changed();
+                    }
+                }
+
+                ToggleRow {
+                    label: "Spiegel"; // Beat Saber SETTINGS_MIRROR.
+                    checked <=> root.mirror;
 
                     toggled => {
                         root.changed();

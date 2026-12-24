@@ -114,6 +114,10 @@ impl Bomb {
 pub const BOMB_NOTE_COLOR: Color = Color([0.0513, 0.0513, 0.0513]);
 
 impl Model for Bomb {
+    fn in_floor_mirror(&self) -> bool {
+        true
+    }
+
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
         assert!(inst_index == 0);
 

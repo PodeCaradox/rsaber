@@ -117,6 +117,8 @@ pub struct Pack {
     #[serde(default)]
     pub song_audio: Option<PackSongAudio>, // EnvironmentStartEndSongAudioEffect (see songaudio.rs).
     #[serde(default)]
+    pub fake_mirror: Option<PackFakeMirror>, // FakeMirrorObjectsInstaller (mirror setting "low").
+    #[serde(default)]
     pub fires: Vec<PackFire>, // BurstFireEffect, ContinuousFireEffect (see fire.rs).
     #[serde(default)]
     pub fire_mats: Vec<PackFireMat>,
@@ -2056,6 +2058,29 @@ fn one2() -> [f32; 2] {
 
 fn one4() -> [f32; 4] {
     [1.0; 4]
+}
+
+// Reflection of the notes in the floor mirror (FakeMirrorSettings and the areas of the floor).
+#[derive(Deserialize)]
+pub struct PackFakeMirror {
+    pub transparency: f32,
+    pub rects: Vec<[f32; 5]>, // x0, y0, x1, y1, height
+    #[serde(default)]
+    pub distortion: [f32; 3], // Noise scale, strength, scale of the distance
+    #[serde(default)]
+    pub distortion_dir: [f32; 3],
+}
+
+impl PackFakeMirror {
+    pub fn to_floor_mirror(&self) -> crate::render::model::FloorMirror {
+        crate::render::model::FloorMirror {
+            transparency: self.transparency,
+            height: self.rects.iter().map(|rect| rect[4]).fold(f32::NEG_INFINITY, f32::max),
+            rects: self.rects.iter().map(|rect| [rect[0], rect[1], rect[2], rect[3]]).collect(),
+            distortion: self.distortion,
+            distortion_dir: self.distortion_dir,
+        }
+    }
 }
 
 pub struct PackData {

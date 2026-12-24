@@ -227,6 +227,10 @@ impl ChainLink {
 }
 
 impl Model for ChainLink {
+    fn in_floor_mirror(&self) -> bool {
+        true
+    }
+
     fn fill_note(&self, inst_index: u16) -> InstNoteBuf {
         assert!(inst_index < 2);
 

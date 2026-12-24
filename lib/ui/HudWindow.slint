@@ -316,6 +316,19 @@ export component CircleHud inherits WindowBase {
     }
 }
 
+// EnergyIconEmpty and EnergyIconFull while they fly away (8 x 8 units).
+export component EnergyIconHud inherits WindowBase {
+    in property<bool> full;
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.full ? @image-url("image/bs-flash.svg") : @image-url("image/bs-cross.svg");
+        colorize: #ffffff;
+        image-fit: contain;
+    }
+}
+
 // EnergyPanel: 187 x 14 units (6 px).
 export component EnergyHud inherits WindowBase {
     default-font-family: Const.bs-font;
@@ -325,6 +338,14 @@ export component EnergyHud inherits WindowBase {
     in property<int> battery-lives; // 0: energy bar, otherwise segments
     in property<int> battery-energy; // Lit segments
 
+    // Animation at 0 energy (EnergyPanelReached0): the background of the bar gets wider and fades
+    // out, the icons fly away (EnergyIconHud), the fail icon appears.
+    in property<bool> failing;
+    in property<bool> fail-icon;
+    in property<length> bar-width: 581px;
+    in property<length> bar-height: 26px;
+    in property<float> bar-alpha: 0.7529;
+
     property<length> center-x: root.width / 2;
     property<length> center-y: root.height / 2;
     property<length> segment-width: (572.4px - 12px - 12px * (root.battery-lives - 1)) / Math.max(root.battery-lives, 1);
@@ -332,13 +353,24 @@ export component EnergyHud inherits WindowBase {
     SkewRect {
         x: root.center-x - self.width / 2;
         y: root.center-y - self.height / 2;
-        width: 581px;
-        height: 26px;
+        width: Math.min(root.bar-width, root.width);
+        height: root.bar-height;
         radius: 4.8px;
-        color: #000000c0;
+        color: #000000.with-alpha(root.bar-alpha);
     }
 
-    Image {
+    // FailIcon: 12 x 12 units, half a unit below the center.
+    if (root.fail-icon) : Image {
+        x: root.center-x - 36px;
+        y: root.center-y - 33px;
+        width: 72px;
+        height: 72px;
+        source: @image-url("image/bs-cross.svg");
+        colorize: #ffffff40;
+        image-fit: contain;
+    }
+
+    if (!root.failing) : Image {
         x: root.center-x - 354px;
         y: root.center-y - 24px;
         width: 48px;
@@ -348,7 +380,7 @@ export component EnergyHud inherits WindowBase {
         image-fit: contain;
     }
 
-    Image {
+    if (!root.failing) : Image {
         x: root.center-x + 294px;
         y: root.center-y - 24px;
         width: 48px;

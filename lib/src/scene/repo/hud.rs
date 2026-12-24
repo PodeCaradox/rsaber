@@ -2,16 +2,17 @@
 // ImmediateRankUIPanel, ScoreMultiplierUIController, SongProgressUIController and GameEnergyUIPanel.
 // The panels stand upright at the places of the environment (prefabs BasicGameHUD, NarrowGameHUD),
 // the sizes of the texts and bars are in HudWindow.slint. The animations are the clips
-// FullComboLost and MultiplierIncreased (Hermite segments of the clips).
+// FullComboLost and MultiplierIncreased and the timeline EnergyPanelReached0 (Hermite segments of
+// the clips).
 
 use std::rc::Rc;
 
 use cgmath::{Quaternion, Rad, Rotation3, Vector3};
 
-use crate::render::model::{ModelRegistry, Window, WindowParam};
+use crate::render::model::{Color, ModelRegistry, TubeLight, TubeLightParam, Window, WindowParam};
 use crate::scene::format_score;
 use crate::ui::slintimpl;
-use crate::ui::{CircleHud, ComboHud, ComboLabelHud, ComboNumberHud, EnergyHud, LineHud, MultiplierHud, RankHud, ScoreHud, UILoop};
+use crate::ui::{CircleHud, ComboHud, ComboLabelHud, ComboNumberHud, EnergyHud, EnergyIconHud, LineHud, MultiplierHud, RankHud, ScoreHud, UILoop};
 
 use super::gameplay::Scoring;
 
@@ -113,6 +114,29 @@ const OUTLINE_ALPHA: [f32; 2] = [0.5019608, 0.2509804];
 const CIRCLE_SCALE: &Curve = &[(0.0, [-319.6022, 70.7386, 0.0, 1.0]), (0.13333334, [13.1059, -6.9444, 1.8182, 1.5]), (0.55, [-140.2693, 54.5724, 2.8571, 2.0]), (0.8333333, [0.0, 0.0, 0.0, 4.0])];
 const CIRCLE_ALPHA: &Curve = &[(0.0, [-0.33, 0.2722, 0.0, 0.098]), (0.55, [11.0344, -4.6896, 0.0, 0.1255]), (0.8333333, [0.0, 0.0, 0.0, 0.0])];
 
+// Timeline EnergyPanelReached0 (GameEnergyUIPanel._playableDirector, once when the energy reaches 0),
+// sizes in units of the EnergyPanel.
+const ENERGY_FAIL_DURATION: f32 = 2.5; // [s]
+const ENERGY_LASER_END: f32 = 0.7; // [s] Control Track (1), the Laser is active from the start
+const ENERGY_FAIL_ICON_START: f32 = 0.06666667; // [s] Control Track, the FailIcon stays
+// BarBG: sizeDelta (anchored to the 187 units of the panel), alpha.
+const ENERGY_BAR_WIDTH: &Curve = &[(0.0, [-433.4199, -358.7922, 4236.1284, -90.0]), (1.55, [0.0, 0.0, 0.0, 4000.0])];
+const ENERGY_BAR_HEIGHT: &Curve = &[(0.0, [-2608.656, 178.5602, 90.9837, 4.5]), (0.15, [-6.4045, 24.7575, -31.5325, 13.361]), (1.3, [0.0, 0.0, 0.0, 0.1])];
+const ENERGY_BAR_ALPHA: &Curve = &[(0.0, [32.3364, 5.7909, -6.1967, 0.749]), (0.2, [0.0, 0.0, 0.0, 0.0])];
+// EnergyIconEmpty (anchored to the left side, pivot left) and EnergyIconFull (right side), alpha.
+const ENERGY_ICON_EMPTY_X: &Curve = &[(0.0, [9359.5273, 3636.5857, -1722.7439, -55.0]), (0.15, [0.0, 0.0, 0.0, -200.0])];
+const ENERGY_ICON_FULL_X: &Curve = &[(0.0, [-13001.3516, -2588.4832, 1654.1362, 54.0]), (0.15, [0.0, 0.0, 0.0, 200.0])];
+const ENERGY_ICON_ALPHA: &Curve = &[(0.0, [443.8635, -99.8693, 0.0, 0.749]), (0.15, [0.0, 0.0, 0.0, 0.0])];
+// Laser (TubeBloomPrePassLight across the panel, 40 units in front of it): length, width, alpha.
+const ENERGY_LASER_LENGTH: &Curve = &[(0.0, [0.0, 0.0, 9677.3232, 0.1]), (1.0333333, [0.0, 0.0, 0.0, 10000.0])];
+const ENERGY_LASER_WIDTH: &Curve = &[(0.0, [-98537.1719, 8965.3984, 63.7497, 0.1]), (0.06666667, [-26.5946, 66.3808, -54.6928, 15.0]), (0.8166667, [0.0, 0.0, 0.0, 0.1])];
+const ENERGY_LASER_ALPHA: &Curve = &[(0.0, [0.0, 0.0, 0.0, 1.0]), (0.15, [-12.7856, 16.4785, -7.0457, 1.0]), (0.55, [0.0, 0.0, 0.0, 0.0])];
+const ENERGY_LASER_COLOR: [f32; 3] = [1.0, 0.01444, 0.01444]; // Linear, (1, 0.1255, 0.1255) in gamma space
+const ENERGY_LASER_Z: f32 = -40.0; // [units]
+const ENERGY_LASER_GLOW: f32 = 5.2; // BakedBloom: Parametric3SliceSpriteController._widthMultiplier
+const ENERGY_PANEL_SIZE: (f32, f32) = (187.0, 14.0); // [units]
+const ENERGY_ICON_SIZE: f32 = 8.0; // [units]
+
 // Unity: Mathf.GammaToLinearSpace (UI materials with GAMMA_TO_LINEAR_ALPHA).
 fn gamma_to_linear(value: f32) -> f32 {
     if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
@@ -131,6 +155,12 @@ fn percent_changed(prev: f32, relative: f32) -> bool {
 
 fn format_percent(relative: f32) -> String {
     format!("{:.1} %", relative * 100.0).replace('.', ",")
+}
+
+// Centers of the icons of the EnergyPanel, which fly away (empty, full) [units].
+fn energy_icon_centers(t: f32) -> [f32; 2] {
+    let side = (ENERGY_PANEL_SIZE.0 - ENERGY_ICON_SIZE) * 0.5;
+    [eval(ENERGY_ICON_EMPTY_X, t) - side, eval(ENERGY_ICON_FULL_X, t) + side]
 }
 
 // Beat Saber: GameEnergyCounter.batteryEnergy.
@@ -160,6 +190,9 @@ pub struct Hud {
     multiplier: [(Rc<Window>, slintimpl::Weak<MultiplierHud>); 3], // TextPanel and the outlines
     circle: Rc<Window>,
     energy: slintimpl::Weak<EnergyHud>,
+    energy_icons: [Rc<Window>; 2], // Empty, full, only while the icons fly away
+    energy_laser: Rc<TubeLight>,
+    energy_failed: Option<f32>, // [s] Since the energy reached 0
     combo_lost: Option<f32>, // [s] Since the full combo was lost
     increased: Option<f32>, // [s] Since the multiplier increased
     shown_multiplier: u32,
@@ -238,6 +271,21 @@ impl Hud {
         energy.set_scale(187.0 * layout.energy_unit, 14.0 * layout.energy_unit);
         energy.set_pos(&V3::new(0.0, layout.energy[1], layout.energy[0]));
 
+        let energy_icons = [false, true].map(|full| {
+            let icon = model_reg.create(WindowParam::new(48, 48, move || {
+                let hud = EnergyIconHud::new().unwrap();
+                hud.set_full(full);
+                hud
+            }));
+            icon.set_scale(ENERGY_ICON_SIZE * layout.energy_unit, ENERGY_ICON_SIZE * layout.energy_unit);
+            icon.set_visible(false);
+            icon
+        });
+
+        let energy_laser = model_reg.create(TubeLightParam::new());
+        energy_laser.set_glow_param([1.0 / ENERGY_LASER_GLOW, 1.0, 0.0, 0.001]);
+        energy_laser.set_visible(false);
+
         let number_weak = number.as_weak::<ComboNumberHud>();
 
         Self {
@@ -252,6 +300,9 @@ impl Hud {
             multiplier,
             circle,
             energy: energy.as_weak::<EnergyHud>(),
+            energy_icons,
+            energy_laser,
+            energy_failed: None,
             combo_lost: None,
             increased: None,
             shown_multiplier: 1,
@@ -313,6 +364,13 @@ impl Hud {
         let combo = scoring.combo.try_into().unwrap_or(i32::MAX);
         let energy = scoring.energy;
         let battery_energy = battery_energy(energy, scoring.battery_lives());
+
+        // GameEnergyUIPanel.RefreshEnergyUI: once (the event is removed), not without fail (the panel
+        // is inactive).
+        if energy <= 0.00001 && !no_fail && self.energy_failed.is_none() {
+            self.energy_failed = Some(0.0);
+        }
+
         let (panel, rank_weak, number, energy_weak) = (self.panel.clone(), self.rank.clone(), self.number.1.clone(), self.energy.clone());
 
         self.ui_loop.add_callback(move || {
@@ -409,6 +467,47 @@ impl Hud {
             }
         }
 
+        if let Some(time) = &mut self.energy_failed && *time <= ENERGY_FAIL_DURATION {
+            let t = *time;
+            *time += dt;
+
+            let unit = layout.energy_unit;
+            let point = |x: f32, z: f32| V3::new(x * unit, layout.energy[1] + z * unit, layout.energy[0]);
+
+            // Bar and fail icon in the window of the panel (6 px per unit).
+            let width = (ENERGY_PANEL_SIZE.0 + eval(ENERGY_BAR_WIDTH, t)) * 6.0;
+            let height = eval(ENERGY_BAR_HEIGHT, t) * 6.0;
+            let alpha = eval(ENERGY_BAR_ALPHA, t).clamp(0.0, 1.0);
+            let fail_icon = t >= ENERGY_FAIL_ICON_START;
+            let weak = self.energy.clone();
+
+            self.ui_loop.add_callback(move || {
+                if let Some(window) = weak.upgrade() {
+                    window.set_failing(true);
+                    window.set_fail_icon(fail_icon);
+                    window.set_bar_width(width);
+                    window.set_bar_height(height);
+                    window.set_bar_alpha(alpha);
+                }
+            });
+
+            let icon_alpha = eval(ENERGY_ICON_ALPHA, t).clamp(0.0, 1.0);
+
+            for (icon, x) in self.energy_icons.iter().zip(energy_icon_centers(t)) {
+                icon.set_pos(&point(x, 0.0));
+                icon.set_opacity(gamma_to_linear(icon_alpha));
+                icon.set_visible(icon_alpha > 0.0);
+            }
+
+            let laser_alpha = eval(ENERGY_LASER_ALPHA, t);
+            let length = eval(ENERGY_LASER_LENGTH, t) * unit;
+            let radius = eval(ENERGY_LASER_WIDTH, t).max(0.0) * ENERGY_LASER_GLOW * 0.5 * unit;
+            self.energy_laser.set_color(&Color(ENERGY_LASER_COLOR.map(|value| value * laser_alpha)));
+            // The tube runs along its local z axis: across the track, centered.
+            self.energy_laser.set_transform(&V3::new(radius, radius, length), &Quaternion::from_angle_y(Rad(std::f32::consts::FRAC_PI_2)), &(point(0.0, ENERGY_LASER_Z) - V3::new(length * 0.5, 0.0, 0.0)));
+            self.energy_laser.set_visible(t < ENERGY_LASER_END && laser_alpha > 0.0);
+        }
+
         if let Some(time) = &mut self.increased {
             *time += dt;
             let t = *time;
@@ -473,6 +572,23 @@ mod tests {
         assert!(eval(COMBO_LOST_LINE_ALPHA, 1.049).abs() < 0.01);
         assert!((eval(COMBO_LOST_ROT, 0.1833) - 12.0).abs() < 0.1);
         assert!((eval(COMBO_LOST_Z, 0.0999) + 10.0).abs() < 0.1);
+    }
+
+    // Keys of the clip of EnergyPanelReached0: the segments meet at the keys.
+    #[test]
+    fn energy_reached_0_clip() {
+        for (curve, joints) in [(ENERGY_BAR_WIDTH, vec![1.55]), (ENERGY_BAR_HEIGHT, vec![0.15, 1.3]), (ENERGY_BAR_ALPHA, vec![0.2]), (ENERGY_ICON_ALPHA, vec![0.15]), (ENERGY_LASER_LENGTH, vec![1.0333333]), (ENERGY_LASER_WIDTH, vec![0.06666667, 0.8166667]), (ENERGY_LASER_ALPHA, vec![0.15, 0.55])] {
+            for joint in joints {
+                let (before, after) = (eval(curve, joint - 1.0e-5), eval(curve, joint + 1.0e-5));
+                assert!((before - after).abs() < 0.2_f32.max(after.abs() * 0.01), "{joint}: {before} {after}");
+            }
+        }
+
+        assert_eq!(energy_icon_centers(0.0), [-55.0 - 89.5, 54.0 + 89.5]);
+        assert!((energy_icon_centers(1.0)[1] - 289.5).abs() < 1.0e-3);
+        // Widest laser after 4 frames, gone after 0.55 s.
+        assert!((eval(ENERGY_LASER_WIDTH, 0.0667) - 15.0).abs() < 0.1);
+        assert_eq!(eval(ENERGY_LASER_ALPHA, 0.6), 0.0);
     }
 
     #[test]

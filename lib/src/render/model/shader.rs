@@ -1683,6 +1683,7 @@ pub mod InstShaderSize {
     pub static EnvGlow: usize = mem::size_of::<super::InstEnvGlowBuf>();
     pub static FogRing: usize = mem::size_of::<super::InstFogRingBuf>();
     pub static MenuSmoke: usize = mem::size_of::<super::InstFogRingBuf>();
+    pub static MoveBack: usize = mem::size_of::<super::InstFogRingBuf>();
     pub static Fire: usize = mem::size_of::<super::InstEnvFxBuf>();
     pub static Lightning: usize = mem::size_of::<super::InstEnvFxBuf>();
     pub static SpectroAdd: usize = mem::size_of::<super::InstEnvFxBuf>();
@@ -1723,6 +1724,7 @@ pub enum InstShaderType {
     EnvGlow, // Added to the frame.
     FogRing, // Added to the frame.
     MenuSmoke, // Added to the frame (smoke of the menu, same instance data as FogRing).
+    MoveBack, // Premultiplied alpha (wall in front of the player, same instance data as FogRing).
     Fire, // Added to the frame (fire of an environment).
     Lightning, // Added to the frame (lightning of an environment).
     SpectroAdd, // Added to the frame (equalizer of an environment).
@@ -1746,7 +1748,7 @@ impl InstShaderType {
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
             InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
             InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
-            InstShaderType::Window | InstShaderType::SimpleColor => 5,
+            InstShaderType::Window | InstShaderType::SimpleColor | InstShaderType::MoveBack => 5,
         }
     }
 
@@ -1775,6 +1777,7 @@ impl InstShaderType {
             InstShaderType::EnvGlow => "envglow",
             InstShaderType::FogRing => "fogring",
             InstShaderType::MenuSmoke => "menusmoke",
+            InstShaderType::MoveBack => "moveback",
             InstShaderType::Fire => "fire",
             InstShaderType::Lightning => "lightning",
             InstShaderType::SpectroAdd | InstShaderType::SpectroMax => "spectro",
@@ -1810,6 +1813,7 @@ impl InstShaderType {
             InstShaderType::EnvGlow => (InstShaderSize::EnvGlow, INST_ENVGLOW_ATTRS.as_slice()),
             InstShaderType::FogRing => (InstShaderSize::FogRing, INST_FOGRING_ATTRS.as_slice()),
             InstShaderType::MenuSmoke => (InstShaderSize::MenuSmoke, INST_FOGRING_ATTRS.as_slice()),
+            InstShaderType::MoveBack => (InstShaderSize::MoveBack, INST_FOGRING_ATTRS.as_slice()),
             InstShaderType::Fire => (InstShaderSize::Fire, INST_ENVFX_ATTRS.as_slice()),
             InstShaderType::Lightning => (InstShaderSize::Lightning, INST_ENVFX_ATTRS.as_slice()),
             InstShaderType::SpectroAdd => (InstShaderSize::SpectroAdd, INST_ENVFX_ATTRS.as_slice()),
@@ -1852,7 +1856,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
-            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => false, // See is_late().
+            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::MoveBack | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => false, // See is_late().
             InstShaderType::CustomSaber => false,
             InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
@@ -1863,7 +1867,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain)
+        matches!(self, InstShaderType::MoveBack | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1966,7 +1970,7 @@ impl InstShaderType {
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
             InstShaderType::NoteDebris => ShaderPipelineConfig::default(),
-            InstShaderType::BurnMark => ShaderPipelineConfig {
+            InstShaderType::BurnMark | InstShaderType::MoveBack => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
@@ -2017,6 +2021,7 @@ impl InstShaderType {
             InstShaderType::EnvGlow => InstShaderImplType::Texture(InstTexture::new()), // Glow textures of the environment.
             InstShaderType::FogRing => InstShaderImplType::Texture(InstTexture::new()), // MenuFogRing texture.
             InstShaderType::MenuSmoke => InstShaderImplType::Texture(InstTexture::new()), // SmokeParticle texture.
+            InstShaderType::MoveBack => InstShaderImplType::Texture(InstTexture::new()), // MoveBack texture.
             InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => InstShaderImplType::Texture(InstTexture::new()), // See repo/envfx.rs.
             InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
