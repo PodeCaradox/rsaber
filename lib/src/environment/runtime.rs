@@ -1509,7 +1509,7 @@ impl EnvRuntime {
     }
 
     // events: (ts, event type, value, float value), sorted by ts.
-    // event_box_groups: light group events of the map, beat_to_time: beat -> ts.
+    // event_box_groups: light group events of the map, beat_to_time: beat -> ts and the length of a beat [s] there.
     pub fn new(
         model_reg: &mut ModelRegistry,
         pack_data: PackData,
@@ -1518,7 +1518,7 @@ impl EnvRuntime {
         boost_events: Vec<(f32, bool)>,
         keywords: &[String], // Special event keywords of the map (GameObjectKeywordSwitchEffect).
         event_box_groups: &[EventBoxGroup],
-        beat_to_time: &dyn Fn(f32) -> Option<f32>,
+        beat_to_time: &dyn Fn(f32) -> Option<(f32, f32)>,
         effects: EnvEffects,
         fog_opt: Option<FogSharedRc>,
         post_bloom: bool, // Bloom post-processing (setting "Bloom"), otherwise the baked glows of the tubes.

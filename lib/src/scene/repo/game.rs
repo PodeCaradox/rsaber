@@ -738,6 +738,10 @@ impl Game {
         };
         let bpm_info = song_info.get_bpm_info().map_err(|e| format!("Unable to load bpm info: {:?}", e))?.with_bpm_events(beatmap.get_bpm_events()); // TODO: instead of debug, use display trait for formatting error msg?
 
+        // Beat Saber: BeatmapDataTransformHelper.IsObstaclesMergingNeeded, without the screen
+        // displacement effects (rsaber has none) and not for custom levels.
+        let beatmap = if song_info.is_official() { beatmap.with_merged_obstacles(&|bpm_pos| bpm_info.get_ts(bpm_pos)) } else { beatmap };
+
         // Note jump speed changes of the map (v4.1): the speed of each object is the one at its
         // time (Beat Saber changes the speed of the moving objects, see NjsTimeline).
 
@@ -1335,7 +1339,8 @@ impl Game {
                 bpm_info.get_ts(event.bpm_pos).map(|ts| (ts, event.on))
             }).collect();
 
-            let beat_to_time = |beat: f32| bpm_info.get_ts(beat);
+            // The strobes use the beat length of the last BPM change (Beat Saber: BpmController.oneBeatDuration).
+            let beat_to_time = |beat: f32| Some((bpm_info.get_ts(beat)?, bpm_info.one_beat_duration(beat)));
 
             EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom)
         });

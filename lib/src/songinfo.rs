@@ -71,6 +71,7 @@ pub struct SongInfo {
     bpm_selector: BPMSelector,
     song_time_offset: f32, // [s], v2 Info "_songTimeOffset", see get_bpm_info()
     loudness_opt: Option<f32>, // [LUFS] Integrated loudness of the song (v4 Info: audio.lufs), see get_music_gain()
+    official: bool, // Imported Beat Saber song (Info: customData.rsaber.pack), not a custom level
     color_schemes: Box<[ColorScheme]>,
     beatmap_infos: Box<[BeatmapInfo]>,
 }
@@ -97,8 +98,9 @@ impl SongInfo {
         let value = parse_json(&buf)?;
 
         let version = get_version(&value)?;
+        let official = value.pointer("/customData/rsaber/pack").is_some();
 
-        match version_major(version) {
+        let song_info = match version_major(version) {
             Some(2) => {
                 let info: SongInfo_V2 = serde_json::from_value(value)?;
                 info.build(asset_mgr)
@@ -108,7 +110,14 @@ impl SongInfo {
                 info.build(asset_mgr)
             },
             _ => Err(Error::Build(format!("Unsupported info version: {}", version)))
-        }
+        }?;
+
+        Ok(Self { official, ..song_info })
+    }
+
+    // True for the imported songs of Beat Saber (levels which are not custom levels there).
+    pub fn is_official(&self) -> bool {
+        self.official
     }
 
     #[cfg(feature = "test")]
@@ -123,6 +132,7 @@ impl SongInfo {
             bpm_selector: BPMSelector::Fixed(1.0),
             song_time_offset: 0.0,
             loudness_opt: None,
+            official: false,
             color_schemes: Box::from([]),
             beatmap_infos: Box::from([beatmap_info]),
         }
@@ -144,6 +154,7 @@ impl SongInfo {
             bpm_selector,
             song_time_offset: 0.0,
             loudness_opt: None,
+            official: false,
             color_schemes: color_schemes.into_boxed_slice(),
             beatmap_infos: beatmap_infos.into_boxed_slice(),
         }
@@ -239,6 +250,14 @@ impl BPMInfo {
         };
 
         ts_opt.map(|ts| ts + self.song_time_offset)
+    }
+
+    // Length of a beat [s] with the BPM of the last change (BpmController.oneBeatDuration).
+    pub fn one_beat_duration(&self, bpm_pos: f32) -> f32 {
+        match &self.timing {
+            BPMTiming::Fixed(bpm) => 60.0 / bpm,
+            BPMTiming::Mapped(bpm_map) => bpm_map.one_beat_duration(bpm_pos).unwrap_or(0.5),
+        }
     }
 }
 
@@ -840,6 +859,13 @@ impl BPMMap {
 
         Some((bpm - range.bpm.start) / (range.bpm.end - range.bpm.start) * (range.ts.end - range.ts.start) + range.ts.start) // Map bpm to timestamp
     }
+
+    fn one_beat_duration(&self, bpm_pos: f32) -> Option<f32> {
+        let index = self.ranges.partition_point(|range| range.bpm.start <= bpm_pos).max(1) - 1;
+        let range = self.ranges.get(index)?;
+
+        Some((range.ts.end - range.ts.start) / (range.bpm.end - range.bpm.start))
+    }
 }
 
 struct BPMRange {
@@ -1096,6 +1122,81 @@ impl Beatmap {
             self.obstacles = Box::new([]);
         }
 
+        self
+    }
+
+    // Beat Saber: BeatmapDataObstaclesMergingTransform. Walls of the same position and size, which
+    // follow each other with a gap of less than 0.5 s, are one wall, if no other object of the
+    // lane (note, bomb, ends of arcs and chains) lies between them.
+    pub fn with_merged_obstacles(mut self, get_ts: &dyn Fn(f32) -> Option<f32>) -> Self {
+        const LINES: usize = 4;
+        const MAX_GAP: f32 = 0.5; // [s]
+
+        let line = |x: f32| (x >= 0.0 && x < LINES as f32).then_some(x as usize);
+
+        // Same time: in the order of the lists of the map (notes, bombs, walls, arcs, chains).
+        let mut items: Vec<(f32, u8, usize)> = Vec::new();
+        let mut add = |bpm_pos: f32, kind: u8, index: usize| {
+            if let Some(ts) = get_ts(bpm_pos) {
+                items.push((ts, kind, index));
+            }
+        };
+
+        self.notes.iter().enumerate().for_each(|(index, note)| add(note.bpm_pos, 0, index));
+        self.bombs.iter().enumerate().for_each(|(index, bomb)| add(bomb.bpm_pos, 1, index));
+        self.obstacles.iter().enumerate().for_each(|(index, obstacle)| add(obstacle.bpm_pos, 2, index));
+        self.sliders.iter().enumerate().for_each(|(index, slider)| add(slider.bpm_pos, 3, index));
+        self.chains.iter().enumerate().for_each(|(index, chain)| add(chain.bpm_pos, 4, index));
+        items.sort_by(|(ts1, kind1, _), (ts2, kind2, _)| ts1.total_cmp(ts2).then(kind1.cmp(kind2)));
+
+        let mut prev: [Option<usize>; LINES] = [None; LINES];
+        let mut merged = vec![false; self.obstacles.len()];
+
+        for (ts, kind, index) in items {
+            let lines = match kind {
+                0 => [line(self.notes[index].x), None],
+                1 => [line(self.bombs[index].x), None],
+                2 => [None, None],
+                3 => [line(self.sliders[index].x), line(self.sliders[index].tail_x)],
+                _ => [line(self.chains[index].x), line(self.chains[index].tail_x)],
+            };
+
+            for line in lines.into_iter().flatten() {
+                prev[line] = None;
+            }
+
+            if kind != 2 {
+                continue;
+            }
+
+            let obstacle = &self.obstacles[index];
+            let (Some(line), ObstacleDepth::Duration(beats)) = (line(obstacle.x), obstacle.depth) else {
+                continue;
+            };
+
+            let end_beat = obstacle.bpm_pos + beats;
+
+            if let Some(prev_index) = prev[line] {
+                let first = &self.obstacles[prev_index];
+                let first_end = match first.depth {
+                    ObstacleDepth::Duration(beats) => get_ts(first.bpm_pos + beats),
+                    ObstacleDepth::Scale(_) => None,
+                };
+                let same = first.height == obstacle.height && first.width == obstacle.width && first.x == obstacle.x && first.y == obstacle.y;
+
+                if same && first_end.is_some_and(|first_end| ts - first_end < MAX_GAP) {
+                    // The end is the one of the second wall, also if the first one was longer.
+                    let depth = ObstacleDepth::Duration(end_beat - first.bpm_pos);
+                    self.obstacles[prev_index].depth = depth;
+                    merged[index] = true;
+                    continue;
+                }
+            }
+
+            prev[line] = Some(index);
+        }
+
+        self.obstacles = self.obstacles.into_iter().zip(merged).filter_map(|(obstacle, merged)| (!merged).then_some(obstacle)).collect();
         self
     }
 
@@ -2921,6 +3022,36 @@ mod note_rule_tests {
         assert_eq!(timeline.min_relative(40.0), -9.0);
         assert!((timeline.min_relative(15.0) - -5.0).abs() < 1.0e-5);
         assert_eq!(timeline.min_relative(5.0), 0.0);
+    }
+
+    // BeatmapDataObstaclesMergingTransform: 120 BPM, one beat = 0.5 s, a gap of 1 beat is too long.
+    #[test]
+    fn obstacles_merged_like_beat_saber() {
+        let wall = |beat: f32, x: f32, width: f32, beats: f32| Obstacle::new(beat, x, 0.0, width, 5.0, ObstacleDepth::Duration(beats), false, None, None, None, None);
+        let merge = |obstacles: Vec<Obstacle>, notes: Vec<Note>, bombs: Vec<Bomb>| {
+            let beatmap = Beatmap::new(notes, obstacles, bombs).with_merged_obstacles(&|beat| Some(beat * 0.5));
+            beatmap.obstacles.iter().map(|obstacle| match obstacle.depth {
+                ObstacleDepth::Duration(beats) => (obstacle.bpm_pos, beats),
+                ObstacleDepth::Scale(_) => unreachable!(),
+            }).collect::<Vec<_>>()
+        };
+
+        // A row of three walls is one, the wall after a gap of 0.5 s is a new one.
+        assert_eq!(merge(vec![wall(0.0, 1.0, 1.0, 1.0), wall(1.5, 1.0, 1.0, 1.0), wall(3.0, 1.0, 1.0, 0.5), wall(4.5, 1.0, 1.0, 1.0)], Vec::new(), Vec::new()), [(0.0, 3.5), (4.5, 1.0)]);
+        // Other lane or width.
+        assert_eq!(merge(vec![wall(0.0, 0.0, 1.0, 1.0), wall(1.0, 1.0, 1.0, 1.0), wall(1.0, 0.0, 2.0, 1.0)], Vec::new(), Vec::new()).len(), 3);
+        // A bomb in the lane between them, a note in another lane.
+        assert_eq!(merge(vec![wall(0.0, 0.0, 1.0, 1.0), wall(2.0, 0.0, 1.0, 1.0)], Vec::new(), vec![Bomb::new(1.5, 0.0, 0.0)]).len(), 2);
+        let note = Note::new(1.5, 1.0, 0.0, NoteType::Left, NoteCutDir::Up, None, None, None);
+        assert_eq!(merge(vec![wall(0.0, 0.0, 1.0, 1.0), wall(1.5, 0.0, 1.0, 1.0)], vec![note], Vec::new()), [(0.0, 2.5)]);
+    }
+
+    #[test]
+    fn beat_duration_of_the_last_bpm_change() {
+        let bpm_info = BPMInfo { timing: BPMTiming::Mapped(BPMMap::from_bpm_events(120.0, &[(8.0, 60.0)])), song_time_offset: 0.0 };
+        assert!((bpm_info.one_beat_duration(7.5) - 0.5).abs() < 1.0e-6);
+        assert!((bpm_info.one_beat_duration(8.0) - 1.0).abs() < 1.0e-6);
+        assert!((bpm_info.one_beat_duration(100.0) - 1.0).abs() < 1.0e-6);
     }
 
     #[test]

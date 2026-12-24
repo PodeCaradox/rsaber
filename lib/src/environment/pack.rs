@@ -1020,7 +1020,7 @@ fn minus_one() -> i32 {
 
 // Light group of the newer lighting system ("v3 lights"): element i has light id
 // start_light_id + i. The counts are the group sizes for the event box filters.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct PackLightGroup {
     pub id: i32,
     pub start_light_id: i32,

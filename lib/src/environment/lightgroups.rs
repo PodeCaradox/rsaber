@@ -370,8 +370,8 @@ fn value_distribution(event_box: &EventBox, is_first: bool, index: i32, count: i
     }
 }
 
-// beat_to_time: beat -> song time [s].
-pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to_time: &dyn Fn(f32) -> Option<f32>) -> LightGroupEvents {
+// beat_to_time: beat -> song time [s] and length of a beat [s] at this time.
+pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to_time: &dyn Fn(f32) -> Option<(f32, f32)>) -> LightGroupEvents {
     let light_group_of = |id: i32| light_groups.iter().find(|group| group.id == id);
 
     let mut sorted: Vec<&EventBoxGroup> = groups.iter().filter(|group| light_group_of(group.group_id).is_some()).collect();
@@ -442,11 +442,9 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                             continue;
                         }
 
-                        let Some(time) = beat_to_time(beat) else {
+                        let Some((time, beat_duration)) = beat_to_time(beat) else {
                             continue;
                         };
-
-                        let beat_duration = beat_to_time(beat + 1.0).map_or(0.5, |next_time| (next_time - time).max(0.001));
 
                         colors.entry((*group_id, *element)).or_default().push(ColorEvent {
                             time,
@@ -465,7 +463,7 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                             continue;
                         }
 
-                        let Some(time) = beat_to_time(beat) else {
+                        let Some((time, _)) = beat_to_time(beat) else {
                             continue;
                         };
 
@@ -482,11 +480,11 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                         });
                     },
                     3 => {
-                        if beat > max_beat {
+                        if beat >= max_beat { // Like colors, rotations and translations at the same beat stay.
                             continue;
                         }
 
-                        let Some(time) = beat_to_time(beat) else {
+                        let Some((time, _)) = beat_to_time(beat) else {
                             continue;
                         };
 
@@ -503,7 +501,7 @@ pub fn unpack(groups: &[EventBoxGroup], light_groups: &[PackLightGroup], beat_to
                             continue;
                         }
 
-                        let Some(time) = beat_to_time(beat) else {
+                        let Some((time, _)) = beat_to_time(beat) else {
                             continue;
                         };
 
@@ -780,6 +778,7 @@ fn delta_angle(current: f32, target: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lightbox::BoxEvent;
 
     #[test]
     fn white_color_or_alpha_like_beat_saber() {
@@ -790,6 +789,39 @@ mod tests {
         assert_eq!(white_color_or_alpha(0, &default, &white), ([1.0, 0.5, 0.0], 0.5));
         assert_eq!(white_color_or_alpha(1, &default, &white), ([1.0, 0.5, 0.0], 0.5));
         assert_eq!(white_color_or_alpha(2, &default, &white), ([0.9, 0.9, 0.9], 1.0));
+    }
+
+    // Two box groups of the same elements: which events of the first one stay at the beat of the
+    // second one (Unpack: color and float FX >=, rotation and translation >), and the steps.
+    #[test]
+    fn unpack_cut_off_by_next_group() {
+        let filter = IndexFilterData { kind: 1, param0: 1, param1: 0, ..Default::default() };
+        let event = |beat: f32, value: f32| BoxEvent { beat, brightness: value, rotation: value, translation: value, value, ..Default::default() };
+        let group = |beat: f32, box_type: BoxType, events: Vec<BoxEvent>| EventBoxGroup {
+            beat,
+            group_id: 3,
+            box_type,
+            boxes: Vec::from([EventBox { filter, beat_param: 1.0, beat_type: 1, param: 0.5, param_type: 1, affect_first: true, ease: 0, axis: 0, flip: false, events }]),
+        };
+        let light_group = PackLightGroup { id: 3, count: 3, color_count: 3, fx_count: 3, rotation_counts: [3; 3], translation_counts: [3; 3], ..Default::default() };
+
+        let unpack_type = |box_type: BoxType| {
+            let groups = [group(0.0, box_type, Vec::from([event(0.0, 1.0), event(4.0, 2.0)])), group(4.0, box_type, Vec::from([event(0.0, 3.0)]))];
+            unpack(&groups, std::slice::from_ref(&light_group), &|beat| Some((beat * 0.5, 0.5)))
+        };
+
+        // Wave: the box is 1 beat long, shorter than its events: all elements at the same time. The
+        // brightness increases by 0.5 up to the last element.
+        let colors = unpack_type(BoxType::Color).colors;
+        assert_eq!(colors[&(3, 0)].iter().map(|event| (event.time, event.brightness)).collect::<Vec<_>>(), [(0.0, 1.0), (2.0, 3.0)]);
+        assert_eq!(colors[&(3, 1)][0].brightness, 1.25);
+        assert_eq!(colors[&(3, 2)][0].brightness, 1.5);
+
+        let floats = unpack_type(BoxType::FloatFx).floats;
+        assert_eq!(floats[&(3, 0)].iter().map(|event| event.value).collect::<Vec<_>>(), [1.0, 3.0]);
+
+        assert_eq!(unpack_type(BoxType::Rotation).rotations[&(3, 0, 0)].len(), 3);
+        assert_eq!(unpack_type(BoxType::Translation).translations[&(3, 0, 0)].len(), 3);
     }
 
     #[test]

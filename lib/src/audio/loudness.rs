@@ -75,7 +75,6 @@ pub struct LoudnessMeter {
     block_sum: f64,
     blocks: [f64; ADAPTIVE_SFX_READINGS_PER_WINDOW], // Sums of the K-weighted squares of the last blocks
     block_index: usize,
-    blocks_filled: usize,
     history: [f32; ADAPTIVE_SFX_HISTORY],
     history_index: usize,
     history_full: bool,
@@ -94,7 +93,6 @@ impl LoudnessMeter {
             block_sum: 0.0,
             blocks: [0.0; ADAPTIVE_SFX_READINGS_PER_WINDOW],
             block_index: 0,
-            blocks_filled: 0,
             history: [0.0; ADAPTIVE_SFX_HISTORY],
             history_index: 0,
             history_full: false,
@@ -116,17 +114,14 @@ impl LoudnessMeter {
             if self.block_pos == self.block_frames {
                 self.blocks[self.block_index] = self.block_sum;
                 self.block_index = (self.block_index + 1) % ADAPTIVE_SFX_READINGS_PER_WINDOW;
-                self.blocks_filled = (self.blocks_filled + 1).min(ADAPTIVE_SFX_READINGS_PER_WINDOW);
                 self.block_pos = 0;
                 self.block_sum = 0.0;
 
-                // The reading over the whole window (the buffer is full after the first window).
-                if self.blocks_filled == ADAPTIVE_SFX_READINGS_PER_WINDOW {
-                    let mean_square = self.blocks.iter().sum::<f64>() / (self.block_frames * ADAPTIVE_SFX_READINGS_PER_WINDOW) as f64;
-                    let loudness = if mean_square > 0.0 { (-0.691 + 10.0 * mean_square.log10()) as f32 } else { f32::NEG_INFINITY };
-                    self.add_reading(loudness);
-                    added = true;
-                }
+                // The reading over the whole window, in the first window the rest is silence.
+                let mean_square = self.blocks.iter().sum::<f64>() / (self.block_frames * ADAPTIVE_SFX_READINGS_PER_WINDOW) as f64;
+                let loudness = if mean_square > 0.0 { (-0.691 + 10.0 * mean_square.log10()) as f32 } else { f32::NEG_INFINITY };
+                self.add_reading(loudness);
+                added = true;
             }
         }
 
@@ -259,8 +254,14 @@ mod tests {
         let samples = vec![0.5f32; rate as usize]; // 1 s
         meter.add(&samples);
 
-        // First reading after 0.4 s, then every 0.1 s: 7 readings in 1 s.
-        assert_eq!(meter.history_index, 7);
+        // The first reading after 0.1 s (over 0.4 s with silence), then every 0.1 s.
+        assert_eq!(meter.history_index, 10);
+
+        // Blocks of 0.1 s of a full scale sine: the first reading is 6 dB below the fourth.
+        let mut meter = LoudnessMeter::new(1, rate);
+        let samples: Vec<f32> = (0..(rate / 10 * 4) as usize).map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin()).collect();
+        meter.add(&samples);
+        assert!((meter.history[3] - meter.history[0] - 6.02).abs() < 0.1, "{:?}", meter.history);
     }
 
     #[test]
