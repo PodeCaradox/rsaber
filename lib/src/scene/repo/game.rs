@@ -1332,7 +1332,7 @@ impl Game {
             pack_data.pack.song_audio.as_ref().and_then(|audio| SongAudio::new(audio, counts)).map(|state| (state, clips))
         });
 
-        let env_opt = pack_data_opt.map(|pack_data| {
+        let mut env_opt = pack_data_opt.map(|pack_data| {
             let palette = EnvPalette::new(&pack_data.pack.colors, color_scheme.get_env_colors()).with_saber_colors(color_l.0, color_r.0);
 
             let events: Vec<_> = beatmap.get_events().iter().filter_map(|event| {
@@ -1521,6 +1521,10 @@ impl Game {
         } else {
             None
         };
+
+        if let Some(env) = env_opt.as_mut() && let Some(song_length) = song_length_opt {
+            env.set_song_end(song_length);
+        }
 
         let song_duration = song_length_opt.unwrap_or(song_duration);
 

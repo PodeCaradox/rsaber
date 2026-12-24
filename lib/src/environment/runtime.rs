@@ -2185,6 +2185,13 @@ impl EnvRuntime {
         (self.has_spectrograms && self.fog_env_opt.is_some()) || self.has_transform_spectrograms
     }
 
+    // Length of the song [s] (Beat Saber: IAudioTimeSource.songEndTime), for the last fires.
+    pub fn set_song_end(&mut self, song_end: f32) {
+        for fire in self.fires.iter_mut() {
+            fire.effect.set_song_end(song_end);
+        }
+    }
+
     // Values of the spectrograms (Beat Saber: BasicSpectrogramData.ProcessedSamples).
     pub fn set_spectrogram(&self, values: &[f32; 64]) {
         self.spectrogram.set(*values);
