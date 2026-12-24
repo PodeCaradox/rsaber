@@ -828,13 +828,36 @@ def collect_anim_clips(scene):
     return clips
 
 
+def fx_switch_nodes(scene):
+    """Ids of the objects switched by float FX events (SwitchGameObjectEffectTarget,
+    SwitchGameObjectArrayEffectTarget)."""
+    ids = set()
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "SwitchGameObjectEffectTarget":
+                ptrs = [comp.get("_gameObject01"), comp.get("_gameObject02")]
+            elif name == "SwitchGameObjectArrayEffectTarget":
+                ptrs = [o.get("gameObject") for o in comp.get("gameObjects", []) if isinstance(o, dict)]
+            else:
+                continue
+            ids.update(id(sn) for sn in (scene.node_of_pptr(comp, ptr) for ptr in ptrs) if sn is not None)
+    return ids
+
+
 def export_light_groups(scene):
     """Light groups with their color, rotation and translation elements. Beat Saber sets the local
     rotation (rotation groups) and the local position (translation groups) of the element
     transforms directly, these transforms become animated nodes."""
 
-    groups = {}  # id(LightGroup component) -> entry
+    groups = {}  # group id -> entry (several LightGroup components can share a LightGroupSO)
     lg_by_path = {}
+    # Objects switched on by float FX events (inactive in the scene): their groups work too.
+    switch_nodes = fx_switch_nodes(scene)
+
+    def live(node):
+        return node.active or switch_active(node, switch_nodes)
 
     for node in scene.nodes:
         for name, comp in node.comps:
@@ -842,6 +865,9 @@ def export_light_groups(scene):
                 continue
             so = comp["__file"].deref(comp.get("_lightGroupSO"))
             if so is None:
+                continue
+            if so.get("_groupId", -1) in groups:
+                lg_by_path[(comp["__file"].name, comp["__path_id"])] = groups[so["_groupId"]]
                 continue
             count = so.get("_numberOfElements", 0)
             entry = {
@@ -862,7 +888,7 @@ def export_light_groups(scene):
                     entry.update(counts)
             if entry["id"] < 0:
                 continue
-            groups[id(comp)] = entry
+            groups[entry["id"]] = entry
             lg_by_path[(comp["__file"].name, comp["__path_id"])] = entry
 
     def group_of_ptr(owner, ptr):
@@ -882,7 +908,7 @@ def export_light_groups(scene):
             anim_order.append(node)
 
     for node in scene.nodes:
-        if not node.active:
+        if not live(node):
             continue
         for name, comp in node.comps:
             if name == "LightColorGroup":
@@ -974,7 +1000,7 @@ def export_light_groups(scene):
 
     fx_targets = []
     for node in scene.nodes:
-        if not node.active:
+        if not live(node):
             continue
         for name, comp in node.comps:
             if name != "FloatFxGroup":
@@ -1198,6 +1224,12 @@ def fx_target_entries(scene, tc, depth=0):
         if not nodes:
             return []
         return [{"kind": "emission_alpha", "_nodes": nodes, "color": rgb(tc.get("_staticColor") or {"r": 1.0, "g": 1.0, "b": 1.0})}]
+    if cls == "FloatTextureProcessor3DPresetEffectTarget":
+        return [{"kind": "lookup_preset", "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatTextureProcessor3DParameterEffectTarget":
+        return [{"kind": "lookup_param", "param": int(tc.get("_parameter", 0)), "channel": int(tc.get("_channel", 0)), "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatTextureProcessor3DMaterialSwitchEffectTarget":
+        return [{"kind": "lookup_material", "_target": (tc["__file"].name, tc["__path_id"]), "bounds": _bounds(tc, (-10.0, 10.0))}]
     if cls == "FloatSDFPointScaleEffect":
         point = tc["__file"].deref(tc.get("_colorPoints"))
         if point is None:
@@ -1584,6 +1616,92 @@ def collect_event_switches(scene):
     return entries, node_ids, renderer_ids
 
 
+def export_lookup(scene, renderer_nodes, renderers, tubes, anim_nodes, fx_targets):
+    """Cubes moved by a 3D texture (Grid): TextureProcessor3D animates a texture with a texel per
+    cube (GridElementController, _LookupGridElementIndex), the vertex shader of the materials with
+    TEXTURE3D_LOOKUP moves, scales and turns the cube and scales its emission with it. The runtime
+    evaluates the texel of every cube (see lookup.rs). Resolves the targets of the float FX events
+    ("lookup_material": the index of its set) or returns None (without the processor)."""
+    processor = next((c for n in scene.nodes if n.active for name, c in n.comps if name == "TextureProcessor3D" and c.get("m_Enabled", 1)), None)
+    if processor is None:
+        fx_targets[:] = [t for t in fx_targets if not t["kind"].startswith("lookup_")]
+        return None
+
+    def channel(c):
+        return [int(c.get("_computeKernel", 0)), int(c.get("_inputTextureIndex", 0))] + [
+            round(c.get(k, 0.0), 6) for k in ("_speed", "_spatialScale", "_phase", "_param1", "_param2", "_outputOffset")]
+
+    def vec4(cols, name):
+        c = cols.get(name) or {}
+        return [round(c.get(k, 0.0), 6) for k in "rgba"]
+
+    def with_parents(indices):
+        out = set()
+        for i in indices:
+            while i >= 0 and i not in out:
+                out.add(i)
+                i = anim_nodes[i]["parent"]
+        return out
+
+    textures = []
+    for ptr in processor.get("_inputTextures", []):
+        tex = processor["__file"].deref(ptr)
+        px = _texture_channel(scene.env, tex, "r") if tex is not None else None
+        textures.append({"width": px[0], "height": px[1], "values": list(px[2])} if px is not None else {"width": 1, "height": 1, "values": [0]})
+
+    used = {id(n): i for i, n in enumerate(renderer_nodes)}
+    sets, set_index, size = [], {}, [1.0, 1.0, 1.0]
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "FloatTextureProcessor3DMaterialSwitchEffectTarget":
+                continue
+            mats = []
+            for ptr in comp.get("_materialArray", []):
+                mat = comp["__file"].deref(ptr)
+                floats, cols = mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+                size = vec4(cols, "_LookupGridSize")[:3]
+                mats.append({
+                    "scale": [round(floats.get(k, 1.0), 6) for k in (
+                        "_LookupXYZDisplacementScale", "_LookupRadialDisplacementScale", "_LookupMaxScale", "_LookupRotationMultiplier", "_LookupEmissiveModulationStrength")],
+                    "mapping": [vec4(cols, k) for k in (
+                        "_LookupXDisplacementMapping", "_LookupYDisplacementMapping", "_LookupZDisplacementMapping", "_LookupRadialDisplacementMapping",
+                        "_LookupScaleMapping", "_LookupRotationMapping", "_LookupEmissiveMapping")],
+                })
+            elements = []
+            for ptr in comp.get("_gridElementControllers", []):
+                ctrl = comp["__file"].deref(ptr)
+                if ctrl is None:
+                    continue
+                rn = scene.node_of_pptr(ctrl, ctrl.get("_gridElementRenderer"))
+                anchor = scene.node_of_pptr(ctrl, ctrl.get("_gridPivotAnchor"))
+                index = used.get(id(rn))
+                if index is None or anchor is None:
+                    continue
+                elements.append({"renderer": index, "index": [int(round(v)) for v in vec3(ctrl["_idVector"])], "pivot": to_rs_v(anchor.pos)})
+            # Animated nodes which only move these cubes: not evaluated while the cubes are hidden.
+            own = {e["renderer"] for e in elements}
+            nodes = with_parents(renderers[i].get("anim", -1) for i in own)
+            nodes -= with_parents([r.get("anim", -1) for i, r in enumerate(renderers) if i not in own] + [t.get("anim", -1) for t in tubes]
+                                  + [n.get("copy_pos", -1) for n in anim_nodes])
+            set_index[(comp["__file"].name, comp["__path_id"])] = len(sets)
+            sets.append({"materials": mats, "elements": elements, "nodes": sorted(nodes)})
+
+    out = []
+    for t in fx_targets:
+        if t["kind"] == "lookup_material":
+            t["set"] = set_index[t.pop("_target")]
+        out.append(t)
+    fx_targets[:] = out
+    return {
+        "size": [int(processor.get(k, 1)) for k in ("_rowSize", "_columnSize", "_depthSize")],
+        "grid_size": size,
+        "preset": int(processor.get("_activePresetIndex", 0)),
+        "presets": [[channel(p.get("channel" + c, {})) for c in "ABCD"] for p in processor.get("_presetArray", [])],
+        "textures": textures,
+        "sets": sets,
+    }
+
+
 def resolve_event_switches(entries, renderer_nodes, tube_nodes):
     """Pack entries of the event switches: renderers and tubes by index (see evswitch.rs)."""
     def under(n, root):
@@ -1684,8 +1802,9 @@ def material_lights(scene):
     multiplier, saturate alpha, setter: rgb * alpha]."""
     res = {}
     scene.light_opts = {}
+    switch_nodes = fx_switch_nodes(scene)
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_nodes):
             continue
         for name, comp in node.comps:
             if name == "MaterialLightWithId":
@@ -4711,6 +4830,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     spectro_animators, animator_index = export_spectro_animators(scene, renderer_nodes)
     fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index, animator_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
+    lookup = export_lookup(scene, renderer_nodes, renderers, tubes, anim_nodes, fx_targets)
     light_mixes = export_light_mixes(scene, renderer_nodes, renderers)
     if _mixes_unsupported:
         print("  MaterialLightWithIds properties not supported: {}".format(", ".join(sorted(_mixes_unsupported))))
@@ -4840,6 +4960,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             pack["flicker"] = flicker
     if event_switches:
         pack["event_switches"] = event_switches
+    if lookup is not None:
+        pack["lookup"] = lookup
     if not menu:
         song_audio = export_song_audio(scene, env, bs_dir, pack_dir)
         if song_audio is not None:

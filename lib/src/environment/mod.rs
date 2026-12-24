@@ -24,6 +24,7 @@ pub use lightgroups::ease; // Also used for the note jump speed events of the ma
 
 mod lightning;
 mod lightshow;
+mod lookup;
 
 mod matlights;
 mod meshparticles;

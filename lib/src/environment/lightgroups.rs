@@ -726,6 +726,12 @@ pub fn eval_translation(events: &[TranslationEvent], ts: f32, limits: [f32; 2], 
     }
 }
 
+// A transition to the next event is running (FloatFxEventHandler.HandleFloatFxEvent).
+pub fn is_float_tween(events: &[FloatFxEvent], ts: f32) -> bool {
+    let index = events.partition_point(|event| event.time <= ts);
+    index > 0 && events.get(index).is_some_and(|next| next.ease != 0)
+}
+
 // Float FX value of an element (FloatFxEventHandler): the value of the last event, a transition
 // to the next event if it has an ease type. Before the first event: None (Beat Saber sets 0 at
 // the start, except for groups which are only triggered).

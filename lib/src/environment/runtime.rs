@@ -17,6 +17,7 @@ use crate::environment::evswitch::EventSwitches;
 use crate::environment::fire::{FireEffect, FireKind, FireState, Flipbook, billboard_up};
 use crate::environment::fogenv::{self, BakedAvail, EmissionLight, FogEnv, Prepass, SurfaceMat};
 use crate::environment::fx::{FxRenderer, FxState};
+use crate::environment::lookup::Lookup;
 use crate::environment::meshparticles::{MeshParticleNoise, MeshParticleParam, MeshParticles, Range};
 use crate::environment::lightning::{Lightning, Noise, Transform};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
@@ -77,6 +78,14 @@ impl Surface {
     fn set_emission(&self, emission: &[f32; 4]) {
         if let Surface::Lit(model, _) = self {
             model.set_emission(emission);
+        }
+    }
+
+    // The alpha of the emission times factor (cubes moved by a 3D texture, see lookup.rs).
+    fn scale_emission(&self, factor: f32, states: &[Rgba]) {
+        if let Surface::Lit(model, mat) = self {
+            let [r, g, b, a] = mat.emission(states);
+            model.set_emission(&[r, g, b, a * factor]);
         }
     }
 
@@ -215,6 +224,7 @@ impl FireMat {
 struct LightningInst {
     model: Rc<EnvFx>,
     lightning: Lightning,
+    fog_opt: Option<Lightning>, // Material in the bloom pre-pass
     renderer: usize, // Transform, float FX, event switches
     target: Vector3<f32>,
     target_group_opt: Option<usize>,
@@ -224,7 +234,6 @@ struct LightningInst {
 }
 
 // Mesh particles started by an event (see meshparticles.rs), one model per possible particle.
-    fog_opt: Option<Lightning>, // Material in the bloom pre-pass
 struct MeshParticlesInst {
     event: i32,
     particles: MeshParticles,
@@ -485,15 +494,6 @@ fn create_lightning(model_reg: &mut ModelRegistry, pack: &Pack, parts: &EnvFxPar
             white_boost: lightning.white_boost,
             time_offset_opt: lightning.time_offset,
         },
-        renderer: *renderer,
-        target: to_vec(&lightning.target),
-        target_group_opt: get_group(lightning.target_group),
-        target_anim_opt: usize::try_from(lightning.target_anim).ok(),
-        slot_opt: get_slot(lightning.light.0),
-        intensity: lightning.light.1,
-    })
-}
-
         fog_opt: lightning.fog.as_ref().map(|fog| Lightning {
             extrude: fog.extrude,
             small: noise(&fog.small),
@@ -504,6 +504,15 @@ fn create_lightning(model_reg: &mut ModelRegistry, pack: &Pack, parts: &EnvFxPar
             white_boost: fog.white_boost,
             time_offset_opt: lightning.time_offset,
         }),
+        renderer: *renderer,
+        target: to_vec(&lightning.target),
+        target_group_opt: get_group(lightning.target_group),
+        target_anim_opt: usize::try_from(lightning.target_anim).ok(),
+        slot_opt: get_slot(lightning.light.0),
+        intensity: lightning.light.1,
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 fn create_fires(
     model_reg: &mut ModelRegistry,
@@ -917,8 +926,13 @@ impl AnimState {
 
     // scales, positions: local scale and position per node set by float FX events
     // (FloatLocalScaleEffect, MoveInDirectionEffect); samples: spectrogram (TransformSpectrogram).
-    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>, positions_opt: Option<&[Option<Vector3<f32>>]>, samples: &[f32; 64]) {
+    // skip_opt: nodes not needed in this frame.
+    fn update(&mut self, ts: f32, scales_opt: Option<&[Option<Vector3<f32>>]>, positions_opt: Option<&[Option<Vector3<f32>>]>, samples: &[f32; 64], skip_opt: Option<&[bool]>) {
         for index in 0..self.nodes.len() {
+            if skip_opt.is_some_and(|skip| skip[index]) {
+                continue;
+            }
+
             let node = &self.nodes[index];
             let mut local = node.local;
 
@@ -1444,6 +1458,7 @@ pub struct EnvRuntime {
     group_colors: Box<[(usize, Box<[ColorEvent]>, Option<[f32; 4]>)]>, // (slot, color events of a light group element, WhiteColorOrAlpha default color (linear))
     anim_opt: Option<AnimState>,
     fx_opt: Option<FxState>,
+    lookup_opt: Option<Lookup>,
     switches_opt: Option<EventSwitches>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
@@ -1567,6 +1582,7 @@ impl EnvRuntime {
 
         // Fires, lightnings and textured meshes have their own copy of the vertexes of their meshes.
         let texmesh_parts_opt = pack_data.texmesh_texture.and_then(|texture| TexMeshParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, texture));
+        let strip_texture_opt = pack_data.lightning_texture.clone().filter(|_| pack.renderers.iter().any(|renderer| renderer.lightning.as_ref().is_some_and(|lightning| lightning.fog.is_some())));
         let fx_parts_opt = EnvFxParts::new(&pack, &pack_data.vertex_data, &pack_data.index_data, pack_data.fire_textures, pack_data.lightning_texture, pack_data.spectro_masks);
 
         // Baked lighting (only with the look of Beat Saber, the bake ids are colored by the lights).
@@ -1582,7 +1598,6 @@ impl EnvRuntime {
 
         let probe_lod_offset = pack_data.probes.iter().flatten().map(|probe| probe.skipped_mips).next().unwrap_or(0) as f32;
 
-        let strip_texture_opt = pack_data.lightning_texture.clone().filter(|_| pack.renderers.iter().any(|renderer| renderer.lightning.as_ref().is_some_and(|lightning| lightning.fog.is_some())));
         // Meshes.
 
         let mesh_data = Rc::new(EnvMeshData::new(
@@ -1821,6 +1836,9 @@ impl EnvRuntime {
         // Bloom fog, sky and directional lights.
 
         let fog_env_opt = fog_opt.map(|fog| FogEnv::new(&pack, fog, &get_slot, probe_lod_offset));
+        if let Some(fog_env) = &fog_env_opt && let Some(texture) = strip_texture_opt {
+            fog_env.set_strip_texture(texture);
+        }
 
         // Particles (dust), only with the look of Beat Saber (bloom fog).
 
@@ -1836,9 +1854,6 @@ impl EnvRuntime {
             let mut slots: Vec<&str> = Vec::new();
             let mut out = Vec::new();
             for (param, tex_opt) in pack.tex_particles.iter().zip(pack_data.tex_particle_textures.iter()) {
-        if let Some(fog_env) = &fog_env_opt && let Some(texture) = strip_texture_opt {
-            fog_env.set_strip_texture(texture);
-        }
                 let Some(tex) = tex_opt else {
                     continue;
                 };
@@ -1923,6 +1938,7 @@ impl EnvRuntime {
             }
         }
         let fx_opt = FxState::new(&pack, &group_events, &fx_renderers, renderers.len(), glows.len());
+        let lookup_opt = Lookup::new(&pack, &fx_renderers, renderers.len());
 
         let light_mixes = Box::from_iter(pack.material_light_mixes.iter().filter_map(|mix| {
             let lit = Box::from_iter(mix.renderers.iter().filter_map(|pack_renderer| match fx_renderers.get(*pack_renderer as usize) {
@@ -2084,6 +2100,7 @@ impl EnvRuntime {
             light_mixes,
             anim_opt,
             fx_opt,
+            lookup_opt,
             switches_opt,
             palette: palette.clone(),
             fog_env_opt,
@@ -2455,8 +2472,28 @@ impl EnvRuntime {
             }
         }
 
+        if let Some(lookup) = &mut self.lookup_opt && let Some(fx) = &self.fx_opt {
+            lookup.begin(ts, &fx.output.lookup, &fx.output.renderer_off);
+        }
+
         if let Some(anim) = &mut self.anim_opt {
-            anim.update(ts, self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]), self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]), &self.spectrogram.get());
+            anim.update(
+                ts,
+                self.fx_opt.as_ref().map(|fx| &fx.output.scales[..]),
+                self.fx_opt.as_ref().map(|fx| &fx.output.positions[..]),
+                &self.spectrogram.get(),
+                self.lookup_opt.as_ref().map(|lookup| &lookup.skip_nodes[..]),
+            );
+        }
+
+        if let Some(lookup) = &mut self.lookup_opt {
+            lookup.update(&|index| {
+                let renderer = &self.renderers[index];
+                match (&self.anim_opt, renderer.anim_opt) {
+                    (Some(anim), Some(node)) => anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos),
+                    _ => (renderer.scale, renderer.rot, renderer.pos),
+                }
+            });
         }
 
         // Sprites under an animated node (e.g. the buildings of TheWeeknd moved by light group
@@ -2718,21 +2755,39 @@ impl EnvRuntime {
         // Surfaces: base color + light of the nearby tubes.
 
         for (renderer_index, renderer) in self.renderers.iter().enumerate() {
+            let switched_off = self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[renderer_index]);
+            if switched_off || self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[renderer_index]) {
+                renderer.model.set_visible(false);
+                continue;
+            }
+
             renderer.model.update_color(&renderer.base, &renderer.lights, &self.states);
 
-            let switched_off = self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[renderer_index]);
+            let local_opt = self.lookup_opt.as_ref().and_then(|lookup| lookup.locals[renderer_index].as_ref());
+            if let Some(local) = local_opt {
+                renderer.model.scale_emission(local.emission, &self.states);
+            }
+
             if let Some(fx) = &self.fx_opt {
-                renderer.model.set_visible(!fx.output.renderer_off[renderer_index] && !switched_off);
+                renderer.model.set_visible(true);
                 renderer.model.set_fx(&fx.output.renderer_props[renderer_index], &fx.output.renderer_values[renderer_index]);
                 if let Some(emission) = fx.output.emission[renderer_index] {
                     renderer.model.set_emission(&emission);
                 }
             } else if self.switches_opt.is_some() {
-                renderer.model.set_visible(!switched_off);
+                renderer.model.set_visible(true);
             }
 
             if let Some(anim) = &self.anim_opt && let Some(node) = renderer.anim_opt {
-                let (scale, rot, pos) = anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos);
+                let (mut scale, mut rot, mut pos) = anim.apply(node, &renderer.scale, &renderer.rot, &renderer.pos);
+                if let Some(local) = local_opt {
+                    let trs = Trs { pos, rot, scale }.then(&Trs {
+                        pos: local.pos,
+                        rot: local.rot,
+                        scale: Vector3::new(local.scale, local.scale, local.scale),
+                    });
+                    (scale, rot, pos) = (trs.scale, trs.rot, trs.pos);
+                }
                 renderer.model.set_transform(&scale, &rot, &pos);
             } else if let Some(group) = renderer.group_opt {
                 let (rot, pos) = self.poses[group].apply(&renderer.rot, &renderer.pos);
@@ -2884,6 +2939,8 @@ impl EnvRuntime {
     }
 
     fn update_lightnings(&self, ts: f32) {
+        let mut strips = Vec::new();
+
         for lightning in self.lightnings.iter() {
             let index = lightning.renderer;
             let mut color = lightning.slot_opt.map_or([0.0; 4], |slot| self.states[slot]);
@@ -2907,6 +2964,19 @@ impl EnvRuntime {
             lightning.model.set(&look, &xf.scale, &xf.rot, &xf.pos);
             lightning.model.set_bounds(center, radius);
             lightning.model.set_visible(true);
+
+            if let Some(fog) = &lightning.fog_opt {
+                strips.push(FogStrip {
+                    look: fog.get_look(&xf, &target, time_offset_opt, ts, &self.lightning_timing, color),
+                    scale: [xf.scale.x, xf.scale.y, xf.scale.z, 0.0],
+                    rot: [xf.rot.v.x, xf.rot.v.y, xf.rot.v.z, xf.rot.s],
+                    pos: [xf.pos.x, xf.pos.y, xf.pos.z, 0.0],
+                });
+            }
+        }
+
+        if !self.lightnings.is_empty() && let Some(fog_env) = &self.fog_env_opt {
+            fog_env.set_strips(strips.into_iter());
         }
     }
 
@@ -2939,8 +3009,6 @@ impl EnvRuntime {
 
                 let c = [c[0], c[1], c[2], lit.color[3] * light];
 
-        let mut strips = Vec::new();
-
                 for (index, emission) in lit.renderers.iter() {
                     if !emission {
                         self.renderers[*index].model.set_second_color(&c);
@@ -2964,19 +3032,6 @@ impl EnvRuntime {
         }
 
         self.event_index = self.events.len();
-
-            if let Some(fog) = &lightning.fog_opt {
-                strips.push(FogStrip {
-                    look: fog.get_look(&xf, &target, time_offset_opt, ts, &self.lightning_timing, color),
-                    scale: [xf.scale.x, xf.scale.y, xf.scale.z, 0.0],
-                    rot: [xf.rot.v.x, xf.rot.v.y, xf.rot.v.z, xf.rot.s],
-                    pos: [xf.pos.x, xf.pos.y, xf.pos.z, 0.0],
-                });
-            }
-        }
-
-        if !self.lightnings.is_empty() && let Some(fog_env) = &self.fog_env_opt {
-            fog_env.set_strips(strips.into_iter());
         self.fail_ts_opt = Some(ts);
     }
 
