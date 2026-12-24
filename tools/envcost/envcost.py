@@ -129,6 +129,22 @@ def billboard_quad(start, end, half_w):
     return np.array([[a, b, c], [a, c, d]], np.float32)
 
 
+# Zero rows at the start, end of each glow texture ("RTX1": width, height, mips, R8), like
+# glow_tex_trims() of envglow.rs (only mip 0 here): these parts of the caps are not drawn.
+def glow_trims(path, count):
+    if not count or not os.path.exists(path):
+        return []
+    data = open(path, "rb").read()
+    width, height, _ = struct.unpack("<III", data[4:16])
+    tex = np.frombuffer(data, np.uint8, width * height, 16).reshape(height, width)
+    rows = height // count
+    trims = []
+    for i in range(count):
+        used = np.where(tex[i * rows:(i + 1) * rows].max(1) > 0)[0]
+        trims.append((max(used[0] - 0.5, 0.0) / rows, max(rows - used[-1] - 1.5, 0.0) / rows) if len(used) else (0.0, 0.0))
+    return trims
+
+
 def analyse(name):
     d = os.path.join(ENV_DIR, name)
     pack = json.load(open(os.path.join(d, "env.json")))
@@ -136,6 +152,8 @@ def analyse(name):
     vc, ic = pack["vertex_count"], pack["index_count"]
     verts = np.frombuffer(data, np.float32, vc * 6).reshape(vc, 6)[:, :3] if vc else np.zeros((0, 3), np.float32)
     idx = np.frombuffer(data, np.uint16, ic, vc * VERTEX_SIZE) if ic else np.zeros(0, np.uint16)
+
+    trims = glow_trims(os.path.join(d, "glow.tex"), pack.get("glow_texture_count", 0))
 
     # Rest pose of the animated nodes (runtime.rs: world = parent.then(pre).then(local)).
     def then(a, b):
@@ -206,9 +224,16 @@ def analyse(name):
         if g:
             center = g.get("center", 0.0)
             cap = g["half_width"] * 2.0
-            s = pos + axis * (-center * g["length"] - cap * 0.5)
-            e = pos + axis * ((1.0 - center) * g["length"] + cap * 0.5)
-            add(billboard_quad(s, e, g["half_width"] * max(g.get("width_start", 1.0), g.get("width_end", 1.0))), 1, "tubeglow", W_TUBEGLOW)
+            trim = trims[g["tex"]] if g["tex"] < len(trims) else (0.0, 0.0)
+            cap_uv = max(g.get("cap_uv", 0.36), 1e-4)
+            t0, t1 = (min(value / cap_uv, 1.0) for value in trim)
+            s = pos + axis * (-center * g["length"] - cap * 0.5 + cap * 0.5 * t0)
+            e = pos + axis * ((1.0 - center) * g["length"] + cap * 0.5 - cap * 0.5 * t1)
+            half_width = g["half_width"] * max(g.get("width_start", 1.0), g.get("width_end", 1.0))
+            if g.get("billboard"):
+                add(billboard_quad(s, e, half_width), 1, "tubeglow", W_TUBEGLOW)
+            else:
+                add(quad((s + e) * 0.5, quat_rot(tro, np.array([half_width, 0, 0], np.float32)), (e - s) * 0.5), 1, "tubeglow", W_TUBEGLOW)
             if t.get("core", True):
                 add(core, 1, "tubecore", W_TUBECORE)
         else:
@@ -271,17 +296,17 @@ def analyse(name):
                 if p.get("hemisphere") or p.get("shape") == "hemisphere":
                     direction[2] = abs(direction[2])
                 local = direction * p["radius"] * (1.0 - p["thickness"] * (1.0 - rng.uniform() ** (1 / 3)))
-            age = rng.uniform() * rng.uniform(*p["life"])
+            age = rng.uniform() * rng.uniform(*sorted(p["life"]))
             pos = m[:, :3] @ local + m[:, 3]
             if p.get("follow_camera"):
                 pos = pos + HEAD
             axis = m[:, :3] @ direction
-            pos = pos + axis / max(np.linalg.norm(axis), 1e-6) * rng.uniform(*p["speed"]) * age
+            pos = pos + axis / max(np.linalg.norm(axis), 1e-6) * rng.uniform(*sorted(p["speed"])) * age
             velocity = p.get("velocity")
             if velocity:
                 v = rng.uniform(np.minimum(*velocity), np.maximum(*velocity))
                 pos = pos + (v if p.get("velocity_world") else np.array(p["axes"], np.float32).reshape(3, 3) @ v) * age
-            half = rng.uniform(*p["size"]) * 0.5
+            half = rng.uniform(*sorted(p["size"])) * 0.5
             pos = pos.astype(np.float32)
             if textured and p["align"] == "local":
                 add(quad(pos, quat_rot(p["rot"], np.array([p["quad"][0] * half, 0, 0], np.float32)), quat_rot(p["rot"], np.array([0, 0, p["quad"][1] * half], np.float32))), 1, "particles", W_SPRITE)
