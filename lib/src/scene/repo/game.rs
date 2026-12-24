@@ -378,6 +378,12 @@ impl NoteVisual {
     }
 }
 
+// Beat Saber: ColorNoteVisuals.HandleNoteControllerNoteDidPassJumpThreeQuarters, the arrow and the
+// dot are hidden after 3/4 of the jump (when the note flies away behind the player).
+fn arrow_hidden(audio_ts: f32, note_ts: f32, half_jump: f32) -> bool {
+    audio_ts >= note_ts + half_jump * 0.5
+}
+
 // Link of a chain (Beat Saber: burst slider element).
 struct LinkInfo {
     ts: f32,
@@ -2011,7 +2017,6 @@ impl Game {
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(true);
         }
-        inner.beat_fx.set_hidden(true);
 
         self.ui_loop.add_callback({
             let window_weak = self.pause_window_weak.clone();
@@ -2047,16 +2052,12 @@ impl Game {
         // The song isn't stopped at once: AudioPitchGainEffect lowers pitch and volume over 2 s
         // (see update and pausefx::fail_pitch_gain), then the song stops.
 
+        // The sabers and their trails stay (only GamePause disables the sabers).
         inner.game_stats.fail();
 
-        for saber_fx in inner.saber_fxs.iter_mut() {
-            saber_fx.update(None);
-        }
-
-        // BeatmapObjectManager.DissolveAllObjects: the objects dissolve (see dissolve_objs), the
-        // beat effects stop (BeatmapObjectSpawnController.StopSpawning).
+        // BeatmapObjectManager.DissolveAllObjects: the objects dissolve (see dissolve_objs), no
+        // more are spawned (BeatmapObjectSpawnController.StopSpawning).
         inner.dissolve_elapsed = 0.0;
-        inner.beat_fx.set_hidden(true);
 
         // GameSongController.FailStopSong: the lights go off, the events of the map stop.
         let fail_ts = inner.prev_audio_ts;
@@ -2091,7 +2092,6 @@ impl Game {
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(false);
         }
-        inner.beat_fx.set_hidden(false);
 
         inner.resume_start_opt = Some(Instant::now());
         inner.pause_control.resuming(inner.level_load.elapsed().as_secs_f32());
@@ -2252,6 +2252,18 @@ impl Scene for Game {
             // The objects move on and dissolve.
             self.dissolve_objs(inner, ts, elapsed, scene_input);
 
+            // The sabers and the effects go on.
+            Self::update_saber(&self.saber_l, &scene_input.pose_l_opt);
+            Self::update_saber(&self.saber_r, &scene_input.pose_r_opt);
+
+            for (saber_fx, pose_opt) in inner.saber_fxs.iter_mut().zip([scene_input.pose_l_opt, scene_input.pose_r_opt]) {
+                saber_fx.update(pose_opt.filter(|pose| pose.get_render()).map(|pose| (pose.get_pos(), pose.get_rot())));
+            }
+
+            let dt = inner.game_stats.update_failed(scene_input);
+            inner.beat_fx.update_effects(dt);
+            inner.hud.update(dt);
+
             if let Some(env) = inner.env_opt.as_mut() {
                 if let Some(head_pos) = scene_input.head_pos_opt {
                     env.set_camera_pose(head_pos, scene_input.head_rot_opt);
@@ -2285,7 +2297,7 @@ impl Scene for Game {
         }
 
         // Beat Saber BasicSpectrogramData: the spectrum of the song, smoothed with Time.deltaTime
-        // (0 while paused, timeScale 0), once per frame for the Spectrogram renderers.
+        // (it stands still in the pause, AudioListener.pause), once per frame for the renderers.
         if let Some(audio_info) = &self.audio_info_opt && let Some(env) = inner.env_opt.as_ref() && env.has_spectrograms() {
             let now = Instant::now();
             let dt = if inner.paused { 0.0 } else { now.saturating_duration_since(inner.spectrogram_instant).as_secs_f32() };
@@ -2348,6 +2360,7 @@ impl Scene for Game {
                     let light5_opt = inner.env_opt.as_ref().map(|env| env.light_state(5));
                     let head_z = inner.game_stats.head[2];
                     inner.beat_fx.update(audio_ts, &inner.game_stats.jv, head_z, light5_opt);
+                    inner.beat_fx.update_effects(inner.game_stats.dt);
                 }
             } else {
                 #[cfg(feature = "test")]
@@ -2385,6 +2398,14 @@ impl Scene for Game {
 
             inner.game_stats.update_haptics(scene_input);
         } else {
+            // The pause doesn't stop the time (GamePause.Pause: song, sabers, score): the effects
+            // which are visible go on until their end.
+            if inner.fail_start_opt.is_none() {
+                let dt = inner.game_stats.update_paused();
+                inner.beat_fx.update_effects(dt);
+                inner.hud.update(dt);
+            }
+
             // Pause menu: pointer like in the main menu (none after the level failed).
 
             if inner.resume_start_opt.is_some() {
@@ -2575,6 +2596,7 @@ impl Obj for CubeObj {
         cube_info.cube.set_pos(&state.pos);
         cube_info.cube.set_rot(&state.rot);
         cube_info.cube.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_NOTE, t));
+        cube_info.cube.set_arrow_transparency(0.0); // ColorNoteVisuals: the arrow is gone at once.
 
         UpdateResult::Keep
     }
@@ -2627,7 +2649,9 @@ impl Obj for CubeObj {
         let frame_move = if self.last_pos.y != 0.0 { (self.last_pos.y - pos.y).max(0.0) } else { 0.0 };
         self.last_pos = pos;
 
-        if cube_info.visual != NoteVisual::Normal && state.jumping {
+        if arrow_hidden(audio_ts, cube_info.ts, jv.half_jump_duration) {
+            cube_info.cube.set_arrow_transparency(0.0);
+        } else if cube_info.visual != NoteVisual::Normal && state.jumping {
             cube_info.cube.set_arrow_transparency(cube_info.visual.arrow_transparency(state.dist, state.jump_start_dist));
         }
 
@@ -2883,6 +2907,7 @@ impl Obj for LinkObj {
         link_info.link.set_pos(&state.pos);
         link_info.link.set_rot(&state.rot);
         link_info.link.set_cutout(dissolve_cutout(&DISSOLVE_CURVE_NOTE, t));
+        link_info.link.set_arrow_transparency(0.0); // ColorNoteVisuals: the dot is gone at once.
 
         UpdateResult::Keep
     }
@@ -2916,7 +2941,9 @@ impl Obj for LinkObj {
         link_info.link.set_rot(&rot);
         self.last_pos = pos;
 
-        if link_info.visual != NoteVisual::Normal && state.jumping {
+        if arrow_hidden(audio_ts, link_info.ts, jv.half_jump_duration) {
+            link_info.link.set_arrow_transparency(0.0);
+        } else if link_info.visual != NoteVisual::Normal && state.jumping {
             link_info.link.set_arrow_transparency(link_info.visual.arrow_transparency(state.dist, state.jump_start_dist));
         }
 
@@ -3505,6 +3532,7 @@ struct GameStats {
     time: f32, // Play time (without pauses) [s].
     dt: f32, // [s]
     last_instant_opt: Option<Instant>,
+    paused_instant_opt: Option<Instant>, // Last frame in the pause.
     hit_sounds_opt: Option<(HitSoundBank, HitSoundsHandle)>,
     random: Cell<u32>,
     cut_fx: CutFx,
@@ -3565,6 +3593,7 @@ impl GameStats {
             time: 0.0,
             dt: 0.0,
             last_instant_opt: None,
+            paused_instant_opt: None,
             hit_sounds_opt,
             random: Cell::new(0x2545_F491),
             cut_fx,
@@ -3789,15 +3818,51 @@ impl GameStats {
     // Level failed: the notes dissolve, their sounds fade out (NoteCutSoundEffect.OnLateUpdate:
     // MoveTowards(volume, 0, 4 * deltaTime)).
     fn fail(&mut self) {
-        self.stop_effects();
+        self.cut_fx.stop_wall();
+        self.wall_hits = [None; 2];
 
         if let Some((_, handle)) = &self.hit_sounds_opt {
             handle.fade_all(VOLUME_FALL);
         }
     }
 
+    // Level failed: the sabers and the effects go on, nothing is scored. Returns the time since the
+    // last frame [s].
+    fn update_failed(&mut self, scene_input: &SceneInput) -> f32 {
+        self.update_sabers(scene_input);
+
+        if self.clash_opt.is_some() {
+            for index in 0..2 {
+                self.play_haptic(index, HapticPreset::Clash);
+            }
+        }
+
+        self.update_haptics(scene_input);
+        self.cut_fx.update_clash(self.clash_opt, self.dt);
+        let blades = [self.get_blade(0), self.get_blade(1)];
+        self.cut_fx.update_burn(&blades, self.dt);
+        self.cut_fx.update(self.dt);
+        self.flying_texts.update(self.dt);
+
+        self.dt
+    }
+
+    // Pause: particles, debris and flying texts go on (Time.deltaTime). Returns the time since the
+    // last frame [s].
+    fn update_paused(&mut self) -> f32 {
+        let now = Instant::now();
+        let dt = self.paused_instant_opt.map_or(0.0, |instant| now.saturating_duration_since(instant).as_secs_f32()).min(0.1);
+        self.paused_instant_opt = Some(now);
+
+        self.cut_fx.update(dt);
+        self.flying_texts.update(dt);
+
+        dt
+    }
+
     fn pause(&mut self) {
         self.stop_effects();
+        self.paused_instant_opt = None;
 
         // AudioListener.pause, the sounds go on after the pause.
         if let Some((_, handle)) = &self.hit_sounds_opt {
@@ -4193,6 +4258,13 @@ mod practice_tests {
 
     // Level failed: the cutout follows the transition curves of the prefabs over 1.4 s
     // (CutoutAnimateEffect), notes and walls ease in, bombs and arcs are linear.
+    #[test]
+    fn arrow_after_three_quarters() {
+        // Half jump 0.6 s: 3/4 of the jump are 0.3 s after the time of the note.
+        assert!(!arrow_hidden(10.0, 10.0, 0.6) && !arrow_hidden(10.29, 10.0, 0.6));
+        assert!(arrow_hidden(10.31, 10.0, 0.6));
+    }
+
     #[test]
     fn dissolve_curves() {
         assert_eq!(dissolve_cutout(&DISSOLVE_CURVE_NOTE, 0.0), 0.0);

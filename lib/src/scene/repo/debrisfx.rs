@@ -40,7 +40,7 @@ struct PieceState {
     centroid: V3, // In the note space [m].
     scale: V3,
     vel: V3, // [m/s]
-    angular: V3, // [rad/s], applied in the space of the piece like Beat Saber.
+    angular: V3, // [rad/s], in the world space (rotate).
     age: f32, // [s]
     lifetime: f32, // [s]
     first: bool, // Beat Saber doesn't move the piece in the first frame.
@@ -52,6 +52,18 @@ pub struct DebrisFx {
     random: u32,
     centroid_points: Box<[V3]>,
     chain_head: bool, // The pieces being spawned are of a chain head.
+}
+
+// Rotation after dt. Beat Saber: only the first physics step rotates the piece by itself
+// (NoteDebrisSimplePhysics, around its own axes), then NoteDebrisRigidbodyPhysics passes the same
+// vector to the Rigidbody (no damping), which rotates around the axes of the world.
+fn rotate(rot: &Quaternion<f32>, angular: &V3, dt: f32) -> Quaternion<f32> {
+    let angle = angular.magnitude() * dt;
+    if angle <= 1.0e-9 {
+        return *rot;
+    }
+
+    Quaternion::from_axis_angle(angular.normalize(), Rad(angle)) * *rot
 }
 
 impl DebrisFx {
@@ -209,22 +221,40 @@ impl DebrisFx {
             piece.model.set_cutout(t * t);
             state.age += dt;
 
-            // Beat Saber: NoteDebrisSimplePhysics.
+            // Beat Saber: NoteDebrisSimplePhysics, NoteDebrisRigidbodyPhysics.
 
             if state.first {
                 state.first = false;
             } else {
                 state.pos += state.vel * dt;
 
-                let angle = state.angular.magnitude() * dt;
-                if angle > 1.0e-9 {
-                    state.rot = state.rot * Quaternion::from_axis_angle(state.angular.normalize(), Rad(angle));
-                }
+                state.rot = rotate(&state.rot, &state.angular, dt);
 
                 state.vel.z -= G * dt;
             }
 
             piece.model.set_transform(&state.scale, &state.rot, &(state.pos - state.rot * state.centroid));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Rigidbody: the axis of the rotation is fixed in the world, whatever the rotation of the note is.
+    #[test]
+    fn rotation_in_world_space() {
+        let note_rot = Quaternion::from_angle_y(Rad(std::f32::consts::FRAC_PI_2));
+        let angular = V3::new(4.0, 0.0, 0.0);
+        let rot = (0..10).fold(note_rot, |rot, _| rotate(&rot, &angular, 0.01));
+
+        // A point on the world axis x stays there, relative to the start.
+        let p = rot * (note_rot.invert() * V3::new(1.0, 0.0, 0.0));
+        assert!((p - V3::new(1.0, 0.0, 0.0)).magnitude() < 1.0e-5);
+
+        // The others turn by 4 rad/s * 0.1 s.
+        let p = rot * (note_rot.invert() * V3::new(0.0, 1.0, 0.0));
+        assert!((p - V3::new(0.0, 0.4_f32.cos(), 0.4_f32.sin())).magnitude() < 1.0e-5);
     }
 }

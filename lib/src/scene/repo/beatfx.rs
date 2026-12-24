@@ -142,10 +142,16 @@ pub fn effect_state(t: f32, short: bool) -> (f32, f32, f32, f32) {
     (light, alpha, sx, sy)
 }
 
+// Time of the curves (0..1) after the elapsed real time, None: finished (BeatEffect.ManualUpdate).
+// With Faster Song the effect isn't faster.
+fn effect_time(elapsed: f32) -> Option<f32> {
+    (elapsed <= EFFECT_DURATION).then_some((elapsed / EFFECT_DURATION).clamp(0.0, 1.0))
+}
+
 struct Effect {
     light: Rc<TubeLight>,
     sprite: Rc<TubeLight>,
-    start_opt: Option<f32>, // song time
+    elapsed_opt: Option<f32>, // [s] real time since the spawn (Time.deltaTime, not the song time)
     color: [f32; 3],
     pos: Vector3<f32>, // game space
 }
@@ -167,7 +173,6 @@ pub struct BeatFx {
     short: bool,
     line_color: [f32; 3],
     line_color_set: bool,
-    hidden: bool,
 }
 
 // Up in the game space (z up).
@@ -196,7 +201,7 @@ impl BeatFx {
             sprite.set_glow_param([0.02, 1.0, 0.0, 0.5]);
             light.set_visible(false);
             sprite.set_visible(false);
-            Effect { light, sprite, start_opt: None, color: [0.0; 3], pos: Vector3::new(0.0, 0.0, 0.0) }
+            Effect { light, sprite, elapsed_opt: None, color: [0.0; 3], pos: Vector3::new(0.0, 0.0, 0.0) }
         }).collect();
 
         let lines = (0..if beat_lines { MAX_LINES } else { 0 }).map(|_| {
@@ -219,31 +224,12 @@ impl BeatFx {
             short,
             line_color: [0.0; 3],
             line_color_set: false,
-            hidden: false,
-        }
-    }
-
-    // Pause and level failed: hidden like the objects.
-    pub fn set_hidden(&mut self, hidden: bool) {
-        self.hidden = hidden;
-        if hidden {
-            for effect in self.effects.iter() {
-                effect.light.set_visible(false);
-                effect.sprite.set_visible(false);
-            }
-            for line in self.lines.iter() {
-                line.tube.set_visible(false);
-            }
         }
     }
 
     // jv: jump at the current time, head_z: Beat Saber z of the head, light5_opt: state of light
     // id 5 of the environment (rgb, alpha).
     pub fn update(&mut self, song_time: f32, jv: &nm::JumpValues, head_z: f32, light5_opt: Option<[f32; 4]>) {
-        if self.hidden {
-            return;
-        }
-
         // Light id 5 sets the color of the lines (ColorWasSet, the alpha is replaced).
         if let Some(state) = light5_opt && state[3] > 0.0 {
             self.line_color = [state[0], state[1], state[2]];
@@ -268,42 +254,11 @@ impl BeatFx {
             let z = njv.move_end_z(nm::NOTE_Z_OFFSET) + head_z;
             let pos = nm::to_game([note.start_x, note.before_y - SPAWN_Y_OFFSET, z]);
 
-            if let Some(effect) = self.effects.iter_mut().find(|effect| effect.start_opt.is_none()) {
-                effect.start_opt = Some(note.time - njv.half_jump_duration);
+            if let Some(effect) = self.effects.iter_mut().find(|effect| effect.elapsed_opt.is_none()) {
+                effect.elapsed_opt = Some(0.0);
                 effect.color = [color[0] * NOTE_SPAWN_INTENSITY, color[1] * NOTE_SPAWN_INTENSITY, color[2] * NOTE_SPAWN_INTENSITY];
                 effect.pos = Vector3::new(pos[0], pos[1], pos[2]);
             }
-        }
-
-        let bloom = if self.short { SHORT_BLOOM_FOG_INTENSITY } else { BLOOM_FOG_INTENSITY };
-
-        for effect in self.effects.iter_mut() {
-            let Some(start) = effect.start_opt else {
-                continue;
-            };
-
-            let t = (song_time - start) / EFFECT_DURATION;
-            if !(0.0..=1.0).contains(&t) {
-                effect.start_opt = None;
-                effect.light.set_visible(false);
-                effect.sprite.set_visible(false);
-                continue;
-            }
-
-            let (light, alpha, sx, sy) = effect_state(t, self.short);
-            let c = effect.color;
-
-            let r = LIGHT_WIDTH * 0.5 * (1.0 + bloom);
-            effect.light.set_color(&Color([c[0] * light, c[1] * light, c[2] * light]));
-            effect.light.set_transform(&Vector3::new(r, r, LIGHT_LENGTH), &up_rot(), &effect.pos);
-            effect.light.set_visible(light > 0.0);
-
-            let a = alpha * SPRITE_ALPHA_MUL;
-            let w = (SPRITE_W * sx * 0.5).max(1.0e-4);
-            let h = SPRITE_H * sy;
-            effect.sprite.set_color(&Color([c[0] * a, c[1] * a, c[2] * a]));
-            effect.sprite.set_transform(&Vector3::new(w, w, h.max(1.0e-4)), &up_rot(), &(effect.pos + Vector3::new(0.0, 0.0, SPRITE_Y - h * 0.5)));
-            effect.sprite.set_visible(a > 0.0 && sx > 0.0 && h > 0.0);
         }
 
         // Beat lines: highlights of the spawned notes.
@@ -367,6 +322,41 @@ impl BeatFx {
             line.tube.set_visible(self.line_color_set && alpha > 0.0);
         }
     }
+
+    // Animation of the spawned effects, dt: real time since the last frame [s]. They go on in the
+    // pause and after the level failed.
+    pub fn update_effects(&mut self, dt: f32) {
+        let bloom = if self.short { SHORT_BLOOM_FOG_INTENSITY } else { BLOOM_FOG_INTENSITY };
+
+        for effect in self.effects.iter_mut() {
+            let Some(elapsed) = &mut effect.elapsed_opt else {
+                continue;
+            };
+
+            *elapsed += dt;
+            let Some(t) = effect_time(*elapsed) else {
+                effect.elapsed_opt = None;
+                effect.light.set_visible(false);
+                effect.sprite.set_visible(false);
+                continue;
+            };
+
+            let (light, alpha, sx, sy) = effect_state(t, self.short);
+            let c = effect.color;
+
+            let r = LIGHT_WIDTH * 0.5 * (1.0 + bloom);
+            effect.light.set_color(&Color([c[0] * light, c[1] * light, c[2] * light]));
+            effect.light.set_transform(&Vector3::new(r, r, LIGHT_LENGTH), &up_rot(), &effect.pos);
+            effect.light.set_visible(light > 0.0);
+
+            let a = alpha * SPRITE_ALPHA_MUL;
+            let w = (SPRITE_W * sx * 0.5).max(1.0e-4);
+            let h = SPRITE_H * sy;
+            effect.sprite.set_color(&Color([c[0] * a, c[1] * a, c[2] * a]));
+            effect.sprite.set_transform(&Vector3::new(w, w, h.max(1.0e-4)), &up_rot(), &(effect.pos + Vector3::new(0.0, 0.0, SPRITE_Y - h * 0.5)));
+            effect.sprite.set_visible(a > 0.0 && sx > 0.0 && h > 0.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +386,14 @@ mod tests {
         assert!((a - 0.16).abs() < 1.0e-4);
         // At the note's time the highlight ends.
         assert_eq!(line_highlight_alpha(10.0, 10.0, move_d, hjd), None);
+    }
+
+    #[test]
+    fn effect_in_real_time() {
+        assert_eq!(effect_time(0.0), Some(0.0));
+        assert_eq!(effect_time(0.2), Some(0.5));
+        assert_eq!(effect_time(0.4), Some(1.0));
+        assert_eq!(effect_time(0.41), None);
     }
 
     #[test]
