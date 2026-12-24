@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Rough GPU cost estimate of the imported environment packs (one eye, player head at the
-# origin, 1.7 m, looking forward), see rast.c. Usage: envcost.py <environments dir> <rast binary>
+# origin, 1.7 m, looking forward), see README.md. Usage: envcost.py <environments dir> <rast binary>
 import json, os, struct, subprocess, sys
 import numpy as np
 
@@ -8,7 +8,19 @@ ENV_DIR, RAST = sys.argv[1], sys.argv[2]
 VERTEX_SIZE = 24
 HEAD = np.array([0.0, 0.0, 1.7], np.float32)
 
-CATS = ["lit", "lit+probe", "phong", "rings", "glowmesh", "tubeglow", "tubecore"]
+# Opaque categories first.
+CATS = ["lit", "lit+probe", "phong", "rings", "crowd", "glowmesh", "tubeglow", "tubecore", "texmesh", "bars", "sprites", "rectglow", "particles", "smoke", "fire", "lightning"]
+CAT = {name: index for index, name in enumerate(CATS)}
+OPAQUE = range(0, 5)
+BLEND = range(5, len(CATS))
+EVENT = (CAT["fire"], CAT["lightning"]) # Only while the song starts them
+
+# Weights: SPIR-V instructions + 15 per texture sample, 1 = lit surface with fog (weights.py).
+# Blended fragments: + 0.1 for the read-modify-write.
+BLEND_COST = 0.1
+W_GLOWMESH, W_TUBEGLOW, W_TUBECORE, W_TEXMESH, W_RAIN = 0.19, 0.62, 0.21, 1.35, 0.49
+W_BAR, W_RECT, W_POINT, W_SMOKE, W_RING, W_FIRE, W_LIGHTNING, W_BG = 0.31, 0.43, 0.65, 0.24, 0.19, 0.46, 0.29, 0.25
+W_SPRITE = 0.3
 
 
 def quat_rot(q, v):
@@ -41,17 +53,67 @@ def place(tris, scale, rot, pos):
     return v.reshape(-1, 3, 3)
 
 
+# Weight of the shader variant of a surface (EnvLitParam::get_variant()).
 def surface_weight(mat):
     if mat is None:
-        return 1.0
-    w = 1.0
-    if mat.get("lightmap"): w += 0.4
-    if mat.get("probe"): w += 0.6
-    if mat.get("box"): w += 0.4
-    if mat.get("emission"): w += 0.2
-    if mat.get("dirt"): w += 0.2
-    if mat.get("fog"): w += 0.2
+        return W_GLOWMESH
+    w = 1.0 if mat.get("fog") else 0.59
+    if mat.get("lightmap"): w += 0.44
+    if mat.get("probe"): w += 0.64 + (0.15 if mat.get("box") else 0.0)
+    if mat.get("vertex_ms"): w += 0.02
+    if mat.get("dirt"): w += 0.26
+    if mat.get("detail"): w += 0.31
+    if mat.get("antiflicker"): w += 0.14
+    if mat.get("light2"): w += 0.08
+    if mat.get("spectrogram"): w += 0.16
+    e = mat.get("emission")
+    if e:
+        w += {1: 0.80, 2: 0.16, 3: 1.13}.get(e.get("mode"), 0.0)
+        if e.get("distortion"): w += 0.32
+        if e.get("mask"): w += 0.36
+        if e.get("mask2"): w += 0.34
+        if e.get("gradient"): w += 0.37
+        if e.get("flipbook"): w += 0.53
     return w
+
+
+# 2: back faces culled (EnvMeshData: _Cull Back and not mirrored), 0: both sides.
+def cull_code(mat, scale):
+    return 2 if mat and mat.get("cull", 0) == 2 and scale[0] * scale[1] * scale[2] > 0 else 0
+
+
+def quad(center, u, v):
+    a, b, c, d = center - u - v, center + u - v, center + u + v, center - u + v
+    return np.array([[a, b, c], [a, c, d]], np.float32)
+
+
+# Quad facing the eye.
+def facing_quad(center, half_w, half_h):
+    d = HEAD - center
+    n = np.linalg.norm(d)
+    if n < 1e-3:
+        return None
+    side = np.cross(d / n, np.array([0, 0, 1], np.float32))
+    side = side / max(np.linalg.norm(side), 1e-6)
+    return quad(center, side * half_w, np.cross(side, d / n) * half_h)
+
+
+# Renderers and tubes which are off before the first event (event_switches, keyword sets).
+def hidden_objects(pack):
+    renderers, tubes = set(), set()
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("active") is False and ("renderers" in o or "tubes" in o):
+                renderers.update(o.get("renderers", []))
+                tubes.update(o.get("tubes", []))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list) and o and isinstance(o[0], (dict, list)):
+            for v in o:
+                walk(v)
+    walk(pack.get("event_switches", []))
+    return renderers, tubes
 
 
 def billboard_quad(start, end, half_w):
@@ -98,70 +160,176 @@ def analyse(name):
     draws = [0] * len(CATS)
     tri_counts = [0] * len(CATS)
 
-    def add(tris, blended, cat, weight):
-        recs.append((tris, blended, cat, weight))
+    def add(tris, blended, name, weight):
+        if tris is None:
+            return
+        cat = CAT[name]
+        recs.append((tris, blended, cat, weight + (BLEND_COST if blended == 1 else 0.0)))
         draws[cat] += 1
         tri_counts[cat] += len(tris)
 
-    for r in pack["renderers"]:
-        if not pack["meshes"]:
-            break
+    hidden_renderers, hidden_tubes = hidden_objects(pack)
+    has_mesh = bool(pack["meshes"])
+
+    for index, r in enumerate(pack["renderers"]):
+        if not has_mesh or index in hidden_renderers:
+            continue
         sc, ro, po = xf(r)
+        light, tm, mat = r.get("lightning"), r.get("texmesh"), r.get("mat")
+        if light:
+            # Strip from the object to the target.
+            side = quat_rot(ro, np.array([0, 0, light["extrude"]], np.float32))
+            end = np.array(light["target"], np.float32)
+            add(np.array([[po - side, po + side, end + side], [po - side, end + side, end - side]], np.float32), 1, "lightning", W_LIGHTNING)
+            continue
         tris = place(mesh_tris(pack, verts, idx, r["mesh"]), sc, ro, po)
-        mat = r.get("mat")
-        if r.get("emissive"):
-            add(tris, 1, 4, 0.6)
+        if r.get("spectro"):
+            add(tris, 1, "bars", W_BAR)
+        elif tm:
+            if tm["kind"] == 2:
+                add(tris, 0, "crowd", W_TEXMESH)
+            else:
+                add(tris, 1, "texmesh", W_RAIN if tm["kind"] == 3 else W_TEXMESH)
+        elif r.get("emissive"):
+            add(tris, 1, "glowmesh", W_GLOWMESH)
         elif mat is None:
-            add(tris, 0, 2, 1.0)
+            add(tris, 0, "phong", W_GLOWMESH)
         else:
-            add(tris, 2 if ("probe" in mat and sc[0] * sc[1] * sc[2] > 0) else 0, 1 if mat.get("probe") else 0, surface_weight(mat))
+            add(tris, cull_code(mat, sc), "lit+probe" if mat.get("probe") else "lit", surface_weight(mat))
 
-    for rs in pack.get("rings", []):
-        for i in range(rs["count"]):
-            z = rs["offset_z"] + i * rs["init_step"]
-            base = np.array(rs["base_pos"], np.float32) + quat_rot(rs["base_rot"], np.array([0, z, 0], np.float32))
-            for m in rs["meshes"]:
-                tris = place(mesh_tris(pack, verts, idx, m["mesh"]), m["scale"], quat_mul(rs["base_rot"], m["rot"]), base + quat_rot(rs["base_rot"], np.array(m["pos"], np.float32)))
-                sc = m["scale"]
-                add(tris, 2 if (m.get("mat") and "probe" in m["mat"] and sc[0] * sc[1] * sc[2] > 0) else 0, 3, surface_weight(m.get("mat")))
-            for t in rs.get("tubes", []):
-                pass
-
-    for t in pack["tubes"]:
-        tsc, tro, pos = xf(t)
+    def add_tube(t, tro, pos):
+        if not t.get("mesh", True):
+            return
         axis = quat_rot(tro, np.array([0, 0, 1], np.float32))
+        core = billboard_quad(pos, pos + axis * t["length"], t["width"] * 0.5)
         g = t.get("baked_glow")
         if g:
             center = g.get("center", 0.0)
             cap = g["half_width"] * 2.0
             s = pos + axis * (-center * g["length"] - cap * 0.5)
             e = pos + axis * ((1.0 - center) * g["length"] + cap * 0.5)
-            q = billboard_quad(s, e, g["half_width"] * max(g["width_start"], g["width_end"]))
-            if q is not None:
-                add(q, 1, 5, 0.5)
-            # core of the tube
-            q = billboard_quad(pos, pos + axis * t["length"], t["width"] * 0.5)
-            if q is not None:
-                add(q, 1, 6, 0.3)
+            add(billboard_quad(s, e, g["half_width"] * max(g.get("width_start", 1.0), g.get("width_end", 1.0))), 1, "tubeglow", W_TUBEGLOW)
+            if t.get("core", True):
+                add(core, 1, "tubecore", W_TUBECORE)
         else:
-            gr = t["width"] * 0.5 * 3.0 + (0.12 if t["thin"] else 0.06)
-            q = billboard_quad(pos, pos + axis * t["length"], gr)
-            if q is not None:
-                add(q, 1, 6, 0.3)
+            gr = t["width"] * 0.5 * 3.0 + (0.12 if t.get("thin") else 0.06)
+            add(billboard_quad(pos, pos + axis * t["length"], gr), 1, "tubecore", W_TUBECORE)
+
+    for rs in pack.get("rings", []):
+        for i in range(rs["count"]):
+            z = rs["offset_z"] + i * rs["init_step"]
+            base = np.array(rs["base_pos"], np.float32) + quat_rot(rs["base_rot"], np.array([0, z, 0], np.float32))
+            for m in rs.get("meshes", []):
+                tris = place(mesh_tris(pack, verts, idx, m["mesh"]), m["scale"], quat_mul(rs["base_rot"], m["rot"]), base + quat_rot(rs["base_rot"], np.array(m["pos"], np.float32)))
+                add(tris, cull_code(m.get("mat"), m["scale"]), "rings", surface_weight(m.get("mat")))
+            for t in rs.get("tubes", []):
+                add_tube(t, quat_mul(rs["base_rot"], t["rot"]), base + quat_rot(rs["base_rot"], np.array(t["pos"], np.float32)))
+
+    for index, t in enumerate(pack["tubes"]):
+        if index not in hidden_tubes:
+            _, tro, pos = xf(t)
+            add_tube(t, tro, pos)
+
+    for s in pack.get("sprite_lights", []):
+        if s.get("hit"):
+            continue # Only where a laser hits something
+        _, ro, po = xf(s)
+        u = quat_rot(ro, np.array([s["size"][0] * 0.5, 0, 0], np.float32))
+        v = quat_rot(ro, np.array([0, 0, s["size"][1] * 0.5], np.float32))
+        add(quad(po + u * (1.0 - 2.0 * s["pivot"][0]) + v * (1.0 - 2.0 * s["pivot"][1]), u, v), 1, "sprites", W_SPRITE)
+
+    for g in pack.get("rect_glows", []):
+        # Frame of 8 quads, the middle is not drawn.
+        po, e = np.array(g["pos"], np.float32), g["half_edge"]
+        axis = lambda x, z: quat_rot(g["rot"], np.array([x, 0, z], np.float32))
+        hx, hz = g["half_size"]
+        for sign in (-1.0, 1.0):
+            add(quad(po + axis(0, sign * hz), axis(hx + e, 0), axis(0, e)), 1, "rectglow", W_RECT)
+            add(quad(po + axis(sign * hx, 0), axis(e, 0), axis(0, hz - e)), 1, "rectglow", W_RECT)
+
+    for sp in pack.get("unlit_spectrograms", []):
+        for q in sp["quads"]:
+            # Half of the possible height.
+            u, v = np.array(q[3:6], np.float32) * 0.5, np.array(q[6:9], np.float32) * 0.25
+            add(quad(np.array(q[0:3], np.float32) + v, u, v), 1, "bars", W_SPRITE)
+
+    # Particles: deterministic random positions in the shape, moved for a random age.
+    rng = np.random.default_rng(1)
+
+    def particles(p, textured):
+        n = int(min(p["max"], p["rate"] * (p["life"][0] + p["life"][1]) * 0.5))
+        m = np.array(p["matrix"], np.float32).reshape(3, 4)
+        for _ in range(n):
+            if p.get("shape") in ("box", "rect"):
+                local = rng.uniform(-0.5, 0.5, 3)
+                if p["shape"] == "rect":
+                    local[2] = 0.0
+                direction = np.array([0.0, 0.0, 1.0])
+            else:
+                direction = rng.normal(size=3)
+                direction /= max(np.linalg.norm(direction), 1e-6)
+                if p.get("hemisphere") or p.get("shape") == "hemisphere":
+                    direction[2] = abs(direction[2])
+                local = direction * p["radius"] * (1.0 - p["thickness"] * (1.0 - rng.uniform() ** (1 / 3)))
+            age = rng.uniform() * rng.uniform(*p["life"])
+            pos = m[:, :3] @ local + m[:, 3]
+            if p.get("follow_camera"):
+                pos = pos + HEAD
+            axis = m[:, :3] @ direction
+            pos = pos + axis / max(np.linalg.norm(axis), 1e-6) * rng.uniform(*p["speed"]) * age
+            velocity = p.get("velocity")
+            if velocity:
+                v = rng.uniform(np.minimum(*velocity), np.maximum(*velocity))
+                pos = pos + (v if p.get("velocity_world") else np.array(p["axes"], np.float32).reshape(3, 3) @ v) * age
+            half = rng.uniform(*p["size"]) * 0.5
+            pos = pos.astype(np.float32)
+            if textured and p["align"] == "local":
+                add(quad(pos, quat_rot(p["rot"], np.array([p["quad"][0] * half, 0, 0], np.float32)), quat_rot(p["rot"], np.array([0, 0, p["quad"][1] * half], np.float32))), 1, "particles", W_SPRITE)
+            else:
+                w, h = p["quad"] if textured else (1.0, 1.0)
+                if textured and p.get("max_size", 0.0) > 0.0:
+                    limit = p["max_size"] * np.linalg.norm(pos - HEAD) * 1.19 # tan(50 deg)
+                    half = min(half, limit / max(w, h))
+                add(facing_quad(pos, half * w, half * h), 1, "particles", W_SPRITE if textured else W_POINT)
+
+    for p in pack.get("particles", []):
+        particles(p, False)
+    for p in pack.get("tex_particles", []):
+        particles(p, True)
+
+    for fire in pack.get("fires", []):
+        for r in fire["renderers"]:
+            sc, ro, po = xf(r)
+            add(place(mesh_tris(pack, verts, idx, r["mesh"]), sc, ro, po), 1, "fire", W_FIRE)
+
+    if name == "MenuEnvironment":
+        # Smoke: 2.5 cubes of 24.5 m on average around the origin (p_menusmoke.wgsl), counted as 5
+        # with half the weight, and the fog ring (p_fogring.wgsl).
+        for i in range(5):
+            a = i * 0.7
+            c, si = np.cos(a), np.sin(a)
+            x, y, z = (np.array(v, np.float32) * 12.25 for v in ([c, 0, si], [0, 1, 0], [-si, 0, c]))
+            for n, u, v in ((x, y, z), (y, z, x), (z, x, y)):
+                add(quad(n, u, v), 1, "smoke", (W_SMOKE + BLEND_COST) * 0.5 - BLEND_COST)
+                add(quad(-n, u, v), 1, "smoke", (W_SMOKE + BLEND_COST) * 0.5 - BLEND_COST)
+        for i in range(32):
+            a0, a1 = 2 * np.pi * i / 32, 2 * np.pi * (i + 1) / 32
+            p0, p1 = (np.array([8 * np.sin(a), 8 * np.cos(a), -2.0], np.float32) for a in (a0, a1))
+            up = np.array([0, 0, 5.0191], np.float32)
+            add(np.array([[p0, p1, p1 + up], [p0, p1 + up, p0 + up]], np.float32), 1, "smoke", W_RING)
 
     # rast input
     n = sum(len(t) for t, _, _, _ in recs)
     buf = bytearray(struct.pack("<i", n))
     for tris, blended, cat, w in recs:
         cam = to_cam(tris.astype(np.float32)).reshape(-1, 9).astype(np.float32)
-        extra = np.zeros((len(cam), 3), np.float32)
         rec = np.zeros(len(cam), dtype=[("v", "<f4", 9), ("b", "<i4"), ("c", "<i4"), ("w", "<f4")])
         rec["v"] = cam
         rec["b"] = blended
         rec["c"] = cat
         rec["w"] = w
         buf += rec.tobytes()
-    out = subprocess.run([RAST, "100", os.environ.get("CULL","0")], input=bytes(buf), capture_output=True, check=True).stdout.decode()
+    out = subprocess.run([RAST, "100", os.environ.get("CULL", "1")], input=bytes(buf), capture_output=True, check=True).stdout.decode()
     rows = {}
     for line in out.split("\n"):
         if line.strip():
@@ -174,23 +342,20 @@ def main():
     names = sorted(n for n in os.listdir(ENV_DIR) if n.endswith("Environment"))
     results = []
     for name in names:
-        try:
-            pack, rows, draws, tris = analyse(name)
-        except Exception as e:
-            print(name, "error", e, file=sys.stderr)
-            continue
-        opaque_vis = sum(rows[c][1] for c in (0, 1, 2, 3))
-        opaque_all = sum(rows[c][0] for c in (0, 1, 2, 3))
-        blend = sum(rows[c][2] for c in (4, 5, 6))
-        cost = sum(rows[c][3] for c in range(len(CATS)))
-        # background: drawn where nothing opaque is (after bs-scene)
-        bg = max(0.0, 1.0 - opaque_vis)
-        cost += bg * 0.3
-        results.append((cost, name, opaque_vis, opaque_all, blend, rows, sum(draws), sum(tris), draws, len(pack["tubes"]), sum(p.get("max", 0) for p in pack.get("particles", []))))
+        pack, rows, draws, tris = analyse(name)
+        opaque_vis = sum(rows[c][1] for c in OPAQUE)
+        opaque_all = sum(rows[c][0] for c in OPAQUE)
+        blend = sum(rows[c][2] for c in BLEND if c not in EVENT)
+        event = sum(rows[c][3] for c in EVENT)
+        cost = sum(rows[c][3] for c in range(len(CATS))) - event
+        cost += max(0.0, 1.0 - opaque_vis) * W_BG # Background: only where nothing opaque is
+        results.append((cost + event, cost, name, opaque_vis, opaque_all, blend, rows, sum(draws), sum(tris)))
     results.sort(reverse=True)
-    print("rank env cost opaque_vis opaque_all blended draws tris tubes particles_max | blended per cat glowmesh/tubeglow/tubecore | lit+probe vis")
-    for i, (cost, name, ov, oa, bl, rows, dr, tr, draws, tubes, pmax) in enumerate(results):
-        print("%2d %-28s %5.2f %5.2f %5.2f %5.2f %5d %7d %5d %5d | %4.2f %4.2f %4.2f | %4.2f" % (i + 1, name, cost, ov, oa, bl, dr, tr, tubes, pmax, rows[4][2], rows[5][2], rows[6][2], rows[1][1]))
+    print("rank env                          max  base | opaque: vis  all | blended | inst    tris | largest parts of the cost")
+    for i, (cost_max, cost, name, ov, oa, bl, rows, dr, tr) in enumerate(results):
+        parts = sorted(((rows[c][3], CATS[c]) for c in range(len(CATS))), reverse=True)[:5]
+        text = ", ".join("%s %.2f" % (part, value) for value, part in parts if value >= 0.01)
+        print("%2d %-28s %5.2f %5.2f |      %5.2f %5.2f |   %5.2f | %4d %7d | %s" % (i + 1, name, cost_max, cost, ov, oa, bl, dr, tr, text))
 
 
 main()
