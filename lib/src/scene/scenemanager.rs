@@ -12,6 +12,8 @@ use crate::audio::AudioEngineRc;
 use crate::net::NetManager;
 use crate::output::{Frame, OutputDeviceRc};
 use crate::render::RenderGraph;
+use crate::render::fade::{self, Fade};
+use crate::settings::Settings;
 use crate::ui::{UIManager, UIManagerRc, UISubr};
 use crate::util::StatsRc;
 
@@ -102,8 +104,15 @@ pub struct SceneManager {
     net_manager: NetManager,
     next_scene_opt: RefCell<Option<SceneBox>>,
     in_render: Cell<bool>,
+    fade: RefCell<Fade>,
+    fade_instant_opt: Cell<Option<Instant>>, // Last update of the fade.
+    transition_opt: RefCell<Option<Transition>>,
+    load_error_opt: RefCell<Option<String>>,
     inner: RefCell<Inner>,
 }
+
+// Loads the next scene at the end of the fade out.
+type Transition = Box<dyn FnOnce(&SceneManager) -> Result<(), String>>;
 
 struct Inner {
     scene_opt: Option<SceneBox>,
@@ -139,6 +148,10 @@ impl SceneManager {
             net_manager,
             next_scene_opt: RefCell::new(None),
             in_render: Cell::new(false),
+            fade: RefCell::new(Fade::new()),
+            fade_instant_opt: Cell::new(None),
+            transition_opt: RefCell::new(None),
+            load_error_opt: RefCell::new(None),
             inner: RefCell::new(inner),
         }
     }
@@ -166,6 +179,57 @@ impl SceneManager {
         Ok(())
     }
 
+    // Scene transition like in Beat Saber (GameScenesManager): the current scene goes on while it
+    // fades to black in the given time, then the next one is loaded and fades in. If the load
+    // fails, the current scene fades in again (see take_load_error()). Ignored during a transition.
+    pub fn start_transition<F: SceneFactory + 'static>(&self, duration: f32, factory: F) where F::Error: std::fmt::Display {
+        let mut transition_opt = self.transition_opt.borrow_mut();
+
+        if transition_opt.is_none() {
+            *transition_opt = Some(Box::new(move |scene_mgr| scene_mgr.load(factory).map_err(|e| e.to_string())));
+            self.fade.borrow_mut().fade_out(duration);
+        }
+    }
+
+    pub fn in_transition(&self) -> bool {
+        self.transition_opt.borrow().is_some()
+    }
+
+    // Error of the last transition.
+    pub fn take_load_error(&self) -> Option<String> {
+        self.load_error_opt.borrow_mut().take()
+    }
+
+    // Fade of the frame, change of the scenes when it is black.
+    fn update_fade(&self) {
+        // The frame before the load is black, the time of the load doesn't count for the fade in.
+
+        let is_out = self.fade.borrow().is_out();
+        let transition_opt = if is_out { self.transition_opt.borrow_mut().take() } else { None };
+
+        if let Some(transition) = transition_opt {
+            if let Err(e) = transition(self) {
+                *self.load_error_opt.borrow_mut() = Some(e);
+            }
+
+            self.fade.borrow_mut().fade_in();
+            self.fade_instant_opt.set(None);
+        }
+
+        let now = Instant::now();
+        let dt = self.fade_instant_opt.replace(Some(now)).map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+
+        let mut fade = self.fade.borrow_mut();
+        fade.update(dt);
+
+        if quit_requested() {
+            fade.black();
+        }
+
+        fade::set_value(fade.get_value());
+        self.audio_engine.set_gain(fade.get_audio_gain(Settings::get().volume));
+    }
+
     pub fn configure(&self, width: u32, height: u32) {
         let mut inner = self.inner.borrow_mut();
         inner.size_opt = Some((width, height));
@@ -178,6 +242,8 @@ impl SceneManager {
     pub fn render(&self, scene_input: &SceneInput, encoder: &mut CommandEncoder, frame: &dyn Frame, node_done: &mut dyn FnMut(&mut CommandEncoder, usize, &'static str)) {
         // Frame is received as a trait object, so we don't have to
         // utilize type parameters.
+
+        self.update_fade();
 
         {
             let inner = self.inner.borrow();

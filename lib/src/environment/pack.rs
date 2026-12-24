@@ -412,6 +412,8 @@ pub struct PackDirt {
     pub st: [f32; 4], // Scale, offset of the texture coordinates (uv0)
     #[serde(default = "one")]
     pub intensity: f32,
+    #[serde(default)]
+    pub uv1: bool, // The second texture coordinates (Beat Saber: _SECONDARY_UVS_IMPORT).
 }
 
 // Detail texture of the occlusion (Beat Saber: OCCLUSION_DETAIL): the color is multiplied by
@@ -522,6 +524,8 @@ pub struct PackEmission {
     #[serde(default)]
     pub vertex: Option<[f32; 3]>,
     #[serde(default)]
+    pub uv1: bool, // Emission texture: the second texture coordinates (_SECONDARY_UVS_IMPORT).
+    #[serde(default)]
     pub additive: bool, // Emission texture: the coordinates have the additive offset of the renderer.
     // Color set by a light: light id, alpha multiplier, minimum alpha, rgb mode (0: color,
     // 1: * light alpha, 2: * alpha), rgb multiplier, saturate alpha, rgb * alpha (setter).
@@ -555,6 +559,8 @@ pub struct PackMask {
     pub intensity: f32,
     #[serde(default)]
     pub add: bool,
+    #[serde(default)]
+    pub uv1: bool, // The second texture coordinates (Beat Saber: _SECONDARY_UVS_IMPORT).
 }
 
 // Color of the emission from a gradient texture: saturate(emission * gradient(emission 2,

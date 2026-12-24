@@ -318,12 +318,13 @@ impl InstGridBuf {
     }
 }
 
-const INST_WINDOW_ATTRS: [VertexAttribute; 5] = vertex_attr_array![ // See vertex shader->@location().
+const INST_WINDOW_ATTRS: [VertexAttribute; 6] = vertex_attr_array![ // See vertex shader->@location().
     12 => Uint32x2, // bind_id
     13 => Float32x3, // model_scale
     14 => Float32x4, // model_rot
     15 => Float32x3, // model_pos
     11 => Float32, // curve_radius (0: flat)
+    10 => Float32, // fog_background (0 or 1)
 ];
 
 pub struct InstWindow {
@@ -382,16 +383,19 @@ pub struct InstWindowBuf {
     bind_id: [u32; 2],
     model_buf: ModelBuf,
     curve_radius: f32,
+    fog_background: f32,
 }
 
 impl InstWindowBuf {
     // curve_radius: radius (m) of the cylinder the window is bent on (like Beat Saber's
     // CurvedCanvasSettings), the edges bend toward the viewer; 0 for a flat window.
-    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, curve_radius: f32) -> Self {
+    // fog_background: the black background of the window shows the bloom fog (see p_window.wgsl).
+    pub fn fill(sampler_id: SamplerId, texture_id: TextureId, model_scale: &Vector3<f32>, model_rot: &Quaternion<f32>, model_pos: &Vector3<f32>, curve_radius: f32, fog_background: bool) -> Self {
         Self {
             bind_id: [sampler_id.0, texture_id.0],
             model_buf: ModelBuf::fill(model_scale, model_rot, model_pos),
             curve_radius,
+            fog_background: if fog_background { 1.0 } else { 0.0 },
         }
     }
 }
@@ -610,6 +614,9 @@ pub const ENVLIT_EMISSION_NOISE: u32 = 3;
 pub const ENVLIT_EMISSION_MASK_ADD: u32 = 1;
 pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
 pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
+pub const ENVLIT_EMISSION_MASK_UV1: u32 = 16; // The mask uses uv1 (_SECONDARY_UVS_IMPORT).
+pub const ENVLIT_EMISSION_MASK2_UV1: u32 = 32;
+pub const ENVLIT_EMISSION_UV1: u32 = 64;
 pub const ENVLIT_EMISSION_FLIPBOOK: u32 = 8; // Emission texture is a flipbook (_EMISSIONTEXTURE_FLIPBOOK).
 
 // Second light of a surface (EnvLitParam.detail.w), its color is the reflection attribute of the
@@ -727,7 +734,7 @@ pub struct EnvLitParam {
     pub lightmap_st: [f32; 4], // scale, offset of the lightmap texture coordinates
     pub probe: [f32; 4], // box projection size offset, reflection probe intensity
     pub probe2: [f32; 4], // box projection position offset, unused
-    pub dirt: [f32; 4], // texture layer (< 0: none), intensity, unused, unused
+    pub dirt: [f32; 4], // texture layer (< 0: none), intensity, 1 = uv1, unused
     pub dirt_st: [f32; 4], // scale, offset of the texture coordinates (uv0)
     pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
     pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates

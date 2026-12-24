@@ -129,13 +129,14 @@ export component VirtualKeyboardWindow inherits WindowBase {
         }
     }
 
-    // KeyboardWrapper: RoundRect10 with the material UIFogBG (the blurred background).
+    // KeyboardWrapper: RoundRect10 with the material UIFogBG (the blurred lights behind it).
+    // Black here, the fog is added by the window shader (set_fog_background).
     Rectangle {
         opacity: BsModal.alpha(root.shown, root.modal-p);
         transform-scale-x: BsModal.scale-x(root.shown, root.modal-p);
         transform-scale-y: BsModal.scale-y(root.shown, root.modal-p);
         border-radius: 1 * root.u;
-        background: Const.bs-panel;
+        background: black;
 
         // Keyboard: 92 x 28 units, in the middle.
         Rectangle {

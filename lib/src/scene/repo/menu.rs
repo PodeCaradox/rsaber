@@ -15,6 +15,7 @@ use crate::net::{DEBOUNCE, Debounce, rate_limited_message, AssetFileRequest, Bea
 use crate::output::OutputDeviceRc;
 use crate::environment::{EnvPalette, EnvRuntime};
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
+use crate::render::fade::TRANSITION_START_LEVEL;
 use crate::render::fog::{FogRenderer, FogShared};
 use crate::render::model::*;
 use crate::scene::{GameParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, ScenePoseScroll, create_saber};
@@ -155,7 +156,7 @@ pub(crate) fn last_level_cover() -> Option<slintimpl::SharedPixelBuffer<slintimp
 
 impl SceneFactory for MenuParam {
     type Scene = Menu;
-    type Error = ();
+    type Error = String;
 
     fn load(self, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self::Scene, Self::Error> {
         Menu::new(self, asset_mgr, output_device, stats, audio_engine, ui_manager, net_manager)
@@ -633,7 +634,7 @@ enum UpdateItemOp {
 }
 
 impl Menu {
-    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, ()> {
+    fn new(param: MenuParam, asset_mgr: AssetManagerRc, output_device: OutputDeviceRc, stats: StatsRc, audio_engine: AudioEngineRc, ui_manager: UIManagerRc, net_manager: &NetManager) -> Result<Self, String> {
         // Prepare.
 
         let mut model_reg = ModelRegistry::new(Arc::clone(&asset_mgr), Rc::clone(&output_device), Rc::clone(&ui_manager));
@@ -716,6 +717,7 @@ impl Menu {
         {
             let r = SCREEN_CURVE_RADIUS - 0.02;
             vkbd_window.set_curve_radius(r);
+            vkbd_window.set_fog_background(true);
             vkbd_window.set_pos(&Vector3::new(0.0, SCREEN_DIST - SCREEN_CURVE_RADIUS + r, SCREEN_HEIGHT));
             vkbd_window.set_rot(&Quaternion::from_angle_z(Rad(0.0)));
         }
@@ -4169,6 +4171,7 @@ impl Menu {
                 },
                 "cancel" => {
                     latency.result_opt = None;
+                    latency.failed = false;
                 },
                 _ => (),
             }
@@ -4300,6 +4303,15 @@ impl Menu {
         });
     }
 
+    // Results -> level selection.
+    fn leave_results(&self, inner: &mut Inner) {
+        inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
+        self.results_window.set_visible_back(false);
+        self.search_window.set_visible_back(true);
+        self.leaderboard_window.set_visible_back(true);
+        self.settings_window.set_visible_back(true);
+    }
+
     // Main menu: SOLO shows the level selection with the player settings, EINSTELLUNGEN
     // shows/hides the settings next to the main menu, the back button of the level selection
     // returns to the main menu.
@@ -4327,7 +4339,11 @@ impl Menu {
                     },
                     MainMenuMessage::Settings => {
                         let open = !self.settings_window.is_visible();
-                        self.settings_window.set_visible_animated(open);
+                        if open {
+                            self.settings_window.set_visible_animated(true);
+                        } else {
+                            self.settings_window.set_visible_back(false); // Dismissed.
+                        }
                         self.set_settings_mode(1);
 
                         self.ui_loop.add_callback({
@@ -4341,10 +4357,10 @@ impl Menu {
                         });
                     },
                     MainMenuMessage::Back => {
-                        self.search_window.set_visible_animated(false);
-                        self.leaderboard_window.set_visible_animated(false);
-                        self.settings_window.set_visible_animated(false);
-                        self.main_menu_window.set_visible_animated(true);
+                        self.search_window.set_visible_back(false);
+                        self.leaderboard_window.set_visible_back(false);
+                        self.settings_window.set_visible_back(false);
+                        self.main_menu_window.set_visible_back(true);
 
                         self.ui_loop.add_callback({
                             let window_weak = self.main_menu_window.as_weak::<MainMenuWindow>();
@@ -4933,6 +4949,36 @@ impl Scene for Menu {
             },
         }
 
+        // The level couldn't be loaded: back to the level selection.
+
+        if let Some(e) = scene_mgr.take_load_error() {
+            if self.results_window.is_visible() {
+                self.leave_results(inner);
+            }
+
+            self.ui_loop.add_callback({
+                let vkbd_window_weak = self.vkbd_window.as_weak::<VirtualKeyboardWindow>();
+                let search_window_weak = self.search_window.as_weak::<SearchWindow>();
+
+                move || {
+                    let vkbd_window_opt = vkbd_window_weak.upgrade();
+                    let search_window_opt = search_window_weak.upgrade();
+                    if vkbd_window_opt.is_none() || search_window_opt.is_none() {
+                        return;
+                    }
+                    let vkbd_window = vkbd_window_opt.unwrap();
+                    let search_window = search_window_opt.unwrap();
+
+                    search_window.set_mode(SearchWindowMode::Item);
+                    search_window.set_detail_message(e.into());
+
+                    // TODO: Refactor to use a single set_input_enabled implementation.
+                    vkbd_window.set_input_enabled(true);
+                    search_window.set_input_enabled(true);
+                }
+            });
+        }
+
         // Poll for messages from search window.
 
         match self.search_window_rx.try_recv() {
@@ -4959,36 +5005,14 @@ impl Scene for Menu {
                             None => param,
                         };
 
-                        if let Err(e) = scene_mgr.load(param) {
-                            self.ui_loop.add_callback({
-                                let vkbd_window_weak = self.vkbd_window.as_weak::<VirtualKeyboardWindow>();
-                                let search_window_weak = self.search_window.as_weak::<SearchWindow>();
-
-                                move || {
-                                    let vkbd_window_opt = vkbd_window_weak.upgrade();
-                                    let search_window_opt = search_window_weak.upgrade();
-                                    if vkbd_window_opt.is_none() || search_window_opt.is_none() {
-                                        return;
-                                    }
-                                    let vkbd_window = vkbd_window_opt.unwrap();
-                                    let search_window = search_window_opt.unwrap();
-
-                                    search_window.set_mode(SearchWindowMode::Item);
-                                    search_window.set_detail_message(e.into());
-
-                                    // TODO: Refactor to use a single set_input_enabled implementation.
-                                    vkbd_window.set_input_enabled(true);
-                                    search_window.set_input_enabled(true);
-                                }
-                            });
-                        }
+                        scene_mgr.start_transition(TRANSITION_START_LEVEL, param);
                     },
                     #[cfg(feature = "test")]
                     SearchMessage::TestStart => {
                         *LAST_LEVEL.lock().unwrap() = None; // No level of the level selection.
 
                         let song_info = SongInfo::test(Arc::clone(&self.asset_mgr));
-                        scene_mgr.load(GameParam::new(Arc::clone(&self.asset_mgr), song_info, 0, true)).expect("Unable to load scene");
+                        scene_mgr.start_transition(TRANSITION_START_LEVEL, GameParam::new(Arc::clone(&self.asset_mgr), song_info, 0, true));
                     },
                 }
             },
@@ -5020,17 +5044,12 @@ impl Scene for Menu {
 
                 inner.results_fx.stop_fireworks();
 
-                match game_param_opt.map(|game_param| scene_mgr.load(game_param)) {
-                    Some(Ok(())) => {
+                match game_param_opt {
+                    Some(game_param) => {
                         inner.results_fx.lights.set_preset(MenuLightsPreset::Default, false, LIGHTS_TRANSITION);
+                        scene_mgr.start_transition(TRANSITION_START_LEVEL, game_param);
                     },
-                    _ => {
-                        inner.results_fx.lights.set_preset(MenuLightsPreset::Default, true, LIGHTS_TRANSITION);
-                        self.results_window.set_visible_animated(false);
-                        self.search_window.set_visible_animated(true);
-                        self.leaderboard_window.set_visible_animated(true);
-                        self.settings_window.set_visible_animated(true);
-                    },
+                    None => self.leave_results(inner),
                 }
             },
             Err(e) => {
