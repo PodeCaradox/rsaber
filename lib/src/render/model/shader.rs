@@ -610,6 +610,9 @@ pub const ENVLIT_EMISSION_NOISE: u32 = 3;
 pub const ENVLIT_EMISSION_MASK_ADD: u32 = 1;
 pub const ENVLIT_EMISSION_MASK2_ADD: u32 = 2;
 pub const ENVLIT_EMISSION_GRADIENT_ALPHA: u32 = 4; // 3D noise in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF).
+pub const ENVLIT_EMISSION_MASK_UV1: u32 = 16; // The mask uses uv1 (_SECONDARY_UVS_IMPORT).
+pub const ENVLIT_EMISSION_MASK2_UV1: u32 = 32;
+pub const ENVLIT_EMISSION_UV1: u32 = 64;
 pub const ENVLIT_EMISSION_FLIPBOOK: u32 = 8; // Emission texture is a flipbook (_EMISSIONTEXTURE_FLIPBOOK).
 
 // Second light of a surface (EnvLitParam.detail.w), its color is the reflection attribute of the
@@ -727,7 +730,7 @@ pub struct EnvLitParam {
     pub lightmap_st: [f32; 4], // scale, offset of the lightmap texture coordinates
     pub probe: [f32; 4], // box projection size offset, reflection probe intensity
     pub probe2: [f32; 4], // box projection position offset, unused
-    pub dirt: [f32; 4], // texture layer (< 0: none), intensity, unused, unused
+    pub dirt: [f32; 4], // texture layer (< 0: none), intensity, 1 = uv1, unused
     pub dirt_st: [f32; 4], // scale, offset of the texture coordinates (uv0)
     pub emission: [f32; 4], // mode (ENVLIT_EMISSION_*), texture layer, brightness, fog suppression
     pub emission_st: [f32; 4], // scale, offset of the emission texture coordinates

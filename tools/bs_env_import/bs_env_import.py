@@ -2273,6 +2273,8 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             out["tex"] = layer
             out["st"] = TextureStore.st(mat, "_EmissionTex")
             out["speed"] = _uv2(col.get("_EmissionTexSpeed"), [0.0, 0.0])
+            if "_SECONDARY_UVS_IMPORT" in kws and "SECONDARY_UVS_EMISSION" in kws:
+                out["uv1"] = True
             if "_EMISSIONTEXTURE_FLIPBOOK" in kws:
                 # Flipbook without blending (RockMixtape's screens, disassembled): the cells of the
                 # texture (columns, rows) are shown speed per second (song time with
@@ -2323,6 +2325,9 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
                 "intensity": round(fl.get(tex_prop + "Intensity", 1.0), 5),
                 "add": add_kw in kws or masked_add_kw in kws,
             }
+            if "_SECONDARY_UVS_IMPORT" in kws and "SECONDARY_UVS_" + ("EMISSION_MASK" if key == "mask" else "EMISSION_MASK2") in kws:
+                # The second texture coordinates of the mesh, without _InputUvMultiplier (disassembled).
+                out[key]["uv1"] = True
         if "_EMISSIONCOLORTYPE_GRADIENT" in kws:
             layer = textures.add(mat, "_EmissionGradientTex")
             if layer is not None:
@@ -2458,11 +2463,14 @@ def material_entry(scene, mat, light_entries=(), uv_random=False):
             if layer is not None:
                 uvm = col.get("_InputUvMultiplier", {"r": 1.0, "g": 1.0})
                 st = TextureStore.st(mat, "_DirtTex")
+                uv1 = "_SECONDARY_UVS_IMPORT" in kws and "SECONDARY_UVS_OCCLUSION" in kws
                 entry["dirt"] = {
                     "tex": layer,
-                    "st": [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
+                    "st": st if uv1 else [round(st[0] * uvm["r"], 6), round(st[1] * uvm["g"], 6), st[2], st[3]],
                     "intensity": round(fl.get("_OcclusionIntensity", 1.0), 5),
                 }
+                if uv1:
+                    entry["dirt"]["uv1"] = True  # Prodigy's runway
         # Secondary texture coordinates (_SECONDARY_UVS_ADDITIVE_OFFSET, disassembled): uv0 *
         # _InputUvMultiplier + _AdditiveUVOffset, for the textures with their SECONDARY_UVS_*
         # keyword. The offset of the material, or random (see uv_random_groups).

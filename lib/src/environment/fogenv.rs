@@ -10,7 +10,7 @@ use cgmath::Vector3;
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightColor, PackLightMix, PackMat, PackTube};
 use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_MASK_UV1, ENVLIT_EMISSION_MASK2_UV1, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_UV1, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -325,7 +325,7 @@ impl SurfaceMat {
         // Dirt texture.
 
         let (dirt, dirt_st) = match &mat.dirt {
-            Some(dirt) => ([dirt.tex as f32, dirt.intensity, 0.0, 0.0], dirt.st),
+            Some(dirt) => ([dirt.tex as f32, dirt.intensity, if dirt.uv1 { 1.0 } else { 0.0 }, 0.0], dirt.st),
             None => ([-1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]),
         };
 
@@ -396,6 +396,10 @@ impl SurfaceMat {
                 emission_flags |= ENVLIT_EMISSION_FLIPBOOK;
             }
 
+            if e.uv1 {
+                emission_flags |= ENVLIT_EMISSION_UV1;
+            }
+
             if let Some(d) = &e.distortion {
                 lit.distortion = [d.tex as f32, d.strength, d.axes[0], d.axes[1]];
                 lit.distortion_st = d.st;
@@ -407,12 +411,18 @@ impl SurfaceMat {
                 if m.add {
                     emission_flags |= ENVLIT_EMISSION_MASK_ADD;
                 }
+                if m.uv1 {
+                    emission_flags |= ENVLIT_EMISSION_MASK_UV1;
+                }
             }
             if let Some(m) = &e.mask2 {
                 lit.mask2 = [m.tex as f32, m.intensity, m.speed[0], m.speed[1]];
                 lit.mask2_st = m.st;
                 if m.add {
                     emission_flags |= ENVLIT_EMISSION_MASK2_ADD;
+                }
+                if m.uv1 {
+                    emission_flags |= ENVLIT_EMISSION_MASK2_UV1;
                 }
             }
             if let Some(g) = &e.gradient {
@@ -847,6 +857,19 @@ mod tests {
         assert_eq!(s.lit.detail, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(s.lit.emission_st, [0.75, 2.0, 0.33, 0.0]);
         assert_ne!(s.lit.get_variant() & 1 << 19, 0);
+    }
+
+    #[test]
+    fn secondary_uvs() {
+        // Grid's cubes: both masks use the second texture coordinates, the emission doesn't.
+        let s = surface(r#"{"color": [1, 1, 1], "dirt": {"tex": 0, "st": [1, 1, 0, 0], "uv1": true}, "emission": {"mode": 1, "tex": 1,
+            "color": [1, 0, 0, 1], "mask": {"tex": 2, "uv1": true}, "mask2": {"tex": 3, "uv1": true, "add": true}}}"#);
+        assert_eq!(s.lit.distortion2[2] as u32, ENVLIT_EMISSION_MASK_UV1 | ENVLIT_EMISSION_MASK2_UV1 | ENVLIT_EMISSION_MASK2_ADD);
+        assert_eq!(s.lit.dirt[2], 1.0);
+
+        let s = surface(r#"{"color": [1, 1, 1], "emission": {"mode": 1, "tex": 1, "uv1": true, "color": [1, 0, 0, 1]}}"#);
+        assert_eq!(s.lit.distortion2[2] as u32, ENVLIT_EMISSION_UV1);
+        assert_eq!(s.lit.dirt[2], 0.0);
     }
 
     #[test]
