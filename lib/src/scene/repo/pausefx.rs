@@ -80,6 +80,7 @@ pub struct PauseControl {
     menu_time: f32,
     prev_button: bool,
     timer: f32,
+    wait_release: bool,
     prev_time: f32,
 }
 
@@ -92,6 +93,7 @@ impl PauseControl {
             menu_time: 0.0,
             prev_button: true, // The button may still be pressed.
             timer: 0.0,
+            wait_release: false,
             prev_time: 0.0,
         }
     }
@@ -112,12 +114,16 @@ impl PauseControl {
         let triggered = match self.long_press_opt {
             None => down,
             Some(duration) => {
-                self.timer = if button { self.timer + dt } else { 0.0 };
-                let triggered = self.timer > duration;
-                if triggered {
+                // Once per press (DelayedMenuButtonTrigger._waitingForButtonRelease).
+                if button && !self.wait_release {
+                    self.timer += dt;
+                    self.wait_release = self.timer > duration;
+                    self.wait_release
+                } else {
                     self.timer = 0.0;
+                    self.wait_release = button;
+                    false
                 }
-                triggered
             },
         };
 
@@ -176,13 +182,17 @@ mod tests {
     #[test]
     fn long_press() {
         let mut control = PauseControl::new(Some(0.75));
-        assert_eq!(control.update_button(false, 0.0), MenuButtonAction::None);
+        // The time counts from the previous frame, while the button is held.
+        assert_eq!(control.update_button(false, 0.9), MenuButtonAction::None);
         assert_eq!(control.update_button(true, 1.0), MenuButtonAction::None);
         control.update_button(false, 1.1);
-        control.update_button(true, 1.2);
+        assert_eq!(control.update_button(true, 1.2), MenuButtonAction::None);
         assert_eq!(control.update_button(true, 1.8), MenuButtonAction::None);
         assert_eq!(control.update_button(true, 2.0), MenuButtonAction::Pause);
         control.paused(2.0);
+        control.resumed(2.5);
+        assert_eq!(control.update_button(true, 3.0), MenuButtonAction::None); // Still the same press.
+        control.paused(2.5);
         // In the menu a short press is enough.
         control.update_button(false, 3.0);
         assert_eq!(control.update_button(true, 3.1), MenuButtonAction::Continue);

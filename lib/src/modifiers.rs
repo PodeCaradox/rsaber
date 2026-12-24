@@ -87,6 +87,18 @@ impl ModifierSet {
         set
     }
 
+    // Lives of the battery energy (Beat Saber: GameplayModifiers.instaFail and energyType battery),
+    // 0: energy bar.
+    pub fn battery_lives(&self) -> u32 {
+        if self.is_on(OneLife) {
+            1
+        } else if self.is_on(FourLives) {
+            4
+        } else {
+            0
+        }
+    }
+
     pub fn to_keys(&self) -> Vec<String> {
         MODIFIERS.iter().enumerate().filter(|(index, info)| self.on[*index] && info.modifier != NoFail).map(|(_, info)| info.key.to_string()).collect()
     }
