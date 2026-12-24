@@ -61,19 +61,19 @@ def surface_weight(mat):
     if mat.get("lightmap"): w += 0.44
     if mat.get("probe"): w += 0.64 + (0.15 if mat.get("box") else 0.0)
     if mat.get("vertex_ms"): w += 0.02
-    if mat.get("dirt"): w += 0.26
+    if mat.get("dirt"): w += 0.29
     if mat.get("detail"): w += 0.31
     if mat.get("antiflicker"): w += 0.14
     if mat.get("light2"): w += 0.08
-    if mat.get("spectrogram"): w += 0.16
+    if mat.get("spectrogram"): w += -0.30 if mat.get("displacement") is None else 0.0
     e = mat.get("emission")
     if e:
-        w += {1: 0.80, 2: 0.16, 3: 1.13}.get(e.get("mode"), 0.0)
-        if e.get("distortion"): w += 0.32
-        if e.get("mask"): w += 0.36
-        if e.get("mask2"): w += 0.34
-        if e.get("gradient"): w += 0.37
-        if e.get("flipbook"): w += 0.53
+        w += {1: 0.44, 2: 0.16, 3: 0.57}.get(e.get("mode"), 0.0)
+        if e.get("distortion"): w += 0.27
+        if e.get("mask"): w += 0.32
+        if e.get("mask2"): w += 0.29
+        if e.get("gradient"): w += 0.28
+        if e.get("flipbook"): w += 0.50
     return w
 
 
