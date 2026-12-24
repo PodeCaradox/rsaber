@@ -828,13 +828,36 @@ def collect_anim_clips(scene):
     return clips
 
 
+def fx_switch_nodes(scene):
+    """Ids of the objects switched by float FX events (SwitchGameObjectEffectTarget,
+    SwitchGameObjectArrayEffectTarget)."""
+    ids = set()
+    for node in scene.nodes:
+        if not node.active:
+            continue
+        for name, comp in node.comps:
+            if name == "SwitchGameObjectEffectTarget":
+                ptrs = [comp.get("_gameObject01"), comp.get("_gameObject02")]
+            elif name == "SwitchGameObjectArrayEffectTarget":
+                ptrs = [o.get("gameObject") for o in comp.get("gameObjects", []) if isinstance(o, dict)]
+            else:
+                continue
+            ids.update(id(sn) for sn in (scene.node_of_pptr(comp, ptr) for ptr in ptrs) if sn is not None)
+    return ids
+
+
 def export_light_groups(scene):
     """Light groups with their color, rotation and translation elements. Beat Saber sets the local
     rotation (rotation groups) and the local position (translation groups) of the element
     transforms directly, these transforms become animated nodes."""
 
-    groups = {}  # id(LightGroup component) -> entry
+    groups = {}  # group id -> entry (several LightGroup components can share a LightGroupSO)
     lg_by_path = {}
+    # Objects switched on by float FX events (inactive in the scene): their groups work too.
+    switch_nodes = fx_switch_nodes(scene)
+
+    def live(node):
+        return node.active or switch_active(node, switch_nodes)
 
     for node in scene.nodes:
         for name, comp in node.comps:
@@ -842,6 +865,9 @@ def export_light_groups(scene):
                 continue
             so = comp["__file"].deref(comp.get("_lightGroupSO"))
             if so is None:
+                continue
+            if so.get("_groupId", -1) in groups:
+                lg_by_path[(comp["__file"].name, comp["__path_id"])] = groups[so["_groupId"]]
                 continue
             count = so.get("_numberOfElements", 0)
             entry = {
@@ -862,7 +888,7 @@ def export_light_groups(scene):
                     entry.update(counts)
             if entry["id"] < 0:
                 continue
-            groups[id(comp)] = entry
+            groups[entry["id"]] = entry
             lg_by_path[(comp["__file"].name, comp["__path_id"])] = entry
 
     def group_of_ptr(owner, ptr):
@@ -882,7 +908,7 @@ def export_light_groups(scene):
             anim_order.append(node)
 
     for node in scene.nodes:
-        if not node.active:
+        if not live(node):
             continue
         for name, comp in node.comps:
             if name == "LightColorGroup":
@@ -974,7 +1000,7 @@ def export_light_groups(scene):
 
     fx_targets = []
     for node in scene.nodes:
-        if not node.active:
+        if not live(node):
             continue
         for name, comp in node.comps:
             if name != "FloatFxGroup":
@@ -1074,6 +1100,7 @@ FX_PROPS = {
     "_SDFNegativeIntensity": 10,
     "_DisplacementStrength": 11,
     "_OcclusionDetailIntensity": 16,
+    "_MaskStrength": 17,
 }
 
 _fx_unsupported = set()
@@ -1198,6 +1225,12 @@ def fx_target_entries(scene, tc, depth=0):
         if not nodes:
             return []
         return [{"kind": "emission_alpha", "_nodes": nodes, "color": rgb(tc.get("_staticColor") or {"r": 1.0, "g": 1.0, "b": 1.0})}]
+    if cls == "FloatTextureProcessor3DPresetEffectTarget":
+        return [{"kind": "lookup_preset", "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatTextureProcessor3DParameterEffectTarget":
+        return [{"kind": "lookup_param", "param": int(tc.get("_parameter", 0)), "channel": int(tc.get("_channel", 0)), "bounds": _bounds(tc, (0.0, 1.0))}]
+    if cls == "FloatTextureProcessor3DMaterialSwitchEffectTarget":
+        return [{"kind": "lookup_material", "_target": (tc["__file"].name, tc["__path_id"]), "bounds": _bounds(tc, (-10.0, 10.0))}]
     if cls == "FloatSDFPointScaleEffect":
         point = tc["__file"].deref(tc.get("_colorPoints"))
         if point is None:
@@ -1584,6 +1617,92 @@ def collect_event_switches(scene):
     return entries, node_ids, renderer_ids
 
 
+def export_lookup(scene, renderer_nodes, renderers, tubes, anim_nodes, fx_targets):
+    """Cubes moved by a 3D texture (Grid): TextureProcessor3D animates a texture with a texel per
+    cube (GridElementController, _LookupGridElementIndex), the vertex shader of the materials with
+    TEXTURE3D_LOOKUP moves, scales and turns the cube and scales its emission with it. The runtime
+    evaluates the texel of every cube (see lookup.rs). Resolves the targets of the float FX events
+    ("lookup_material": the index of its set) or returns None (without the processor)."""
+    processor = next((c for n in scene.nodes if n.active for name, c in n.comps if name == "TextureProcessor3D" and c.get("m_Enabled", 1)), None)
+    if processor is None:
+        fx_targets[:] = [t for t in fx_targets if not t["kind"].startswith("lookup_")]
+        return None
+
+    def channel(c):
+        return [int(c.get("_computeKernel", 0)), int(c.get("_inputTextureIndex", 0))] + [
+            round(c.get(k, 0.0), 6) for k in ("_speed", "_spatialScale", "_phase", "_param1", "_param2", "_outputOffset")]
+
+    def vec4(cols, name):
+        c = cols.get(name) or {}
+        return [round(c.get(k, 0.0), 6) for k in "rgba"]
+
+    def with_parents(indices):
+        out = set()
+        for i in indices:
+            while i >= 0 and i not in out:
+                out.add(i)
+                i = anim_nodes[i]["parent"]
+        return out
+
+    textures = []
+    for ptr in processor.get("_inputTextures", []):
+        tex = processor["__file"].deref(ptr)
+        px = _texture_channel(scene.env, tex, "r") if tex is not None else None
+        textures.append({"width": px[0], "height": px[1], "values": list(px[2])} if px is not None else {"width": 1, "height": 1, "values": [0]})
+
+    used = {id(n): i for i, n in enumerate(renderer_nodes)}
+    sets, set_index, size = [], {}, [1.0, 1.0, 1.0]
+    for node in scene.nodes:
+        for name, comp in node.comps:
+            if name != "FloatTextureProcessor3DMaterialSwitchEffectTarget":
+                continue
+            mats = []
+            for ptr in comp.get("_materialArray", []):
+                mat = comp["__file"].deref(ptr)
+                floats, cols = mat_props(mat, "m_Floats"), mat_props(mat, "m_Colors")
+                size = vec4(cols, "_LookupGridSize")[:3]
+                mats.append({
+                    "scale": [round(floats.get(k, 1.0), 6) for k in (
+                        "_LookupXYZDisplacementScale", "_LookupRadialDisplacementScale", "_LookupMaxScale", "_LookupRotationMultiplier", "_LookupEmissiveModulationStrength")],
+                    "mapping": [vec4(cols, k) for k in (
+                        "_LookupXDisplacementMapping", "_LookupYDisplacementMapping", "_LookupZDisplacementMapping", "_LookupRadialDisplacementMapping",
+                        "_LookupScaleMapping", "_LookupRotationMapping", "_LookupEmissiveMapping")],
+                })
+            elements = []
+            for ptr in comp.get("_gridElementControllers", []):
+                ctrl = comp["__file"].deref(ptr)
+                if ctrl is None:
+                    continue
+                rn = scene.node_of_pptr(ctrl, ctrl.get("_gridElementRenderer"))
+                anchor = scene.node_of_pptr(ctrl, ctrl.get("_gridPivotAnchor"))
+                index = used.get(id(rn))
+                if index is None or anchor is None:
+                    continue
+                elements.append({"renderer": index, "index": [int(round(v)) for v in vec3(ctrl["_idVector"])], "pivot": to_rs_v(anchor.pos)})
+            # Animated nodes which only move these cubes: not evaluated while the cubes are hidden.
+            own = {e["renderer"] for e in elements}
+            nodes = with_parents(renderers[i].get("anim", -1) for i in own)
+            nodes -= with_parents([r.get("anim", -1) for i, r in enumerate(renderers) if i not in own] + [t.get("anim", -1) for t in tubes]
+                                  + [n.get("copy_pos", -1) for n in anim_nodes])
+            set_index[(comp["__file"].name, comp["__path_id"])] = len(sets)
+            sets.append({"materials": mats, "elements": elements, "nodes": sorted(nodes)})
+
+    out = []
+    for t in fx_targets:
+        if t["kind"] == "lookup_material":
+            t["set"] = set_index[t.pop("_target")]
+        out.append(t)
+    fx_targets[:] = out
+    return {
+        "size": [int(processor.get(k, 1)) for k in ("_rowSize", "_columnSize", "_depthSize")],
+        "grid_size": size,
+        "preset": int(processor.get("_activePresetIndex", 0)),
+        "presets": [[channel(p.get("channel" + c, {})) for c in "ABCD"] for p in processor.get("_presetArray", [])],
+        "textures": textures,
+        "sets": sets,
+    }
+
+
 def resolve_event_switches(entries, renderer_nodes, tube_nodes):
     """Pack entries of the event switches: renderers and tubes by index (see evswitch.rs)."""
     def under(n, root):
@@ -1684,8 +1803,9 @@ def material_lights(scene):
     multiplier, saturate alpha, setter: rgb * alpha]."""
     res = {}
     scene.light_opts = {}
+    switch_nodes = fx_switch_nodes(scene)
     for node in scene.nodes:
-        if not node.active:
+        if not node.active and not switch_active(node, switch_nodes):
             continue
         for name, comp in node.comps:
             if name == "MaterialLightWithId":
@@ -2012,12 +2132,16 @@ def _texture_rgba_image(env, tex):
             bw, bh = (w + 3) // 4 * 4, (h + 3) // 4 * 4
             size = (bw // 4) * (bh // 4) * 16
             img = Image.frombytes("RGBA", (bw, bh), data[:size], "bcn", 3 if fmt == 12 else 7).crop((0, 0, w, h))
+        elif fmt in (15, 18):  # RHalf, RFloat (e.g. Britney's GradientVeritcalTemp), 0..1
+            values = struct.unpack_from("<{}{}".format(w * h, "e" if fmt == 15 else "f"), data)
+            r = Image.frombytes("L", (w, h), bytes(int(round(255.0 * min(1.0, max(0.0, v)))) for v in values))
+            img = Image.merge("RGBA", (r, r, r, Image.new("L", (w, h), 255)))
         else:
             return None
     except Exception:
         return None
 
-    if tex.get("m_ColorSpace", 1) == 0:
+    if tex.get("m_ColorSpace", 1) == 0 or fmt in (15, 18):
         # Linear texture: stored as sRGB like the others (rsaber samples them as sRGB).
         def to_srgb(v):
             return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
@@ -2306,8 +2430,8 @@ def material_emission(scene, mat, kws, fl, col, light_entries):
             # SDF points (SDFArrayManager, see export_sdf_points): intensity of positive and
             # negative points.
             out["sdf"] = [round(fl.get("_SDFPointIntensity", 0.0), 5), round(fl.get("_SDFNegativeIntensity", 0.0), 5)]
-        # Masks: emission * lerp(1, mask, intensity) or emission + mask * intensity (add; masked
-        # add approximated by add).
+        # Masks: emission * lerp(1, mask, intensity) or emission + mask * intensity (add). Masked add
+        # isn't used: Prodigy's materials with it have no second mask.
         masks = (
             ("mask", "EMISSION_MASK", "_EmissionMask", "_MASKBLEND_ADD", "_MASKBLEND_MASKED_ADD"),
             ("mask2", "SECONDARY_EMISSION_MASK", "_SecondaryEmissionMask", "_SECONDARY_MASK_BLEND_ADD", "_SECONDARY_MASK_BLEND_MASKED_ADD"),
@@ -2447,8 +2571,9 @@ def material_entry(scene, mat, light_entries=(), uv_random=False):
             # Baked lighting (see export_baked): lightmap colored by the lights, reflection probe
             # (box projection), metallic and smoothness scaled by the vertex color (r, a).
             "lightmap": "LIGHTMAP" in kws,
-            # Without MULTIPLY_REFLECTIONS the reflection is not colored by the bake ids (only
-            # approximated, see rsaber's SurfaceMat).
+            # Without MULTIPLY_REFLECTIONS (only DaftPunk's Helmet02) the metal colors the
+            # reflection differently: not reproduced, drawn like older packs, see rsaber's
+            # SurfaceMat.
             "probe": "REFLECTION_PROBE" in kws and "MULTIPLY_REFLECTIONS" in kws,
             "box": "REFLECTION_PROBE_BOX_PROJECTION" in kws,
             "box_size_offset": to_rs_s(vec4_xyz(col.get("_ReflectionProbeBoxProjectionSizeOffset"))) if "REFLECTION_PROBE_BOX_PROJECTION_OFFSET" in kws else [0.0, 0.0, 0.0],
@@ -3259,6 +3384,57 @@ TEXMESH_KEYWORDS = {"FLIPBOOK_BLENDING_OFF", "HEIGHT_FOG", "MAIN_TEXTURE", "NOIS
                     "MASK", "MASK2", "MASK_RED_IS_ALPHA", "MASK2_RED_IS_ALPHA", "_WHITEBOOSTTYPE_MAINEFFECT", "REMAP_WHITEBOOST_START",
                     "_ALPHACHANNEL_RED", "CUSTOM_WRAPPING", "MIPMAP_BIAS",
                     "DISTORTION_TARGET_MASK"}  # Without DISTORTION_* no effect.
+# In addition for the glows colored by a light (texmesh_glow).
+GLOW_KEYWORDS = {"_WHITEBOOSTTYPE_ALWAYS", "_MASKBLEND_ADD", "VIEW_ALIGN_DISAPPEAR", "_BILLBOARD_FULL", "_BILLBOARD_CAMERA_FACING",
+                 "VERTEX_COLOR", "_VERTEXCHANNELS_A", "VERTEX_RED_IS_ALPHA", "VERTEX_SQUARE_ALPHA"}
+
+
+def texmesh_glow(kws, fl, mesh):
+    """Values of a glow with Custom/CustomParticles, which doesn't only draw its texture
+    (disassembled shader), or None if not supported:
+    - billboard: 1 parallel to the view plane, 2 facing the eye (_BILLBOARD_FULL,
+      _BILLBOARD_CAMERA_FACING: x, y of the vertex * _BillboardScale around the origin of the
+      object, without its rotation and scale),
+    - align (VIEW_ALIGN_DISAPPEAR): the glow fades out seen from the side, factor and offset of the
+      cosine (squared),
+    - facing: direction of the visible side of a flat mesh with culling."""
+    if mesh is None:
+        return None
+    if "VERTEX_COLOR" in kws and mesh is not BUILTIN_QUAD:
+        channels = mesh.get("m_VertexData", {}).get("m_Channels", [])
+        if len(channels) > 3 and channels[3].get("dimension", 0):
+            return None  # Without vertex colors Unity uses white.
+    out = {}
+    if kws & {"_BILLBOARD_FULL", "_BILLBOARD_CAMERA_FACING"}:
+        out["billboard"] = 1 if "_BILLBOARD_FULL" in kws else 2
+        out["billboard_scale"] = round(fl.get("_BillboardScale", 1.0), 6)
+        return None if "VIEW_ALIGN_DISAPPEAR" in kws else out
+    if "VIEW_ALIGN_DISAPPEAR" in kws:
+        if "MASK2" in kws:
+            return None
+        factor = fl.get("_ViewAlignFactor", 1.0)
+        out["align"] = [round(factor, 6), round(fl.get("_ViewAlignOffset", 0.0) + (1.0 if factor < 0.0 else 0.0), 6)]
+        out["align_square"] = fl.get("_SquareAngleForViewAlignDisappear", 0.0) == 1.0
+    cull = int(fl.get("_CullMode", 0.0))
+    if cull:
+        if mesh is BUILTIN_QUAD:
+            normal = (0.0, 0.0, -1.0)
+        else:
+            m = decode_mesh(mesh, mesh["__file"])
+            pos, idx = m["positions"], [i for sub in m["submeshes"] for i in sub]
+            normals = []
+            for t in range(0, len(idx) - 2, 3):
+                a, b, c = (pos[i] for i in idx[t:t + 3])
+                u, v = vsub(b, a), vsub(c, a)
+                n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])  # Unity: clockwise front faces
+                length = vlen(n)
+                if length > 1e-9:
+                    normals.append(vscale(n, 1.0 / length))
+            if not normals or any(vdot(n, normals[0]) < 0.999 for n in normals):
+                return None  # Only flat meshes.
+            normal = normals[0]
+        out["facing"] = to_rs_v(normal if cull == 2 else vscale(normal, -1.0))
+    return out
 
 
 def texture_switches(scene):
@@ -3299,7 +3475,7 @@ class TexMeshTextures:
             if img is None:
                 return None
             layer = img.getchannel("RGBA"[channel])
-            if channel < 3 and tex.get("m_ColorSpace", 1) == 1:
+            if channel < 3:  # Linear textures are stored as sRGB too.
                 layer = layer.point([round(255 * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)) for c in (i / 255 for i in range(256))])
             self.index[key] = len(self.layers)
             self.layers.append((layer, size_counts))
@@ -3334,10 +3510,10 @@ class TexMeshTextures:
         return "texmesh.tex"
 
 
-def texmesh_entry(scene, mr, mat, light_entries, switches):
+def texmesh_entry(scene, mr, mat, light_entries, switches, mesh=None):
     """Textured mesh with Custom/CustomParticles or Custom/Rain (derived from the disassembled
     shaders, see pn_texmesh.wgsl, pn_rain.wgsl): Pyro's and Prodigy's crowd, Britney's tube,
-    DaftPunk's visor texts, Billie's rain. None if not supported."""
+    DaftPunk's visor texts, Billie's rain, glows colored by a light. None if not supported."""
     shader = scene.shader_name(mat)
     if shader not in ("Custom/CustomParticles", "Custom/Rain"):
         return None
@@ -3362,10 +3538,19 @@ def texmesh_entry(scene, mr, mat, light_entries, switches):
         flipbook = "TEXTURE_FLIPBOOK" in kws
         blend = (fl.get("_BlendSrcFactor"), fl.get("_BlendDstFactor"), fl.get("_BlendOp", 0.0))
         kind = {(1.0, 1.0, 0.0): 0, (1.0, 1.0, 4.0): 1, (1.0, 10.0, 0.0): 2}.get(blend)
-        if kws - TEXMESH_KEYWORDS or "MAIN_TEXTURE" not in kws or kind is None or clip != (kind == 2) or clip != ("_FOGTYPE_LERP" in kws) or flipbook != ("FLIPBOOK_BLENDING_OFF" in kws):
+        glow = None
+        if not flipbook and not clip and key not in switches and any(e[2] == "_Color" for e in light_entries):
+            glow = texmesh_glow(kws, fl, mesh)
+            if glow is None or ("MASK2" in kws and "_MASK2BLEND_ADD" in kws):
+                return None
+            if blend == (5.0, 1.0, 0.0):  # SrcAlpha, one
+                kind, glow["src_alpha"] = 0, True
+        if kws - (TEXMESH_KEYWORDS if glow is None else TEXMESH_KEYWORDS | GLOW_KEYWORDS) or "MAIN_TEXTURE" not in kws or kind is None or flipbook != ("FLIPBOOK_BLENDING_OFF" in kws):
             return None
-        if not flipbook and key not in switches:
-            return None  # Simple glows are drawn by other paths.
+        if glow is None and (clip != (kind == 2) or clip != ("_FOGTYPE_LERP" in kws) or (not flipbook and key not in switches)):
+            return None
+        if "_FOGTYPE_LERP" in kws and not clip:
+            return None
         if "CUSTOM_WRAPPING" in kws and any(_uv2(col.get("_CustomPadding"), [0.0, 0.0])):
             return None
         channel = 0 if "_ALPHACHANNEL_RED" in kws else 3
@@ -3386,10 +3571,17 @@ def texmesh_entry(scene, mr, mat, light_entries, switches):
             "freeze": "_CUSTOM_TIME_FREEZE" in kws, "time_offset": f("_TimeOffset"),
             "square": "SQUARE_ALPHA" in kws, "fog": fog, "height_fog": "HEIGHT_FOG" in kws,
             "alpha_mul": f("_AlphaMultiplier", 1.0), "cutout": f("_Cutout") if clip else 0.0,
-            "white_boost": f("_QuestWhiteboostMultiplier", 1.0) if "_WHITEBOOSTTYPE_MAINEFFECT" in kws else 0.0,
+            "white_boost": f("_QuestWhiteboostMultiplier", 1.0) if kws & {"_WHITEBOOSTTYPE_MAINEFFECT", "_WHITEBOOSTTYPE_ALWAYS"} else 0.0,
             "remap": f("_WhiteboostRemapStart") if "REMAP_WHITEBOOST_START" in kws else 0.0,
             "mip_bias": f("_MipmapBias") if "MIPMAP_BIAS" in kws else 0.0,
         }
+        if glow is not None:
+            out.update(glow)
+            out["mask_add"] = "MASK" in kws and "_MASKBLEND_ADD" in kws
+            if kind == 2:
+                out["premul"] = f("_BloomMultiplier", 1.0) if "_WHITEBOOSTTYPE_ALWAYS" in kws else 1.0
+            if "_FOGTYPE_ALPHA" not in kws:
+                out["fog"], out["height_fog"] = [0.0, 0.0, 1.0, 0.0], False
         if flipbook:
             out["flipbook"] = [f("_FlipbookColumns", 1.0), f("_FlipbookRows", 1.0), f("_FlipbookSpeed", 1.0), f("_FlipbookNonloopableFrames")]
         for name, kw, prop in (("mask", "MASK", "_Mask"), ("mask2", "MASK2", "_Mask2")):
@@ -3517,22 +3709,30 @@ def lightning_entry(scene, node, mat, anim_of, group_of):
     fl = mat_props(mat, "m_Floats")
     setter = next((c for name, c in node.comps if name == "MaterialPropertyBlockColorSetter"), {})
 
-    def f(name):
-        return round(fl.get(name, 0.0), 6)
+    def look(fl):
+        def f(name):
+            return round(fl.get(name, 0.0), 6)
 
-    entry = {
-        "target": to_rs_v(target.pos),
-        "extrude": f("_Extrude"),
-        "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
-        "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
-        "x_strength": f("_XNoiseOffsetStrength"),
-        "edge_fade": f("_EdgeFadeStrength"),
-        "color_boost": f("_ColorBoost"),
-        "white_boost": f("_WhiteBoost"),
-        "hide_off": bool(setter.get("_disableOnZeroAlpha")),
-    }
+        return {
+            "extrude": f("_Extrude"),
+            "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
+            "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
+            "x_strength": f("_XNoiseOffsetStrength"),
+            "edge_fade": f("_EdgeFadeStrength"),
+            "color_boost": f("_ColorBoost"),
+            "white_boost": f("_WhiteBoost"),
+        }
+
+    entry = {"target": to_rs_v(target.pos), **look(fl), "hide_off": bool(setter.get("_disableOnZeroAlpha"))}
     if "ENABLE_TIME_OFFSET" in material_keywords(mat):
-        entry["time_offset"] = f("_TimeOffset")  # Without the time, see float FX (_TimeOffset).
+        entry["time_offset"] = round(fl.get("_TimeOffset", 0.0), 6)  # Without the time, see float FX (_TimeOffset).
+
+    # Also drawn into the bloom pre-pass (the light of the fog) before the blur, with its own material.
+    nonlight = next((c for name, c in node.comps if name == "BloomPrePassBackgroundNonLightRenderer"), None)
+    if nonlight is not None and nonlight.get("_executionTimeType") == 1 and nonlight.get("_useCustomMaterial"):
+        fog_mat = nonlight["__file"].deref(nonlight.get("_customMaterial"))
+        if fog_mat is not None and scene.shader_name(fog_mat) == "Custom/SimpleLightning":
+            entry["fog"] = look(mat_props(fog_mat, "m_Floats"))
     anim, rel = anim_of(target)
     if anim >= 0:
         entry["target"] = to_rs_v(rel[0])
@@ -4489,12 +4689,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     packing_ids = mesh_packing_ids(scene)
     uv_randoms = uv_random_groups(scene)
     scene.texmesh_textures = TexMeshTextures(env)
+    # Hit points of the lasers with collisions: sprites placed by the runtime, see export_collisions().
+    hit_nodes = {id(hn) for node in scene.nodes if node.active for name, comp in node.comps if name == "TubeBloomPrePassLightCollisionEffect" and comp.get("m_Enabled", 1)
+                 for hn in [scene.node_of_pptr(comp, comp.get("_hitPointGameObject"))] if hn is not None}
     tex_switches = texture_switches(scene)
 
     for node in scene.nodes:
         if not node.active and not switch_active(node, switch_ids):
             continue
-        if has_comp(node, SKIP_OBJECT_COMPONENTS):
+        if has_comp(node, SKIP_OBJECT_COMPONENTS) or id(node) in hit_nodes:
             continue
         if is_under(node, lambda n: has_comp(n, SKIP_SUBTREE_COMPONENTS) or any(name == CLASS_CANVAS for name, _ in n.comps)):
             continue
@@ -4516,14 +4719,15 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                         and ("TEXTURE_FLIPBOOK" in material_keywords(mats[0]) or is_under(node, lambda n: id(n) in keyword_switch_nodes)))
         if builtin_quad:
             mesh = BUILTIN_QUAD
-        if mesh is None:
+        glow_quad = mesh is None and builtin_mesh_id(mf, mf.get("m_Mesh")) == 10210 and scene.shader_name(mats[0]) == "Custom/CustomParticles"
+        if mesh is None and not glow_quad:
             continue
 
         # ColorArrayLightWithIds on a Custom/CustomParticles mesh (e.g. Panic2's windows,
         # RockMixtape's mountain glows): each part of the mesh glows in the color of its entry,
         # drawn as one emissive renderer per entry. With SPECTROGRAM_COLOR (equalizers) the
         # spectrogram also scales the color, see spectro_entry().
-        ca = color_arrays.get((mr["__file"].name, mr["__path_id"]))
+        ca = color_arrays.get((mr["__file"].name, mr["__path_id"])) if mesh is not None else None
         if ca is not None and scene.shader_name(mats[0]) == "Custom/CustomParticles" and "SPECTROGRAM_COLOR" in material_keywords(mats[0]):
             spectro = spectro_entry(scene, mats[0], mesh, ca, store)
             if spectro is not None:
@@ -4536,13 +4740,14 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                 renderers.append(entry)
                 renderer_nodes.append(node)
             continue
-        # Textured meshes (crowd, texture switches, rain), see texmesh_entry().
-        texmesh = texmesh_entry(scene, mr, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0], tex_switches) if ca is None else None
+        # Textured meshes (crowd, texture switches, rain, glows), see texmesh_entry().
+        tex_mesh = BUILTIN_QUAD if mesh is None and builtin_mesh_id(mf, mf.get("m_Mesh")) == 10210 else mesh
+        texmesh = texmesh_entry(scene, mr, mats[0], [(lid, inten, prop, scene.light_opts.get((id(node), lid, prop))) for lid, inten, prop in mat_lights.get(id(node), []) if lid >= 0], tex_switches, tex_mesh) if ca is None else None
         if texmesh is not None:
             try:
-                mesh_index = store.add_builtin_quad() if mesh is BUILTIN_QUAD else store.add(mesh)
+                mesh_index = store.add_builtin_quad() if tex_mesh is BUILTIN_QUAD else store.add(mesh)
             except Exception as e:
-                print("  Mesh {} skipped: {}".format(mesh.get("m_Name"), e))
+                print("  Mesh {} skipped: {}".format(tex_mesh.get("m_Name"), e))
                 mesh_index = None
             if mesh_index is not None:
                 entry = {"name": node.name, "mesh": mesh_index, "pos": to_rs_v(node.pos), "rot": to_rs_q(node.rot), "scale": to_rs_s(node.scale),
@@ -4553,6 +4758,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
                     entry["anim"] = anim
                 renderers.append(entry)
                 renderer_nodes.append(node)
+            continue
+        if mesh is None:
             continue
         if builtin_quad and not is_under(node, lambda n: id(n) in keyword_switch_nodes):
             continue
@@ -4703,6 +4910,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     spectro_animators, animator_index = export_spectro_animators(scene, renderer_nodes)
     fx_targets = resolve_fx_targets(fx_targets + random_value_targets(scene), renderer_nodes, tube_nodes, sdf_index, animator_index)
     event_switches = resolve_event_switches(event_switches, renderer_nodes, tube_nodes)
+    lookup = export_lookup(scene, renderer_nodes, renderers, tubes, anim_nodes, fx_targets)
     light_mixes = export_light_mixes(scene, renderer_nodes, renderers)
     if _mixes_unsupported:
         print("  MaterialLightWithIds properties not supported: {}".format(", ".join(sorted(_mixes_unsupported))))
@@ -4832,6 +5040,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
             pack["flicker"] = flicker
     if event_switches:
         pack["event_switches"] = event_switches
+    if lookup is not None:
+        pack["lookup"] = lookup
     if not menu:
         song_audio = export_song_audio(scene, env, bs_dir, pack_dir)
         if song_audio is not None:
@@ -5323,8 +5533,7 @@ def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
                     sprite_lights.append(entry)
 
         # SpriteArrayLightWithId (Halloween2026, TheWeeknd): the same light for several sprite
-        # renderers. Approximation: with _setColorOnly each sprite keeps its own alpha (Beat Saber
-        # takes the one of the first renderer for all).
+        # renderers. ColorWasSet: with _setColorOnly all sprites get the alpha of the first one.
         array_light = comps.get("SpriteArrayLightWithId")
         if array_light is not None and array_light.get("_ID", -1) >= 0:
             for ptr in array_light.get("_spriteRenderers", []):
@@ -5335,6 +5544,9 @@ def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
                 entry = _sprite_entry(scene, sn, sr, pack_dir, textures)
                 if entry is not None:
                     entry["light"] = _sprite_light_params(array_light)
+                    first = array_light["__file"].deref(array_light["_spriteRenderers"][0])
+                    if entry["light"]["set_color_only"] and first is not None:
+                        entry["color"][3] = round(first["m_Color"]["a"], 4)
                     _sprite_anim(entry, sn, anim_of)
                     sprite_lights.append(entry)
 

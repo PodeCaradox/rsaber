@@ -21,6 +21,7 @@ use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, Bind
 use crate::asset::AssetManagerRc;
 use crate::macros::render_node;
 use crate::output::{Frame, OutputBindGroupLayoutDesc, OutputDeviceRc, OutputFragmentState, OutputPipelineLayoutDesc, OutputRenderPipelineDesc, OutputSamplerDesc, OutputShaderModuleDesc, OutputVertexBufferLayout, OutputVertexState};
+use crate::render::model::RgbaTexture;
 use crate::render::{RenderNodeBuildWithParam, RenderNodeExec};
 use crate::util::StatsRc;
 
@@ -61,6 +62,30 @@ const FOG_LINE_ATTRS: [VertexAttribute; 4] = vertex_attr_array![ // See fog_line
     3 => Float32x4, // c1
 ];
 
+// Lightning in the bloom pre-pass (see fog_lightning.wgsl): the values of Lightning::get_look() and
+// the transform.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct FogStrip {
+    pub look: [[f32; 4]; 5],
+    pub scale: [f32; 4],
+    pub rot: [f32; 4],
+    pub pos: [f32; 4],
+}
+
+const FOG_STRIP_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See fog_lightning.wgsl->@location().
+    0 => Float32x4, // target_extrude
+    1 => Float32x4, // small
+    2 => Float32x4, // big
+    3 => Float32x4, // color
+    4 => Float32x4, // boost
+    5 => Float32x4, // model_scale
+    6 => Float32x4, // model_rot
+    7 => Float32x4, // model_pos
+];
+
+const FOG_STRIP_VERTEXES: u32 = 24 * 6;
+
 // Directional light (Beat Saber: LightManager), all values in world space.
 #[derive(Clone, Copy, Default)]
 pub struct DirLight {
@@ -76,6 +101,7 @@ pub struct FogFrame {
     pub param: [f32; 4], // attenuation, offset, height fog start, height fog height
     pub add_lines: Vec<FogLine>,
     pub max_lines: Vec<FogLine>,
+    pub strips: Vec<FogStrip>,
     pub sky: Box<[[f32; 4]; SKY_TEXELS]>, // Linear
     pub sky_tint: [f32; 4], // Linear
     pub dir_lights: [DirLight; DIR_LIGHTS],
@@ -97,6 +123,7 @@ impl Default for FogFrame {
             param: [0.002, 0.0, -300.0, 10.0],
             add_lines: Vec::new(),
             max_lines: Vec::new(),
+            strips: Vec::new(),
             sky: Box::new([[0.0; 4]; SKY_TEXELS]),
             sky_tint: [0.0; 4],
             dir_lights: [DirLight { radius: 100.0, ..Default::default() }; DIR_LIGHTS],
@@ -114,6 +141,7 @@ pub struct FogShared {
     frame: RefCell<FogFrame>,
     view: RefCell<Option<TextureView>>, // Fog texture, set by FogRenderer
     fog_view_m: RefCell<Matrix4<f32>>, // World -> fog texture clip space, set by FogRenderer
+    strip_texture: RefCell<Option<RgbaTexture>>, // Of the lightnings, taken by FogRenderer
 }
 
 pub type FogSharedRc = Rc<FogShared>;
@@ -124,7 +152,13 @@ impl FogShared {
             frame: RefCell::new(FogFrame::default()),
             view: RefCell::new(None),
             fog_view_m: RefCell::new(Matrix4::identity()),
+            strip_texture: RefCell::new(None),
         })
+    }
+
+    // Texture of the lightnings (FogFrame::strips), once when the environment is loaded.
+    pub fn set_strip_texture(&self, texture: RgbaTexture) {
+        self.strip_texture.replace(Some(texture));
     }
 
     pub fn frame_mut(&self) -> std::cell::RefMut<'_, FogFrame> {
@@ -191,6 +225,7 @@ struct BlurPass {
 
 #[render_node(struct=FogRendererInOut,field=in_out,out(out_fog))]
 pub struct FogRenderer {
+    asset_mgr: AssetManagerRc,
     output_device: OutputDeviceRc,
     shared: FogSharedRc,
     line_add_pipeline: RenderPipeline,
@@ -208,6 +243,14 @@ pub struct FogRenderer {
 struct Inner {
     line_buf: Buffer,
     line_capacity: u64, // Number of lines
+    strips_opt: Option<Strips>, // Environments with lightnings
+}
+
+struct Strips {
+    pipeline: RenderPipeline,
+    bg: BindGroup,
+    buf: Buffer,
+    capacity: usize, // Number of strips
 }
 
 impl FogRenderer {
@@ -433,6 +476,7 @@ impl FogRenderer {
         shared.view.replace(Some(final_view.clone()));
 
         Self {
+            asset_mgr,
             output_device,
             shared,
             line_add_pipeline,
@@ -447,8 +491,93 @@ impl FogRenderer {
             inner: RefCell::new(Inner {
                 line_buf,
                 line_capacity,
+                strips_opt: None,
             }),
             in_out,
+        }
+    }
+
+    fn create_strips(&self, texture: &RgbaTexture) -> Strips {
+        let layout = self.output_device.create_bind_group_layout(&OutputBindGroupLayoutDesc {
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float {
+                            filterable: true,
+                        },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let sampler = self.output_device.create_sampler(&OutputSamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let view = self.output_device.create_texture_2d_mips(texture.width, texture.height, texture.mip_count, TextureFormat::Rgba8Unorm, 4, &texture.data);
+
+        let bg = self.output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.line_uni_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&view),
+                },
+            ],
+        });
+
+        // Materials of the pre-pass (SimpleLightningFog, LightningFog, EnergyBeamFog): blend One
+        // One, alpha Zero Zero.
+        let component = |factor: BlendFactor| BlendComponent {
+            src_factor: factor,
+            dst_factor: factor,
+            operation: BlendOperation::Add,
+        };
+        let instance_layout = OutputVertexBufferLayout {
+            array_stride: mem::size_of::<FogStrip>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &FOG_STRIP_ATTRS,
+        };
+        let pipeline = create_pipeline(&self.asset_mgr, &self.output_device, "/shader/fog_lightning.wgsl", &[], &layout, Some(instance_layout), Some(BlendState { color: component(BlendFactor::One), alpha: component(BlendFactor::Zero) }));
+
+        let capacity = 32;
+        Strips {
+            pipeline,
+            bg,
+            buf: create_strip_buf(&self.output_device, capacity),
+            capacity,
         }
     }
 
@@ -478,6 +607,15 @@ fn create_line_buf(output_device: &OutputDeviceRc, capacity: u64) -> Buffer {
     output_device.create_buffer(&BufferDescriptor {
         label: None,
         size: capacity * mem::size_of::<FogLine>() as u64,
+        usage: BufferUsages::COPY_DST | BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_strip_buf(output_device: &OutputDeviceRc, capacity: usize) -> Buffer {
+    output_device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: (capacity * mem::size_of::<FogStrip>()) as u64,
         usage: BufferUsages::COPY_DST | BufferUsages::VERTEX,
         mapped_at_creation: false,
     })
@@ -569,6 +707,19 @@ impl RenderNodeExec for FogRenderer {
             self.write(&inner.line_buf, (fog_frame.add_lines.len() * mem::size_of::<FogLine>()) as u64, &fog_frame.max_lines);
         }
 
+        if let Some(texture) = self.shared.strip_texture.borrow_mut().take() {
+            inner.strips_opt = Some(self.create_strips(&texture));
+        }
+
+        let strip_count = fog_frame.strips.len();
+        if strip_count > 0 && let Some(strips) = &mut inner.strips_opt {
+            if strip_count > strips.capacity {
+                strips.capacity = strip_count.next_power_of_two();
+                strips.buf = create_strip_buf(&self.output_device, strips.capacity);
+            }
+            self.write(&strips.buf, 0, &fog_frame.strips);
+        }
+
         let head_m = frame.get_head_m();
         let inv_rot_m = Matrix4::from_cols(head_m.x.truncate().extend(0.0), head_m.y.truncate().extend(0.0), head_m.z.truncate().extend(0.0), Vector4::new(0.0, 0.0, 0.0, 1.0)).transpose();
         let tan = Rad::from(Deg(FOG_FOV / 2.0)).0.tan();
@@ -615,6 +766,13 @@ impl RenderNodeExec for FogRenderer {
             if max_count > 0 {
                 render_pass.set_pipeline(&self.line_max_pipeline);
                 render_pass.draw(0..6, add_count..add_count + max_count);
+            }
+
+            if strip_count > 0 && let Some(strips) = &inner.strips_opt {
+                render_pass.set_pipeline(&strips.pipeline);
+                render_pass.set_bind_group(0, &strips.bg, &[]);
+                render_pass.set_vertex_buffer(0, strips.buf.slice(..));
+                render_pass.draw(0..FOG_STRIP_VERTEXES, 0..strip_count as u32);
             }
         }
 

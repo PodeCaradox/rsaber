@@ -17,6 +17,7 @@ use crate::ui::UIManagerRc;
 const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
 
 // RGBA8 texture (sampled without sRGB conversion) with its mip levels.
+#[derive(Clone)]
 pub struct RgbaTexture {
     pub width: u32,
     pub height: u32,

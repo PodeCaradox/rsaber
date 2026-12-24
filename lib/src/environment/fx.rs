@@ -13,6 +13,7 @@ use crate::animcurve::{self, Key};
 use crate::render::model::{Color, envlit_fx_vertex_only, ENVLIT_FX_DISPLACEMENT_AXIS, ENVLIT_FX_DISPLACEMENT_STRENGTH, ENVLIT_FX_DISTORTION_STRENGTH, ENVLIT_FX_FRAGMENT_SLOTS, ENVLIT_FX_SLOTS};
 
 use crate::environment::lightgroups::{self, FloatFxEvent, LightGroupEvents};
+use crate::environment::lookup::LookupValue;
 use crate::environment::pack::{Pack, PackFxKind};
 
 // Runtime objects of a pack renderer.
@@ -77,6 +78,10 @@ enum FxKind {
         ranges: [f32; 3],
         curves: [Box<[Key]>; 3],
     },
+    // Value for the cubes moved by a 3D texture (see lookup.rs).
+    Lookup {
+        index: usize,
+    },
 }
 
 // Slot of a material property of a renderer (the existing one or a free one): the properties of the
@@ -132,6 +137,7 @@ pub struct FxOutput {
     pub collider_values: Box<[Option<f32>]>, // Value of the ColliderEventEffect per collider (None: its start value).
     pub spectro_multipliers: Box<[Option<f32>]>, // Multiplier per spectrogram animator (None: the prefab's).
     pub sdf_points: [[f32; 4]; 3],
+    pub lookup: Box<[Option<LookupValue>]>, // Values of the targets of the 3D texture lookup, in the order of the pack.
 }
 
 pub struct FxState {
@@ -177,6 +183,7 @@ impl FxState {
         }));
         let mut timelines = Vec::new();
         let mut targets = Vec::new();
+        let mut lookup_count = 0;
 
         for target in pack.fx_targets.iter() {
             let kind = match &target.kind {
@@ -270,6 +277,10 @@ impl FxState {
                         curves: curves.clone().map(|keys| Box::from_iter(keys.iter().map(|k| Key::new(k[0], k[1], k[2], k[3])))),
                     }
                 },
+                PackFxKind::LookupPreset { .. } | PackFxKind::LookupParam { .. } | PackFxKind::LookupMaterial { .. } => {
+                    lookup_count += 1;
+                    FxKind::Lookup { index: lookup_count - 1 }
+                },
                 PackFxKind::Unknown => continue,
             };
 
@@ -305,6 +316,7 @@ impl FxState {
                 collider_values: vec![None; pack.colliders.len()].into_boxed_slice(),
                 spectro_multipliers: vec![None; pack.spectro_animators.len()].into_boxed_slice(),
                 sdf_points: sdf_base,
+                lookup: vec![None; lookup_count].into_boxed_slice(),
             },
         })
     }
@@ -417,6 +429,13 @@ impl FxState {
                     if let Some(multiplier) = output.spectro_multipliers.get_mut(*animator) {
                         *multiplier = value_opt;
                     }
+                },
+                FxKind::Lookup { index } => {
+                    output.lookup[*index] = value_opt.map(|value| LookupValue {
+                        event: timeline.partition_point(|event| event.time <= ts),
+                        value,
+                        tween: !target.trigger && lightgroups::is_float_tween(timeline, ts),
+                    });
                 },
                 FxKind::Sdf { point, scale, bounds } => {
                     if let (Some(value), Some(sdf_point)) = (value_opt, output.sdf_points.get_mut(*point)) {

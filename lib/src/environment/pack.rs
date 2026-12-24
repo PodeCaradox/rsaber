@@ -109,6 +109,8 @@ pub struct Pack {
     #[serde(default)]
     pub event_switches: Vec<PackEventSwitch>, // Objects switched by events (see evswitch.rs).
     #[serde(default)]
+    pub lookup: Option<PackLookup>, // Cubes moved by a 3D texture (see lookup.rs).
+    #[serde(default)]
     pub colliders: Vec<PackCollider>, // Hit by the lasers with collisions (see collision.rs).
     #[serde(default)]
     pub reflections: Vec<PackReflection>, // Lasers reflected by colliders.
@@ -1078,6 +1080,53 @@ pub struct PackFxTarget {
     pub kind: PackFxKind,
 }
 
+// Cubes moved by a 3D texture (Beat Saber: TextureProcessor3D, GridElementController), see
+// lookup.rs.
+#[derive(Deserialize)]
+pub struct PackLookup {
+    pub size: [u32; 3], // Of the texture.
+    pub grid_size: [f32; 3], // _LookupGridSize
+    pub preset: u32,
+    pub presets: Vec<[PackLookupChannel; 4]>,
+    pub textures: Vec<PackLookupTexture>,
+    pub sets: Vec<PackLookupSet>,
+}
+
+// Kernel, texture index, speed, spatial scale, phase, param 1, param 2, output offset.
+#[derive(Deserialize)]
+pub struct PackLookupChannel(pub i32, pub i32, pub f32, pub f32, pub f32, pub f32, pub f32, pub f32);
+
+#[derive(Deserialize, Clone)]
+pub struct PackLookupTexture {
+    pub width: u32,
+    pub height: u32,
+    pub values: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+pub struct PackLookupSet {
+    pub materials: Vec<PackLookupMat>,
+    pub elements: Vec<PackLookupElement>,
+    #[serde(default)]
+    pub nodes: Vec<u32>, // Animated nodes only used by the elements.
+}
+
+#[derive(Deserialize, Clone)]
+pub struct PackLookupMat {
+    // _LookupXYZDisplacementScale, _LookupRadialDisplacementScale, _LookupMaxScale,
+    // _LookupRotationMultiplier, _LookupEmissiveModulationStrength
+    pub scale: [f32; 5],
+    // Weights of the channels: x, y, z (Unity axes), radial, scale, rotation, emission.
+    pub mapping: [[f32; 4]; 7],
+}
+
+#[derive(Deserialize)]
+pub struct PackLookupElement {
+    pub renderer: u32,
+    pub index: [i32; 3], // Texel
+    pub pivot: [f32; 3], // World position of the pivot anchor.
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PackFxKind {
@@ -1144,6 +1193,20 @@ pub enum PackFxKind {
     // SetValue and TriggerValue set _multiplier to the value).
     SpectroMultiplier {
         animator: u32,
+    },
+    // Preset, parameter (see lookup.rs) and material of the cubes moved by a 3D texture: the value
+    // -1..1 is mapped to the bounds (FloatTextureProcessor3D*EffectTarget).
+    LookupPreset {
+        bounds: [f32; 2],
+    },
+    LookupParam {
+        param: u32,
+        channel: u32,
+        bounds: [f32; 2],
+    },
+    LookupMaterial {
+        set: u32,
+        bounds: [f32; 2],
     },
     // SDF point radius (sqrt): scale * clamp(value, bounds).
     Sdf {
@@ -1395,6 +1458,24 @@ pub struct PackTexMesh {
     pub mask: Option<PackTexMeshMask>,
     #[serde(default)]
     pub mask2: Option<PackTexMeshMask>,
+    #[serde(default)]
+    pub mask_add: bool, // The mask is added to the texture, else multiplied.
+    #[serde(default)]
+    pub billboard: u32, // 1: parallel to the view plane, 2: facing the eye.
+    #[serde(default = "one")]
+    pub billboard_scale: f32,
+    // VIEW_ALIGN_DISAPPEAR: factor and offset of the cosine (squared: align_square) between the
+    // normal and the view direction.
+    #[serde(default)]
+    pub align: Option<[f32; 2]>,
+    #[serde(default)]
+    pub align_square: bool,
+    #[serde(default)]
+    pub facing: Option<[f32; 3]>, // Flat mesh with culling: direction of the visible side (object space).
+    #[serde(default)]
+    pub src_alpha: bool, // Added times the alpha (blend mode SrcAlpha, One).
+    #[serde(default)]
+    pub premul: Option<f32>, // TEXMESH_KIND_CLIP without alpha clip and fog color: scale of the alpha for the blending.
     #[serde(default, rename = "switch")]
     pub tex_switch: Option<PackTexSwitch>,
     pub color: [f32; 4], // Gamma, alpha
@@ -1482,6 +1563,20 @@ pub struct PackLightning {
     #[serde(default)]
     pub time_offset: Option<f32>, // ENABLE_TIME_OFFSET
     pub light: (i32, f32), // (light id, intensity)
+    #[serde(default)]
+    pub fog: Option<PackLightningFog>,
+}
+
+// Material of the lightning in the bloom pre-pass (BloomPrePassBackgroundNonLightRenderer).
+#[derive(Deserialize)]
+pub struct PackLightningFog {
+    pub extrude: f32,
+    pub small: [f32; 3],
+    pub big: [f32; 3],
+    pub x_strength: f32,
+    pub edge_fade: f32,
+    pub color_boost: f32,
+    pub white_boost: f32,
 }
 
 // Mesh particles started by an event, Unity's space (see meshparticles.rs).
@@ -2139,6 +2234,7 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
             PackFxKind::GlowWidth { tubes, .. } => tubes.iter().all(|tube| *tube < tube_len),
             PackFxKind::Collider { collider } => (*collider as usize) < pack.colliders.len(),
             PackFxKind::SpectroMultiplier { animator } => (*animator as usize) < pack.spectro_animators.len(),
+            PackFxKind::LookupPreset { .. } | PackFxKind::LookupParam { .. } | PackFxKind::LookupMaterial { .. } => pack.lookup.is_some(),
             PackFxKind::Unknown => true,
         };
         if !valid {

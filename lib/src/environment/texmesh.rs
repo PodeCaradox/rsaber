@@ -1,11 +1,13 @@
 // Textured meshes of an environment (Beat Saber: Custom/CustomParticles or Custom/Rain on a mesh
 // renderer), see render/model/repo/texmesh.rs: flipbooks (Pyro's and Prodigy's crowd), textures
 // switched by events (TextureIntSwitchEventEffect: Britney's tube, DaftPunk's visor texts) and
-// Billie's rain.
+// Billie's rain, glows in the color of a light (chevrons, light glows, laser sources).
+
+use cgmath::{InnerSpace, Matrix3, Quaternion, Vector3};
 
 use crate::environment::fogenv::gamma_to_linear;
 use crate::environment::pack::{PackTexMesh, PackTexMeshMask, PackTexSwitch};
-use crate::render::model::{InstShaderType, TEXMESH_CLIP, TEXMESH_HEIGHT_FOG, TEXMESH_SQUARE_ALPHA, TexMeshLook};
+use crate::render::model::{InstShaderType, TEXMESH_ALIGN, TEXMESH_ALIGN_SQUARE, TEXMESH_CLIP, TEXMESH_HEIGHT_FOG, TEXMESH_MASK_ADD, TEXMESH_SQUARE_ALPHA, TEXMESH_SRC_ALPHA, TexMeshLook};
 
 // PackTexMesh::kind, 0: added to the frame.
 pub const TEXMESH_KIND_MAX: u32 = 1;
@@ -57,8 +59,9 @@ pub fn base_color(pack: &PackTexMesh) -> [f32; 4] {
 }
 
 // Instance data (see InstTexMeshBuf). layer: texture (switched) or the one of the material,
-// time_offset: _TimeOffset set by a float FX event, color: _Color (linear, alpha).
-pub fn get_look(pack: &PackTexMesh, layer_opt: Option<u32>, ts: f32, time_offset_opt: Option<f32>, color: &[f32; 4]) -> TexMeshLook {
+// time_offset, mask_strength: _TimeOffset, _MaskStrength set by float FX events, color: _Color
+// (linear, alpha).
+pub fn get_look(pack: &PackTexMesh, layer_opt: Option<u32>, ts: f32, time_offset_opt: Option<f32>, mask_strength_opt: Option<f32>, color: &[f32; 4]) -> TexMeshLook {
     let color = [color[0] * pack.intensity, color[1] * pack.intensity, color[2] * pack.intensity, color[3]];
     let layer = layer_opt.unwrap_or(pack.tex);
 
@@ -77,7 +80,8 @@ pub fn get_look(pack: &PackTexMesh, layer_opt: Option<u32>, ts: f32, time_offset
     };
     let mask = |mask: &Option<PackTexMeshMask>| mask.as_ref().map_or(([1.0, 1.0, 0.0, 0.0], -1.0, 0.0), |mask| (panned(&mask.st, &mask.pan, t), mask.tex as f32, mask.strength));
     let (mask_st, mask_layer, mask_strength) = mask(&pack.mask);
-    let (mask2_st, mask2_layer, mask2_strength) = mask(&pack.mask2);
+    let mask_strength = mask_strength_opt.unwrap_or(mask_strength);
+    let (mut mask2_st, mask2_layer, mask2_strength) = mask(&pack.mask2);
 
     let mut flags = 0;
     if pack.square {
@@ -86,8 +90,19 @@ pub fn get_look(pack: &PackTexMesh, layer_opt: Option<u32>, ts: f32, time_offset
     if pack.height_fog {
         flags |= TEXMESH_HEIGHT_FOG;
     }
-    if pack.kind == TEXMESH_KIND_CLIP {
+    if pack.kind == TEXMESH_KIND_CLIP && pack.premul.is_none() {
         flags |= TEXMESH_CLIP;
+    }
+    if pack.mask_add {
+        flags |= TEXMESH_MASK_ADD;
+    }
+    if pack.src_alpha {
+        flags |= TEXMESH_SRC_ALPHA;
+    }
+    if let Some([factor, offset]) = pack.align {
+        // Never together with a second mask.
+        flags |= if pack.align_square { TEXMESH_ALIGN | TEXMESH_ALIGN_SQUARE } else { TEXMESH_ALIGN };
+        mask2_st = [factor, offset, 0.0, 0.0];
     }
 
     [
@@ -98,8 +113,31 @@ pub fn get_look(pack: &PackTexMesh, layer_opt: Option<u32>, ts: f32, time_offset
         pack.fog,
         [layer as f32, mask_layer, mask2_layer, flags as f32],
         [mask_strength, mask2_strength, pack.white_boost, pack.remap.min(0.999)],
-        [pack.alpha_mul, pack.cutout, pack.mip_bias.exp2(), 0.0],
+        [pack.alpha_mul, pack.cutout, pack.mip_bias.exp2(), pack.premul.unwrap_or(0.0)],
     ]
+}
+
+// Scale and rotation of a billboard at pos (the flat mesh is in the xz plane): parallel to the
+// view plane (_BILLBOARD_FULL) or turned to the eye (_BILLBOARD_CAMERA_FACING).
+pub fn billboard(pack: &PackTexMesh, eye: &Vector3<f32>, eye_rot_opt: Option<&Quaternion<f32>>, pos: &Vector3<f32>) -> (Vector3<f32>, Quaternion<f32>) {
+    let scale = Vector3::new(pack.billboard_scale, 0.0, pack.billboard_scale);
+    if let Some(eye_rot) = eye_rot_opt && pack.billboard == 1 {
+        return (scale, *eye_rot);
+    }
+
+    let forward = pos - eye;
+    let right = forward.cross(Vector3::unit_z());
+    if right.magnitude2() < 1.0e-8 {
+        return (scale, Quaternion::new(1.0, 0.0, 0.0, 0.0));
+    }
+    let (forward, right) = (forward.normalize(), right.normalize());
+    (scale, Quaternion::from(Matrix3::from_cols(right, forward, right.cross(forward))))
+}
+
+// The eye sees the visible side of a flat mesh with culling.
+pub fn is_front(facing: &[f32; 3], eye: &Vector3<f32>, scale: &Vector3<f32>, rot: &Quaternion<f32>, pos: &Vector3<f32>) -> bool {
+    let normal = Vector3::new(facing[0] * scale.x.signum(), facing[1] * scale.y.signum(), facing[2] * scale.z.signum());
+    (rot * normal).dot(eye - pos) > 0.0
 }
 
 // Layers selected by the events (time, event type, value): TextureIntSwitchEventEffect, the texture
@@ -169,11 +207,45 @@ mod tests {
     fn frozen_panning() {
         // Britney's tube: only _TimeOffset moves the texture.
         let pack: PackTexMesh = serde_json::from_str(r#"{"kind": 1, "tex": 2, "st": [17, 8, -2, 1], "pan": [-0.05, 0], "freeze": true, "color": [1, 1, 1, 1]}"#).expect("texture mesh");
-        let look = get_look(&pack, Some(4), 100.0, None, &[1.0; 4]);
+        let look = get_look(&pack, Some(4), 100.0, None, None, &[1.0; 4]);
         assert_eq!(look[0], [17.0, 8.0, -2.0, 1.0]);
         assert_eq!(look[5][0], 4.0);
-        let look = get_look(&pack, None, 100.0, Some(1.0), &[1.0; 4]);
+        let look = get_look(&pack, None, 100.0, Some(1.0), None, &[1.0; 4]);
         assert!((look[0][2] + 2.85).abs() < 1e-5);
         assert_eq!(look[5][0], 2.0);
+    }
+
+    #[test]
+    fn glow() {
+        // Grid's laser sources: faded seen from the side, only the back of the quad is visible.
+        let pack: PackTexMesh = serde_json::from_str(r#"{"kind": 0, "tex": 2, "st": [1, 1, 0, 0], "align": [1.5, 0.1], "align_square": true, "facing": [0, 1, 0], "mask": {"tex": 1, "st": [1, 1, 0, 0], "pan": [0, 0], "strength": 1}, "mask_add": true, "color": [1, 1, 1, 1]}"#).expect("texture mesh");
+        let look = get_look(&pack, None, 0.0, None, Some(0.25), &[1.0; 4]);
+        assert_eq!(look[2], [1.5, 0.1, 0.0, 0.0]);
+        assert_eq!(look[5][3] as u32, TEXMESH_ALIGN | TEXMESH_ALIGN_SQUARE | TEXMESH_MASK_ADD);
+        assert_eq!(look[6][0], 0.25);
+
+        let (one, no_rot, pos) = (Vector3::new(1.0, 1.0, 1.0), Quaternion::new(1.0, 0.0, 0.0, 0.0), Vector3::new(0.0, 10.0, 0.0));
+        let facing = pack.facing.expect("facing");
+        assert!(!is_front(&facing, &Vector3::new(0.0, 0.0, 1.7), &one, &no_rot, &pos));
+        assert!(is_front(&facing, &Vector3::new(0.0, 20.0, 1.7), &one, &no_rot, &pos));
+    }
+
+    #[test]
+    fn premultiplied_glow() {
+        // Pyro's light bloom: blended with its alpha, no alpha clip.
+        let pack: PackTexMesh = serde_json::from_str(r#"{"kind": 2, "tex": 0, "st": [1, 1, 0, 0], "premul": 0.5, "color": [1, 1, 1, 1]}"#).expect("texture mesh");
+        let look = get_look(&pack, None, 0.0, None, None, &[1.0; 4]);
+        assert_eq!((look[5][3] as u32 & TEXMESH_CLIP, look[7][3]), (0, 0.5));
+    }
+
+    #[test]
+    fn billboards() {
+        let pack: PackTexMesh = serde_json::from_str(r#"{"kind": 0, "tex": 0, "st": [1, 1, 0, 0], "billboard": 2, "billboard_scale": 5, "color": [1, 1, 1, 1]}"#).expect("texture mesh");
+        let (eye, pos) = (Vector3::new(1.0, 2.0, 1.7), Vector3::new(4.0, 6.0, 1.7));
+        let (scale, rot) = billboard(&pack, &eye, None, &pos);
+        assert_eq!(scale, Vector3::new(5.0, 0.0, 5.0));
+        // The normal (y) points along the view direction, z stays up.
+        assert!((rot * Vector3::unit_y() - Vector3::new(0.6, 0.8, 0.0)).magnitude() < 1e-5);
+        assert!((rot * Vector3::unit_z() - Vector3::unit_z()).magnitude() < 1e-5);
     }
 }
