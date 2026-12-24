@@ -9,8 +9,8 @@ use cgmath::Vector3;
 
 use crate::environment::lightshow::{EnvPalette, Rgba};
 use crate::environment::pack::{Pack, PackBakeLight, PackBakeLightSet, PackLightColor, PackLightMix, PackMat, PackTube};
-use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogSharedRc, SKY_TEXELS};
-use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_MASK_UV1, ENVLIT_EMISSION_MASK2_UV1, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_UV1, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData};
+use crate::render::fog::{BAKE_IDS, DIR_LIGHTS, DirLight, FogLine, FogStrip, FogSharedRc, SKY_TEXELS};
+use crate::render::model::{ENVLIT_BOX, ENVLIT_DIFFUSE, ENVLIT_EMISSION_FLIPBOOK, ENVLIT_EMISSION_GRADIENT_ALPHA, ENVLIT_EMISSION_MASK_ADD, ENVLIT_EMISSION_MASK2_ADD, ENVLIT_EMISSION_MASK_UV1, ENVLIT_EMISSION_MASK2_UV1, ENVLIT_EMISSION_NOISE, ENVLIT_EMISSION_UV1, ENVLIT_EMISSION_TEXTURE, ENVLIT_EMISSION_VERTEX, ENVLIT_FOG, ENVLIT_HEIGHT_FOG, ENVLIT_LIGHT2_RIM, ENVLIT_LIGHTMAP, ENVLIT_PROBE, ENVLIT_SPECULAR, ENVLIT_VERTEX_MS, EnvLitParam, EnvMeshData, RgbaTexture};
 
 const MIN_PREPASS_ALPHA: f32 = 0.001;
 
@@ -788,6 +788,18 @@ impl FogEnv {
         let mut frame = self.fog.frame_mut();
         frame.add_lines.clear();
         frame.max_lines.clear();
+        frame.strips.clear();
+    }
+
+    pub fn set_strip_texture(&self, texture: RgbaTexture) {
+        self.fog.set_strip_texture(texture);
+    }
+
+    // Lightnings of the frame.
+    pub fn set_strips(&self, strips: impl Iterator<Item = FogStrip>) {
+        let mut frame = self.fog.frame_mut();
+        frame.strips.clear();
+        frame.strips.extend(strips);
     }
 
     pub fn add_line(&self, prepass: &Prepass, state: &Rgba, p0: &Vector3<f32>, p1: &Vector3<f32>) {

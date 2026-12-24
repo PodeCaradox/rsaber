@@ -1545,6 +1545,20 @@ fn lightmap_st() -> [f32; 4] {
 // Light tube along local +z, starting at pos.
 #[derive(Deserialize)]
 pub struct PackTube {
+    #[serde(default)]
+    pub fog: Option<PackLightningFog>,
+}
+
+// Material of the lightning in the bloom pre-pass (BloomPrePassBackgroundNonLightRenderer).
+#[derive(Deserialize)]
+pub struct PackLightningFog {
+    pub extrude: f32,
+    pub small: [f32; 3],
+    pub big: [f32; 3],
+    pub x_strength: f32,
+    pub edge_fade: f32,
+    pub color_boost: f32,
+    pub white_boost: f32,
     pub light_id: i32,
     pub pos: [f32; 3],
     pub rot: [f32; 4], // x, y, z, w

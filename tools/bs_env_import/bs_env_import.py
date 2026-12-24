@@ -3517,22 +3517,30 @@ def lightning_entry(scene, node, mat, anim_of, group_of):
     fl = mat_props(mat, "m_Floats")
     setter = next((c for name, c in node.comps if name == "MaterialPropertyBlockColorSetter"), {})
 
-    def f(name):
-        return round(fl.get(name, 0.0), 6)
+    def look(fl):
+        def f(name):
+            return round(fl.get(name, 0.0), 6)
 
-    entry = {
-        "target": to_rs_v(target.pos),
-        "extrude": f("_Extrude"),
-        "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
-        "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
-        "x_strength": f("_XNoiseOffsetStrength"),
-        "edge_fade": f("_EdgeFadeStrength"),
-        "color_boost": f("_ColorBoost"),
-        "white_boost": f("_WhiteBoost"),
-        "hide_off": bool(setter.get("_disableOnZeroAlpha")),
-    }
+        return {
+            "extrude": f("_Extrude"),
+            "small": [f("_NoiseSmallScale"), f("_SmallScaleNoiseScrollingSpeed"), f("_SmallScaleNoiseStrength")],
+            "big": [f("_NoiseBigScale"), f("_BigScaleNoiseScrollingSpeed"), f("_BigScaleNoiseStrength")],
+            "x_strength": f("_XNoiseOffsetStrength"),
+            "edge_fade": f("_EdgeFadeStrength"),
+            "color_boost": f("_ColorBoost"),
+            "white_boost": f("_WhiteBoost"),
+        }
+
+    entry = {"target": to_rs_v(target.pos), **look(fl), "hide_off": bool(setter.get("_disableOnZeroAlpha"))}
     if "ENABLE_TIME_OFFSET" in material_keywords(mat):
-        entry["time_offset"] = f("_TimeOffset")  # Without the time, see float FX (_TimeOffset).
+        entry["time_offset"] = round(fl.get("_TimeOffset", 0.0), 6)  # Without the time, see float FX (_TimeOffset).
+
+    # Also drawn into the bloom pre-pass (the light of the fog) before the blur, with its own material.
+    nonlight = next((c for name, c in node.comps if name == "BloomPrePassBackgroundNonLightRenderer"), None)
+    if nonlight is not None and nonlight.get("_executionTimeType") == 1 and nonlight.get("_useCustomMaterial"):
+        fog_mat = nonlight["__file"].deref(nonlight.get("_customMaterial"))
+        if fog_mat is not None and scene.shader_name(fog_mat) == "Custom/SimpleLightning":
+            entry["fog"] = look(mat_props(fog_mat, "m_Floats"))
     anim, rel = anim_of(target)
     if anim >= 0:
         entry["target"] = to_rs_v(rel[0])

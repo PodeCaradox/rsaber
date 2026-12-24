@@ -27,7 +27,7 @@ use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackTex
 use crate::environment::texmesh::{self, TexSwitch};
 use crate::environment::matlights::LightMix;
 use crate::lightbox::EventBoxGroup;
-use crate::render::fog::FogSharedRc;
+use crate::render::fog::{FogSharedRc, FogStrip};
 use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
 use crate::settings::EnvEffects;
 
@@ -224,6 +224,7 @@ struct LightningInst {
 }
 
 // Mesh particles started by an event (see meshparticles.rs), one model per possible particle.
+    fog_opt: Option<Lightning>, // Material in the bloom pre-pass
 struct MeshParticlesInst {
     event: i32,
     particles: MeshParticles,
@@ -493,6 +494,16 @@ fn create_lightning(model_reg: &mut ModelRegistry, pack: &Pack, parts: &EnvFxPar
     })
 }
 
+        fog_opt: lightning.fog.as_ref().map(|fog| Lightning {
+            extrude: fog.extrude,
+            small: noise(&fog.small),
+            big: noise(&fog.big),
+            x_strength: fog.x_strength,
+            edge_fade: fog.edge_fade,
+            color_boost: fog.color_boost,
+            white_boost: fog.white_boost,
+            time_offset_opt: lightning.time_offset,
+        }),
 #[expect(clippy::too_many_arguments)]
 fn create_fires(
     model_reg: &mut ModelRegistry,
@@ -1571,6 +1582,7 @@ impl EnvRuntime {
 
         let probe_lod_offset = pack_data.probes.iter().flatten().map(|probe| probe.skipped_mips).next().unwrap_or(0) as f32;
 
+        let strip_texture_opt = pack_data.lightning_texture.clone().filter(|_| pack.renderers.iter().any(|renderer| renderer.lightning.as_ref().is_some_and(|lightning| lightning.fog.is_some())));
         // Meshes.
 
         let mesh_data = Rc::new(EnvMeshData::new(
@@ -1824,6 +1836,9 @@ impl EnvRuntime {
             let mut slots: Vec<&str> = Vec::new();
             let mut out = Vec::new();
             for (param, tex_opt) in pack.tex_particles.iter().zip(pack_data.tex_particle_textures.iter()) {
+        if let Some(fog_env) = &fog_env_opt && let Some(texture) = strip_texture_opt {
+            fog_env.set_strip_texture(texture);
+        }
                 let Some(tex) = tex_opt else {
                     continue;
                 };
@@ -2924,6 +2939,8 @@ impl EnvRuntime {
 
                 let c = [c[0], c[1], c[2], lit.color[3] * light];
 
+        let mut strips = Vec::new();
+
                 for (index, emission) in lit.renderers.iter() {
                     if !emission {
                         self.renderers[*index].model.set_second_color(&c);
@@ -2947,6 +2964,19 @@ impl EnvRuntime {
         }
 
         self.event_index = self.events.len();
+
+            if let Some(fog) = &lightning.fog_opt {
+                strips.push(FogStrip {
+                    look: fog.get_look(&xf, &target, time_offset_opt, ts, &self.lightning_timing, color),
+                    scale: [xf.scale.x, xf.scale.y, xf.scale.z, 0.0],
+                    rot: [xf.rot.v.x, xf.rot.v.y, xf.rot.v.z, xf.rot.s],
+                    pos: [xf.pos.x, xf.pos.y, xf.pos.z, 0.0],
+                });
+            }
+        }
+
+        if !self.lightnings.is_empty() && let Some(fog_env) = &self.fog_env_opt {
+            fog_env.set_strips(strips.into_iter());
         self.fail_ts_opt = Some(ts);
     }
 
