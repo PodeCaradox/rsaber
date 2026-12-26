@@ -6,6 +6,8 @@
 //   channels are the light of up to 6 bake ids, colored by the lights of the light show.
 //   Without them, the reflections of the lights are approximated per object (see reflection).
 // - Metallic and smoothness can be scaled per vertex (vertex color: r, a).
+// - Metal, emission, occlusion and smoothness texture (MPM) with colored reflections and
+//   dissolve along an axis (DaftPunk's helmets).
 // - Dirt texture (OCCLUSION): the color is multiplied by 1 + intensity * (dirt - 1).
 // - Emission: emission texture (_EMISSIONTEXTURE_SIMPLE), vertex color (_VERTEXMODE_EMISSION)
 //   or 3D noise and SDF points in a color gradient (_EMISSION_TEXTURE_SOURCE_SDF) in the
@@ -72,6 +74,8 @@ const VARIANT_RIM_LIGHT: u32 = 0x400000u;
 const VARIANT_UV1: u32 = 0x800000u; // Emission, mask or dirt with uv1 (see variant_may())
 const VARIANT_FX: u32 = 0x1000000u; // Material properties set by float FX events (see variant_may())
 const VARIANT_DISPLACEMENT: u32 = 0x2000000u; // Displacement instead of Custom/Spectrogram
+const VARIANT_MPM: u32 = 0x4000000u;
+const VARIANT_DISSOLVE: u32 = 0x8000000u;
 
 // Input
 
@@ -133,6 +137,12 @@ struct Surface {
     detail: vec4<f32>, // occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, second light: 0 = none, 1 = private point light, 2 = with a local position, 3 = rim light
     detail_st: vec4<f32>,
     light2: vec4<f32>, // private point light: position, rim light: w = edge start
+    mpm: vec4<f32>, // MPM texture: layer (< 0: none), grayscale of the reflection, white offset, colored metal multiplier
+    mpm2: vec4<f32>, // rim dim: scale, 1 + offset, darkening, smoothness
+    mpm3: vec4<f32>, // rim dim: camera distance offset, scale; occlusion intensity, threshold angle of the emission
+    dissolve: vec4<f32>, // axis (world space, normalized), progress
+    dissolve2: vec4<f32>, // start, end, falloff of the color (0: no dissolve), unused
+    dissolve3: vec4<f32>, // color, alpha
 }
 
 // Baked lighting: lightmap 1, 2 (channels: bake ids 1..3, 4..6) and reflection probe 1, 2
@@ -191,7 +201,7 @@ struct VertexOut {
     @location(10) @interpolate(flat) fx: vec4<f32>,
     @location(11) @interpolate(flat) fx_slots: u32,
     @location(12) @interpolate(flat) fx_extra: vec2<f32>, // 5th value, its FX_*
-    @location(13) @interpolate(flat) extra: vec4<f32>, // world position of the private point light, intensity of the detail
+    @location(13) @interpolate(flat) extra: vec4<f32>, // world position of the private point light, intensity of the detail; dissolve: axis, threshold
 }
 
 // Value of the spectrogram (Beat Saber: _SpectrogramData) for entry index (-1: uv.x * 63).
@@ -296,6 +306,22 @@ fn vertex_fx(fx: vec4<f32>, slots: u32, fx2: vec4<f32>, slots2: u32, prop: u32, 
     if variant_has(VARIANT_DETAIL, surfaces[in.surface].detail.x >= 0.0) {
         out.extra.w = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DETAIL_INTENSITY, surfaces[in.surface].detail.y);
     }
+    if variant_has(VARIANT_MPM, surfaces[in.surface].mpm.x >= 0.0) {
+        // Per vertex like Beat Saber: ENABLE_EMISSION_ANGLE_DISAPPEAR (instead of the alpha of the
+        // vertex color) and ENABLE_RIM_DIM (instead of uv1).
+        let ndv = dot(normalize(uni.cam_pos - pos), out.normal);
+        let x = clamp((abs(ndv) - 0.05) / (surfaces[in.surface].mpm3.w - 0.05), 0.0, 1.0);
+        out.vertex_color.a = x * x * (3.0 - 2.0 * x);
+        out.uv1 = vec2<f32>(clamp(surfaces[in.surface].mpm2.y - ndv, 0.0, 1.0), 0.0);
+    }
+    if variant_has(VARIANT_DISSOLVE, surfaces[in.surface].dissolve2.z > 0.0) {
+        // Plane of the dissolve: the progress goes from start to end, along the axis if it is
+        // positive, against it if it is negative.
+        let surf = &surfaces[in.surface];
+        let progress = vertex_fx(in.fx, in.fx_slots, in.fx2, in.fx_slots2, FX_DISSOLVE_PROGRESS, (*surf).dissolve.w);
+        let axis = select((*surf).dissolve.xyz, -(*surf).dissolve.xyz, progress < -0.001);
+        out.extra = vec4<f32>(axis, dot(in.model_pos, axis) + mix((*surf).dissolve2.x, (*surf).dissolve2.y, abs(progress)));
+    }
 
     return out;
 }
@@ -316,6 +342,7 @@ const FX_DISPLACEMENT_STRENGTH: u32 = 11u; // Vertex shader only.
 const FX_DISTORTION_STRENGTH: u32 = 12u;
 const FX_DISPLACEMENT_AXIS_X: u32 = 13u; // Vertex shader only, also 14 (y), 15 (z).
 const FX_DETAIL_INTENSITY: u32 = 16u; // Read in the vertex shader.
+const FX_DISSOLVE_PROGRESS: u32 = 18u; // Read in the vertex shader.
 
 // Surface fields that float FX events can set (all are emission parameters).
 struct FxFields {
@@ -408,6 +435,24 @@ fn flipbook_emission(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>, t: f32, 
     return value[u32(clamp(fract(frame) * 4.0, 0.0, 3.0))];
 }
 
+// Beat Saber: global _BaseColorBoost (threshold 0) of the main effect of the camera.
+const BASE_COLOR_BOOST: f32 = 1.05;
+
+// Reflection of colored metal (Beat Saber: Custom/SimpleLit with a metal and smoothness texture,
+// e.g. DaftPunk's helmets), without the occlusion. c: color, mpm: _Grayscale, _WhiteOffset,
+// _ColoredMetalMultiplier.
+fn metal_reflection(probe: vec3<f32>, c: vec3<f32>, metallic: f32, smoothness: f32, mpm: vec3<f32>) -> vec3<f32> {
+    let c_max = max(max(c.r, c.g), c.b);
+    let saturation = (c_max - min(min(c.r, c.g), c.b)) / max(c_max, 0.00001);
+    let gray = dot(vec3<f32>(0.33), probe) * (1.0 + 2.5 * metallic * metallic);
+
+    var rgb = mix(probe, vec3<f32>(gray), max(saturation * metallic, mpm.x));
+    let tint = clamp(metallic - 0.1 * gray * gray, 0.0, 1.0) * max(saturation, 0.95);
+    rgb *= 1.0 + tint * (c * (1.0 + saturation * metallic * mpm.z) - 1.0);
+    rgb *= max(c * (1.0 - saturation) * mpm.y * max(mpm.z, 1.0) * metallic, vec3<f32>(1.0));
+    return rgb * smoothness;
+}
+
 // Light of the 6 bake ids, weighted by the channels of the baked textures.
 fn bake_sum(c1: vec3<f32>, c2: vec3<f32>, colors: array<vec4<f32>, 6>) -> vec3<f32> {
     return c1.r * colors[0].rgb + c1.g * colors[1].rgb + c1.b * colors[2].rgb + c2.r * colors[3].rgb + c2.g * colors[4].rgb + c2.b * colors[5].rgb;
@@ -454,6 +499,19 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let uv0_dy = dpdy(in.uv0);
     let uv1_dx = dpdx(in.uv1);
     let uv1_dy = dpdy(in.uv1);
+
+    // Dissolve (DISSOLVE_PROGRESS, _DISSOLVE_SPACE_WORLD_CENTERED): nothing behind the plane, the
+    // color next to it is mixed in after the fog.
+    let dissolve = variant_has(VARIANT_DISSOLVE, (*surf).dissolve2.z > 0.0);
+    var dissolve_edge = 0.0;
+    if dissolve {
+        let d = dot(in.world_pos, in.extra.xyz) - in.extra.w;
+        if d < 0.0 {
+            discard;
+        }
+        let x = clamp(1.0 - d * (*surf).dissolve2.z, 0.0, 1.0);
+        dissolve_edge = x * x * x * (*surf).dissolve3.w;
+    }
 
     let n = normalize(in.normal);
     // Like Beat Saber: change of the interpolated (not normalized) normal.
@@ -535,7 +593,7 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
         color += bake_sum(lightmap1, lightmap2, uni.bake_lightmap) * LIGHTMAP_SCALE * (1.0 - metallic) * in.color;
     }
 
-    if (flags & PROBE) != 0u {
+    if (flags & PROBE) != 0u && !variant_has(VARIANT_MPM, (*surf).mpm.x >= 0.0) {
         let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, (*surf).probe.xyz, (*surf).probe2.xyz, smoothness);
         color += probe * (*surf).probe.w * mix(vec3<f32>(1.0), in.color, metallic) * 2.0 * (0.2 + 0.8 * metallic) * smoothness;
     }
@@ -547,6 +605,35 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     if (flags & SPECULAR) != 0u {
         let base = select(in.color, lit, (flags & DIFFUSE) != 0u);
         color += specular * mix(vec3<f32>(0.04), base, metallic) * specular_intensity;
+    }
+
+    // Metallic, emission, occlusion and smoothness of a texture (_METALLIC_TEXTURE_MPM_R,
+    // _EMISSION_TEXTURE_SOURCE_MPM_G, _OCCLUSION_SOURCE_MPM_B, _SMOOTHNESS_TEXTURE_MPM_A), colored
+    // by the vertex color (_VERTEXMODE_COLOR).
+
+    if variant_has(VARIANT_MPM, (*surf).mpm.x >= 0.0) {
+        let st = vec4<f32>((*surf).emission5.xy * (*surf).emission_st.xy, (*surf).emission_st.zw);
+        let mpm = textureSampleGrad(surface_tex, repeat_smp, in.uv0 * st.xy + st.zw, i32((*surf).mpm.x + 0.5), uv0_dx * st.xy, uv0_dy * st.xy);
+        let m = mpm.r * (*surf).param.y;
+        let c = in.vertex_color.rgb * in.color;
+        let saturation = 1.0 - min(min(c.r, c.g), c.b) / max(max(max(c.r, c.g), c.b), 0.00001);
+        color = (*surf).ambient.rgb * c * (1.0 + saturation) * (1.0 - m);
+
+        if (flags & PROBE) != 0u {
+            // ENABLE_RIM_DIM.
+            let rim = (max(length(to_frag) - (*surf).mpm3.x, 0.0) * (*surf).mpm3.y + (*surf).mpm2.x) * in.uv1.x;
+            let s = clamp((*surf).param.x * mpm.a - rim * (*surf).mpm2.w, 0.0, 1.0);
+            let probe = probe_reflection(in.world_pos, r, (flags & BOX) != 0u, (*surf).probe.xyz, (*surf).probe2.xyz, s) * (*surf).probe.w;
+            color += metal_reflection(probe, c, m, s, (*surf).mpm.yzw) * (1.0 - rim * (*surf).mpm2.z);
+        } else {
+            color += in.reflection;
+        }
+
+        // The emission with white boost (_EMISSIONCOLORTYPE_WHITEBOOST).
+        color *= 1.0 + (*surf).mpm3.z * (mpm.b - 1.0);
+        let e = mpm.g * (*surf).emission.z * in.vertex_color.a;
+        let boost = e * e * in.emission.a;
+        color += clamp(e * in.emission.rgb * in.emission.a + boost * boost * BASE_COLOR_BOOST, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // Detail texture of the occlusion (OCCLUSION_DETAIL, OCCLUSION_BEFORE_EMISSION).
@@ -685,5 +772,9 @@ fn probe_reflection(world_pos: vec3<f32>, r: vec3<f32>, box_projection: bool, bo
     let fog = vec4<f32>((*surf).fog.x, (*surf).fog.y * (1.0 - fog_suppression), (*surf).fog.z, (*surf).fog.w);
     let amount = select(0.0, fog_amount(in.world_pos, fog, (flags & HEIGHT_FOG) != 0u), (flags & FOG) != 0u);
 
-    return vec4<f32>(mix(color, fog_rgb, amount), 1.0);
+    color = mix(color, fog_rgb, amount);
+    if dissolve {
+        color = mix(color, (*surf).dissolve3.rgb, dissolve_edge);
+    }
+    return vec4<f32>(color, 1.0);
 }

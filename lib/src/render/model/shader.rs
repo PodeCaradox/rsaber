@@ -761,6 +761,12 @@ pub struct EnvLitParam {
     pub detail: [f32; 4], // Occlusion detail: texture layer (< 0: none), intensity, 1 = before the emission, second light (ENVLIT_LIGHT2_*, 0: none)
     pub detail_st: [f32; 4],
     pub light2: [f32; 4], // Private point light: position, rim light: w = edge start
+    pub mpm: [f32; 4], // MPM texture (DaftPunk's helmets): layer (< 0: none), grayscale, white offset, colored metal multiplier
+    pub mpm2: [f32; 4], // Rim dim: scale, 1 + offset, darkening, smoothness
+    pub mpm3: [f32; 4], // Rim dim: camera distance offset, scale; occlusion intensity, threshold angle
+    pub dissolve: [f32; 4], // Axis (normalized), progress
+    pub dissolve2: [f32; 4], // Start, end, falloff of the color (0: no dissolve), unused
+    pub dissolve3: [f32; 4], // Linear color, alpha
 }
 
 impl EnvLitParam {
@@ -792,7 +798,8 @@ impl EnvLitParam {
     // 12: distortion, 13: mask, 14: mask 2, 15: gradient, 16: spectrogram, 17: displacement mask,
     // 18: emission flipbook, 19: occlusion detail,
     // 20: private point light, 21: its position is local, 22: rim light, 23: a texture uses uv1,
-    // 24: float FX (per instance, see EnvLitMesh::get_variant()), 25: displacement, 31: specialized.
+    // 24: float FX (per instance, see EnvLitMesh::get_variant()), 25: displacement,
+    // 26: MPM texture, 27: dissolve, 31: specialized.
     pub fn get_variant(&self) -> u32 {
         let flags = ((self.param[3] + 0.5) as u32) & 0xff;
         let emission_mode = (self.emission[0] + 0.5) as u32;
@@ -819,6 +826,8 @@ impl EnvLitParam {
             (22, light2 == ENVLIT_LIGHT2_RIM),
             (23, (self.dirt[0] >= 0.0 && self.dirt[2] > 0.5) || (emission_flags & (ENVLIT_EMISSION_UV1 | ENVLIT_EMISSION_MASK_UV1 | ENVLIT_EMISSION_MASK2_UV1) != 0 && textured)),
             (25, self.spectro2[0] > 0.5 && self.spectro2[3] > 0.5),
+            (26, self.mpm[0] >= 0.0),
+            (27, self.dissolve2[2] > 0.0),
         ] {
             if used {
                 variant |= 1 << bit;
@@ -875,6 +884,7 @@ pub const ENVLIT_FX_DISTORTION_STRENGTH: u32 = 12; // _DistortionStrength (Spect
 pub const ENVLIT_FX_DISPLACEMENT_AXIS: [u32; 3] = [13, 14, 15];
 pub const ENVLIT_FX_DETAIL_INTENSITY: u32 = 16; // _OcclusionDetailIntensity
 pub const ENVLIT_FX_TEXMESH_MASK: u32 = 17; // _MaskStrength (only textured meshes, see texmesh.rs)
+pub const ENVLIT_FX_DISSOLVE_PROGRESS: u32 = 18; // _DissolveProgress
 
 // Properties which can be set per instance: the fragment shader reads the first 5.
 pub const ENVLIT_FX_SLOTS: usize = 8;
@@ -882,7 +892,7 @@ pub const ENVLIT_FX_FRAGMENT_SLOTS: usize = 5;
 
 // Properties only read by the vertex shader.
 pub fn envlit_fx_vertex_only(prop: u32) -> bool {
-    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || prop == ENVLIT_FX_DETAIL_INTENSITY || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
+    prop == ENVLIT_FX_DISPLACEMENT_STRENGTH || prop == ENVLIT_FX_DETAIL_INTENSITY || prop == ENVLIT_FX_DISSOLVE_PROGRESS || ENVLIT_FX_DISPLACEMENT_AXIS.contains(&prop)
 }
 
 impl InstEnvLitBuf {
@@ -1540,6 +1550,38 @@ pub const TEXMESH_ALIGN: u32 = 16;
 pub const TEXMESH_ALIGN_SQUARE: u32 = 32;
 pub const TEXMESH_SRC_ALPHA: u32 = 64;
 
+// Features of a variant of pn_glowmesh.wgsl, see there.
+pub const GLOW_TEXTURE: u32 = 1;
+pub const GLOW_SQUARE_ALPHA: u32 = 2;
+pub const GLOW_FOG: u32 = 4;
+pub const GLOW_HEIGHT_FOG: u32 = 8;
+pub const GLOW_BOOST: u32 = 0x10;
+pub const GLOW_MASK: u32 = 0x20;
+pub const GLOW_MASK_ADD: u32 = 0x40;
+pub const GLOW_MASK_MASKED_ADD: u32 = 0x80;
+pub const GLOW_MASK_UV1: u32 = 0x100;
+pub const GLOW_MASK_CLAMP: u32 = 0x200;
+pub const GLOW_MASK2: u32 = 0x400;
+pub const GLOW_MASK2_MASKED_ADD: u32 = 0x800;
+pub const GLOW_MASK2_UV1: u32 = 0x1000;
+pub const GLOW_ALIGN: u32 = 0x2000;
+pub const GLOW_ALIGN_SQUARE: u32 = 0x4000;
+pub const GLOW_VERTEX_ALPHA: u32 = 0x8000;
+pub const GLOW_VERTEX_SQUARE: u32 = 0x1_0000;
+pub const GLOW_VERTEX_RED: u32 = 0x2_0000;
+pub const GLOW_VERTEX_RGB: u32 = 0x4_0000;
+pub const GLOW_DISTORT: u32 = 0x8_0000;
+pub const GLOW_SECOND: u32 = 0x10_0000;
+pub const GLOW_TEXTURE_RGB: u32 = 0x20_0000;
+pub const GLOW_GRADIENT: u32 = 0x40_0000;
+pub const GLOW_FRAMES: u32 = 0x80_0000;
+pub const GLOW_PIXELATE: u32 = 0x100_0000;
+pub const GLOW_CLIP: u32 = 0x200_0000;
+pub const GLOW_SPECTRO: u32 = 0x400_0000;
+pub const GLOW_CURVE: u32 = 0x800_0000;
+pub const GLOW_TEXTURE_MIRROR: u32 = 0x1000_0000;
+pub const GLOW_WRAP: u32 = 0x2000_0000;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstTexMeshBuf {
@@ -1691,6 +1733,7 @@ pub mod InstShaderSize {
     pub static TexMeshAdd: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static TexMeshMax: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static TexMeshClip: usize = mem::size_of::<super::InstTexMeshBuf>();
+    pub static GlowMesh: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static Rain: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static CustomSaber: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberBlend: usize = mem::size_of::<super::InstCustomSaberBuf>();
@@ -1733,6 +1776,7 @@ pub enum InstShaderType {
     TexMeshAdd, // Added to the frame (visor texts of DaftPunk).
     TexMeshMax, // Maximum (Britney's tube).
     TexMeshClip, // Alpha clip and premultiplied alpha (crowd).
+    GlowMesh, // Added to the frame, with shader variants (see GLOW_*). No depth write (_CustomZWrite 0).
     Rain, // Added to the frame (Billie). No depth write: Beat Saber draws it at the end.
     CustomSaber, // Opaque part of a custom saber.
     CustomSaberBlend, // Alpha blended part of a custom saber.
@@ -1744,7 +1788,7 @@ impl InstShaderType {
     pub fn get_category(&self) -> usize {
         match self {
             InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
-            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => 1,
+            InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => 1,
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
             InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
             InstShaderType::Obstacle | InstShaderType::ObstacleGlow => 4,
@@ -1782,6 +1826,7 @@ impl InstShaderType {
             InstShaderType::Lightning => "lightning",
             InstShaderType::SpectroAdd | InstShaderType::SpectroMax => "spectro",
             InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip => "texmesh",
+            InstShaderType::GlowMesh => "glowmesh",
             InstShaderType::Rain => "rain",
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => "customsaber",
         }
@@ -1821,6 +1866,7 @@ impl InstShaderType {
             InstShaderType::TexMeshAdd => (InstShaderSize::TexMeshAdd, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::TexMeshMax => (InstShaderSize::TexMeshMax, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::TexMeshClip => (InstShaderSize::TexMeshClip, INST_TEXMESH_ATTRS.as_slice()),
+            InstShaderType::GlowMesh => (InstShaderSize::GlowMesh, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::Rain => (InstShaderSize::Rain, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::CustomSaber => (InstShaderSize::CustomSaber, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberBlend => (InstShaderSize::CustomSaberBlend, INST_CUSTOMSABER_ATTRS.as_slice()),
@@ -1856,7 +1902,7 @@ impl InstShaderType {
             InstShaderType::SaberGlow | InstShaderType::ObstacleGlow => true, // Must be drawn after opaque objects (no depth write).
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
-            InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::MoveBack | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => false, // See is_late().
+            InstShaderType::FogRing | InstShaderType::MoveBack | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => false, // See is_late().
             InstShaderType::CustomSaber => false,
             InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
@@ -1867,7 +1913,7 @@ impl InstShaderType {
     // of being sorted by distance one by one. The environment's laser tubes (Glow) and glow
     // meshes (Additive) are drawn here, before the sorted transparent objects (walls, HUD).
     pub fn is_late(&self) -> bool {
-        matches!(self, InstShaderType::MoveBack | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain)
+        matches!(self, InstShaderType::Particle | InstShaderType::MoveBack | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::BurnMark | InstShaderType::Arc | InstShaderType::Glow | InstShaderType::Additive | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain)
     }
 
     pub fn get_pipeline_config(&self) -> ShaderPipelineConfig {
@@ -1883,7 +1929,7 @@ impl InstShaderType {
                 depth_write_enabled: false,
                 blend_state: BlendState::ALPHA_BLENDING,
             },
-            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::Rain => ShaderPipelineConfig {
+            InstShaderType::Glow | InstShaderType::Trail | InstShaderType::Additive | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::NoteGlowAdd | InstShaderType::SaberGlow | InstShaderType::ObstacleGlow | InstShaderType::Arc | InstShaderType::EnvGlow | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::GlowMesh | InstShaderType::Rain => ShaderPipelineConfig {
                 depth_write_enabled: false,
                 blend_state: BlendState {
                     color: BlendComponent {
@@ -2023,7 +2069,7 @@ impl InstShaderType {
             InstShaderType::MenuSmoke => InstShaderImplType::Texture(InstTexture::new()), // SmokeParticle texture.
             InstShaderType::MoveBack => InstShaderImplType::Texture(InstTexture::new()), // MoveBack texture.
             InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => InstShaderImplType::Texture(InstTexture::new()), // See repo/envfx.rs.
-            InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
+            InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
         }
     }
@@ -2209,7 +2255,7 @@ mod tests {
     fn param() -> EnvLitParam {
         let mut param = EnvLitParam::zeroed();
         param.param[3] = (ENVLIT_DIFFUSE | ENVLIT_SPECULAR | ENVLIT_FOG | ENVLIT_HEIGHT_FOG) as f32;
-        for layer in [&mut param.dirt, &mut param.distortion, &mut param.mask, &mut param.mask2, &mut param.gradient, &mut param.disp_mask, &mut param.detail] {
+        for layer in [&mut param.dirt, &mut param.distortion, &mut param.mask, &mut param.mask2, &mut param.gradient, &mut param.disp_mask, &mut param.detail, &mut param.mpm] {
             layer[0] = -1.0;
         }
         param
@@ -2250,6 +2296,18 @@ mod tests {
             spectro.spectro2[3] = mode;
             assert_eq!(spectro.get_variant() & DISPLACEMENT, DISPLACEMENT);
         }
+    }
+
+    // The progress of the dissolve only needs the vertex shader (no FX path in the fragment shader).
+    #[test]
+    fn variant_of_dissolving_metal() {
+        let mut mpm = param();
+        mpm.mpm[0] = 0.0;
+        assert_eq!(mpm.get_variant(), 0x8400_000f);
+        mpm.dissolve2[2] = 2.0;
+        assert_eq!(mpm.get_variant(), 0x8c00_000f);
+        assert!(envlit_fx_vertex_only(ENVLIT_FX_DISSOLVE_PROGRESS));
+        assert!(!envlit_variant_reads_fx(mpm.get_variant()));
     }
 
     #[test]

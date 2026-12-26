@@ -654,6 +654,7 @@ def decode_mesh(mesh, sf):
 
     positions = read_channel(0)
     normals = read_channel(1)
+    tangents = read_channel(2)
     colors = read_channel(3)
     uv0 = read_channel(4)
     uv1 = read_channel(5)
@@ -687,6 +688,7 @@ def decode_mesh(mesh, sf):
     return {
         "positions": positions or [],
         "normals": normals,
+        "tangents": tangents,
         "colors": colors,
         "uv0": uv0,
         "uv1": uv1,

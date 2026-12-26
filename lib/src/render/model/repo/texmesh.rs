@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use cgmath::{ElementWise, InnerSpace, One, Quaternion, Vector3, Zero};
 use wgpu::util::BufferInitDescriptor;
-use wgpu::{AddressMode, BufferUsages, FilterMode, MipmapFilterMode, TextureFormat};
+use wgpu::{AddressMode, BufferUsages, Face, FilterMode, FrontFace, MipmapFilterMode, TextureFormat};
 
 use crate::asset::AssetManagerRc;
 use crate::output::{OutputDeviceRc, OutputSamplerDesc};
@@ -11,7 +11,7 @@ use crate::render::model::{InstShaderImplType, InstShaderType, InstTexMeshBuf, M
 use crate::ui::UIManagerRc;
 
 // Textured meshes of an environment (Beat Saber: Custom/CustomParticles and Custom/Rain on a mesh),
-// see pn_texmesh.wgsl and pn_rain.wgsl: the crowd of Pyro and Prodigy, Britney's tube, the visor
+// see pn_texmesh.wgsl, pn_glowmesh.wgsl and pn_rain.wgsl: the crowd of Pyro and Prodigy, Britney's tube, the visor
 // texts of DaftPunk and Billie's rain. All textures are layers of one array, so the instances of a
 // part (mesh, shader) are one draw call and the texture can be switched per instance.
 
@@ -29,7 +29,9 @@ pub struct TexMeshTexture {
 pub struct TexMeshPart {
     pub vertex_data: Vec<u8>, // VertexPosNormalExt
     pub index_data: Vec<u8>, // u16, relative to vertex_data
-    pub shader: InstShaderType, // TexMeshAdd, TexMeshMax, TexMeshClip or Rain
+    pub shader: InstShaderType, // TexMeshAdd, TexMeshMax, TexMeshClip, GlowMesh or Rain
+    pub cull_opt: Option<Face>, // Faces which are not drawn
+    pub bounds_opt: Option<(Vector3<f32>, f32)>, // Bounding sphere (object space), None: of the vertexes
 }
 
 struct PartInfo {
@@ -37,6 +39,7 @@ struct PartInfo {
     index_count: u32,
     base_vertex: i32,
     shader: InstShaderType,
+    cull_opt: Option<Face>,
     bounds_opt: Option<(Vector3<f32>, f32)>, // None: always drawn (the shader moves the rain)
 }
 
@@ -58,7 +61,8 @@ impl TexMeshData {
                 index_count: (part.index_data.len() / 2) as u32,
                 base_vertex: (vertex_data.len() / VERTEX_SIZE) as i32,
                 shader: part.shader.clone(),
-                bounds_opt: (!matches!(part.shader, InstShaderType::Rain)).then(|| bounds(&part.vertex_data)),
+                cull_opt: part.cull_opt,
+                bounds_opt: (!matches!(part.shader, InstShaderType::Rain)).then(|| part.bounds_opt.unwrap_or_else(|| bounds(&part.vertex_data))),
             };
             vertex_data.extend_from_slice(&part.vertex_data);
             index_data.extend_from_slice(&part.index_data);
@@ -92,15 +96,18 @@ fn bounds(vertex_data: &[u8]) -> (Vector3<f32>, f32) {
 pub struct TexMeshParam {
     data: Rc<TexMeshData>,
     part: u16,
+    variant_opt: Option<u32>,
 }
 
 impl TexMeshParam {
-    pub fn new(data: Rc<TexMeshData>, part: u16) -> Self {
+    // variant_opt: features of GlowMesh (GLOW_*).
+    pub fn new(data: Rc<TexMeshData>, part: u16, variant_opt: Option<u32>) -> Self {
         assert!((part as usize) < data.parts.len());
 
         Self {
             data,
             part,
+            variant_opt,
         }
     }
 }
@@ -114,9 +121,10 @@ impl ModelFactory for TexMeshParam {
 
     fn get_mesh_dyn(&self, _asset_mgr: AssetManagerRc, output_device: OutputDeviceRc) -> Mesh {
         let mut primitive_state = get_default_primitive_state();
-        primitive_state.cull_mode = None; // Beat Saber: _CullMode 0 of all these materials.
+        primitive_state.front_face = FrontFace::Cw; // Of the imported meshes, see envmesh.rs.
 
         let submeshes = Box::from_iter(self.data.parts.iter().map(|part| {
+            primitive_state.cull_mode = part.cull_opt;
             Submesh::new(part.index_start, part.index_start + part.index_count, part.base_vertex, primitive_state, part.shader.clone())
         }));
 
@@ -159,6 +167,7 @@ impl ModelFactory for TexMeshParam {
         TexMesh {
             data: self.data,
             part: self.part,
+            variant_opt: self.variant_opt,
             handle,
             inner: RefCell::new(Inner {
                 look: [[0.0; 4]; 8],
@@ -176,6 +185,7 @@ pub type TexMeshLook = [[f32; 4]; 8];
 pub struct TexMesh {
     data: Rc<TexMeshData>,
     part: u16,
+    variant_opt: Option<u32>,
     handle: ModelHandle,
     inner: RefCell<Inner>,
 }
@@ -218,6 +228,10 @@ impl Model for TexMesh {
         let inner = self.inner.borrow();
         let max_scale = inner.scale.x.abs().max(inner.scale.y.abs()).max(inner.scale.z.abs());
         Some((inner.pos + inner.rot * center.mul_element_wise(inner.scale), radius * max_scale))
+    }
+
+    fn get_variant(&self, inst_index: u16) -> Option<u32> {
+        self.variant_opt.filter(|_| inst_index == self.part)
     }
 
     fn fill_tex_mesh(&self, inst_index: u16) -> InstTexMeshBuf {
