@@ -86,6 +86,21 @@ const FOG_STRIP_ATTRS: [VertexAttribute; 8] = vertex_attr_array![ // See fog_lig
 
 const FOG_STRIP_VERTEXES: u32 = 24 * 6;
 
+// Vertex of a screen in the bloom pre-pass (see fog_screen.wgsl).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct FogScreenVertex {
+    pub pos: [f32; 4], // World space
+    pub uv_alpha: [f32; 4],
+}
+
+const FOG_SCREEN_ATTRS: [VertexAttribute; 2] = vertex_attr_array![ // See fog_screen.wgsl->@location().
+    0 => Float32x4, // pos
+    1 => Float32x4, // uv, alpha
+];
+
+const MAX_FOG_SCREEN_VERTEXES: usize = 96;
+
 // Directional light (Beat Saber: LightManager), all values in world space.
 #[derive(Clone, Copy, Default)]
 pub struct DirLight {
@@ -102,6 +117,7 @@ pub struct FogFrame {
     pub add_lines: Vec<FogLine>,
     pub max_lines: Vec<FogLine>,
     pub strips: Vec<FogStrip>,
+    pub screen: Vec<FogScreenVertex>, // Triangles with the image of set_screen_view()
     pub sky: Box<[[f32; 4]; SKY_TEXELS]>, // Linear
     pub sky_tint: [f32; 4], // Linear
     pub dir_lights: [DirLight; DIR_LIGHTS],
@@ -124,6 +140,7 @@ impl Default for FogFrame {
             add_lines: Vec::new(),
             max_lines: Vec::new(),
             strips: Vec::new(),
+            screen: Vec::new(),
             sky: Box::new([[0.0; 4]; SKY_TEXELS]),
             sky_tint: [0.0; 4],
             dir_lights: [DirLight { radius: 100.0, ..Default::default() }; DIR_LIGHTS],
@@ -142,6 +159,7 @@ pub struct FogShared {
     view: RefCell<Option<TextureView>>, // Fog texture, set by FogRenderer
     fog_view_m: RefCell<Matrix4<f32>>, // World -> fog texture clip space, set by FogRenderer
     strip_texture: RefCell<Option<RgbaTexture>>, // Of the lightnings, taken by FogRenderer
+    screen_view: RefCell<Option<TextureView>>, // Image of the screens (FogFrame::screen), taken by FogRenderer
 }
 
 pub type FogSharedRc = Rc<FogShared>;
@@ -153,12 +171,18 @@ impl FogShared {
             view: RefCell::new(None),
             fog_view_m: RefCell::new(Matrix4::identity()),
             strip_texture: RefCell::new(None),
+            screen_view: RefCell::new(None),
         })
     }
 
     // Texture of the lightnings (FogFrame::strips), once when the environment is loaded.
     pub fn set_strip_texture(&self, texture: RgbaTexture) {
         self.strip_texture.replace(Some(texture));
+    }
+
+    // Image of the screens (FogFrame::screen), once when the environment is loaded.
+    pub fn set_screen_view(&self, view: TextureView) {
+        self.screen_view.replace(Some(view));
     }
 
     pub fn frame_mut(&self) -> std::cell::RefMut<'_, FogFrame> {
@@ -244,6 +268,13 @@ struct Inner {
     line_buf: Buffer,
     line_capacity: u64, // Number of lines
     strips_opt: Option<Strips>, // Environments with lightnings
+    screen_opt: Option<Screen>, // Environments with a video
+}
+
+struct Screen {
+    pipeline: RenderPipeline,
+    bg: BindGroup,
+    buf: Buffer,
 }
 
 struct Strips {
@@ -492,12 +523,14 @@ impl FogRenderer {
                 line_buf,
                 line_capacity,
                 strips_opt: None,
+                screen_opt: None,
             }),
             in_out,
         }
     }
 
-    fn create_strips(&self, texture: &RgbaTexture) -> Strips {
+    // Bind group of a texture drawn into the pre-pass (0: LineUni, 1: sampler, 2: texture).
+    fn create_texture_bg(&self, view: &TextureView) -> (BindGroupLayout, BindGroup) {
         let layout = self.output_device.create_bind_group_layout(&OutputBindGroupLayoutDesc {
             entries: &[
                 BindGroupLayoutEntry {
@@ -537,8 +570,6 @@ impl FogRenderer {
             ..Default::default()
         });
 
-        let view = self.output_device.create_texture_2d_mips(texture.width, texture.height, texture.mip_count, TextureFormat::Rgba8Unorm, 4, &texture.data);
-
         let bg = self.output_device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &layout,
@@ -553,10 +584,45 @@ impl FogRenderer {
                 },
                 BindGroupEntry {
                     binding: 2,
-                    resource: BindingResource::TextureView(&view),
+                    resource: BindingResource::TextureView(view),
                 },
             ],
         });
+
+        (layout, bg)
+    }
+
+    fn create_screen(&self, view: &TextureView) -> Screen {
+        let (layout, bg) = self.create_texture_bg(view);
+
+        // PyroVideo: blend One One (the fog doesn't use the alpha).
+        let component = |factor: BlendFactor| BlendComponent {
+            src_factor: factor,
+            dst_factor: factor,
+            operation: BlendOperation::Add,
+        };
+        let vertex_layout = OutputVertexBufferLayout {
+            array_stride: mem::size_of::<FogScreenVertex>() as u64,
+            step_mode: VertexStepMode::Vertex,
+            attributes: &FOG_SCREEN_ATTRS,
+        };
+        let pipeline = create_pipeline(&self.asset_mgr, &self.output_device, "/shader/fog_screen.wgsl", &[], &layout, Some(vertex_layout), Some(BlendState { color: component(BlendFactor::One), alpha: component(BlendFactor::Zero) }));
+
+        Screen {
+            pipeline,
+            bg,
+            buf: self.output_device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: (MAX_FOG_SCREEN_VERTEXES * mem::size_of::<FogScreenVertex>()) as u64,
+                usage: BufferUsages::COPY_DST | BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            }),
+        }
+    }
+
+    fn create_strips(&self, texture: &RgbaTexture) -> Strips {
+        let view = self.output_device.create_texture_2d_mips(texture.width, texture.height, texture.mip_count, TextureFormat::Rgba8Unorm, 4, &texture.data);
+        let (layout, bg) = self.create_texture_bg(&view);
 
         // Materials of the pre-pass (SimpleLightningFog, LightningFog, EnergyBeamFog): blend One
         // One, alpha Zero Zero.
@@ -720,6 +786,14 @@ impl RenderNodeExec for FogRenderer {
             self.write(&strips.buf, 0, &fog_frame.strips);
         }
 
+        if let Some(view) = self.shared.screen_view.borrow_mut().take() {
+            inner.screen_opt = Some(self.create_screen(&view));
+        }
+        let screen_count = fog_frame.screen.len().min(MAX_FOG_SCREEN_VERTEXES);
+        if screen_count > 0 && let Some(screen) = &inner.screen_opt {
+            self.write(&screen.buf, 0, &fog_frame.screen[..screen_count]);
+        }
+
         let head_m = frame.get_head_m();
         let inv_rot_m = Matrix4::from_cols(head_m.x.truncate().extend(0.0), head_m.y.truncate().extend(0.0), head_m.z.truncate().extend(0.0), Vector4::new(0.0, 0.0, 0.0, 1.0)).transpose();
         let tan = Rad::from(Deg(FOG_FOV / 2.0)).0.tan();
@@ -773,6 +847,13 @@ impl RenderNodeExec for FogRenderer {
                 render_pass.set_bind_group(0, &strips.bg, &[]);
                 render_pass.set_vertex_buffer(0, strips.buf.slice(..));
                 render_pass.draw(0..FOG_STRIP_VERTEXES, 0..strip_count as u32);
+            }
+
+            if screen_count > 0 && let Some(screen) = &inner.screen_opt {
+                render_pass.set_pipeline(&screen.pipeline);
+                render_pass.set_bind_group(0, &screen.bg, &[]);
+                render_pass.set_vertex_buffer(0, screen.buf.slice(..));
+                render_pass.draw(0..screen_count as u32, 0..1);
             }
         }
 

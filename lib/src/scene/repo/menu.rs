@@ -13,7 +13,7 @@ use crate::audio::{AudioEngineRc, AudioFile, AudioFileHandle, AudioPitch, AudioT
 use crate::mailbox::{self, Receiver, TryRecvError};
 use crate::net::{DEBOUNCE, Debounce, rate_limited_message, AssetFileRequest, BeatSaverDownloadRequest, BeatSaverMapsRequest, BeatSaverPlaylist, BeatSaverPlaylistFileRequest, BeatSaverFilteredSearchRequest, BeatSaverPlaylistRequest, BeatSaverSong, BsFilter, OwnedMaps, filter_rows, BeatSaverUserPlaylistsRequest, PLAYLIST_MAPS_PAGE_SIZE, PLAYLISTS_PAGE_SIZE, BeatSaverSongVersion, Handle, ImageRequest, ImageResponse, LocalCoverRequest, LocalSong, LocalSongAudioRequest, LocalSongStatsRequest, NetManager, NetManagerExecutor, NetManagerRunner, Playlist, PlaylistSong, PreviewAudio, PreviewSegment, SongZipRequest, decode_playlist_cover, encode_playlist_cover};
 use crate::output::OutputDeviceRc;
-use crate::environment::{EnvPalette, EnvRuntime};
+use crate::environment::{EnvLevel, EnvPalette, EnvRuntime};
 use crate::render::{RenderGraph, RenderGraphBuilder, RenderNodeInOut};
 use crate::render::fade::TRANSITION_START_LEVEL;
 use crate::render::fog::{FogRenderer, FogShared};
@@ -2352,7 +2352,7 @@ impl Menu {
 
         let menu_env_opt = menu_pack_opt.map(|pack_data| {
             let palette = EnvPalette::new(&pack_data.pack.colors, ColorScheme::default().get_env_colors());
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false, None)
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &[], Vec::new(), &[], &[], &|_: f32| None, EnvEffects::All, menu_fog_opt.clone(), false, EnvLevel::default())
         });
 
         // Beat Saber's 3D logo is part of the menu environment (DefaultMenuEnvironment/Logo); its

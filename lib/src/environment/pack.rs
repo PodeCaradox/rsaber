@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
 use crate::environment::characters::PackCharacters;
+use crate::environment::video::PackVideo;
 use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData, TexMeshTexture};
 
 pub const PACK_FORMAT: u32 = 1;
@@ -63,6 +64,8 @@ pub struct Pack {
     pub anim_clips: Vec<PackAnimClip>, // Legacy Animation clips of animated nodes.
     #[serde(default)]
     pub characters: Option<PackCharacters>, // BTS
+    #[serde(default)]
+    pub video: Option<PackVideo>, // Pyro
     #[serde(default)]
     pub rotation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
@@ -2465,6 +2468,9 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
     if pack.characters.as_ref().is_some_and(|characters| !characters.is_valid(pack.anim_nodes.len(), pack.renderers.len(), pack.tubes.len(), pack.sprite_lights.len())) {
         return Err("Environment characters are invalid".to_string());
+    }
+    if pack.video.as_ref().is_some_and(|video| video.mesh as usize >= pack.meshes.len()) {
+        return Err("Environment video is invalid".to_string());
     }
     let shard_texture = pack.characters.as_ref().and_then(|characters| characters.shard_texture()).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)));
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();

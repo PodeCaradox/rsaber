@@ -39,7 +39,10 @@ mod texmesh;
 pub use pack::{PackColors, PackData, PackFlicker, PackSparks, load_pack};
 
 mod runtime;
-pub use runtime::EnvRuntime;
+pub use runtime::{EnvLevel, EnvRuntime};
+
+mod video;
+pub use video::CoverImage;
 
 const ENV_ENVS: &str = "RSABER_ENVS";
 const ENVS_DIR: &str = "environments";

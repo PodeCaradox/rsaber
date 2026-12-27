@@ -976,6 +976,7 @@ impl ModelRenderer {
             (GlowMesh, fill_tex_mesh),
             (Rain, fill_tex_mesh),
             (Character, fill_tex_mesh),
+            (Video, fill_tex_mesh),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),
             (CustomSaberAdd, fill_custom_saber)

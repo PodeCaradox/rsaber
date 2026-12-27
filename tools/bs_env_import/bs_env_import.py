@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bts_characters  # noqa: E402
 import crunch  # noqa: E402
+import env_video  # noqa: E402
 from unityreader import Environment, decode_mesh, get_reference  # noqa: E402
 
 FORMAT = 1
@@ -4837,6 +4838,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     assets_bundle = None if menu else find_bundle(bundle_dir, prefix, "assets")
     if assets_bundle:
         env.load_bundle(assets_bundle)
+    videos_bundle = None if menu else find_bundle(bundle_dir, prefix + "videos", "assets")
+    if videos_bundle:
+        env.load_bundle(videos_bundle)
 
     scene_sf = scene_file_of(env, bundle, "MainMenu" if menu else scene_name)
     scene = Scene(env, scene_sf)
@@ -5379,6 +5383,9 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     mesh_particles = export_mesh_particles(scene, store)
     export_spectro_masks(scene, pack_dir, renderers)
     lightning_tex = export_lightning_texture(scene, pack_dir, renderers, renderer_nodes)
+    video = None if menu else env_video.export(scene, store, bs_dir, pack_dir, {
+        "material_keywords": material_keywords, "mat_props": mat_props, "to_rs_v": to_rs_v, "to_rs_q": to_rs_q, "to_rs_s": to_rs_s,
+    })
     fires, fire_mats = export_fire_effects(scene, store, pack_dir, renderers, renderer_nodes, anim_of, group_of)
 
     pack = {
@@ -5414,6 +5421,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
 
     if colliders:
         pack["colliders"] = colliders
+    if video is not None:
+        pack["video"] = video
     if mesh_particles:
         pack["mesh_particles"] = mesh_particles
     if lightning_tex is not None:

@@ -613,6 +613,30 @@ impl OutputDevice {
         })
     }
 
+    // Image whose content changes (RGBA8, sRGB, no mip levels).
+    pub fn create_image(&self, width: u32, height: u32) -> OutputImage {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        OutputImage {
+            queue: self.queue.clone(),
+            view: texture.create_view(&Default::default()),
+            texture,
+        }
+    }
+
     // BC7 textures (the feature is optional).
     pub fn supports_bc(&self) -> bool {
         self.device.features().contains(Features::TEXTURE_COMPRESSION_BC)
@@ -935,6 +959,44 @@ impl OutputDevice {
 
 pub struct OutputTextureWriter {
     queue: Queue,
+}
+
+// See OutputDevice::create_image().
+pub struct OutputImage {
+    queue: Queue,
+    texture: Texture,
+    view: TextureView,
+}
+
+impl OutputImage {
+    pub fn get_view(&self) -> &TextureView {
+        &self.view
+    }
+
+    pub fn write(&self, rgba: &[u8]) {
+        let (width, height) = (self.texture.width(), self.texture.height());
+        assert!(rgba.len() == (width * height * 4) as usize);
+
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            rgba,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 impl OutputTextureWriter {

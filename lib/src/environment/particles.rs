@@ -361,7 +361,7 @@ fn dissolve_alpha(d: &[f32; 6], pos: &Vector3<f32>) -> f32 {
 // HEIGHT_FOG with _FOGTYPE_ALPHA of Custom/CustomParticles (disassembled): the alpha is multiplied by
 // smoothstep of the height above the height fog and by the bloom fog of the squared distance.
 // h = [_FogStartOffset, _FogScale, _FogHeightScale, _FogHeightOffset]; heights are world z.
-fn height_fog_alpha(h: &[f32; 4], fog: &PackFog, pos: &Vector3<f32>, eye: &Vector3<f32>) -> f32 {
+pub fn height_fog_alpha(h: &[f32; 4], fog: &PackFog, pos: &Vector3<f32>, eye: &Vector3<f32>) -> f32 {
     let y = pos.z * h[2] + h[3] - (fog.height_height + fog.height_start);
     let t = if fog.height_height > 0.0 { (y / fog.height_height).clamp(0.0, 1.0) } else if y >= 0.0 { 1.0 } else { 0.0 };
     let s = t * t * (3.0 - 2.0 * t);

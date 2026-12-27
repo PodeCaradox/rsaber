@@ -20,7 +20,7 @@ use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, load_custom_saber};
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
-use crate::environment::{CharacterPath, EnvPalette, EnvRuntime, SongAudio, SongAudioAction};
+use crate::environment::{CharacterPath, CoverImage, EnvLevel, EnvPalette, EnvRuntime, SongAudio, SongAudioAction};
 use super::beatfx::{BeatFx, BeatNote};
 use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
@@ -1361,7 +1361,10 @@ impl Game {
                 CharacterPath { points, center_z: nm::CENTER_Z, njs: jv.njs, layer_height: nm::LAYER_HEIGHT }
             });
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom, character_path_opt)
+            // Screens (Pyro) without a video.
+            let cover_opt = pack_data.pack.video.as_ref().and_then(|_| super::menu::last_level_cover()).map(|cover| CoverImage { width: cover.width(), height: cover.height(), rgba: cover.as_bytes().to_vec() });
+
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom, EnvLevel { character_path_opt, cover_opt })
         });
 
         // Setup sabers.

@@ -86,5 +86,8 @@ pub use trail::*;
 mod tubelight;
 pub use tubelight::*;
 
+mod video;
+pub use video::*;
+
 mod window;
 pub use window::*;

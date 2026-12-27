@@ -23,11 +23,12 @@ use crate::environment::meshparticles::{MeshParticleNoise, MeshParticleParam, Me
 use crate::environment::lightning::{Lightning, Noise, Transform};
 use crate::environment::lightgroups::{self, ColorEvent, RotationEvent, TranslationEvent};
 use crate::environment::lightshow::{EnvPalette, LightShow, Rgba, filter_events};
-use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
+use crate::environment::pack::{AnimWrap, Pack, PackAnimNode, PackFireKind, PackFireMat, PackFog, PackMeshParticles, PackColliderKind, PackCollision, PackCollisionHit, PackReflection, PackData, PackFlicker, PackGroup, PackMat, PackRingSet, PackSchemeColor, PackTube, SpriteBlend};
 use crate::environment::particles::{ParticleSystem, TexParticleSystem, mix_light_colors};
 use crate::environment::pack::{PackMaterialLightMix, PackParticleDriver, PackRenderer, PackTexMesh};
 use crate::environment::texmesh::{self, GlowFx, TexSwitch};
 use crate::environment::matlights::LightMix;
+use crate::environment::video::{CoverImage, VideoScreen};
 use crate::lightbox::EventBoxGroup;
 use crate::render::fog::{FogSharedRc, FogStrip};
 use crate::render::model::{Color, ENVLIT_FX_SLOTS, glow_tex_trims, ENVGLOW_ALPHA_WIDTH, ENVGLOW_BILLBOARD, ENVGLOW_SQUARE_ALPHA, ENVGLOW_WHITE_BOOST, EnvGlow, EnvGlowParam, EnvGlowShape, EnvGlowMesh, EnvGlowMeshParam, TexData, EnvLitMesh, EnvLitMeshParam, EnvMesh, EnvMeshData, EnvMeshParam, ModelRegistry, PhongParam, RectGlow, RectGlowParam, SpriteLightDyn, create_sprite_light, sprite_light_slots, TubeLight, linear_to_srgb, TubeLightParam, srgb_to_linear, SpectroBar, SpectroBarParam, SpriteLight, SpriteLightParam, ENVLIT_FX_DISTORTION_STRENGTH, ENVLIT_FX_TEXMESH_MASK, ENVLIT_FX_TIME_OFFSET, EnvFx, EnvFxParam, EnvFxData, EnvFxLook, EnvFxPart, TexMesh, TexMeshData, TexMeshParam, TexMeshPart, TexMeshTexture, InstShaderType, RgbaTexture, FIRE_SQUARE_ALPHA, FIRE_VERTEX_ALPHA};
@@ -1471,6 +1472,13 @@ struct RectGlowInst {
     rgb: std::cell::Cell<[f32; 3]>, // Last color of the light.
 }
 
+// What some environments show of the level.
+#[derive(Default)]
+pub struct EnvLevel {
+    pub character_path_opt: Option<CharacterPath>, // Official levels: path of the characters (BTS)
+    pub cover_opt: Option<CoverImage>, // Screens of Pyro without a video
+}
+
 // Spawner of the characters (BTS), see characters.rs: the objects of the environment it moves,
 // colors and switches.
 struct SpawnerInst {
@@ -1540,6 +1548,8 @@ pub struct EnvRuntime {
     lookup_opt: Option<Lookup>,
     switches_opt: Option<EventSwitches>,
     spawner_opt: Option<SpawnerInst>,
+    video_opt: Option<VideoScreen>,
+    pack_fog: Option<PackFog>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     has_spectrograms: bool,
@@ -1602,7 +1612,7 @@ impl EnvRuntime {
         effects: EnvEffects,
         fog_opt: Option<FogSharedRc>,
         post_bloom: bool, // Bloom post-processing (setting "Bloom"), otherwise the baked glows of the tubes.
-        character_path_opt: Option<CharacterPath>, // Official levels: path of the characters (BTS)
+        level: EnvLevel,
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
@@ -1692,6 +1702,12 @@ impl EnvRuntime {
         let probe_lod_offset = pack_data.probes.iter().flatten().map(|probe| probe.skipped_mips).next().unwrap_or(0) as f32;
 
         // Meshes.
+
+        let video_mesh_opt = pack.video.as_ref().and_then(|video| pack.meshes.get(video.mesh as usize)).map(|mesh| {
+            const VERTEX_SIZE: usize = 44; // VertexPosNormalExt
+            (pack_data.vertex_data[mesh.vertex_start as usize * VERTEX_SIZE..(mesh.vertex_start + mesh.vertex_count) as usize * VERTEX_SIZE].to_vec(),
+                pack_data.index_data[mesh.index_start as usize * 2..(mesh.index_start + mesh.index_count) as usize * 2].to_vec())
+        });
 
         let mesh_data = Rc::new(EnvMeshData::new(
             pack_data.vertex_data,
@@ -2171,11 +2187,16 @@ impl EnvRuntime {
         let colliders_opt = (!pack.colliders.is_empty() && (pack.tubes.iter().any(|tube| tube.collision.is_some()) || !reflections.is_empty())).then(|| create_colliders(&pack, &pack_data.collider_tris, &|group| get_group(group)));
         let reflect_values: Box<[Option<f32>]> = pack.colliders.iter().map(|collider| collider.reflect).collect();
 
+        // Screens with a video or the cover (Pyro).
+        let video_opt = pack.video.as_ref().zip(video_mesh_opt.as_ref()).zip(fog_env_opt.as_ref()).and_then(|((video, (vertices, indices)), fog_env)| {
+            VideoScreen::new(model_reg, video, &pack_data.dir, vertices, indices, &switch_events, level.cover_opt, fog_env)
+        });
+
         // Characters (BTS), with the particles in a slot no other particles use.
         let spawner_opt = pack.characters.as_ref().map(|characters| {
             let slot = pack.tex_particles.iter().map(|param| param.tex.as_str()).collect::<std::collections::HashSet<_>>().len();
             let light = palette.get_type_color(0, false);
-            let characters_opt = character_path_opt.filter(|_| fog_env_opt.is_some()).and_then(|path| Characters::new(model_reg, characters, &pack_data.dir, pack_data.shard_texture.as_ref(), slot, &switch_events, path, [light[0], light[1], light[2]]));
+            let characters_opt = level.character_path_opt.filter(|_| fog_env_opt.is_some()).and_then(|path| Characters::new(model_reg, characters, &pack_data.dir, pack_data.shard_texture.as_ref(), slot, &switch_events, path, [light[0], light[1], light[2]]));
             SpawnerInst::new(characters, characters_opt, &fx_renderers, &sprite_index)
         });
 
@@ -2204,6 +2225,8 @@ impl EnvRuntime {
             lookup_opt,
             switches_opt,
             spawner_opt,
+            video_opt,
+            pack_fog: pack.fog,
             palette: palette.clone(),
             fog_env_opt,
             has_spectrograms,
@@ -2957,6 +2980,12 @@ impl EnvRuntime {
         self.update_lightnings(ts);
         self.update_spectros();
         self.update_texmeshes(ts);
+
+        // Video (Pyro): the song goes on after the level failed.
+        if let Some(video) = &mut self.video_opt {
+            let light = self.slots.binary_search(&video.pack.light).map_or([0.0; 4], |slot| self.states[slot]);
+            video.update(sim_ts, &light, &self.eye, self.pack_fog.as_ref(), self.fog_env_opt.as_ref());
+        }
 
         if let Some(characters) = self.spawner_opt.as_ref().and_then(|spawner| spawner.characters_opt.as_ref()) && let Some(anim) = &self.anim_opt {
             characters.draw(sim_ts, &self.eye, &|node, scale, rot, pos| anim.apply(node as usize, scale, rot, pos));

@@ -10,6 +10,10 @@ Requirements: Python 3.8+ and Pillow (`pip install pillow`) for the textures of
 the surfaces (dirt, emission, masks, gradients) and the BC7 textures of the baked
 lighting. Without Pillow the environments are imported without these textures.
 
+Optional: `ffmpeg` in the PATH or the Python package `opencv-python` for the videos of
+the Pyro environment (converted into images, about 60 MB). Without them its screens show
+the cover of the song.
+
 ```
 python3 bs_env_import.py "<Beat Saber dir>" <output dir> [EnvironmentName ...]
 python3 bs_env_import.py "<Beat Saber dir>" --list
