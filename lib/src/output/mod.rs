@@ -108,6 +108,28 @@ impl OutputInfo {
         }
     }
 
+    // Device without a GPU (wgpu's noop backend), with the features, limits and formats of the XR
+    // output: wgpu validates everything like on the headset, nothing is drawn.
+    #[cfg(test)]
+    pub fn new_noop_device() -> (wgpu::Device, wgpu::Queue, OutputDeviceRc) {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = wgpu::Backends::NOOP;
+        instance_desc.backend_options.noop.enable = true;
+        let instance = wgpu::Instance::new(instance_desc);
+
+        let adapter = runtime.block_on(instance.request_adapter(&Default::default())).expect("Unable to request adapter");
+        let (device, queue) = runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: get_default_features() | Features::MULTIVIEW | Features::MULTISAMPLE_ARRAY,
+            required_limits: Limits { max_multiview_view_count: 2, ..get_default_limits(&adapter.limits()) },
+            ..Default::default()
+        })).expect("Unable to request device");
+
+        let output_info = Self::new(TextureFormat::Rgba8UnormSrgb, DEPTH_FORMAT, MAX_SAMPLE_COUNT, 2, Vec::new());
+        let output_device = std::rc::Rc::new(OutputDevice::new(&device, &queue, output_info));
+        (device, queue, output_device)
+    }
+
     pub fn get_color_format(&self) -> TextureFormat {
         // Swapchain texture format.
 
@@ -169,12 +191,17 @@ fn get_default_features() -> Features {
     Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
 }
 
-fn get_default_limits() -> Limits {
-    // These are arbitrary limits, change them if needed.
-    
+// Windows (textures of the UI) of a scene, all of them are in one binding array (see InstWindow). A
+// level has 16 flying texts, the HUD with 14 windows, the performance display and the pause menu.
+const MAX_WINDOWS: u32 = 64;
+
+fn get_default_limits(adapter_limits: &Limits) -> Limits {
+    // These are arbitrary limits, change them if needed. wgpu ends the application with an error,
+    // if a scene needs more (checked by headless.rs).
+
     Limits {
-        max_binding_array_elements_per_shader_stage: 16,
-        max_binding_array_sampler_elements_per_shader_stage: 16,
+        max_binding_array_elements_per_shader_stage: MAX_WINDOWS.min(adapter_limits.max_binding_array_elements_per_shader_stage),
+        max_binding_array_sampler_elements_per_shader_stage: 16.min(adapter_limits.max_binding_array_sampler_elements_per_shader_stage),
         ..Default::default()
     }
 }

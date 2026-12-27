@@ -38,7 +38,7 @@ impl WindowOutput {
         let adapter = instance.request_adapter(&adapter_opt).await.expect("Unable to request adapter");
 
         let features = get_default_features();
-        let limits = get_default_limits();
+        let limits = get_default_limits(&adapter.limits());
 
         let device_desc = DeviceDescriptor {
             required_features: features,

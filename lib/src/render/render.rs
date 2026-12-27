@@ -86,6 +86,11 @@ impl Render {
         }
     }
 
+    #[cfg(test)]
+    pub fn get_scene_manager(&self) -> &SceneManager {
+        &self.scene_mgr
+    }
+
     pub fn configure(&self, width: u32, height: u32) {
         self.scene_mgr.configure(width, height);
     }

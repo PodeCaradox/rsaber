@@ -45,6 +45,10 @@ zip = "9.0.0"
 
 rsaber_macros = {path = "../macros", version = "0.7.0"}
 
+[dev-dependencies]
+
+wgpu = {version = "30.0.0", default-features = false, features = ["noop"]} # Validation without a GPU (src/headless.rs).
+
 [target.'cfg(target_os = "android")'.dependencies]
 
 android-activity = {version = "0.6.0", features = ["native-activity"]}

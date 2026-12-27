@@ -128,7 +128,7 @@ impl UISubr {
 
             if let Some((window, d, x, y)) = windows.iter()
                 .filter_map(|window| window.intersect(pose).map(|(d, x, y)| (window, d, x, y)))
-                .min_by(|(_, _, _, d1), (_, _, _, d2)| d1.total_cmp(d2)) {
+                .min_by(|(_, d1, _, _), (_, d2, _, _)| d1.total_cmp(d2)) {
                 // If the active window is changed, then send UIEvent::PointerExit to
                 // the previous window.
 

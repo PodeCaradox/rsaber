@@ -490,7 +490,7 @@ impl XROutput {
         let wgpu_inst = unsafe { Instance::from_hal::<wgpu::hal::vulkan::Api>(wgpu_hal_inst) };
         let wgpu_adapter = unsafe { wgpu_inst.create_adapter_from_hal(wgpu_hal_adapter) };
 
-        let mut wgpu_limits = get_default_limits();
+        let mut wgpu_limits = get_default_limits(&wgpu_adapter.limits());
         wgpu_limits.max_multiview_view_count = 2;
 
         let device_desc = DeviceDescriptor {

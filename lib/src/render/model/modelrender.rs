@@ -1342,8 +1342,15 @@ impl RenderNodeExec for ModelRenderer {
                             let model_index_it_len = model_indexes.len() as u32;
                             if model_index_it_len > 0 && submesh.get_inst_sh_type().is_late() {
                                 frustums.cull(&render_info.models, inst_index as u16, model_indexes, cull_buf, &mut stats);
-                                if !cull_buf.is_empty() {
-                                    Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, 0, cull_buf.iter().copied(), cull_buf.len() as u32, &mut stats);
+
+                                // One draw call per shader variant (glow meshes, see texmesh.rs).
+                                if !render_info.inst_sh_infos[inst_index].variants.is_empty() {
+                                    cull_buf.sort_unstable_by_key(|model_index| (render_info.model_variants[*model_index as usize], *model_index));
+                                }
+
+                                for models in cull_buf.chunk_by(|a, b| render_info.model_variants[*a as usize] == render_info.model_variants[*b as usize]) {
+                                    let variant = render_info.model_variants[models[0] as usize];
+                                    Self::fill_and_draw(render_pass, &self.buf, &mut buf_view, &self.render_infos, offsets, &mut state, render_info_index as u16, inst_index as u16, variant, models.iter().copied(), models.len() as u32, &mut stats);
                                 }
                             }
                         }

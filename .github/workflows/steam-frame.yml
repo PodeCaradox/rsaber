@@ -60,6 +60,12 @@ jobs:
     - name: Unit tests (rsaber_lib)
       run: cargo test --release -p rsaber_lib --lib
 
+    # The whole application with wgpu's noop backend: menu, levels, limits, pipelines (lib/src/headless.rs).
+    - name: Headless test (rsaber_lib)
+      run: |
+        mkdir -p /tmp/headless/maps
+        RSABER_SETTINGS=/tmp/headless/settings.json RSABER_MAPS=/tmp/headless/maps cargo test --release -p rsaber_lib --lib headless::smoke -- --ignored --nocapture
+
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:

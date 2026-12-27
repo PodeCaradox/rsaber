@@ -62,6 +62,9 @@ pub mod util;
 use util::Stats;
 
 #[cfg(test)]
+mod headless;
+
+#[cfg(test)]
 mod tests;
 
 pub const APP_NAME: &str = "rsaber";

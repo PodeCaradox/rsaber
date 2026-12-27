@@ -703,7 +703,7 @@ impl Menu {
 
                     // Close keyboard.
 
-                    vkbd_window_tx.send(VirtualKeyboardMessage::Close).unwrap();
+                    let _ = vkbd_window_tx.send(VirtualKeyboardMessage::Close);
                 });
 
                 window
@@ -1545,7 +1545,7 @@ impl Menu {
                             }
                         }));
 
-                        vkbd_window_tx.send(VirtualKeyboardMessage::Open).unwrap();
+                        let _ = vkbd_window_tx.send(VirtualKeyboardMessage::Open);
                     }
                 });
 
@@ -1697,7 +1697,7 @@ impl Menu {
                                 }
 
                                 if let Some((asset_file, segment_opt, music_volume)) = audio_opt {
-                                    search_window_tx.send(SearchMessage::PreviewStart(asset_file, segment_opt, music_volume, preview_serial)).unwrap();
+                                    let _ = search_window_tx.send(SearchMessage::PreviewStart(asset_file, segment_opt, music_volume, preview_serial));
                                 } else {
                                     // Remove play icon.
 
@@ -1856,7 +1856,7 @@ impl Menu {
                                                 let beatmap_infos = song_info.get_beatmap_infos();
 
                                                 if let Some(beatmap_info_index) = beatmap_infos.iter().position(|beatmap_info| beatmap_info.get_characteristic() == characteristic_name && beatmap_info.get_difficulty() == difficulty) {
-                                                    search_window_tx.send(SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice)).unwrap();
+                                                    let _ = search_window_tx.send(SearchMessage::GameStart(asset_mgr, song_info, beatmap_info_index, practice));
                                                 } else {
                                                     e_opt = Some("No such characteristic/difficulty".to_string());
                                                 }
@@ -2056,7 +2056,7 @@ impl Menu {
                             Self::update_item(&window, &mut search_window_state, UpdateItemOp::PreviewStop);
                         }
 
-                        main_menu_tx.send(MainMenuMessage::Back).unwrap();
+                        let _ = main_menu_tx.send(MainMenuMessage::Back);
                     }
                 });
 
@@ -2127,7 +2127,7 @@ impl Menu {
                     window.on_test(move || {
                         set_input_enabled(false);
 
-                        search_window_tx.send(SearchMessage::TestStart).unwrap();
+                        let _ = search_window_tx.send(SearchMessage::TestStart);
                     });
                 }
 
@@ -2276,7 +2276,7 @@ impl Menu {
                 let results_window_tx = results_window_tx.clone();
 
                 move || {
-                    results_window_tx.send(ResultsMessage::Continue).unwrap();
+                    let _ = results_window_tx.send(ResultsMessage::Continue);
                 }
             });
 
@@ -2289,7 +2289,7 @@ impl Menu {
                     let window = window_weak.unwrap();
                     window.set_input_enabled(false);
 
-                    results_window_tx.send(ResultsMessage::Restart).unwrap();
+                    let _ = results_window_tx.send(ResultsMessage::Restart);
                 }
             });
 
@@ -3462,7 +3462,7 @@ impl Menu {
                     }
                 }));
 
-                ctx.vkbd_window_tx.send(VirtualKeyboardMessage::Open).unwrap();
+                let _ = ctx.vkbd_window_tx.send(VirtualKeyboardMessage::Open);
             }
         });
 
@@ -3963,7 +3963,7 @@ impl Menu {
                     }
                 }));
 
-                ctx.vkbd_window_tx.send(VirtualKeyboardMessage::Open).unwrap();
+                let _ = ctx.vkbd_window_tx.send(VirtualKeyboardMessage::Open);
             }
         });
 
@@ -4085,7 +4085,7 @@ impl Menu {
                 let main_menu_tx = main_menu_tx.clone();
 
                 move || {
-                    main_menu_tx.send(MainMenuMessage::Solo).unwrap();
+                    let _ = main_menu_tx.send(MainMenuMessage::Solo);
                 }
             });
 
@@ -4093,7 +4093,7 @@ impl Menu {
                 let main_menu_tx = main_menu_tx.clone();
 
                 move || {
-                    main_menu_tx.send(MainMenuMessage::Settings).unwrap();
+                    let _ = main_menu_tx.send(MainMenuMessage::Settings);
                 }
             });
 
