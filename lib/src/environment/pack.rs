@@ -2,11 +2,12 @@
 // Coordinates are already converted to rsaber space (x right, y forward, z up).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::environment::PACK_FILE;
+use crate::environment::characters::PackCharacters;
 use crate::render::model::{EnvNoise3D, EnvTexture, EnvTextureArray, RgbaTexture, TexData, TexMeshTexture};
 
 pub const PACK_FORMAT: u32 = 1;
@@ -60,6 +61,8 @@ pub struct Pack {
     pub anim_nodes: Vec<PackAnimNode>,
     #[serde(default)]
     pub anim_clips: Vec<PackAnimClip>, // Legacy Animation clips of animated nodes.
+    #[serde(default)]
+    pub characters: Option<PackCharacters>, // BTS
     #[serde(default)]
     pub rotation_targets: Vec<PackAnimTarget>,
     #[serde(default)]
@@ -1576,6 +1579,7 @@ pub struct PackGlow {
     pub wrap: bool, // CUSTOM_WRAPPING: _CustomPadding (0) and _MainTex_ST are set by float FX events.
     pub clamped: Vec<u32>, // ... layers of clamped textures
     pub alpha_only: bool, // The light only sets the alpha.
+    pub color_only: bool, // ... only the color
     pub min_alpha: f32, // Not drawn up to this alpha (_disableOnZeroAlpha)
 }
 
@@ -2223,6 +2227,8 @@ pub struct PackData {
     pub noise_opt: Option<EnvNoise3D>,
     pub sprite_textures: Vec<Option<TexData>>, // [sprite light index]
     pub tex_particle_textures: Vec<Option<TexData>>, // [tex particle system index]
+    pub shard_texture: Option<TexData>, // Of PackCharacters
+    pub dir: PathBuf,
     pub glow_opt: Option<(TexData, u32)>, // Glow textures of the tubes, count.
     pub collider_tris: Vec<[f32; 9]>, // Triangles of the mesh colliders (colliders.bin)
     pub song_clips: [Vec<std::sync::Arc<[u8]>>; 3], // Files of PackSongAudio (start, finished, failed)
@@ -2457,6 +2463,10 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
 
     // Sprites of the player platform (without texture they are not shown).
     let tex_particle_textures = pack.tex_particles.iter().map(|tp| Some(&tp.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
+    if pack.characters.as_ref().is_some_and(|characters| !characters.is_valid(pack.anim_nodes.len(), pack.renderers.len(), pack.tubes.len(), pack.sprite_lights.len())) {
+        return Err("Environment characters are invalid".to_string());
+    }
+    let shard_texture = pack.characters.as_ref().and_then(|characters| characters.shard_texture()).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)));
     let sprite_textures = pack.sprite_lights.iter().map(|sprite| Some(&sprite.tex).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_r8(&dir.join(file)))).collect();
 
     let load_rgba = |file: &String| Some(file).filter(|file| !file.is_empty() && !file.contains(['/', '\\']) && !file.contains("..")).and_then(|file| load_tex_rgba(&dir.join(file)));
@@ -2511,6 +2521,8 @@ pub fn load_pack(dir: &Path) -> Result<PackData, String> {
         glow_opt,
         sprite_textures,
         tex_particle_textures,
+        shard_texture,
+        dir: dir.to_path_buf(),
         collider_tris,
         song_clips,
         fire_textures,

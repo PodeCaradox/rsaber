@@ -9,6 +9,8 @@ use std::path::{self, PathBuf};
 use crate::APP_NAME;
 
 mod carphys;
+mod characters;
+pub use characters::CharacterPath;
 mod collision;
 
 mod songaudio;

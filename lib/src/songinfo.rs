@@ -423,8 +423,8 @@ impl BeatmapInfo {
 
         // Beatmap v4: light events are stored in a separate lightshow file.
 
-        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events, event_box_groups, keywords)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
-            return Ok(beatmap.with_events(events, boost_events).with_event_box_groups(event_box_groups).with_keywords(keywords));
+        if let Some(lightshow_filename) = &self.lightshow_filename_opt && lightshow_filename != &self.filename && let Ok((events, boost_events, event_box_groups, keywords, waypoints)) = load_lightshow_v4(Arc::clone(&self.asset_mgr), lightshow_filename) {
+            return Ok(beatmap.with_events(events, boost_events).with_event_box_groups(event_box_groups).with_keywords(keywords).with_waypoints(waypoints));
         }
 
         Ok(beatmap)
@@ -952,6 +952,35 @@ pub struct Beatmap {
     njs_events: Vec<NjsEvent>,
     rotation_events: Vec<RotationEvent>, // Only parsed (90/360 degree modes are not implemented yet).
     keywords: Vec<String>, // Special event keywords, see parse_keywords().
+    waypoints: Vec<Waypoint>,
+}
+
+// Waypoint (Beat Saber: WaypointData), the characters of the BTS environment move along them. Only
+// read from v4 lightshows (all levels with these characters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waypoint {
+    pub bpm_pos: f32,
+    pub x: f32, // Line
+    pub y: f32, // Layer
+    pub offset_dir: i32, // OffsetDirection: 0 up, 1 down, 2 left, 3 right (others: none)
+}
+
+impl Waypoint {
+    fn mirrored(self) -> Self {
+        Self {
+            x: 3.0 - self.x,
+            offset_dir: match self.offset_dir {
+                2 => 3,
+                3 => 2,
+                4 => 5,
+                5 => 4,
+                6 => 7,
+                7 => 6,
+                other => other,
+            },
+            ..self
+        }
+    }
 }
 
 // Special event keywords of the map (Beat Saber: BeatmapData.AddSpecialBasicBeatmapEventKeyword,
@@ -1259,6 +1288,10 @@ impl Beatmap {
             };
         }
 
+        for waypoint in self.waypoints.iter_mut() {
+            *waypoint = waypoint.mirrored();
+        }
+
         self
     }
 
@@ -1355,7 +1388,18 @@ impl Beatmap {
             njs_events: Vec::new(),
             rotation_events: Vec::new(),
             keywords: Vec::new(),
+            waypoints: Vec::new(),
         }
+    }
+
+    fn with_waypoints(mut self, waypoints: Vec<Waypoint>) -> Self {
+        self.waypoints = waypoints;
+        self
+    }
+
+    // Sorted by time.
+    pub fn get_waypoints(&self) -> &[Waypoint] {
+        &self.waypoints
     }
 
     fn with_keywords(mut self, keywords: Vec<String>) -> Self {
@@ -2713,7 +2757,7 @@ fn read_dat(asset_mgr: &AssetManagerRc, filename: &str) -> Result<String> {
 }
 
 // Beatmap v4 lightshow file.
-fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>, Vec<String>)> {
+fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<LightEvent>, Vec<BoostEvent>, Vec<EventBoxGroup>, Vec<String>, Vec<Waypoint>)> {
     let buf = read_dat(&asset_mgr, filename)?;
     let value = parse_json(&buf)?;
 
@@ -2764,7 +2808,23 @@ fn load_lightshow_v4(asset_mgr: AssetManagerRc, filename: &str) -> Result<(Vec<L
     boost_events.sort_by(|event1, event2| event1.bpm_pos.total_cmp(&event2.bpm_pos));
 
     let keywords = value.get("basicEventTypesWithKeywords").map_or(Vec::new(), |keywords| parse_keywords(keywords, "d", "k"));
-    Ok((events, boost_events, crate::lightbox::parse_v4(&value), keywords))
+    Ok((events, boost_events, crate::lightbox::parse_v4(&value), keywords, parse_waypoints_v4(&value)))
+}
+
+// waypoints: {b: beat, i: index into waypointsData}, waypointsData: {x, y, o}.
+fn parse_waypoints_v4(value: &Value) -> Vec<Waypoint> {
+    let datas = json_array(value, "waypointsData");
+    let mut waypoints: Vec<Waypoint> = json_array(value, "waypoints").iter().filter_map(|raw| {
+        let data = datas.get(json_f32(raw, "i").unwrap_or(0.0) as usize)?;
+        Some(Waypoint {
+            bpm_pos: json_f32(raw, "b").unwrap_or(0.0), // Beat Saber omits default values.
+            x: json_f32(data, "x").unwrap_or(0.0),
+            y: json_f32(data, "y").unwrap_or(0.0),
+            offset_dir: json_f32(data, "o").unwrap_or(0.0) as i32,
+        })
+    }).collect();
+    waypoints.sort_by(|a, b| a.bpm_pos.total_cmp(&b.bpm_pos));
+    waypoints
 }
 
 fn get_version(top_value: &Value) -> Result<&str> {
@@ -3060,5 +3120,22 @@ mod note_rule_tests {
         assert_eq!(find_angle_offset(&[note(NoteCutDir::Up)], 4.0, 0.0, 1.0), 20.0);
         assert_eq!(find_angle_offset(&[note(NoteCutDir::Any)], 4.0, 0.0, 1.0), 0.0);
         assert_eq!(find_angle_offset(&[note(NoteCutDir::Up)], 5.0, 0.0, 1.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod waypoint_tests {
+    use super::*;
+
+    #[test]
+    fn waypoints_of_a_lightshow() {
+        let value = serde_json::json!({
+            "waypoints": [{"b": 7.0, "i": 1}, {"b": 2.5}, {"b": 9.0, "i": 7}],
+            "waypointsData": [{"x": 1, "o": 2}, {"x": 3, "y": 1, "o": 9}],
+        });
+        let waypoints = parse_waypoints_v4(&value);
+        assert_eq!(waypoints, vec![Waypoint { bpm_pos: 2.5, x: 1.0, y: 0.0, offset_dir: 2 }, Waypoint { bpm_pos: 7.0, x: 3.0, y: 1.0, offset_dir: 9 }]);
+        assert_eq!(waypoints[0].mirrored(), Waypoint { bpm_pos: 2.5, x: 2.0, y: 0.0, offset_dir: 3 });
+        assert!(parse_waypoints_v4(&serde_json::json!({})).is_empty());
     }
 }

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use hashbrown::{Equivalent, HashMap};
 use ordered_float::OrderedFloat;
-use wgpu::{AddressMode, BindGroup, BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, Buffer, BufferAddress, BufferDescriptor, BufferSize, ColorTargetState, CommandBuffer, CommandEncoder, CommandEncoderDescriptor, CompareFunction, DepthStencilState, Device, Extent3d, FilterMode, FragmentState, MipmapFilterMode, MultisampleState, Origin3d, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState, QuerySet, QuerySetDescriptor, Queue, QueueWriteBufferView, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBorderColor, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, SubmissionIndex, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode};
-use wgpu::util::{BufferInitDescriptor, DeviceExt};
+use wgpu::{AddressMode, BindGroup, BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, Buffer, BufferAddress, BufferDescriptor, BufferSize, ColorTargetState, CommandBuffer, CommandEncoder, CommandEncoderDescriptor, CompareFunction, DepthStencilState, Device, Extent3d, Features, FilterMode, FragmentState, MipmapFilterMode, MultisampleState, Origin3d, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState, QuerySet, QuerySetDescriptor, Queue, QueueWriteBufferView, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBorderColor, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, SubmissionIndex, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode};
+use wgpu::util::{BufferInitDescriptor, DeviceExt, TextureDataOrder};
 
 use crate::asset::AssetManagerRc;
 use crate::output::OutputInfo;
@@ -606,6 +606,35 @@ impl OutputDevice {
                 offset += len;
             }
         }
+
+        texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    }
+
+    // BC7 textures (the feature is optional).
+    pub fn supports_bc(&self) -> bool {
+        self.device.features().contains(Features::TEXTURE_COMPRESSION_BC)
+    }
+
+    // 2D texture array with mip levels, BC7 (sRGB), data like create_texture_2d_array(). The size
+    // must be a multiple of 4.
+    pub fn create_texture_2d_array_bc7(&self, size: u32, mip_count: u32, layer_count: u32, data: &[u8]) -> TextureView {
+        let texture = self.device.create_texture_with_data(&self.queue, &TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: layer_count,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bc7RgbaUnormSrgb,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }, TextureDataOrder::LayerMajor, data);
 
         texture.create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::D2Array),

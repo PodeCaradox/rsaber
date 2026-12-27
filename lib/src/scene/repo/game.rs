@@ -20,7 +20,7 @@ use crate::render::model::*;
 use crate::scene::{LevelResults, MenuParam, Scene, SceneFactory, SceneInput, SceneManager, ScenePose, create_floor, create_saber, create_stats_window, load_custom_saber};
 use crate::songdef::SongDifficulty;
 use crate::songinfo::{ColorScheme, NjsTimeline, Note, NoteCutDir, NoteType, ObstacleDepth, Slider, SliderMidAnchor, SongInfo};
-use crate::environment::{EnvPalette, EnvRuntime, SongAudio, SongAudioAction};
+use crate::environment::{CharacterPath, EnvPalette, EnvRuntime, SongAudio, SongAudioAction};
 use super::beatfx::{BeatFx, BeatNote};
 use super::cutfx::{CUT_COUNTS_LINK, CUT_COUNTS_NOTE, CutFx};
 use super::flyingtext::FlyingTexts;
@@ -1351,7 +1351,17 @@ impl Game {
             // The strobes use the beat length of the last BPM change (Beat Saber: BpmController.oneBeatDuration).
             let beat_to_time = |beat: f32| Some((bpm_info.get_ts(beat)?, bpm_info.one_beat_duration(beat)));
 
-            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom)
+            // Characters (BTS): only in the official levels, not in Zen mode (BTSCharacterSpawnEventEffect.Start).
+            let character_path_opt = pack_data.pack.characters.as_ref().filter(|_| song_info.is_official() && !modifiers.is_on(crate::modifiers::Modifier::ZenMode)).map(|characters| {
+                let jv = jump_def.at(0.0);
+                let points = beatmap.get_waypoints().iter().filter_map(|waypoint| {
+                    let [x, y] = nm::waypoint_pos(&jv, waypoint.x, waypoint.y, waypoint.offset_dir, characters.z_offset);
+                    Some([x, y, bpm_info.get_ts(waypoint.bpm_pos)?])
+                }).collect();
+                CharacterPath { points, center_z: nm::CENTER_Z, njs: jv.njs, layer_height: nm::LAYER_HEIGHT }
+            });
+
+            EnvRuntime::new(&mut model_reg, pack_data, &palette, &events, boost_events, beatmap.get_keywords(), beatmap.get_event_box_groups(), &beat_to_time, settings.env_effects_for(difficulty == SongDifficulty::ExpertPlus), fog_opt.clone(), settings.bloom, character_path_opt)
         });
 
         // Setup sabers.
@@ -2018,6 +2028,10 @@ impl Game {
             song_audio.pause();
         }
 
+        if let Some(env) = inner.env_opt.as_mut() {
+            env.set_paused(true);
+        }
+
         if let Some(audio_info) = &self.audio_info_opt {
             audio_info.handle.pause();
         }
@@ -2106,6 +2120,10 @@ impl Game {
 
         for obj in inner.alive_objs.iter() {
             obj.set_hidden(false);
+        }
+
+        if let Some(env) = inner.env_opt.as_mut() {
+            env.set_paused(false);
         }
 
         inner.resume_start_opt = Some(Instant::now());
@@ -2364,6 +2382,7 @@ impl Scene for Game {
                         if let Some(head_pos) = scene_input.head_pos_opt {
                             env.set_camera_pose(head_pos, scene_input.head_rot_opt);
                         }
+                        env.set_jump_offset_y(inner.game_stats.jump_offset_y);
                         env.update(audio_ts);
                     }
 

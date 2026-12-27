@@ -281,6 +281,25 @@ pub fn highest_jump_y(layer: f32) -> f32 {
     }
 }
 
+// StaticBeatmapObjectSpawnMovementData.layerHeight [m]
+pub const LAYER_HEIGHT: f32 = 0.6;
+
+// BeatmapObjectsAvoidance.BuildAnimationCurvePath: position (x, y) of a waypoint, where the notes are
+// at the distance z_offset, moved by half a line or layer (AdjustPositionWithOffsetDirection).
+pub fn waypoint_pos(jv: &JumpValues, line: f32, layer: f32, offset_dir: i32, z_offset: f32) -> V2 {
+    let [mut dx, dy] = match offset_dir {
+        0 => [0.0, 0.5 * LAYER_HEIGHT],
+        1 => [0.0, -0.5 * LAYER_HEIGHT],
+        2 => [-NOTE_LINES_DISTANCE, 0.0],
+        3 => [NOTE_LINES_DISTANCE, 0.0],
+        _ => [0.0, 0.0],
+    };
+    if line != 0.0 && line != 3.0 {
+        dx *= 0.5;
+    }
+    [line_x(line) + dx, jv.jump_y_at_distance(highest_jump_y(layer), z_offset) + dy]
+}
+
 // --- Cut directions (NoteCutDirection: 0 up, 1 down, 2 left, 3 right, 4 up left, 5 up right,
 // 6 down left, 7 down right, 8 any, 9 none) ---------------------------------------------------
 
@@ -381,6 +400,15 @@ impl JumpValues {
             njs: njs.max(0.01),
             half_jump_duration: half_jump_duration.max(1.0e-3),
         }
+    }
+
+    // VariableMovementDataProvider.JumpPosYForLineLayerAtDistanceFromPlayerWithoutJumpOffset [m]:
+    // y of a note with the highest y (see highest_jump_y()) at the distance to the place where it is cut.
+    pub fn jump_y_at_distance(&self, highest_y: f32, distance: f32) -> f32 {
+        let t = (self.half_jump_distance() - distance) / self.njs;
+        let base = line_y(0.0);
+        let gravity = self.gravity(highest_y - base);
+        base + gravity * self.half_jump_duration * t - 0.5 * gravity * t * t
     }
 
     pub fn jump_duration(&self) -> f32 {
@@ -850,6 +878,22 @@ pub fn process_sliders(notes: &[RowNote], note_results: &[RowResult], sliders: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waypoints() {
+        let jv = JumpValues::fixed(16.0, 1.0);
+        // At the place where the notes are cut: the top of the jump.
+        assert!(close(jv.jump_y_at_distance(highest_jump_y(1.0), 0.0), 1.4, 1.0e-4));
+        // At the start of the jump: on the floor.
+        assert!(close(jv.jump_y_at_distance(highest_jump_y(1.0), 16.0), line_y(0.0), 1.0e-4));
+        // 0.25 + (0.85 - 0.25) * (1 - (3 / 16)^2)
+        let [x, y] = waypoint_pos(&jv, 1.0, 0.0, 9, 3.0);
+        assert!(close(x, -0.3, 1.0e-5) && close(y, 0.8289, 1.0e-3), "{} {}", x, y);
+        // Half a line in the middle, a whole one at the sides, half a layer.
+        assert!(close(waypoint_pos(&jv, 1.0, 0.0, 2, 3.0)[0], -0.6, 1.0e-5));
+        assert!(close(waypoint_pos(&jv, 3.0, 0.0, 3, 3.0)[0], 1.5, 1.0e-5));
+        assert!(close(waypoint_pos(&jv, 1.0, 0.0, 0, 3.0)[1], y + 0.3, 1.0e-5));
+    }
 
     #[test]
     fn slider_ends() {

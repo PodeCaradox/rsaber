@@ -315,6 +315,10 @@ impl ModelRegistry {
         self.fog_opt = Some(fog);
     }
 
+    pub fn get_output_device(&self) -> OutputDeviceRc {
+        Rc::clone(&self.output_device)
+    }
+
     pub fn create<F: ModelFactory>(&mut self, factory: F) -> Rc<F::Model> {
         // Models are grouped, so we can do instanced rendering,
         // see ModelRenderer->render().
@@ -971,6 +975,7 @@ impl ModelRenderer {
             (TexMeshClip, fill_tex_mesh),
             (GlowMesh, fill_tex_mesh),
             (Rain, fill_tex_mesh),
+            (Character, fill_tex_mesh),
             (CustomSaber, fill_custom_saber),
             (CustomSaberBlend, fill_custom_saber),
             (CustomSaberAdd, fill_custom_saber)

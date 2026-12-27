@@ -377,7 +377,7 @@ impl XROutput {
         // - Query wgpu required extensions.
         // - Query OpenXR required extensions.
 
-        let wgpu_features = get_default_features() | Features::MULTIVIEW | Features::MULTISAMPLE_ARRAY;
+        let wgpu_features = get_default_features() | Features::MULTIVIEW | Features::MULTISAMPLE_ARRAY | (wgpu_hal_adapter.features & Features::TEXTURE_COMPRESSION_BC);
 
         let wgpu_exts = wgpu_hal_adapter.adapter.required_device_extensions(wgpu_features).into_iter().map(|s| s.to_str().unwrap());
         let xr_exts_str = xr_inst.vulkan_legacy_device_extensions(xr_system).expect("OpenXR vulkan_legacy_device_extensions() failed");

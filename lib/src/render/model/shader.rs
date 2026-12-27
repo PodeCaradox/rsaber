@@ -139,7 +139,7 @@ pub enum BindLayoutType {
     SingleTextureCube,
     SingleTexture2DArray,
     SingleTexture3D,
-    StorageBuffer, // Read-only, fragment shader only
+    StorageBuffer, // Read-only
 }
 
 type BindLayout = (BindLayoutType, u32);
@@ -1689,6 +1689,59 @@ impl InstTextureArray {
     }
 }
 
+// Textures (2D array) and the skin matrices of an animated character, see pn_character.wgsl.
+pub struct InstCharacter {
+    resources_opt: Option<(Sampler, TextureView, Buffer)>,
+}
+
+impl InstCharacter {
+    fn new() -> Self {
+        Self {
+            resources_opt: None,
+        }
+    }
+
+    pub fn has_resources(&self) -> bool {
+        self.resources_opt.is_some()
+    }
+
+    // The bind group needs them.
+    pub fn set_resources(&mut self, sampler: &Sampler, texture: &TextureView, skins: &Buffer) {
+        self.resources_opt = Some((sampler.clone(), texture.clone(), skins.clone()));
+    }
+
+    fn get_bind_layouts(&self) -> BindLayouts {
+        Box::from([
+            (BindLayoutType::SingleSampler, 1), // 0
+            (BindLayoutType::SingleTexture2DArray, 1), // 1
+            (BindLayoutType::StorageBuffer, 1), // 2
+        ])
+    }
+
+    fn create_bind_group(&self, output_device: OutputDeviceRc, bg_layout: &BindGroupLayout) -> BindGroup {
+        let (sampler, texture, skins) = self.resources_opt.as_ref().expect("Character has no resources");
+
+        output_device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: bg_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 1, // See vertex/fragment shader->@binding().
+                    resource: BindingResource::TextureView(texture),
+                },
+                BindGroupEntry {
+                    binding: 2, // See vertex/fragment shader->@binding().
+                    resource: skins.as_entire_binding(),
+                },
+            ]
+        })
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InstArcBuf {
@@ -1735,6 +1788,7 @@ pub mod InstShaderSize {
     pub static TexMeshClip: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static GlowMesh: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static Rain: usize = mem::size_of::<super::InstTexMeshBuf>();
+    pub static Character: usize = mem::size_of::<super::InstTexMeshBuf>();
     pub static CustomSaber: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberBlend: usize = mem::size_of::<super::InstCustomSaberBuf>();
     pub static CustomSaberAdd: usize = mem::size_of::<super::InstCustomSaberBuf>();
@@ -1778,6 +1832,7 @@ pub enum InstShaderType {
     TexMeshClip, // Alpha clip and premultiplied alpha (crowd).
     GlowMesh, // Added to the frame, with shader variants (see GLOW_*). No depth write (_CustomZWrite 0).
     Rain, // Added to the frame (Billie). No depth write: Beat Saber draws it at the end.
+    Character, // Opaque, animated on the GPU (characters of BTS, same instance data as the textured meshes).
     CustomSaber, // Opaque part of a custom saber.
     CustomSaberBlend, // Alpha blended part of a custom saber.
     CustomSaberAdd, // Part of a custom saber added to the frame.
@@ -1787,7 +1842,7 @@ impl InstShaderType {
     // Category for the performance display, index into util::SCENE_CATEGORIES.
     pub fn get_category(&self) -> usize {
         match self {
-            InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid => 0,
+            InstShaderType::EnvLit | InstShaderType::PhongColor | InstShaderType::Mirror | InstShaderType::Grid | InstShaderType::Character => 0,
             InstShaderType::EnvGlow | InstShaderType::Additive | InstShaderType::Glow | InstShaderType::Particle | InstShaderType::Bloom | InstShaderType::FogRing | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => 1,
             InstShaderType::Note | InstShaderType::NoteArrow | InstShaderType::NoteGlowAdd | InstShaderType::NoteGlowDot | InstShaderType::NoteDebris | InstShaderType::Arc | InstShaderType::BurnMark => 2,
             InstShaderType::Saber | InstShaderType::Trail | InstShaderType::SaberGlow | InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => 3,
@@ -1828,6 +1883,7 @@ impl InstShaderType {
             InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip => "texmesh",
             InstShaderType::GlowMesh => "glowmesh",
             InstShaderType::Rain => "rain",
+            InstShaderType::Character => "character",
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => "customsaber",
         }
     }
@@ -1868,6 +1924,7 @@ impl InstShaderType {
             InstShaderType::TexMeshClip => (InstShaderSize::TexMeshClip, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::GlowMesh => (InstShaderSize::GlowMesh, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::Rain => (InstShaderSize::Rain, INST_TEXMESH_ATTRS.as_slice()),
+            InstShaderType::Character => (InstShaderSize::Character, INST_TEXMESH_ATTRS.as_slice()),
             InstShaderType::CustomSaber => (InstShaderSize::CustomSaber, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberBlend => (InstShaderSize::CustomSaberBlend, INST_CUSTOMSABER_ATTRS.as_slice()),
             InstShaderType::CustomSaberAdd => (InstShaderSize::CustomSaberAdd, INST_CUSTOMSABER_ATTRS.as_slice()),
@@ -1903,6 +1960,7 @@ impl InstShaderType {
             InstShaderType::Arc => false, // See is_late().
             InstShaderType::EnvGlow => false, // See is_late().
             InstShaderType::FogRing | InstShaderType::MoveBack | InstShaderType::MenuSmoke | InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax | InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => false, // See is_late().
+            InstShaderType::Character => false,
             InstShaderType::CustomSaber => false,
             InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => true, // After the opaque objects, no depth write.
         }
@@ -2021,6 +2079,7 @@ impl InstShaderType {
                 blend_state: BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             },
             InstShaderType::Saber => ShaderPipelineConfig::default(),
+            InstShaderType::Character => ShaderPipelineConfig::default(),
             InstShaderType::CustomSaber => ShaderPipelineConfig::default(),
             InstShaderType::CustomSaberBlend => ShaderPipelineConfig {
                 depth_write_enabled: false,
@@ -2070,6 +2129,7 @@ impl InstShaderType {
             InstShaderType::MoveBack => InstShaderImplType::Texture(InstTexture::new()), // MoveBack texture.
             InstShaderType::Fire | InstShaderType::Lightning | InstShaderType::SpectroAdd | InstShaderType::SpectroMax => InstShaderImplType::Texture(InstTexture::new()), // See repo/envfx.rs.
             InstShaderType::TexMeshAdd | InstShaderType::TexMeshMax | InstShaderType::TexMeshClip | InstShaderType::GlowMesh | InstShaderType::Rain => InstShaderImplType::TextureArray(InstTextureArray::new()), // See repo/texmesh.rs.
+            InstShaderType::Character => InstShaderImplType::Character(InstCharacter::new()), // See repo/character.rs.
             InstShaderType::CustomSaber | InstShaderType::CustomSaberBlend | InstShaderType::CustomSaberAdd => InstShaderImplType::Texture(InstTexture::new()), // Texture of the material.
         }
     }
@@ -2116,6 +2176,7 @@ pub enum InstShaderImplType {
     BurnMark(InstBurnMark),
     Texture(InstTexture),
     TextureArray(InstTextureArray),
+    Character(InstCharacter),
 }
 
 impl InstShaderImplType {
@@ -2223,6 +2284,7 @@ impl InstShaderImplType {
             InstShaderImplType::BurnMark(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::Texture(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
             InstShaderImplType::TextureArray(inst_sh_impl) => inst_sh_impl.0.create_bind_group(output_device, bg_layout),
+            InstShaderImplType::Character(inst_sh_impl) => inst_sh_impl.create_bind_group(output_device, bg_layout),
         }
     }
 
@@ -2244,6 +2306,7 @@ impl InstShaderImplType {
             InstShaderImplType::BurnMark(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::Texture(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
             InstShaderImplType::TextureArray(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
+            InstShaderImplType::Character(inst_sh_impl) => inst_sh_impl.get_bind_layouts(),
         }
     }
 }

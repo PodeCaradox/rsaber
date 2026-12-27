@@ -18,6 +18,9 @@ pub use bsmodels::*;
 mod burnmark;
 pub use burnmark::*;
 
+mod character;
+pub use character::*;
+
 mod chainlink;
 pub use chainlink::*;
 

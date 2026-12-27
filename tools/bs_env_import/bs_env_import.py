@@ -30,6 +30,8 @@ import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import bts_characters  # noqa: E402
+import crunch  # noqa: E402
 from unityreader import Environment, decode_mesh, get_reference  # noqa: E402
 
 FORMAT = 1
@@ -1079,6 +1081,10 @@ def export_light_groups(scene):
                 add_anim(src)
                 add_anim(node)
                 copy_pairs.append((node, src))
+
+    # Nodes moved by the runtime (the characters of BTS, see bts_characters.py).
+    for node in getattr(scene, "moved_nodes", []):
+        add_anim(node)
 
     # Animated nodes, parents first (scene.nodes is in depth first order).
     order = {id(n): i for i, n in enumerate(scene.nodes)}
@@ -2187,6 +2193,8 @@ def _texture_rgba_image(env, tex):
         return None
     data = bytes(data)
     try:
+        if fmt == 29:  # Crunched DXT5
+            fmt, data = 12, crunch.decode_dxt5(data)[2]
         if fmt == 1:  # Alpha8
             a = Image.frombytes("L", (w, h), data[:w * h])
             img = Image.merge("RGBA", (Image.new("L", (w, h), 255),) * 3 + (a,))
@@ -3657,6 +3665,10 @@ def glow_entry(scene, mr, mat, light_entries, mesh, store):
         wrap = _texture_wrap(mat, "_MainTex")
         if wrap == (2, 2):
             glow["mirror"] = True
+        elif id(mr) in getattr(scene, "clamped_ribbons", ()) and wrap == (1, 1):
+            # The runtime moves the clamped texture once along the mesh (ribbons of BTS).
+            glow["wrap"] = True
+            glow["clamped"] = [layer]
     if gradient:
         glow["gradient"] = {"tex": add_layers("_ColorGradient", range(3)), "pos": f("_GradientPosition"), "speed": f("_GradientPanningSpeed")}
         if glow["gradient"]["tex"] is None:
@@ -3749,6 +3761,8 @@ def glow_entry(scene, mr, mat, light_entries, mesh, store):
         return unsupported("light: " + flags["unsupported"])
     if flags.get("alpha_only"):
         glow["alpha_only"] = True
+    if flags.get("color_only"):
+        glow["color_only"] = True
     if flags.get("off_at_zero"):
         glow["min_alpha"] = 0.01  # MaterialPropertyBlockColorSetter: SetRendererState(alpha > 0.01)
     out["glow"] = glow
@@ -3758,7 +3772,7 @@ def glow_entry(scene, mr, mat, light_entries, mesh, store):
 def light_flags(scene):
     """Rare options of the lights of the renderers (see material_lights): {(file, path id of the
     renderer, light id, property): {"alpha_only": MaterialLightWithId._setAlphaOnly (the color of the
-    material stays), "off_at_zero": MaterialPropertyBlockColorSetter._disableOnZeroAlpha}}."""
+    material stays), "color_only": _setColorOnly (the alpha of the material stays), "off_at_zero": MaterialPropertyBlockColorSetter._disableOnZeroAlpha}}."""
     out = {}
     for node in scene.nodes:
         for name, comp in node.comps:
@@ -3768,8 +3782,10 @@ def light_flags(scene):
                     flags = out.setdefault((r["__file"].name, r["__path_id"], comp.get("_ID", -1), comp.get("_colorProperty", "_Color")), {})
                     if comp.get("_setAlphaOnly", 0):
                         flags["alpha_only"] = True
-                    elif comp.get("_alphaIntoColor", 0) or comp.get("_setColorOnly", 0):
-                        flags["unsupported"] = "_alphaIntoColor, _setColorOnly"
+                    elif comp.get("_alphaIntoColor", 0):
+                        flags["unsupported"] = "_alphaIntoColor"
+                    elif comp.get("_setColorOnly", 0):
+                        flags["color_only"] = True
             elif name == "InstancedMaterialLightWithId":
                 setter = comp["__file"].deref(comp.get("_materialPropertyBlockColorSetter"))
                 ctrl = setter["__file"].deref(setter.get("_materialPropertyBlockController")) if setter is not None else None
@@ -4839,6 +4855,7 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         scene.nodes = [n for n in scene.nodes if in_menu_env(n)]
         static_switches = menu_light_switches(scene)
     _GLOW_TEXTURES.update({"env": env, "list": [], "index": {}})
+    scene.moved_nodes = [] if menu else bts_characters.prepare(scene)
 
     colors = None
     env_size = None
@@ -5421,7 +5438,8 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
     if texmesh_file:
         pack["texmesh_tex"] = texmesh_file
     logo_sprites = {} if menu else None
-    rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites, anim_of)
+    sprite_nodes = {}
+    rect_glows, sprite_lights = export_platform(scene, pack_dir, logo_sprites, anim_of, sprite_nodes)
     # Hit points of the lasers with collisions (sprites placed by the runtime, see
     # export_collisions()): appended to the sprites, the tubes get their index.
     for tube_index, sprite in hit_sprites:
@@ -5458,6 +5476,13 @@ def import_env(bs_dir, bundle_dir, scene_name, out_dir, shared_env_cache):
         song_audio = export_song_audio(scene, env, bs_dir, pack_dir)
         if song_audio is not None:
             pack["song_audio"] = song_audio
+    characters = bts_characters.export(scene, bs_dir, pack_dir, {
+        "decode_mesh": decode_mesh, "texture_data": _texture_data, "texture_alpha": _texture_alpha, "write_tex_r8": _write_tex_r8,
+        "material_keywords": material_keywords, "srgb_to_linear": _srgb_to_linear, "minmax": _minmax, "curve_keys": _minmax_curve_keys,
+        "gradient_keys": _gradient_keys, "rs_trs": rs_trs, "qrot": qrot,
+    }, anim_of, renderers, renderer_nodes, tube_nodes, [sprite_nodes.get(i) for i in range(len(sprite_lights))])
+    if characters is not None:
+        pack["characters"] = characters
     glow_atlas = write_glow_textures(pack_dir)
     if glow_atlas is not None:
         pack["glow_texture"], pack["glow_texture_count"] = glow_atlas
@@ -5871,7 +5896,7 @@ def _sprite_blend(scene, sr):
     return blend, boost
 
 
-def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
+def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None, sprite_nodes=None):
     """Glowing rectangle around the platform and sprites lit by a light (PlayersPlace of most
     environments):
     - rect_glows: RectangleFakeGlow (Custom/ParametricBoxFakeGlow, texture ObstacleFakeGlow like the
@@ -5926,6 +5951,8 @@ def export_platform(scene, pack_dir, logo_sprites=None, anim_of=None):
                 continue
             entry["light"] = _sprite_light_params(light)
             _sprite_anim(entry, node, anim_of)
+            if sprite_nodes is not None:
+                sprite_nodes[len(sprite_lights)] = node
             sprite_lights.append(entry)
 
         # StaticOverridableSpriteColor (RockMixtape's feet): the saber color of the scheme.
@@ -6251,6 +6278,11 @@ def _texture_alpha(env, tex):
     data = _texture_data(env, tex)
     if data is None:
         return None
+    if fmt == 29:  # Crunched DXT5
+        try:
+            fmt, data = 12, crunch.decode_dxt5(data)[2]
+        except ValueError:
+            return None
     if fmt == 1:  # Alpha8
         return w, h, bytes(data[:w * h])
     if fmt == 4:  # RGBA32

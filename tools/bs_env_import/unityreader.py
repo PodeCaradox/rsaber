@@ -659,6 +659,8 @@ def decode_mesh(mesh, sf):
     uv0 = read_channel(4)
     uv1 = read_channel(5)
     uv2 = read_channel(6)
+    bone_weights = read_channel(12)
+    bone_indices = read_channel(13)
 
     ib = mesh["m_IndexBuffer"]
     if isinstance(ib, list):
@@ -693,5 +695,7 @@ def decode_mesh(mesh, sf):
         "uv0": uv0,
         "uv1": uv1,
         "uv2": uv2,
+        "bone_weights": bone_weights,
+        "bone_indices": bone_indices,
         "submeshes": submeshes,
     }

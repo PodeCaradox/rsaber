@@ -11,6 +11,7 @@ use std::rc::Rc;
 use cgmath::{Deg, ElementWise, InnerSpace, One, Quaternion, Rad, Rotation3, Vector3, Zero};
 
 use crate::environment::carphys::{self, CarPose, CarSim, MovementSim};
+use crate::environment::characters::{CharacterPath, Characters, PackCharacters, SpawnerView};
 use crate::animcurve::{self, Key};
 use crate::environment::collision::{Collider, ColliderMesh, ColliderShape, ColliderXf, Colliders, look_rotation_rs, reflect};
 use crate::environment::evswitch::EventSwitches;
@@ -47,6 +48,7 @@ const G: f32 = 9.81; // [m/s2]
 // interpolates the ring transforms in LateUpdate.
 const FIXED_DT: f32 = 1.0 / 30.0; // [s]
 const MAX_FRAME_DT: f32 = 0.3; // [s] Unity: maximum allowed timestep
+const RIBBON_PADDING: f32 = 9.0; // The ribbons of BTS move their texture by less than this.
 const ROTATION_SPEED_SCALE: f32 = 20.0; // [deg/s] per event value
 
 // Surface of the environment: Beat Saber shading (if the pack has the material) or the
@@ -854,6 +856,7 @@ impl SpectroMove {
 
 struct AnimState {
     nodes: Box<[AnimNodeInst]>,
+    moved: Vec<(usize, Trs)>, // Local transforms set by the runtime (see SpawnerInst).
     rotation_timelines: Vec<Box<[RotationEvent]>>,
     translation_timelines: Vec<Box<[TranslationEvent]>>,
     world: Vec<Trs>,
@@ -939,6 +942,7 @@ impl AnimState {
 
         Self {
             nodes: nodes.into_boxed_slice(),
+            moved: Vec::new(),
             rotation_timelines,
             translation_timelines,
             world: vec![Trs::identity(); len],
@@ -994,6 +998,10 @@ impl AnimState {
 
             if let Some(spectro) = &node.spectro_opt {
                 local.pos = spectro.pos(samples);
+            }
+
+            if let Some((_, trs)) = self.moved.iter().find(|(node, _)| *node == index) {
+                local = *trs;
             }
 
             let parent = node.parent_opt.map_or(Trs::identity(), |parent| self.world[parent]);
@@ -1463,6 +1471,54 @@ struct RectGlowInst {
     rgb: std::cell::Cell<[f32; 3]>, // Last color of the light.
 }
 
+// Spawner of the characters (BTS), see characters.rs: the objects of the environment it moves,
+// colors and switches.
+struct SpawnerInst {
+    characters_opt: Option<Characters>, // None: there are none in this level, its objects stay off.
+    view_opt: Option<SpawnerView>, // Of this frame, None: off
+    platform: Box<[usize]>, // Renderers
+    ribbons: Box<[usize]>, // Renderers
+    laser: Box<[usize]>, // Tubes
+    floor: Box<[usize]>, // Sprites
+}
+
+impl SpawnerInst {
+    fn new(pack: &PackCharacters, characters_opt: Option<Characters>, fx_renderers: &[FxRenderer], sprite_index: &[Option<usize>]) -> Self {
+        let renderers = |list: &[u32]| Box::from_iter(list.iter().filter_map(|index| match fx_renderers.get(*index as usize) {
+            Some(FxRenderer::Lit(renderer)) | Some(FxRenderer::Other(renderer)) => Some(*renderer),
+            _ => None,
+        }));
+
+        Self {
+            characters_opt,
+            view_opt: None,
+            platform: renderers(&pack.platform_renderers),
+            ribbons: renderers(&pack.ribbon_renderers),
+            laser: pack.laser.iter().map(|tube| *tube as usize).collect(),
+            floor: pack.floor.iter().filter_map(|sprite| sprite_index.get(*sprite as usize).copied().flatten()).collect(),
+        }
+    }
+
+    fn renderer_off(&self, renderer: usize) -> bool {
+        (self.platform.contains(&renderer) && !self.view_opt.as_ref().is_some_and(|view| view.platform))
+            || (self.ribbons.contains(&renderer) && !self.view_opt.as_ref().is_some_and(|view| view.ribbon_st.is_some()))
+    }
+
+    // Local transforms of the animated nodes.
+    fn moved(&self) -> Vec<(usize, Trs)> {
+        let (Some(characters), Some(view)) = (&self.characters_opt, &self.view_opt) else {
+            return Vec::new();
+        };
+        let one = Vector3::new(1.0, 1.0, 1.0);
+        vec![
+            (characters.pack.root as usize, Trs { pos: view.root.0, rot: view.root.1, scale: one }),
+            (characters.pack.wrapper as usize, Trs { rot: view.wrapper, ..Trs::identity() }),
+            (characters.pack.platform as usize, Trs { scale: view.platform_scale, ..Trs::identity() }),
+            (characters.pack.character as usize, Trs { scale: view.character_scale, ..Trs::identity() }),
+        ]
+    }
+}
+
 pub struct EnvRuntime {
     show: LightShow,
     slots: Box<[i32]>, // Light ids
@@ -1483,6 +1539,7 @@ pub struct EnvRuntime {
     fx_opt: Option<FxState>,
     lookup_opt: Option<Lookup>,
     switches_opt: Option<EventSwitches>,
+    spawner_opt: Option<SpawnerInst>,
     palette: EnvPalette,
     fog_env_opt: Option<FogEnv>,
     has_spectrograms: bool,
@@ -1545,6 +1602,7 @@ impl EnvRuntime {
         effects: EnvEffects,
         fog_opt: Option<FogSharedRc>,
         post_bloom: bool, // Bloom post-processing (setting "Bloom"), otherwise the baked glows of the tubes.
+        character_path_opt: Option<CharacterPath>, // Official levels: path of the characters (BTS)
     ) -> Self {
         let pack = pack_data.pack;
         // Beat Saber: Spectrogram components (surfaces moved by the spectrum of the song).
@@ -2113,6 +2171,14 @@ impl EnvRuntime {
         let colliders_opt = (!pack.colliders.is_empty() && (pack.tubes.iter().any(|tube| tube.collision.is_some()) || !reflections.is_empty())).then(|| create_colliders(&pack, &pack_data.collider_tris, &|group| get_group(group)));
         let reflect_values: Box<[Option<f32>]> = pack.colliders.iter().map(|collider| collider.reflect).collect();
 
+        // Characters (BTS), with the particles in a slot no other particles use.
+        let spawner_opt = pack.characters.as_ref().map(|characters| {
+            let slot = pack.tex_particles.iter().map(|param| param.tex.as_str()).collect::<std::collections::HashSet<_>>().len();
+            let light = palette.get_type_color(0, false);
+            let characters_opt = character_path_opt.filter(|_| fog_env_opt.is_some()).and_then(|path| Characters::new(model_reg, characters, &pack_data.dir, pack_data.shard_texture.as_ref(), slot, &switch_events, path, [light[0], light[1], light[2]]));
+            SpawnerInst::new(characters, characters_opt, &fx_renderers, &sprite_index)
+        });
+
         let slots_len = slots.len();
         let groups_len = groups.len();
         let pairs_len = pairs.len();
@@ -2137,6 +2203,7 @@ impl EnvRuntime {
             fx_opt,
             lookup_opt,
             switches_opt,
+            spawner_opt,
             palette: palette.clone(),
             fog_env_opt,
             has_spectrograms,
@@ -2223,6 +2290,23 @@ impl EnvRuntime {
         self.last_ts_opt = None;
         self.fixed_time = 0.0;
         self.rng = Rng::new(0x5EED_1234);
+    }
+
+    // Pause: the characters are hidden (BTSCharacterSpawnController), nothing else changes.
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Some(characters) = self.spawner_opt.as_mut().and_then(|spawner| spawner.characters_opt.as_mut()) && characters.hidden != paused {
+            characters.hidden = paused;
+            if let Some(ts) = self.last_ts_opt {
+                self.update(ts);
+            }
+        }
+    }
+
+    // Offset of the notes for the height of the player [m], the characters follow it.
+    pub fn set_jump_offset_y(&mut self, jump_offset_y: f32) {
+        if let Some(characters) = self.spawner_opt.as_mut().and_then(|spawner| spawner.characters_opt.as_mut()) {
+            characters.jump_offset_y = jump_offset_y;
+        }
     }
 
     // Emitters of the particle systems follow this position (menu: the dust around the head).
@@ -2511,6 +2595,26 @@ impl EnvRuntime {
             lookup.begin(ts, &fx.output.lookup, &fx.output.renderer_off);
         }
 
+        // Characters (BTS).
+        if let Some(spawner) = &mut self.spawner_opt {
+            let light_of = |light_id: i32| self.slots.binary_search(&light_id).map_or([0.0; 4], |slot| self.states[slot]);
+            let eye = self.eye;
+            spawner.view_opt = spawner.characters_opt.as_mut().and_then(|characters| {
+                let light = light_of(characters.pack.light);
+                characters.update(sim_ts, &eye, light, light_of(5))
+            });
+            if let Some(anim) = &mut self.anim_opt {
+                anim.moved = spawner.moved();
+            }
+            for sprite in spawner.floor.iter() {
+                let color_opt = spawner.view_opt.as_ref().map(|view| view.floor).filter(|color| color[3] > 0.0);
+                if let Some(color) = color_opt {
+                    self.sprite_lights[*sprite].model.set_color(color);
+                }
+                self.sprite_lights[*sprite].model.set_visible(color_opt.is_some());
+            }
+        }
+
         if let Some(anim) = &mut self.anim_opt {
             anim.update(
                 ts,
@@ -2680,7 +2784,8 @@ impl EnvRuntime {
 
         for (tube_index, tube) in self.tubes.iter().enumerate() {
             if self.fx_opt.as_ref().is_some_and(|fx| fx.output.tube_off.get(tube_index).copied().unwrap_or(false))
-                || self.switches_opt.as_ref().is_some_and(|switches| switches.tube_off[tube_index]) {
+                || self.switches_opt.as_ref().is_some_and(|switches| switches.tube_off[tube_index])
+                || self.spawner_opt.as_ref().is_some_and(|spawner| spawner.view_opt.is_none() && spawner.laser.contains(&tube_index)) {
                 tube.model.set_visible(false);
                 if let Some(glow) = &tube.glow_opt {
                     glow.hide();
@@ -2703,6 +2808,9 @@ impl EnvRuntime {
             }
             if let Some(f) = forced_opt {
                 state = f.state;
+            }
+            if let Some(spawner) = &self.spawner_opt && let Some(view) = &spawner.view_opt && spawner.laser.contains(&tube_index) {
+                state = view.laser;
             }
             let intensity = state[3] * tube.gain;
 
@@ -2790,7 +2898,8 @@ impl EnvRuntime {
         // Surfaces: base color + light of the nearby tubes.
 
         for (renderer_index, renderer) in self.renderers.iter().enumerate() {
-            let switched_off = self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[renderer_index]);
+            let switched_off = self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[renderer_index])
+                || self.spawner_opt.as_ref().is_some_and(|spawner| spawner.renderer_off(renderer_index));
             if switched_off || self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[renderer_index]) {
                 renderer.model.set_visible(false);
                 continue;
@@ -2809,7 +2918,7 @@ impl EnvRuntime {
                 if let Some(emission) = fx.output.emission[renderer_index] {
                     renderer.model.set_emission(&emission);
                 }
-            } else if self.switches_opt.is_some() {
+            } else if self.switches_opt.is_some() || self.spawner_opt.is_some() {
                 renderer.model.set_visible(true);
             }
 
@@ -2848,6 +2957,10 @@ impl EnvRuntime {
         self.update_lightnings(ts);
         self.update_spectros();
         self.update_texmeshes(ts);
+
+        if let Some(characters) = self.spawner_opt.as_ref().and_then(|spawner| spawner.characters_opt.as_ref()) && let Some(anim) = &self.anim_opt {
+            characters.draw(sim_ts, &self.eye, &|node, scale, rot, pos| anim.apply(node as usize, scale, rot, pos));
+        }
 
         // Rings (interpolated between the fixed steps).
 
@@ -2955,7 +3068,9 @@ impl EnvRuntime {
     fn update_texmeshes(&self, ts: f32) {
         for texmesh in self.texmeshes.iter() {
             let index = texmesh.renderer;
-            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[index]) || self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[index]);
+            let spawner_opt = self.spawner_opt.as_ref();
+            let off = self.fx_opt.as_ref().is_some_and(|fx| fx.output.renderer_off[index]) || self.switches_opt.as_ref().is_some_and(|switches| switches.renderer_off[index])
+                || spawner_opt.is_some_and(|spawner| spawner.renderer_off(index));
             let color = match (&texmesh.mix_opt, &texmesh.light_opt) {
                 (Some(mix), _) => mix.eval(&self.states),
                 (None, Some(light)) => light.eval(&self.states),
@@ -2963,6 +3078,16 @@ impl EnvRuntime {
             };
             let glow_opt = texmesh.pack.glow.as_ref();
             let color = if glow_opt.is_some_and(|glow| glow.alpha_only) { [texmesh.color[0], texmesh.color[1], texmesh.color[2], color[3]] } else { color };
+            let mut color = if glow_opt.is_some_and(|glow| glow.color_only) { [color[0], color[1], color[2], texmesh.color[3]] } else { color };
+            let mut st_opt = None;
+            if let Some(spawner) = spawner_opt && let Some(view) = &spawner.view_opt {
+                if spawner.ribbons.contains(&index) {
+                    color = view.ribbon_color;
+                    st_opt = view.ribbon_st;
+                } else if spawner.platform.contains(&index) {
+                    color[..3].copy_from_slice(&view.ribbon_color[..3]); // Also while the light is off
+                }
+            }
             let second_color = texmesh.second_opt.as_ref().map_or([0.0; 4], |(color, light_opt)| light_opt.as_ref().map_or(*color, |light| light.eval(&self.states)));
 
             let visible = !off && color[3].max(second_color[3]) > glow_opt.map_or(0.0, |glow| glow.min_alpha);
@@ -2980,8 +3105,9 @@ impl EnvRuntime {
                         time_offset_opt: self.get_fx_value(index, ENVLIT_FX_TIME_OFFSET),
                         mask_strength_opt: self.get_fx_value(index, ENVLIT_FX_TEXMESH_MASK),
                         distort_strength_opt: self.get_fx_value(index, ENVLIT_FX_DISTORTION_STRENGTH),
-                        st_opt: self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][0]),
-                        padding_opt: self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][1]),
+                        st_opt: st_opt.or_else(|| self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][0])),
+                        // The clamped texture of the ribbons doesn't repeat.
+                        padding_opt: st_opt.map(|_| [RIBBON_PADDING, RIBBON_PADDING, 0.0, 0.0]).or_else(|| self.fx_opt.as_ref().and_then(|fx| fx.output.vectors[index][1])),
                     };
                     let layer_opt = texmesh.switch_opt.as_ref().and_then(|switch| switch.eval(ts, self.fail_ts_opt.is_some()));
                     texmesh.model.set(&texmesh::get_glow_look(&texmesh.pack, glow, layer_opt, ts, &fx, &color, &second_color), &xf.scale, &xf.rot, &xf.pos);
@@ -3090,6 +3216,9 @@ impl EnvRuntime {
 
         self.event_index = self.events.len();
         self.fail_ts_opt = Some(ts);
+        if let Some(characters) = self.spawner_opt.as_mut().and_then(|spawner| spawner.characters_opt.as_mut()) {
+            characters.fail_stop(ts);
+        }
     }
 
     fn handle_event(&mut self, event: &EnvEvent) {
